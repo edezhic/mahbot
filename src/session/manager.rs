@@ -107,12 +107,13 @@ pub(crate) struct PendingToolFrame {
     pub call_count: usize,
 }
 
-/// Render the fixed system block a custom role's prompt opens with: this launch's folder and the
-/// system, plus the delivery rule every agent that can produce files is taught
-/// ([`crate::prompt::media_delivery`]) — a custom role may be granted the media tools, and learns
-/// nothing from the built-in role prompts. The role itself is the administrator's authorial text
-/// ([`crate::Launch::prompt`]), which follows as the second system part. A launch in a different
-/// folder re-renders it (see [`Session::append_turn_message`]).
+/// Render the fixed system block a custom role's session opens with, right after the shared
+/// identity sentence ([`role_opening`]): this launch's folder and the system, plus the delivery
+/// rule every agent that can produce files is taught ([`crate::prompt::media_delivery`]) — a custom
+/// role may be granted the media tools, and learns nothing from the built-in role prompts. The role
+/// itself is the administrator's authorial text ([`crate::Launch::prompt`]), which follows as the
+/// second system part. A launch in a different folder re-renders it (see
+/// [`Session::append_turn_message`]).
 fn custom_role_block(ws: &Workspace) -> String {
     substitute(
         &load_prompt("context/custom_role.md"),
@@ -122,6 +123,14 @@ fn custom_role_block(ws: &Workspace) -> String {
             ("{{media_delivery}}", &crate::prompt::media_delivery()),
         ],
     )
+}
+
+/// A role's opening — the first system message of its session: the shared identity sentence
+/// ([`context/agent_preamble.md`]) every agent's description starts with, then the role's own text
+/// unchanged.
+fn role_opening(text: &str) -> String {
+    let preamble = load_prompt("context/agent_preamble.md");
+    format!("{}\n\n{text}", preamble.trim())
 }
 
 impl Session {
@@ -824,8 +833,9 @@ impl Session {
     /// system-level messages plus the model snapshot rendered in the `<active-models-opts>` block
     /// (`Default` when none was injected).
     ///
-    /// Message order, which the cached prefix depends on: role description, onboarding guide (the
-    /// admin's Assistant while onboarding), active-models opts (Assistant), workspace boilerplate
+    /// Message order, which the cached prefix depends on: the role's opening ([`role_opening`] —
+    /// the shared identity sentence plus the role description), onboarding guide (the admin's
+    /// Assistant while onboarding), active-models opts (Assistant), workspace boilerplate
     /// (with the per-role frame; `<workspace-context>` carries `MEMORY.md` only for the account's own
     /// Assistant), skills, automations, personal files, workspaces, custom tools, custom roles, board
     /// context (Manager), ticket block.
@@ -834,12 +844,13 @@ impl Session {
     /// compaction, and wrapped by [`Self::build_turn_messages`] to add the per-turn user message. The
     /// Assistant block is re-emitted on compaction, so long sessions never lose the capability info.
     ///
-    /// Custom roles: a [`Role::Custom`] session opens with the fixed [`custom_role_block`] and the
-    /// launch's authorial text, and a role whose record names custom-tool scripts then reads the
-    /// same `<custom-tools>` catalogue block the admin's Assistant gets, filtered to its own
-    /// scripts. Every other built-in-role block is deliberately absent, because the administrator's
-    /// own words are the whole definition. The catalogue block is built with the prompt, so an
-    /// edited tool list shows from the next session — the accepted staleness of the whole block.
+    /// Custom roles: a [`Role::Custom`] session opens with the fixed [`custom_role_block`] (under
+    /// the same identity sentence) and the launch's authorial text, and a role whose record names
+    /// custom-tool scripts then reads the same `<custom-tools>` catalogue block the admin's
+    /// Assistant gets, filtered to its own scripts. Every other built-in-role block is deliberately
+    /// absent, because the administrator's own words are the whole definition. The catalogue block
+    /// is built with the prompt, so an edited tool list shows from the next session — the accepted
+    /// staleness of the whole block.
     async fn build_context_messages(
         ws: &Workspace,
         role: &Role,
@@ -855,7 +866,7 @@ impl Session {
         // already refuses a launch-less custom-role job.
         if role == &Role::Custom {
             let mut msgs = vec![
-                ChatMessage::system(custom_role_block(ws)),
+                ChatMessage::system(role_opening(&custom_role_block(ws))),
                 ChatMessage::system(launch.map_or("", |launch| launch.prompt.as_str())),
             ];
             // The dispatcher a role holds points at this block, so a role that names scripts always
@@ -920,7 +931,7 @@ impl Session {
         let skills = skills::load_skills(ws).await;
 
         let mut msgs = Vec::with_capacity(7);
-        msgs.push(ChatMessage::system(&role_description));
+        msgs.push(ChatMessage::system(role_opening(&role_description)));
 
         // Onboarding guide (the admin's Assistant only, while onboarding is live): it disappears
         // once the state is `Finished`. The greeting kickoff persists `Finished` BEFORE the
@@ -2184,9 +2195,62 @@ mod tests {
         .await;
 
         assert_eq!(messages.len(), 2, "got: {messages:?}");
-        assert_eq!(messages[0].content, custom_role_block(&ws));
-        assert!(messages[0].content.contains("/data/proj"));
+        assert!(messages[0].content.ends_with(&custom_role_block(&ws)));
         assert_eq!(messages[1].content, launch.prompt);
+    }
+
+    /// Every role the product ships — each built-in one and an owner-defined custom one — opens
+    /// with the same identity sentence, exactly once, followed by the role's own text. The wording
+    /// is the owner's, character for character, and is not to be rephrased.
+    #[tokio::test]
+    async fn every_role_opens_with_the_shared_identity_sentence() {
+        use strum::IntoEnumIterator;
+
+        const PREAMBLE: &str =
+            "You are an agent of the MahBot system, working alongside other agents.";
+
+        crate::util::test::init_test_stores().await;
+        let ws = crate::workspace::test_ws_named("/data/proj", "/data/proj");
+        let launch = crate::Launch {
+            role: crate::Role::Custom,
+            name: "briefer".to_string(),
+            identifier: None,
+            prompt: "You write the morning brief.".to_string(),
+            tools: Vec::new(),
+            agent_id: "role_briefer".to_string(),
+            reply_to: None,
+            chain: None,
+            extract: None,
+        };
+        for role in crate::Role::iter() {
+            for is_admin in [false, true] {
+                let (messages, _) = Session::build_context_messages(
+                    &ws,
+                    &role,
+                    &crate::work_unit::WorkUnit::Turn,
+                    is_admin,
+                    "admin",
+                    (role == crate::Role::Custom).then_some(&launch),
+                )
+                .await;
+                let opening = &messages[0].content;
+                assert_eq!(
+                    opening.matches(PREAMBLE).count(),
+                    1,
+                    "{role} must open with the sentence exactly once: {opening}"
+                );
+                let own_text = opening.strip_prefix(PREAMBLE).unwrap().trim_start();
+                let expected = if role == crate::Role::Custom {
+                    custom_role_block(&ws)
+                } else {
+                    role.role_description_for(is_admin)
+                };
+                assert_eq!(
+                    own_text, expected,
+                    "{role}'s own text must follow unchanged"
+                );
+            }
+        }
     }
 
     /// A custom role that names custom-tool scripts reads the same catalogue block the admin's

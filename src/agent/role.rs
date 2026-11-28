@@ -30,13 +30,14 @@ pub(crate) const SYSTEM_ROLE: &str = "system";
 //
 // Adding a role: the [`Role`] enum in `lib.rs`, prompts at `src/prompt/role/{name}.md` and
 // `src/prompt/summarize/{name}.md` (plus `src/prompt/discovery/{name}.md` when `has_discovery`), an
-// arm here, the [`Role::tools()`] arm and the `theme::role_icon()` arm. [`Role::Custom`] is the one
-// exception: it has no compiled `role/custom.md` (its prompt is assembled at launch) and no static
-// tool set ([`Role::custom_role_tools`] derives it per record), so the guards below exempt it. The
-// compiler catches missing arms but not one returning an empty tool set or silently using
+// arm here, the [`Role::tools()`] arm and the `theme::role_icon()` arm. A role asset holds only the
+// role's own text: the shared identity sentence is prepended when the session assembles the prompt
+// (`session::manager::role_opening`), for every role including a custom one. [`Role::Custom`] is the
+// one exception: it has no compiled `role/custom.md` (its prompt is assembled at launch) and no
+// static tool set ([`Role::custom_role_tools`] derives it per record), so the guards below exempt
+// it. The compiler catches missing arms but not one returning an empty tool set or silently using
 // struct-update defaults — the tests here guard those: the [`RoleInfo`] sentinels (a black
-// `badge_fg`, an empty `display_label`), non-empty [`Role::tools()`], and real content in the role,
-// summary and discovery prompts.
+// `badge_fg`, an empty `display_label`) and a non-empty [`Role::tools()`].
 
 pub struct RoleInfo {
     pub has_discovery: bool,
