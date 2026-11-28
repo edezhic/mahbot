@@ -19,8 +19,8 @@
 //!
 //! - **No panics of its own.** The whole parse runs inside
 //!   [`crate::shutdown::contain_panics`], and every fallible step degrades to
-//!   [`DocOutcome::Unreadable`] or a note; the containment suppresses the panic hook, so no
-//!   panic report reaches the product's logs.
+//!   [`DocOutcome::Unreadable`] or a note; the containment keeps the panic off stderr, and what a
+//!   panic leaves is [`crate::panic_record`]'s row.
 //! - **Encrypted, unsupported and unreadable are different outcomes.** A password-protected
 //!   file is [`DocOutcome::Unreadable`] with `reason` `"password-protected"` — the verdict the
 //!   OOXML and PDF arms give too. A legacy *version* the reader recognizes but cannot read

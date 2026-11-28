@@ -331,6 +331,14 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
         mahbot::log_retention::run_retention_loop(log_store.clone()),
     );
 
+    // The durable record of a panic the interface contained (`mahbot::panic_record`).
+    spawn_cancellable(
+        &mut tasks,
+        &shutdown_token,
+        "panic-record",
+        mahbot::panic_record::run_drain_loop(log_store.clone()),
+    );
+
     // A handover's record row is kept a day after it settles, then deleted in paced batches
     // (`mahbot::jobs`).
     spawn_cancellable(
@@ -781,7 +789,9 @@ fn main() -> Result<()> {
     // is an ordinary launch and must be refused at once, not made to wait out the hand-off.
     mahbot::self_update::take_handoff_marker();
     mahbot::shutdown::install_fatal_signal_handlers();
-    mahbot::shutdown::install_panic_hook();
+    // Before anything can panic: a death in the interface leaves a record in the log store, and a
+    // launch from a terminal still prints the report it always has.
+    mahbot::panic_record::install();
 
     // An argument that cannot be read as text can name no entry point and fill no value, and
     // must not be echoed — the caller may have passed a secret with a mistyped byte. Refused
@@ -1036,9 +1046,10 @@ fn main() -> Result<()> {
     // (iced_winit's event loop and window creation both do), so the decision to keep serving is
     // made here: a window that cannot be created is recorded and the service runs without it.
     // `contain_panics` is the house seam: the panic is caught and kept off stderr, which would
-    // otherwise report a fatal-looking crash for a service that goes on serving. The boot closure
-    // is `Fn`, so it carries its own copy of the termination report — the original is still needed
-    // for the window-failure fallback below.
+    // otherwise report a fatal-looking crash for a service that goes on serving — what it leaves
+    // instead is `panic_record`'s durable row. The boot closure is `Fn`, so it carries its own copy
+    // of the termination report — the original is still needed for the window-failure fallback
+    // below.
     let boot_termination = termination.clone();
     let run = mahbot::shutdown::contain_panics(|| {
         iced::application(

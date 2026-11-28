@@ -168,6 +168,8 @@ pub mod shell_env;
 pub mod process_guard;
 // Shutdown and drain: the token, the signal sources and the two-request protocol.
 pub mod shutdown;
+// The durable record of a panic: message, place and thread, in the log store.
+pub mod panic_record;
 // Ownership of the daemon's private temp directory, from creation to cleanup.
 pub mod temp;
 // Who is at the computer right now: the machine-wide active/absent state and its

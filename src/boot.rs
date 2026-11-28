@@ -72,9 +72,10 @@ pub(crate) fn replay_boot_diagnostics() {
 /// and the background tasks): the file-level shape check of BOTH stores (a stat and
 /// one 18-byte header read, no engine open, so a refusal leaves both untouched),
 /// then the logs store inside `init_tracing` (which publishes the GUI log
-/// broadcast), then the process-global inits and the consolidated domain store. The
-/// store-lock check drives this same function, so a boot-order change cannot
-/// silently weaken it.
+/// broadcast) and the panic records a previous process left
+/// ([`crate::panic_record::drain`]), then the process-global inits and the
+/// consolidated domain store. The store-lock check drives this same function, so a
+/// boot-order change cannot silently weaken it.
 ///
 /// `config::load_or_init()` must have run first: the storage root comes from
 /// [`crate::config::CONFIG`], and an uninitialized root is a boot error here rather
@@ -109,6 +110,9 @@ pub async fn open_stores() -> anyhow::Result<Arc<crate::logs::LogStore>> {
         .await
         .map_err(|e| record_bring_up_failure(&root, "logs", e))?;
     let _ = crate::gui::LOG_BROADCAST.set(log_broadcast);
+    if let Err(e) = crate::panic_record::drain(&log_store, &root).await {
+        crate::panic_record::report_drain_failure(&e);
+    }
     crate::workspace_index::init_global(); // sync — no I/O
     crate::pipeline::chronicle::init_global(); // sync — no I/O
     // Not stores, so a failure names no store — but it is still a start-up failure
@@ -137,7 +141,7 @@ fn note_recorded(what: &str, filed: Option<failure_record::Filed>) {
 }
 
 /// The loud one-liner on the boot-diagnostic channel plus the structured block in
-/// the storage root's ONE durable record (`<root>/error.log`). Filed once per
+/// the storage root's durable failure record (`<root>/error.log`). Filed once per
 /// condition ([`failure_record::record`]).
 fn record_refusal(root: &Path, refusal: &crate::db::StoreRefusal) {
     boot_diagnostic(refusal.to_string());

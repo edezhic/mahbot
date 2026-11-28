@@ -317,8 +317,11 @@ fn measure_processed(
                                 preview.push('\n');
                             }
                             if glyph_start <= glyph_end && glyph_start < shaped_src.len() {
-                                let start = glyph_start.min(shaped_src.len());
-                                let end = glyph_end.min(shaped_src.len());
+                                // The shaper's offsets are byte offsets and its cluster rule is not
+                                // a `str`-slice guarantee, so both ends are snapped to characters.
+                                let start = shaped_src.floor_char_boundary(glyph_start);
+                                let end =
+                                    shaped_src.ceil_char_boundary(glyph_end.min(shaped_src.len()));
                                 // A fitting laid line is already bounded by the width; only one
                                 // overflowing it needs a cap. That cap hits genuinely unbreakable
                                 // words (a minified JSON blob), which would otherwise render far

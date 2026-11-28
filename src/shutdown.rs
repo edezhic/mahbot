@@ -14,7 +14,8 @@
 //!   ([`crate::process_guard`]), while an administrator's and the system's still go through; a
 //!   plain `kill` is SIGTERM, which is handled once the signal task is installed;
 //! - the self-update tail (its own drain and `exit(0)` after its checkpoint);
-//! - the fatal-signal and abort paths (`install_fatal_signal_handlers`, the panic hook);
+//! - the fatal-signal and abort paths ([`install_fatal_signal_handlers`], and the panic record's
+//!   hook — [`crate::panic_record::install`]);
 //! - an iced `run()` that returns an error, and a window that failed once the service's boot had
 //!   begun (`main::window_failed`): that boot went with the window's runtime, so the process ends
 //!   without a drain;
@@ -1252,9 +1253,15 @@ thread_local! {
     static CONTAINED_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `f`, reporting a panic it raises nowhere: the boot hook skips its report
-/// for a panic contained here, and the panic is caught instead ([`Err`] carries
-/// its payload).
+/// Whether a panic on this thread is being contained by [`contain_panics`] — what the panic hook
+/// reads to keep a contained panic's report off stderr.
+pub(crate) fn panic_is_contained() -> bool {
+    CONTAINED_PANIC.with(std::cell::Cell::get)
+}
+
+/// Run `f`, keeping a panic it raises off stderr: the hook still records it
+/// ([`crate::panic_record`]) but prints nothing, and the panic is caught here ([`Err`] carries its
+/// payload).
 ///
 /// For a caller that contains *many* panics by design — the per-page PDF text
 /// pass, where one malformed page panics — the default hook would otherwise
@@ -1266,22 +1273,6 @@ pub fn contain_panics<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     CONTAINED_PANIC.with(|flag| flag.set(previous));
     result
-}
-
-/// Install a global panic hook that prints a timestamped marker line before
-/// the default panic report, so panics captured in `daemon.log` (a detached launch's own
-/// output) or `update.log` (the replacement daemon's stderr) are time-attributable. The
-/// default hook (message + backtrace) still runs — except for a panic contained by
-/// [`contain_panics`], which is reported through the caller's own result instead.
-pub fn install_panic_hook() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if CONTAINED_PANIC.with(std::cell::Cell::get) {
-            return;
-        }
-        crate::boot::timestamped_stderr(&info.to_string());
-        default_hook(info);
-    }));
 }
 
 #[cfg(test)]
@@ -1341,58 +1332,16 @@ mod tests {
     }
 
     #[test]
-    fn a_contained_panic_is_not_reported() {
-        /// Only the marker this test raises is counted: the hook stays
-        /// transparent for every other panic, so a test running in parallel keeps
-        /// its ordinary report.
-        const MARKER: &str = "mahbot: contained-panic test marker";
-        static REPORTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-        type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
-
-        /// Puts the process hook back even when an assertion fails: a counting
-        /// hook left installed would drop every later panic report.
-        struct RestoreHook(Option<std::sync::Arc<PanicHook>>);
-
-        impl Drop for RestoreHook {
-            fn drop(&mut self) {
-                if let Some(hook) = self.0.take() {
-                    std::panic::set_hook(Box::new(move |info| hook.as_ref()(info)));
-                }
-            }
-        }
-
-        let previous = std::sync::Arc::new(std::panic::take_hook());
-        let _restore = RestoreHook(Some(std::sync::Arc::clone(&previous)));
-        std::panic::set_hook(Box::new(move |info| {
-            // A formatted panic carries a `String` payload; a literal one a `&str`.
-            let payload = info.payload();
-            let text = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-            if text == Some(MARKER) {
-                REPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                previous.as_ref()(info);
-            }
-        }));
-        install_panic_hook();
+    fn the_containment_flag_reads_true_inside_the_pass_and_restores_after_it() {
+        assert!(!panic_is_contained(), "nothing contains this thread yet");
+        assert_eq!(
+            contain_panics(panic_is_contained).ok(),
+            Some(true),
+            "the pass itself reads as contained"
+        );
         assert!(
-            contain_panics(|| panic!("{MARKER}")).is_err(),
-            "the panic is still returned to the caller"
-        );
-        assert_eq!(
-            REPORTED.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "a contained panic must not reach the hook: one document conversion \
-             cannot report once per failing page"
-        );
-        let _ = std::panic::catch_unwind(|| panic!("{MARKER}"));
-        assert_eq!(
-            REPORTED.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "every other panic is reported as before"
+            !panic_is_contained(),
+            "the flag must not leak out of the contained pass"
         );
     }
 }

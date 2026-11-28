@@ -1,4 +1,8 @@
-//! The service's ONE durable failure record: `<root>/error.log`.
+//! The service's durable failure record: `<root>/error.log`.
+//!
+//! It files the failures the service *handles*, once per condition and never removed. A panic's own
+//! record is a different file, [`crate::panic_record`]'s `panic.log`: written where no runtime or
+//! store lock is available, and transient.
 //!
 //! Every severe failure the service survives — or refuses to survive — is appended here as a
 //! block: a start-up refusal, any other store bring-up failure, a launch failure, a persistent

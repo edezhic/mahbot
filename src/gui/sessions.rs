@@ -1036,18 +1036,16 @@ fn element_measurement(
 ) -> (u32, Option<String>) {
     let bucket = width_bucket(text_width);
     let mut cache = measure_cache.borrow_mut();
-    let cache_hit = cache.get(&key);
-    // The same body at the same size: only a width change can be served from the cache.
-    let unchanged =
-        cache_hit.filter(|m| m.source.len() == content.len() && m.font_size == font_size);
-    if unchanged.is_none_or(|m| m.width_bucket != bucket) {
-        let m = match unchanged {
-            Some(m) => re_measure(m, text_width),
-            None => measure_message(content, body, text_width, font_size),
-        };
-        cache.insert(key, m);
+    let same_body =
+        |m: &MessageMeasure| m.source.len() == content.len() && m.font_size == font_size;
+    let m = cache
+        .entry(key)
+        .or_insert_with(|| measure_message(content, body, text_width, font_size));
+    if !same_body(m) {
+        *m = measure_message(content, body, text_width, font_size);
+    } else if m.width_bucket != bucket {
+        *m = re_measure(m, text_width);
     }
-    let m = cache.get(&key).expect("measurement resolved above");
     (
         m.wrapped_lines,
         if need_preview {
@@ -1058,6 +1056,9 @@ fn element_measurement(
     )
 }
 
+/// The 3-line preview when the element is collapsed, the expanded element otherwise. A collapsing
+/// element always has a preview (`MessageMeasure` sets one with the line count that collapses it),
+/// but a caller that asks without one gets the full body rather than a panic on the draw path.
 fn collapsible_text_block(
     collapses: bool,
     is_expanded: bool,
@@ -1067,19 +1068,20 @@ fn collapsible_text_block(
     font: iced::Font,
     expanded: Element<'_, SessionsMessage>,
 ) -> Element<'_, SessionsMessage> {
-    if collapses && !is_expanded {
-        let preview = preview.expect("a collapsing element always has a preview");
-        column![
-            selectable_text(preview, color).size(size).font(font),
-            lucide::ellipsis::<iced::Theme, iced::Renderer>()
-                .size(theme::TEXT_11)
-                .color(theme::TEXT_MUTED),
-        ]
-        .spacing(theme::SPACE_2)
-        .into()
-    } else {
-        expanded
+    if !collapses || is_expanded {
+        return expanded;
     }
+    let Some(preview) = preview else {
+        return expanded;
+    };
+    column![
+        selectable_text(preview, color).size(size).font(font),
+        lucide::ellipsis::<iced::Theme, iced::Renderer>()
+            .size(theme::TEXT_11)
+            .color(theme::TEXT_MUTED),
+    ]
+    .spacing(theme::SPACE_2)
+    .into()
 }
 
 /// Wrap an element in the click-to-toggle area when it can collapse (a short
@@ -1826,5 +1828,75 @@ mod tests {
             let shown = item.display_title(&map);
             assert_eq!(shown, title, "case {role:?}: a card title");
         }
+    }
+
+    /// Drawing a session is the interface's most exposed path — every message the product ever
+    /// stored goes through it, and a panic here ends the process. Multi-byte text (astral emoji, a
+    /// ZWJ sequence, combining marks, RTL, CJK, a control character), a body with no break
+    /// opportunity and a large system block must all draw at every width, including the width
+    /// change that re-measures a cached entry.
+    #[test]
+    fn a_session_of_real_content_draws() {
+        // 320 KB of astral characters with no break opportunity, and ~130 KB over many lines.
+        let long_word = "😀".repeat(80_000);
+        let long_block = "Zeile mit Umlauten äöü ß\n".repeat(6_000);
+        let multi_byte = concat!(
+            "emoji 👩‍👩‍👧‍👦 and 𝕳𝖊𝖑𝖑𝖔, Hebrew שלום, Arabic مرحبا, CJK 漢字仮名交じり, ",
+            "a zero-width \u{200b} joiner, a control \u{7}, combining e\u{301}\u{302}\u{303}",
+        );
+        let entries = [
+            msg(ChatRole::User, Some(multi_byte)),
+            msg(ChatRole::Assistant, Some(long_word.as_str())),
+            msg(ChatRole::System, Some(long_block.as_str())),
+            SessionEntry::Message {
+                role: ChatRole::Assistant,
+                content: Some(multi_byte.to_string()),
+                thinking: Some(long_block.clone()),
+            },
+            SessionEntry::ToolRound {
+                narration: Some(long_block.clone()),
+                reasoning: Some(multi_byte.to_string()),
+                calls: vec![ToolCallEntry {
+                    tool_call_id: "call-1".to_string(),
+                    tool: crate::agent::registry::RunningTool {
+                        name: "shell".to_string(),
+                        args: vec![("command".to_string(), long_word.clone())],
+                    },
+                    result: Some(long_block.clone()),
+                }],
+            },
+        ];
+        let entry_md = session_view::parse_entry_bodies(&entries, None);
+
+        let mut collapsed = false;
+        for text_width in [120.0, 300.0, 1400.0] {
+            let expanded = HashSet::new();
+            let cache = RefCell::new(HashMap::new());
+            let ctx = TranscriptCtx {
+                entries: &entries,
+                entry_md: &entry_md,
+                workspace_root: None,
+                expanded: &expanded,
+                measure_cache: &cache,
+                text_width,
+                truncatable: false,
+            };
+            for i in 0..entries.len() {
+                render_entry(&ctx, i);
+            }
+            collapsed |= cache.borrow().values().any(|m| m.preview.is_some());
+            // The same content at a moved width bucket: every cached entry is re-measured.
+            let wider = TranscriptCtx {
+                text_width: text_width + 200.0,
+                ..ctx
+            };
+            for i in 0..entries.len() {
+                render_entry(&wider, i);
+            }
+        }
+        assert!(
+            collapsed,
+            "the long content must collapse, so the preview path ran"
+        );
     }
 }
