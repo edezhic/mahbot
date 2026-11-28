@@ -9,8 +9,10 @@
 //! Bot API server child). These exits run none of it, listed here once so the rest of the tree
 //! points at this list:
 //!
-//! - a platform-forced termination (Force Quit, `SIGKILL`): nothing can intercept it; a plain
-//!   `kill` is SIGTERM, which is handled once the signal task is installed;
+//! - a platform-forced termination (Force Quit, `SIGKILL`): nothing can intercept it — on Windows
+//!   an attempt from the ordinary context is refused before anything ends
+//!   ([`crate::process_guard`]), while an administrator's and the system's still go through; a
+//!   plain `kill` is SIGTERM, which is handled once the signal task is installed;
 //! - the self-update tail (its own drain and `exit(0)` after its checkpoint);
 //! - the fatal-signal and abort paths (`install_fatal_signal_handlers`, the panic hook);
 //! - an iced `run()` that returns an error, and a window that failed once the service's boot had
@@ -170,8 +172,8 @@ enum StopRequest {
     Interrupt,
     /// Ctrl+Break — terminates the process by default, with no timeout.
     Break,
-    /// Only a launch with a console can receive it; the task manager's "end task" raises the
-    /// same event. The platform kills the process when its grace elapses.
+    /// Only a launch with a console can receive it. The platform kills the process when its
+    /// grace elapses.
     ConsoleClose,
 }
 
@@ -469,8 +471,13 @@ fn install_session_end_listener() {
 ///
 /// # Accepted dead ends (deliberately not fixed)
 ///
-/// - External termination (`TerminateProcess`): no process can intercept it. The task manager's
-///   "end task" is a different command, raises the close event, and is graceful here.
+/// - External termination (`TerminateProcess`): no process can intercept it, and nothing here
+///   tries to. On Windows the service refuses it to the ordinary context instead — a denial from
+///   the access check, not an interception ([`crate::process_guard`]) — while an elevated
+///   administrator's and the system's at a session end still end it. The task manager's "end task"
+///   is a graceful close only while the window answers it (here it hides); a hung instance ends in
+///   that same termination, so from the ordinary context it is refused and an elevated
+///   administrator's kill is the way out.
 /// - Process-tree containment: a stop that ends the daemon takes the command trees it started
 ///   (a job object's handles go with the process, `tools::shell::tree`), while the launches it
 ///   detaches on purpose (browser, browser-automation CLI, the self-update replacement) survive.
@@ -493,10 +500,12 @@ fn install_session_end_listener() {
 /// Those above, plus a stop request arriving with the handler unregistered, and a console close
 /// during a start-up that never reached the loop — a console event has no consumer while the
 /// loop does not exist. Both need a launch with a console to arise, and there Ctrl+C still
-/// reaches tokio's own handler. The dashboard's close is not among them (it is consumed in every
-/// state, and hides the window unless nothing is left to keep running or no tray exists), and
-/// neither is a session end, which reaches the process through its own window whether or not
-/// this handler is registered.
+/// reaches tokio's own handler. The external termination above is silent only where it is still
+/// permitted — an elevated administrator's, or the system's at a session end; the ordinary
+/// context's attempt is refused before anything ends. The dashboard's close is not among them (it
+/// is consumed in every state, and hides the window unless nothing is left to keep running or no
+/// tray exists), and neither is a session end, which reaches the process through its own window
+/// whether or not this handler is registered.
 #[cfg(windows)]
 mod console {
     use super::{DEFAULT_STOP_GRACE, StopRequest, record_stop_deadline};

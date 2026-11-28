@@ -548,12 +548,10 @@ fn prune(root: &Path, tag: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
     #[cfg(unix)]
     use std::{
         collections::HashMap,
-        io::Read as _,
+        io::{Read as _, Write as _},
         net::{TcpListener, TcpStream},
         sync::{
             Arc, Mutex,

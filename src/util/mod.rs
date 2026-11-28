@@ -23,6 +23,8 @@ pub(crate) mod provenance;
 pub(crate) mod registry;
 #[cfg(test)]
 pub(crate) mod test;
+#[cfg(windows)]
+pub(crate) mod token;
 pub(crate) mod tree_sitter;
 pub(crate) mod upload_bridge;
 

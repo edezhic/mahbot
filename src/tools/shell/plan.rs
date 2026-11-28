@@ -1592,7 +1592,7 @@ async fn spawn_group(
         let pid = child
             .id()
             .expect("a freshly spawned child still has its pid");
-        tree.attach(pid);
+        tree.attach(&child);
         // Wire this member's stdin from the member before it.
         match feed.take() {
             // The first member of the group: its stdin is whatever this process has, exactly as

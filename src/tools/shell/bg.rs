@@ -245,9 +245,7 @@ impl BackgroundSessions {
         };
 
         #[cfg(not(unix))]
-        if let Some(pid) = cmd_child.id() {
-            tree.attach(pid);
-        }
+        tree.attach(&cmd_child);
 
         // The 126/127 detection is Unix-shell-specific — cmd.exe exits 1 for a missing command,
         // so a failed launch there surfaces as a session whose file holds the cmd.exe error.

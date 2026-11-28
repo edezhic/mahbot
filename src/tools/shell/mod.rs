@@ -1421,9 +1421,7 @@ async fn run_command_with_timeout(
     };
 
     let pid = child.id();
-    if let Some(pid) = pid {
-        tree.attach(pid);
-    }
+    tree.attach(&child);
     // Kill-on-drop: an aborted task (drain-cap force-cancel, panic, runtime teardown) must not
     // orphan the run's tree. Disarmed on every path where the child is reaped or the tree is handed
     // on.
@@ -2202,7 +2200,9 @@ fn leftover_mode_sentence(mode: ShellMode) -> String {
 /// while any member lives, so `kill -TERM -<pgid>` is actionable; on Windows the pid of the
 /// run's root, already reaped by `child.wait()`, so addressing it would hit a released pid. Windows
 /// records the parent pid on each child, so the recipe lists the tree with
-/// `tasklist /FI "PPID eq <pid>"` and stops each listed process instead.
+/// `tasklist /FI "PPID eq <pid>"` and stops each listed process instead — and says that a mahbot
+/// service in that tree refuses termination from this context, so the recipe never reads as a
+/// completed cleanup where it would leave the service alive while ending its children.
 fn leftover_stop_recipe(platform: ShellPlatform, scope: Option<u32>) -> String {
     match (scope, platform) {
         (Some(pid), ShellPlatform::Unix) => {
@@ -2211,7 +2211,9 @@ fn leftover_stop_recipe(platform: ShellPlatform, scope: Option<u32>) -> String {
         (Some(pid), ShellPlatform::Windows) => format!(
             "leftover process tree: started by pid {pid}, which has already exited\n\
              list what it left: tasklist /FI \"PPID eq {pid}\"\n\
-             stop each one: taskkill /PID <listed pid> /T /F"
+             stop each one: taskkill /PID <listed pid> /T /F\n\
+             a mahbot service among them refuses the kill: the command ends its children and \
+             leaves it running — end it through its own quit, or stop the run that started it"
         ),
         (None, _) => "the leftover could not be identified, so it cannot be named for a stop — \
                       remember it is still running."

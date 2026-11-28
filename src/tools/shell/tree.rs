@@ -41,9 +41,10 @@
 //!   still ends every member attached afterwards ([`Tree::attach`]).
 //! - **windows**: one fresh job object per run, created with
 //!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and each just-spawned member assigned
-//!   to it ([`Tree::attach`]). Descent is inheritance — the child of a job member
-//!   joins the job — and breakaway is deliberately not permitted, so
-//!   `CREATE_BREAKAWAY_FROM_JOB` cannot hand a descendant to another job.
+//!   to it ([`Tree::attach`]) by the process handle its own spawn returned. Descent
+//!   is inheritance — the child of a job member joins the job — and breakaway is
+//!   deliberately not permitted, so `CREATE_BREAKAWAY_FROM_JOB` cannot hand a
+//!   descendant to another job.
 //!   [`Tree::terminate`] ends the job with `TerminateJobObject`; nothing here asks
 //!   politely. The handle is the guarantee: closing the last one ends every process
 //!   in the job, which is what an abrupt death of the service does.
@@ -101,10 +102,7 @@
 //!   in which it can start a process that never joins the job; such a runaway
 //!   behaves exactly as it did before this containment existed. Closing the
 //!   window needs the process created suspended and resumed through its primary
-//!   thread handle, which the standard library does not expose. A command short
-//!   enough to finish inside that window is logged the same way a refused
-//!   assignment is: either way the run has no containment, and the pid of a
-//!   command that is already gone is not worth a different treatment in the log.
+//!   thread handle, which the standard library does not expose.
 //! - The guarantee is termination, not a graceful request: there is no `SIGTERM`
 //!   equivalent to send first and no grace period to give.
 //! - A program that expects to detach itself from whatever launched it, or that
@@ -172,8 +170,13 @@ impl Tree {
         }
     }
 
-    pub(super) fn attach(&mut self, pid: u32) {
-        self.pids.lock().unwrap_poison().push(pid);
+    /// Record the just-spawned member's pid: `process_group(0)` made it the leader of
+    /// its own group. A child that reports no pid is one the platform already reaped;
+    /// there is nothing to record.
+    pub(super) fn attach(&mut self, child: &tokio::process::Child) {
+        if let Some(pid) = child.id() {
+            self.pids.lock().unwrap_poison().push(pid);
+        }
     }
 
     /// End every process in the run's groups — the direct children included,
@@ -242,17 +245,30 @@ impl Tree {
     /// Put the just-spawned child in the job, so that every descendant it starts
     /// is in it too. A refusal is fail-open: the run keeps the behaviour it had
     /// before job containment existed, and the reason is logged.
-    pub(super) fn attach(&mut self, pid: u32) {
+    ///
+    /// The child is named by the process handle its spawn already holds, never by a
+    /// fresh open of its pid: the assignment's documented rights include
+    /// `PROCESS_TERMINATE`, which a child that has restricted its own process
+    /// (`crate::process_guard`) withholds — a fresh open would be refused and cost
+    /// the whole run its containment, while the handle already in hand is the
+    /// right to put it in the job whatever it did to its own access list.
+    pub(super) fn attach(&mut self, child: &tokio::process::Child) {
         let Some(job) = &self.job else {
             return;
         };
-        if let Err(e) = job.assign(pid) {
+        let attached = child.raw_handle().map_or_else(
+            || {
+                Err(std::io::Error::other(
+                    "the child's process handle is already gone",
+                ))
+            },
+            |process| job.assign(process),
+        );
+        if let Err(e) = attached {
             tracing::warn!(
-                pid,
                 err = %e,
-                "cannot put this command's process tree under containment — it may \
-                 have finished before the assignment, and anything it left running \
-                 may outlive it, as it did before containment"
+                "cannot put this command's process tree under containment — anything \
+                 it left running may outlive it, as it did before containment"
             );
             self.job = None;
         }
@@ -350,30 +366,15 @@ impl Job {
         self.handle.as_raw_handle()
     }
 
-    /// Assign a process to the job. The process is named by the pid of a child
-    /// we just spawned — its `Child` keeps its own process handle private, and a
-    /// pid that names a live process cannot name anything else.
-    fn assign(&self, pid: u32) -> std::io::Result<()> {
-        use windows_sys::Win32::Foundation::CloseHandle;
+    /// Assign a process to the job by the handle its spawn returned — the one
+    /// [`Tree::attach`] explains.
+    fn assign(&self, process: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<()> {
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-        };
 
-        // SAFETY: a plain open by pid — no pseudo-handle — asking for the two
-        // rights `AssignProcessToJobObject` requires.
-        let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
-        if process.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
         // SAFETY: both handles are live for the duration of the call.
         let assigned = unsafe { AssignProcessToJobObject(self.raw(), process) };
-        // The last error must be read before anything else can overwrite it.
-        let failure = std::io::Error::last_os_error();
-        // SAFETY: `process` came from the `OpenProcess` above and is not used again.
-        unsafe { CloseHandle(process) };
         if assigned == 0 {
-            return Err(failure);
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
     }

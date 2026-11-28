@@ -59,11 +59,17 @@ static BOOT_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 async fn bootstrap_mahbot_safe(
     start_paused: bool,
     slowdown: Option<Report>,
+    termination: Option<mahbot::process_guard::Report>,
     window: mahbot::service::WindowMode,
 ) -> Result<LogStore, String> {
-    match AssertUnwindSafe(bootstrap_mahbot(start_paused, slowdown, window))
-        .catch_unwind()
-        .await
+    match AssertUnwindSafe(bootstrap_mahbot(
+        start_paused,
+        slowdown,
+        termination,
+        window,
+    ))
+    .catch_unwind()
+    .await
     {
         Ok(Ok(store)) => Ok(store),
         Ok(Err(e)) => {
@@ -96,11 +102,13 @@ async fn bootstrap_mahbot_safe(
 ///
 /// `start_paused` is the `mahbot paused` mode: every managed workspace is paused before the poll
 /// loop that claims work starts. `slowdown` is what the platform answered when the daemon path
-/// asked for the slowdown exemption. `window` is only what the boot line says: the service is the
-/// same with or without a window.
+/// asked for the slowdown exemption, and `termination` is what the termination refusal applied;
+/// both are reported here, where the logs store can hold them. `window` is only what the boot line
+/// says: the service is the same with or without a window.
 async fn bootstrap_mahbot(
     start_paused: bool,
     slowdown: Option<Report>,
+    termination: Option<mahbot::process_guard::Report>,
     window: mahbot::service::WindowMode,
 ) -> Result<LogStore> {
     BOOT_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -116,6 +124,12 @@ async fn bootstrap_mahbot(
     // The one supported store order — pre-flight classification, logs store, process-global
     // inits, consolidated domain store. Shared with the store-lock check so the two cannot drift.
     let log_store = mahbot::boot::open_stores().await?;
+
+    // What the termination refusal applied, once per start, now that the log store can hold it: an
+    // ordinary line when it is in place, a warning (the issues view) when it is not.
+    if let Some(report) = &termination {
+        report.log();
+    }
 
     // Once, in plain words, now that the log store can hold it: a host with no graphical system
     // is the service's ordinary home, not an error and not a degraded state.
@@ -958,9 +972,16 @@ fn main() -> Result<()> {
         return Err(refusal);
     }
 
+    // The service now owns the storage root and no agent work has run yet: from here an ordinary
+    // attempt to end this process is refused on Windows (see `process_guard`). Applied before the
+    // window layer, because the headless and the windowed service are the same process, and after
+    // the lock, so a launch the lock turned away was never protected. What it did is reported once
+    // the logs store can hold it, in `bootstrap_mahbot`.
+    let termination = mahbot::process_guard::apply();
+
     // The window is the layer on top of the service this launch decided on.
     if window_mode.is_headless() {
-        return run_service_headless(start_paused, slowdown, window_mode);
+        return run_service_headless(start_paused, slowdown, termination, window_mode);
     }
 
     // Read persisted window state (sync, before Iced runtime starts).
@@ -1015,7 +1036,10 @@ fn main() -> Result<()> {
     // (iced_winit's event loop and window creation both do), so the decision to keep serving is
     // made here: a window that cannot be created is recorded and the service runs without it.
     // `contain_panics` is the house seam: the panic is caught and kept off stderr, which would
-    // otherwise report a fatal-looking crash for a service that goes on serving.
+    // otherwise report a fatal-looking crash for a service that goes on serving. The boot closure
+    // is `Fn`, so it carries its own copy of the termination report — the original is still needed
+    // for the window-failure fallback below.
+    let boot_termination = termination.clone();
     let run = mahbot::shutdown::contain_panics(|| {
         iced::application(
             move || {
@@ -1025,6 +1049,7 @@ fn main() -> Result<()> {
                         bootstrap_mahbot_safe(
                             start_paused,
                             slowdown,
+                            boot_termination.clone(),
                             mahbot::service::WindowMode::Window,
                         ),
                         DashboardMessage::Boot,
@@ -1065,7 +1090,7 @@ fn main() -> Result<()> {
         )),
     };
     if let Some(failure) = failure {
-        return window_failed(&failure, &storage_root, start_paused, slowdown);
+        return window_failed(&failure, &storage_root, start_paused, slowdown, termination);
     }
 
     // The interface ended with the service already drained. Iced dropped its runtime; a
@@ -1093,10 +1118,13 @@ fn service_runtime() -> Result<tokio::runtime::Runtime> {
 fn run_service_headless(
     start_paused: bool,
     slowdown: Option<Report>,
+    termination: Option<mahbot::process_guard::Report>,
     window: mahbot::service::WindowMode,
 ) -> Result<()> {
     service_runtime()?.block_on(async move {
-        if let Err(message) = bootstrap_mahbot_safe(start_paused, slowdown, window).await {
+        if let Err(message) =
+            bootstrap_mahbot_safe(start_paused, slowdown, termination, window).await
+        {
             // The launcher was already told the reason by the boot's own failure path; the
             // process still ends with it, so a start that did not come up never reports success.
             return Err(anyhow::anyhow!(message));
@@ -1120,6 +1148,7 @@ fn window_failed(
     storage_root: &std::path::Path,
     start_paused: bool,
     slowdown: Option<Report>,
+    termination: Option<mahbot::process_guard::Report>,
 ) -> Result<()> {
     let recorded =
         mahbot::boot::record_launch_failure(storage_root, "gui::run", anyhow::anyhow!("{failure}"));
@@ -1131,6 +1160,7 @@ fn window_failed(
     run_service_headless(
         start_paused,
         slowdown,
+        termination,
         mahbot::service::WindowMode::Headless("the interface could not start"),
     )
 }

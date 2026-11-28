@@ -164,6 +164,8 @@ pub mod autostart;
 pub mod self_update;
 // The owner's own shell environment, re-read in the background.
 pub mod shell_env;
+// Windows: refusing termination of the running service to the ordinary context.
+pub mod process_guard;
 // Shutdown and drain: the token, the signal sources and the two-request protocol.
 pub mod shutdown;
 // Ownership of the daemon's private temp directory, from creation to cleanup.
