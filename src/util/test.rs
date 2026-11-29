@@ -79,6 +79,27 @@ pub(crate) fn install_test_retry_policy(policy: crate::retry::RetryPolicy) -> Re
     RetryPolicyGuard { previous }
 }
 
+/// RAII guard ending the drain it began on drop, on panic included.
+///
+/// A test that brackets its work with `shutdown::drain_begin` and `drain_clear` by hand leaves the
+/// whole process draining when an assertion between them panics — and every later test that waits
+/// for a routed envelope then waits for ever, parking a harness worker with it.
+#[must_use]
+pub(crate) struct DrainGuard;
+
+impl DrainGuard {
+    pub(crate) fn begin() -> Self {
+        crate::shutdown::drain_begin();
+        Self
+    }
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        crate::shutdown::drain_clear();
+    }
+}
+
 /// The route one request was sent on: the model it named and the provider it pinned. The message
 /// text is already on [`FakeProvider::request_messages`], so recording it again would be the
 /// full-request clone this projection exists to avoid.
@@ -420,12 +441,12 @@ pub(crate) fn install_retry_seam_dyn(provider: Arc<dyn crate::Provider>) -> Retr
     }
 }
 
-/// Recording [`crate::Channel`] test double: every sent message is pushed into a shared buffer,
-/// `listen` is a no-op. `name` is required because the registry keys channels by name and silently
-/// drops duplicates, so call sites pass distinct names.
+/// Recording [`crate::channels::Channel`] test double: every sent message is pushed into a shared
+/// buffer, `listen` is a no-op. `name` is required because the registry keys channels by name and
+/// silently drops duplicates, so call sites pass distinct names.
 pub(crate) struct SpyChannel {
     name: &'static str,
-    sent: Arc<std::sync::Mutex<Vec<crate::SendMessage>>>,
+    sent: Arc<std::sync::Mutex<Vec<crate::channels::SendMessage>>>,
 }
 
 impl SpyChannel {
@@ -433,7 +454,10 @@ impl SpyChannel {
     #[must_use]
     pub(crate) fn new(
         name: &'static str,
-    ) -> (Self, Arc<std::sync::Mutex<Vec<crate::SendMessage>>>) {
+    ) -> (
+        Self,
+        Arc<std::sync::Mutex<Vec<crate::channels::SendMessage>>>,
+    ) {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         (
             Self {
@@ -446,18 +470,18 @@ impl SpyChannel {
 }
 
 #[async_trait::async_trait]
-impl crate::Channel for SpyChannel {
+impl crate::channels::Channel for SpyChannel {
     async fn send(
         &self,
-        message: &crate::SendMessage,
-    ) -> Result<crate::SendOutcome, crate::SendFailure> {
+        message: &crate::channels::SendMessage,
+    ) -> Result<crate::channels::SendOutcome, crate::channels::SendFailure> {
         self.sent.lock().unwrap_poison().push(message.clone());
-        Ok(crate::SendOutcome::default())
+        Ok(crate::channels::SendOutcome::default())
     }
 
     async fn listen(
         &self,
-        _tx: tokio::sync::mpsc::Sender<crate::ChannelMessage>,
+        _tx: tokio::sync::mpsc::Sender<crate::channels::ChannelMessage>,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -466,8 +490,11 @@ impl crate::Channel for SpyChannel {
         self.name
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+    /// The spy is a channel that can address any account it is bound to, so it resolves the reply
+    /// target it was handed — a double whose `resolve_recipient` said `None` would never be sent to,
+    /// and a test asserting on the buffer would prove nothing.
+    fn resolve_recipient(&self, _user_name: &str, reply_target: &str) -> Option<String> {
+        Some(reply_target.to_string())
     }
 }
 

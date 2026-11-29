@@ -1,7 +1,7 @@
 //! Process-wide runtime-change events for the GUI dashboard.
 //!
 //! GUI pages read in-memory registries (running agents, non-agent LLM calls, live transcript
-//! snapshots) at render time — there is no poll loop. A mutation touching any of them
+//! snapshots, voice status) at render time — there is no poll loop. A mutation touching any of them
 //! broadcasts a [`RuntimeEvent`] here and the dashboard re-renders on delivery. Emit sites are
 //! fire-and-forget; the receiver coalesces, so a burst settles into one re-render.
 

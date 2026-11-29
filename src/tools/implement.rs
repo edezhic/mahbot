@@ -475,7 +475,7 @@ mod tests {
         let conn = &crate::session::store().conn;
         crate::util::test::seed_session_row(conn, pin, "user", "implement this").await;
 
-        crate::shutdown::drain_begin();
+        let _drain = crate::util::test::DrainGuard::begin();
         let res = crate::agent::CURRENT_TOOL_AGENT_ID
             .scope(Some(pin.to_string()), async {
                 crate::tools::SyncDurableCore::Worker

@@ -4,6 +4,10 @@
 //!
 //! Use this helper instead of building a client from scratch: `reqwest::Client` is meant to be
 //! created once and reused — it pools connections, caches DNS and reuses TLS sessions.
+//!
+//! Public on purpose: an integration routes its own HTTP through here rather than building a
+//! client of its own, so it inherits the product's identity headers and the SSRF screen instead of
+//! re-deriving them — and the process keeps one client pool, not two.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -12,11 +16,11 @@ use std::time::Duration;
 /// The product's outbound identity: its name and version. Every client that talks to a model
 /// provider, a media endpoint or another API presents it — the GitHub API answers `403` without a
 /// `User-Agent`, and the OpenCode gateway's rules ask a client to name itself.
-pub(crate) const USER_AGENT: &str = concat!("mahbot/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("mahbot/", env!("CARGO_PKG_VERSION"));
 
 /// The default headers a model or media client presents on every request: [`USER_AGENT`] above. They
 /// sit on the client rather than on each request, so no call site can forget them.
-pub(crate) fn identity_headers() -> reqwest::header::HeaderMap {
+pub fn identity_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::USER_AGENT,
@@ -34,7 +38,7 @@ pub(crate) fn identity_headers() -> reqwest::header::HeaderMap {
 /// `install_default` at most once, and `AlreadyInstalled` is ignored as belt-and-suspenders. Root
 /// certificates come from the OS trust store (macOS Keychain) via rustls-platform-verifier; bundled
 /// roots are deliberately not used.
-pub(crate) fn install_ring_provider() {
+pub fn install_ring_provider() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -284,7 +288,7 @@ static DENIED_IP_NETS: std::sync::LazyLock<[ipnet::IpNet; 4]> = std::sync::LazyL
 /// metadata/link-local targets (see [`DENIED_IP_NETS`]), leaving loopback and
 /// RFC1918 reachable by policy. It screens the address as written — a redirect
 /// hop is a second address and must be screened again, which [`get_guarded`] does.
-pub(crate) fn validate_url(url: &str) -> anyhow::Result<()> {
+pub fn validate_url(url: &str) -> anyhow::Result<()> {
     use url::Host;
 
     let url = url.trim();
@@ -339,10 +343,7 @@ const MAX_GUARDED_REDIRECTS: usize = 5;
 ///
 /// No timeout here: the caller bounds the transfer as a whole, because the bound
 /// has to cover the body this returns too, not just the hops.
-pub(crate) async fn get_guarded(
-    client: &reqwest::Client,
-    url: &str,
-) -> anyhow::Result<reqwest::Response> {
+pub async fn get_guarded(client: &reqwest::Client, url: &str) -> anyhow::Result<reqwest::Response> {
     use anyhow::Context as _;
 
     let mut next = url.trim().to_string();
@@ -381,7 +382,7 @@ pub(crate) async fn get_guarded(
 /// `?` or degrade gracefully). `total_timeout` is a per-site argument — the
 /// call sites' values are load-bearing (their retry loops wrap downloads in
 /// matching outer `tokio::time::timeout`) and must not be unified.
-pub(crate) fn build_download_client(total_timeout: Duration) -> anyhow::Result<reqwest::Client> {
+pub fn build_download_client(total_timeout: Duration) -> anyhow::Result<reqwest::Client> {
     install_ring_provider();
     reqwest::Client::builder()
         .timeout(total_timeout)

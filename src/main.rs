@@ -9,14 +9,15 @@
 //!
 //! The module tree is the library's; this file owns only the wiring the library
 //! cannot do for itself — bootstrap, background-task spawn, the message pipeline,
-//! the shutdown drain — and the Telegram command surface. A Unix launch started
-//! from a terminal is detached from it before anything else: the launcher starts the service in
-//! a session of its own and holds the terminal only until the service reports that it is up (or
-//! says it is still starting), and what the service prints lands in `<storage root>/daemon.log`
-//! (`mahbot::detach`). Built for the GUI subsystem so a Windows launch never puts a console
-//! window on the screen — such a process gets no console, so its own prints are lost (accepted,
-//! never fatal); they go through `mahbot::util::print_stdout` / `print_stderr`, where the policy
-//! lives. Conditional so the bin's test harness stays a console program.
+//! the dispatch loop that hands a message to the agent or to the Telegram control plane,
+//! and the shutdown drain. A Unix launch started from a terminal is detached from it before
+//! anything else: the launcher starts the service in a session of its own and holds the terminal
+//! only until the service reports that it is up (or says it is still starting), and what the
+//! service prints lands in `<storage root>/daemon.log` (`mahbot::detach`). Built for the GUI
+//! subsystem so a Windows launch never puts a console window on the screen — such a process gets
+//! no console, so its own prints are lost (accepted, never fatal); they go through
+//! `mahbot::util::print_stdout` / `print_stderr`, where the policy lives. Conditional so the bin's
+//! test harness stays a console program.
 #![warn(clippy::pedantic)]
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -24,7 +25,7 @@ use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::spawn;
 use tracing::{debug, error, info, warn};
@@ -35,14 +36,15 @@ use tokio_util::sync::CancellationToken;
 
 use mahbot::agent::message_router;
 use mahbot::channels::broadcast_and_persist_incoming_message;
-use mahbot::channels::telegram::{ControlInput, control_input, user_command_entries};
+use mahbot::channels::telegram::commands::{
+    ControlInput, control_input, handle_action_callback, handle_bot_command,
+};
+use mahbot::channels::{Channel, ChannelMessage};
 use mahbot::cli::EntryPoint;
 use mahbot::gui::{Dashboard, JETBRAINS_MONO, Message as DashboardMessage};
 use mahbot::logs::LogStore;
 use mahbot::power::Report;
-use mahbot::session::clear_session;
 use mahbot::util::UnwrapPoison;
-use mahbot::{BotCommand, Channel, ChannelMessage, Role, Workspace};
 const JETBRAINS_MONO_FONT_BYTES: &[u8] = include_bytes!("gui/JetBrainsMono-Regular.ttf");
 
 const JETBRAINS_MONO_BOLD_FONT_BYTES: &[u8] = include_bytes!("gui/JetBrainsMono-Bold.ttf");
@@ -117,6 +119,9 @@ async fn bootstrap_mahbot(
     // signal kill. It is not part of the background set — it ends with the token, and a process
     // on its way out must not wait for a second signal to join it.
     spawn_stop_listener();
+    // Before the config is read: the first credential an installation saves has to be checkable
+    // before any listener exists to ask, and the store may already hold one.
+    mahbot::channels::telegram::install_credential_owner();
     mahbot::config::load_or_init()
         .await
         .map_err(|e| mahbot::boot::record_startup_failure("config::load_or_init", e))?;
@@ -229,21 +234,25 @@ async fn bootstrap_mahbot(
 static BACKGROUND_TASKS: std::sync::Mutex<Option<JoinSet<()>>> = std::sync::Mutex::new(None);
 
 /// Run `fut` guarded: a panic is caught and logged via [`tracing::error!`] — background work never
-/// dies silently — and the future ends with the global shutdown token. `name` identifies the task.
+/// dies silently — and the future ends with the global shutdown token. `name` identifies the task
+/// and is the key the [`mahbot::services`] registry records its lifecycle under.
 async fn guarded<F>(shutdown_token: CancellationToken, name: &'static str, fut: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    mahbot::services::started(name);
     tokio::select! {
         result = AssertUnwindSafe(fut).catch_unwind() => {
-            if let Err(payload) = result {
-                error!(
-                    "Background task panicked [{name}]: {}",
-                    mahbot::util::panic_message(&*payload),
-                );
+            match result {
+                Ok(()) => mahbot::services::finished(name, None),
+                Err(payload) => {
+                    let message = mahbot::util::panic_message(&*payload);
+                    error!("Background task panicked [{name}]: {message}");
+                    mahbot::services::finished(name, Some(message));
+                }
             }
         }
-        () = shutdown_token.cancelled() => {},
+        () = shutdown_token.cancelled() => mahbot::services::finished(name, None),
     }
 }
 
@@ -257,6 +266,9 @@ fn spawn_cancellable<F>(
 ) where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    // Registered before the spawn so the registry lists the service as pending until the task is
+    // first polled, not only once it runs.
+    mahbot::services::register(name);
     tasks.spawn(guarded(shutdown_token.clone(), name, fut));
 }
 
@@ -356,7 +368,7 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
         &mut tasks,
         &shutdown_token,
         "telegram-bot-api",
-        mahbot::channels::run_telegram_server_supervisor(),
+        mahbot::telegram_bot_api::run_supervisor(),
     );
 
     // The chat window's conversation cap, and the repair of what a store already holds past
@@ -666,11 +678,13 @@ fn init_message_pipeline(
     // Nothing subscribes to CHAT_BROADCAST to speak — the only speech is the admin Assistant's
     // `say` tool, which calls the engine itself. The registry starts empty; channels register
     // below.
-    let _ = mahbot::CHANNEL_REGISTRY.set(mahbot::ChannelRegistry::default());
+    let _ = mahbot::channels::CHANNEL_REGISTRY.set(mahbot::channels::ChannelRegistry::default());
 
     // A task of its own: which Bot API it talks to (cloud or the product's local server) is the
     // mode the owner chose, and a switch the last shutdown interrupted is finished before any
-    // listener runs.
+    // listener runs. Declared first, and synchronously, so a binding for it reads as "coming up"
+    // rather than "retired" while the listener prepares its endpoint.
+    mahbot::channels::telegram::declare_configured();
     spawn_cancellable(
         tasks,
         cancel,
@@ -686,7 +700,7 @@ fn init_message_pipeline(
             .set(gui_tx)
             .expect("GUI_MESSAGE_TX already set — should be first init");
         let gui_channel: Arc<dyn Channel> = Arc::new(gui_channel);
-        mahbot::channel_registry().register(Arc::clone(&gui_channel));
+        mahbot::channels::channel_registry().register(Arc::clone(&gui_channel));
         spawn_cancellable(tasks, cancel, "gui-listener", {
             let channel = Arc::clone(&gui_channel);
             async move {
@@ -753,13 +767,45 @@ async fn shutdown_service() {
         }
     }
 
+    // Read after the join, so this reports what really did not stop rather than what was mid-await
+    // when the token fired. A background service that died early leaves no trace anywhere else: the
+    // guarded wrapper catches its panic and the join returns `Ok`, so the registry is the one place
+    // that says so — and only a service that *failed* is worth a warning.
+    let services = mahbot::services::snapshot();
+    if !services.is_empty() {
+        let failed: Vec<String> = services
+            .iter()
+            .filter(|service| service.state == mahbot::services::ServiceState::Failed)
+            .map(|service| match &service.error {
+                Some(error) => format!("{} ({error})", service.name),
+                None => service.name.to_string(),
+            })
+            .collect();
+        let count = |state: mahbot::services::ServiceState| {
+            services
+                .iter()
+                .filter(|service| service.state == state)
+                .count()
+        };
+        info!(
+            stopped = count(mahbot::services::ServiceState::Stopped),
+            still_running = count(mahbot::services::ServiceState::Running)
+                + count(mahbot::services::ServiceState::Pending),
+            registered = services.len(),
+            "background services at shutdown"
+        );
+        if !failed.is_empty() {
+            warn!(services = %failed.join(", "), "background services failed");
+        }
+    }
+
     // Single-writer checkpoint: the iced runtime is gone, so no background writer is live.
     // Relocated from save_and_exit, which ran it while writers were still active.
     mahbot::db::checkpoint::checkpoint_all_databases().await;
 
     // The local Bot API server is a child of this process: it goes away with it, so the next
     // start finds nothing to adopt and cannot end up with two pollers on one bot token.
-    mahbot::channels::stop_telegram_server().await;
+    mahbot::telegram_bot_api::stop_for_exit().await;
 
     // The drain's own lines are the last of a run, and the writer batches on a timer: hand them to
     // the store before the runtime that owns the writer goes with it. Only a headless run still
@@ -940,6 +986,12 @@ fn main() -> Result<()> {
         mahbot::detach::report_failure(&format!("{e:#}"));
         e
     })?;
+
+    // The temp root is stable across runs, so an install that predates the staging root's rename
+    // still holds the old directory and every attachment in it. Boot reclaims what is provably
+    // abandoned there: nothing reads the old name, and the temp root is shared with any other
+    // instance on the machine, so an entry something has touched recently stays where it is.
+    mahbot::staging::remove_legacy_root();
 
     // Acquired before the Iced runtime starts and stored in a global so the update flow can
     // release and re-acquire it.
@@ -1282,325 +1334,9 @@ async fn run_message_dispatch_loop(mut rx: tokio::sync::mpsc::Receiver<ChannelMe
     }
 }
 
-/// Handle a bot command on Telegram, already classified and parsed by [`control_input`].
-async fn handle_bot_command(msg: &ChannelMessage, cmd: BotCommand) {
-    match cmd {
-        BotCommand::Start => handle_start_command(msg).await,
-        BotCommand::Clear => handle_clear_session(msg).await,
-        // Media model selection is available to every user (models are stored per-user, and every
-        // user has the Assistant role).
-        BotCommand::ImageModels | BotCommand::VideoModels => {
-            handle_models_command(msg, cmd == BotCommand::ImageModels).await;
-        }
-        // `/agents` replies that there is nothing to switch (the Assistant is every account's only
-        // role).
-        BotCommand::Agents => handle_agents_command(msg).await,
-        // Has its own dispatch path because it is workspace-independent and owns its own admin
-        // gate and availability pre-check.
-        BotCommand::Update => mahbot::self_update::handle_update_command(msg).await,
-        // Denial for guests. `/board` and `/archive` span every workspace and must not depend on
-        // an active one.
-        BotCommand::Board | BotCommand::Archive => {
-            if mahbot::users::is_admin(&msg.user_name).await {
-                if cmd == BotCommand::Board {
-                    handle_board_listing(msg).await;
-                } else {
-                    handle_archive_command(msg).await;
-                }
-            } else {
-                send_telegram_reply(msg, mahbot::self_update::ADMIN_ONLY_CMD_MSG.to_string()).await;
-            }
-        }
-    }
-}
-
-/// Plain-text reply straight on the Telegram channel — no router broadcast/persist, for
-/// command responses rather than agent replies.
-async fn send_telegram_reply(msg: &ChannelMessage, content: String) {
-    mahbot::channels::telegram::send_reply(&msg.reply_target, &content).await;
-}
-
-/// Handle `/agents` — reply that there is nothing to switch: the Assistant is every account's only
-/// role.
-async fn handle_agents_command(msg: &ChannelMessage) {
-    send_telegram_reply(
-        msg,
-        "You have only the Assistant role — there is nothing to switch.".to_string(),
-    )
-    .await;
-}
-
-/// Handle `/start` command for Telegram — sends a per-user welcome message listing the commands
-/// available to the current admin state (no inline keyboard).
-async fn handle_start_command(msg: &ChannelMessage) {
-    let mut lines = vec![
-        "\u{1F916} Welcome to MahBot!\n\nAvailable commands:".to_string(),
-        "/start — Show this message".to_string(),
-    ];
-    for (cmd, desc) in user_command_entries(&msg.user_name).await {
-        lines.push(format!("/{cmd} — {desc}"));
-    }
-    send_telegram_reply(msg, lines.join("\n")).await;
-}
-
-/// Handle the `/clear` command — deletes the current session and confirms via the canonical
-/// delivery path.
-async fn handle_clear_session(msg: &ChannelMessage) {
-    // The session the user actually talks to: the same (role, workspace) resolution as routing —
-    // DB-selected workspace, the single Assistant role, Assistant pinning.
-    let (effective_role, ws) = mahbot::users::resolve_session_target(&msg.user_name).await;
-    let reply = match clear_session(&msg.user_name, effective_role.as_str(), &ws.name).await {
-        Ok(reply) => reply,
-        Err(e) => {
-            tracing::warn!(user = %msg.user_name, error = %e, "/clear failed — session kept");
-            format!("Failed to clear the session: {e:#}")
-        }
-    };
-    deliver_clear_reply(&reply, msg, &ws, effective_role).await;
-}
-
-/// Deliver via the router's raw `reply_target` path (broadcast + persist + transport). The
-/// caller passes the already effective role (Assistant pinning applied) so the bubble matches
-/// agent responses.
-async fn deliver_clear_reply(
-    reply: &str,
-    msg: &ChannelMessage,
-    ws: &Workspace,
-    effective_role: Role,
-) {
-    message_router::deliver_unregistered_user_response(
-        reply,
-        &message_router::AgentJob {
-            content: reply.to_string(),
-            workspace_name: ws.name.clone(),
-            user_name: msg.user_name.clone(),
-            channel: msg.channel.clone(),
-            kind: message_router::MessageKind::UserMessage,
-            role: effective_role,
-            reply_target: Some(msg.reply_target.clone()),
-            pending_job_id: None,
-            pause_notice_id: None,
-            originating_workspace: None,
-            custom_role: None,
-            reply_to_custom: None,
-            urgent: false,
-            extract: None,
-        },
-        &effective_role,
-        &[],
-    )
-    .await;
-}
-
-/// Show the image or video model selection keyboard.
-async fn handle_models_command(msg: &ChannelMessage, is_image: bool) {
-    let reply_markup =
-        mahbot::channels::telegram::build_models_keyboard(is_image, &msg.user_name).await;
-    let content = if is_image {
-        "Select an image model:".to_string()
-    } else {
-        "Select a video model:".to_string()
-    };
-    // Sent directly so the `inline_keyboard` structure (rows of buttons) survives exactly — the
-    // router's delivery path has no inline-keyboard support.
-    if let Err(e) =
-        mahbot::channels::telegram::send_direct(&msg.reply_target, content, Some(reply_markup))
-            .await
-    {
-        warn!(error = %e, "Failed to send the model picker");
-    }
-}
-
-/// List every workspace's non-archived tickets in the GUI board column's order, formatted by
-/// [`board_listing_text`](mahbot::channels::telegram::board_listing_text). The listing spans
-/// every workspace and never the account's selected one; a long one goes out across several
-/// messages through the channel's own chunking.
-async fn handle_board_listing(msg: &ChannelMessage) {
-    let tickets = match mahbot::pipeline::board::store()
-        .list_all_tickets(None, None)
-        .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            send_telegram_reply(msg, format!("Failed to load the board: {e}")).await;
-            return;
-        }
-    };
-    let ordered = mahbot::pipeline::board::BoardStore::board_display_order(&tickets);
-    send_telegram_reply(
-        msg,
-        mahbot::channels::telegram::board_listing_text(&ordered),
-    )
-    .await;
-}
-
-/// Archive every done and cancelled ticket in the installation, from every workspace.
-/// Workspace-independent like `/board`: the admin's active workspace is neither read nor required.
-async fn handle_archive_command(msg: &ChannelMessage) {
-    // `/archive foo` used to be read as a workspace-scoped archive with a stray argument. The
-    // command has no target at all, so the refusal says so.
-    let mut words = msg.content.split_whitespace();
-    let cmd_word = words.next().unwrap_or_default();
-    if words.next().is_some() {
-        send_telegram_reply(
-            msg,
-            format!(
-                "`{cmd_word}` takes no other text. \
-                 It has no target — it archives done and cancelled tickets across all workspaces."
-            ),
-        )
-        .await;
-        return;
-    }
-    match mahbot::pipeline::board::store()
-        .archive_all_done_and_cancelled()
-        .await
-    {
-        Ok(n) => {
-            send_telegram_reply(
-                msg,
-                format!(
-                    "Archived {n} ticket{} across all workspaces.",
-                    if n == 1 { "" } else { "s" }
-                ),
-            )
-            .await;
-        }
-        Err(e) => send_telegram_reply(msg, format!("Failed to archive tickets: {e}")).await,
-    }
-}
-
-/// Handle an action callback (`__act__` prefix).
-///
-/// Actions are processed inline without involving the Manager agent queue.
-async fn handle_action_callback(msg: ChannelMessage, decoded: (String, String)) {
-    let (action, payload) = decoded;
-
-    match action.as_str() {
-        "set_image_model" => {
-            handle_set_model_action(&msg, &payload, "Image generation", true).await;
-        }
-        "set_video_model" => {
-            handle_set_model_action(&msg, &payload, "Video", false).await;
-        }
-        _ => {
-            // Dismisses the loading spinner and surfaces a toast for unknown actions, so a stale
-            // inline keyboard (e.g. a removed role-picker button) never fails silently.
-            answer_telegram_callback(
-                &msg,
-                Some("This action is no longer available.".to_string()),
-            )
-            .await;
-            tracing::warn!(action = %action, "Unknown __act__ action — ignoring");
-        }
-    }
-}
-
-/// Serializes the per-user model-picker callbacks so rapid taps apply in tap order and each
-/// picker's in-place ✓ refresh lands on the row that won. Held across the HTTP that follows a tap
-/// (the model write and the markup refresh) — the accepted tradeoff for deterministic ordering,
-/// since human-paced taps and the client timeout cap any stall. The tap's acknowledgement and
-/// posting a picker are not under it: neither is part of the order.
-static PICKER_WRITE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-
-/// Validates the payload (image models against the catalog, fail-open), writes the user's
-/// `image_gen_model`/`video_model` column, refreshes the pressed picker's ✓ in place, and
-/// acknowledges with a toast.
-async fn handle_set_model_action(
-    msg: &ChannelMessage,
-    payload: &str,
-    display_name: &str,
-    validate_image: bool,
-) {
-    // Serialized with every other picker tap (see `PICKER_WRITE_LOCK`).
-    let toast = {
-        let _guard = PICKER_WRITE_LOCK
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .lock()
-            .await;
-        match set_user_model(&msg.user_name, payload, display_name, validate_image).await {
-            Ok(toast) => {
-                refresh_pressed_models_keyboard(msg, validate_image).await;
-                Some(toast)
-            }
-            Err(toast) => Some(toast),
-        }
-    };
-    answer_telegram_callback(msg, toast).await;
-}
-
-/// Rebuild the keyboard and replace the one the callback's own message carries. Any failure (no
-/// source-message identity, a deleted message, an identical keyboard, a transport error) is
-/// cosmetic — the pick is applied — so it is logged at debug and skipped.
-async fn refresh_pressed_models_keyboard(msg: &ChannelMessage, is_image: bool) {
-    let (Some(chat_id), Some(message_id)) = (&msg.chat_id, msg.message_id) else {
-        return;
-    };
-    let keyboard =
-        mahbot::channels::telegram::build_models_keyboard(is_image, &msg.user_name).await;
-    if let Some(channel) = mahbot::channel_registry().get("telegram")
-        && let Some(tc) = channel
-            .as_any()
-            .downcast_ref::<mahbot::channels::telegram::TelegramChannel>()
-        && let Err(e) = tc.edit_reply_markup(chat_id, message_id, &keyboard).await
-    {
-        tracing::debug!(?e, "model picker keyboard refresh skipped");
-    }
-}
-
-/// Validation order: payload presence, image-model catalog check (fail-open when the catalog is
-/// unavailable, matching the generation tool), then user existence (a stale keyboard tapped by an
-/// unknown sender must not mint a bare users row), then the direct column write (no config warmup).
-async fn set_user_model(
-    user_name: &str,
-    payload: &str,
-    display_name: &str,
-    validate_image: bool,
-) -> Result<String, String> {
-    if payload.is_empty() {
-        tracing::warn!(display_name, "{display_name} action with empty payload");
-        return Err("No model specified.".to_string());
-    }
-    if validate_image
-        && let Err(e) = mahbot::tools::media_catalog::image::validate_image_model(payload).await
-    {
-        return Err(format!("Invalid image model: {e}"));
-    }
-    let store = mahbot::users::store();
-    if !store.user_exists(user_name).await.unwrap_or(false) {
-        return Err("User is not registered.".to_string());
-    }
-    let result = if validate_image {
-        store.set_image_gen_model(user_name, payload).await
-    } else {
-        store.set_video_model(user_name, payload).await
-    };
-    match result {
-        Ok(()) => Ok(format!("{display_name} model set to: {payload}")),
-        Err(e) => {
-            tracing::error!(user_name, error = %e, "Failed to save per-user model");
-            Err(format!("Failed to save model: {e}"))
-        }
-    }
-}
-
-/// With no `callback_query_id` (a non-Telegram channel) this is a no-op.
-async fn answer_telegram_callback(msg: &ChannelMessage, toast: Option<String>) {
-    let Some(cq_id) = &msg.callback_query_id else {
-        return;
-    };
-    if let Some(channel) = mahbot::channel_registry().get("telegram")
-        && let Some(tc) = channel
-            .as_any()
-            .downcast_ref::<mahbot::channels::telegram::TelegramChannel>()
-    {
-        tc.answer_callback_query(cq_id, toast.as_deref()).await;
-    }
-}
-
 async fn process_channel_message(msg: ChannelMessage) {
     // A collected burst is one message whose `parts` are the individual messages in send order
-    // (`channels::telegram_group`); a lone message is the one-part case of the same flow. Either
+    // (`channels::telegram::group`); a lone message is the one-part case of the same flow. Either
     // way parts are never empty.
     let user_name = msg.user_name.clone();
     let channel = msg.channel.clone();

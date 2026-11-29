@@ -16,13 +16,14 @@ use tracing::{debug, error, info, warn};
 
 use crate::agent::registry::ParentKey;
 use crate::channels::{
+    Channel, ChannelMessage, RefusedMarker, SendFailure, SendMessage,
     broadcast_and_persist_agent_response, spawn_scoped_typing_task, stop_typing,
 };
 use crate::db;
 use crate::outcome::Outcome;
 use crate::users::UserRecord;
 use crate::util::UnwrapPoison;
-use crate::{Channel, ChatEvent, RefusedMarker, Role, SendFailure, SendMessage};
+use crate::{ChatEvent, Role};
 
 /// Emoji sent when an agent finishes with no response (LLM error, retry exhaustion,
 /// context overflow) — never when cancelled or shutting down. Language-agnostic.
@@ -597,19 +598,9 @@ pub(crate) async fn deliver_command_line_message(
     );
     let id = hand_over(job, target, "command-line message", AnsweredFor::Caller).await?;
 
-    crate::channels::broadcast_and_persist_incoming_message(
-        &crate::ChannelMessage {
-            user_name,
-            reply_target: String::new(),
-            content: content.clone(),
-            channel: crate::cli::CHANNEL.to_string(),
-            workspace,
-            ..Default::default()
-        },
-        &content,
-        &content,
-    )
-    .await;
+    let mut message = ChannelMessage::new(user_name, crate::cli::CHANNEL, content.clone());
+    message.workspace = workspace;
+    crate::channels::broadcast_and_persist_incoming_message(&message, &content, &content).await;
 
     Ok(id)
 }
@@ -1036,7 +1027,7 @@ async fn consumer_loop(
             }
         };
 
-        let typing_tasks = setup_telegram_typing(&users).await;
+        let typing_tasks = setup_typing(&users).await;
         broadcast_typing(&users, &job.workspace_name, true);
 
         // Each item the turn answers becomes its own message, in queue order; the
@@ -1530,39 +1521,48 @@ async fn report_unrunnable_branch(job: &AgentJob) {
     confirm_pending_delivery(job).await;
 }
 
-async fn setup_telegram_typing(
+/// Start a live "typing…" indication on every channel each user is bound to and can show one on,
+/// returning the tasks so the caller can cancel them with the turn.
+///
+/// One task per (channel, address): a channel whose [`Channel::capabilities`] has no `typing` is
+/// skipped, and so is an address two users share, so one turn never shows two indications on the
+/// same chat. A channel that cannot name the user an address is skipped too — the address is the
+/// channel's to produce, never a shape assumed here.
+async fn setup_typing(
     users: &[UserRecord],
 ) -> Vec<(CancellationToken, tokio::task::JoinHandle<()>)> {
-    let telegram_channel = crate::channel_registry().get("telegram");
-    let Some(ref tg_channel) = telegram_channel else {
-        return Vec::new();
-    };
-
     let mut typing_tasks = Vec::new();
     let mut seen_targets = HashSet::new();
 
     for user in users {
-        let Some(telegram_binding) = user.channels.iter().find(|b| b.channel == "telegram") else {
-            continue;
-        };
-        let Some(reply_target) = &telegram_binding.reply_target else {
-            continue;
-        };
-        if !seen_targets.insert(reply_target.clone()) {
-            continue;
+        for binding in &user.channels {
+            let Some(reply_target) = &binding.reply_target else {
+                continue;
+            };
+            let Some(channel) = crate::channels::channel_registry().get(&binding.channel) else {
+                continue;
+            };
+            if !channel.capabilities().typing
+                || !seen_targets.insert((binding.channel.clone(), reply_target.clone()))
+            {
+                continue;
+            }
+            let Some(recipient) = channel.resolve_recipient(&user.name, reply_target) else {
+                continue;
+            };
+
+            if let Err(e) = channel.start_typing(&recipient).await {
+                debug!(
+                    channel = %binding.channel,
+                    "Message router: start_typing failed: {e}"
+                );
+            }
+
+            let cancel = CancellationToken::new();
+            let handle =
+                spawn_scoped_typing_task(recipient, binding.channel.clone(), cancel.clone());
+            typing_tasks.push((cancel, handle));
         }
-
-        let Some(recipient) = tg_channel.resolve_recipient(&user.name, reply_target) else {
-            continue;
-        };
-
-        if let Err(e) = tg_channel.start_typing(&recipient).await {
-            debug!("Message router: telegram start_typing failed: {e}");
-        }
-
-        let cancel = CancellationToken::new();
-        let handle = spawn_scoped_typing_task(recipient, "telegram".to_string(), cancel.clone());
-        typing_tasks.push((cancel, handle));
     }
 
     typing_tasks
@@ -1610,14 +1610,11 @@ async fn deliver_on_channel(
     let Some(recipient) = channel.resolve_recipient(user_name, reply_target) else {
         return DeliverOutcome::Unresolvable;
     };
-    match channel
-        .send(&SendMessage {
-            content: response.to_string(),
-            recipient,
-            reply_markup: None,
-            file_roots: file_roots.to_vec(),
-        })
-        .await
+    match crate::channels::deliver(
+        channel,
+        &SendMessage::new(response, recipient).file_roots(file_roots.to_vec()),
+    )
+    .await
     {
         Ok(outcome) => DeliverOutcome::Sent(outcome.refused),
         Err(failure) => DeliverOutcome::Failed(failure),
@@ -1873,7 +1870,7 @@ async fn deliver_response_over_channels(
     file_roots: &[std::path::PathBuf],
 ) -> Refusals {
     let mut refusals = Refusals::default();
-    let channels = crate::channel_registry().list();
+    let channels = crate::channels::channel_registry().list();
     if channels.is_empty() {
         let user_names = users
             .iter()
@@ -2001,7 +1998,7 @@ pub async fn deliver_unregistered_user_response(
     )
     .await;
 
-    let Some(chan) = crate::channel_registry().get(ch) else {
+    let Some(chan) = crate::channels::channel_registry().get(ch) else {
         return;
     };
 
@@ -2143,7 +2140,7 @@ async fn resolve_single_user(user_name: &str) -> Option<UserRecord> {
 mod tests {
     use super::*;
     use crate::Role;
-    use crate::channels::GuiChannel;
+    use crate::channels::{GuiChannel, SendOutcome};
     use std::sync::Arc;
 
     /// An urgent message never overtakes what already waited, nor pulls a later arrival.
@@ -2278,7 +2275,7 @@ mod tests {
         let _announcement = urgent.announce();
         let mut waiting = std::collections::VecDeque::new();
 
-        crate::shutdown::drain_begin();
+        let _drain = crate::util::test::DrainGuard::begin();
         let kept = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             hold_for_urgent(
@@ -2637,7 +2634,7 @@ mod tests {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let _ = init_global();
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         // The first call is held so the freeze lands while the round is in flight; the tool-call
@@ -2751,7 +2748,7 @@ mod tests {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let _ = init_global();
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -2849,7 +2846,7 @@ mod tests {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let _ = init_global();
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = Arc::new(crate::util::test::FakeProvider::new().ok("never reached"));
@@ -2946,7 +2943,7 @@ mod tests {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let _ = init_global();
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = Arc::new(crate::util::test::FakeProvider::new().ok("the answer"));
@@ -3029,7 +3026,7 @@ mod tests {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let _ = init_global();
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = Arc::new(crate::util::test::FakeProvider::new().ok("never reached"));
@@ -3241,14 +3238,14 @@ mod tests {
     }
 
     /// Unique to these delivery tests, so the spy never collides with a real "telegram"
-    /// channel a parallel test (e.g. telegram_tests) may have registered.
+    /// channel a parallel test (e.g. `channels::telegram::tests`) may have registered.
     const TEST_SPY_CHANNEL: &str = "__test_spy_channel";
 
     async fn setup_response_test_infra() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::CHANNEL_REGISTRY.set(crate::ChannelRegistry::default());
+        let _ = crate::channels::CHANNEL_REGISTRY.set(crate::channels::ChannelRegistry::default());
         let (gui_channel, _gui_tx) = GuiChannel::new();
-        crate::channel_registry().register(Arc::new(gui_channel));
+        crate::channels::channel_registry().register(Arc::new(gui_channel));
     }
 
     // The broadcast outcome is asserted through the spy channel below: the real transports
@@ -3269,7 +3266,7 @@ mod tests {
 
         // Register a spy channel under a unique name so it is always ours.
         let (spy, sent) = crate::util::test::SpyChannel::new(TEST_SPY_CHANNEL);
-        crate::channel_registry().register(Arc::new(spy) as Arc<dyn crate::Channel>);
+        crate::channels::channel_registry().register(Arc::new(spy) as Arc<dyn Channel>);
         store
             .bind_channel("admin", TEST_SPY_CHANNEL, "admin")
             .await
@@ -3323,10 +3320,7 @@ mod tests {
         let mut rx = register_agent(&agent_id);
         let mut job = make_job(Role::Assistant, &workspace, &user, "gui");
         job.originating_workspace = Some("project".to_string());
-        let failure = RefusedMarker {
-            marker: "[FILE:generated/report.pdf]".to_string(),
-            reason: "file not found.".to_string(),
-        };
+        let failure = RefusedMarker::new("[FILE:generated/report.pdf]", "file not found.");
 
         announce_refused_attachments(&job, vec![failure.clone()], Delivery::Arrived);
 
@@ -3357,25 +3351,18 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Channel for RefusingChannel {
-        async fn send(
-            &self,
-            _message: &SendMessage,
-        ) -> Result<crate::SendOutcome, crate::SendFailure> {
+        async fn send(&self, _message: &SendMessage) -> Result<SendOutcome, SendFailure> {
             if let Some(delivered) = self.failure {
-                return Err(crate::SendFailure {
-                    error: anyhow::anyhow!("transport down"),
-                    delivered,
-                    refused: self.refused.clone(),
-                });
+                return Err(SendFailure::new(anyhow::anyhow!("transport down"))
+                    .delivered(delivered)
+                    .refused(self.refused.clone()));
             }
-            Ok(crate::SendOutcome {
-                refused: self.refused.clone(),
-            })
+            Ok(SendOutcome::refused(self.refused.clone()))
         }
 
         async fn listen(
             &self,
-            _tx: tokio::sync::mpsc::Sender<crate::ChannelMessage>,
+            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
         ) -> anyhow::Result<()> {
             Ok(())
         }
@@ -3384,8 +3371,10 @@ mod tests {
             self.name
         }
 
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
+        /// The account is bound to this channel with a reply target, so the channel addresses it —
+        /// a double that resolved nothing would be skipped before its refusals ever happened.
+        fn resolve_recipient(&self, _user_name: &str, reply_target: &str) -> Option<String> {
+            Some(reply_target.to_string())
         }
     }
 
@@ -3409,12 +3398,12 @@ mod tests {
                 "did not receive that reply",
             ),
         ] {
-            crate::channel_registry().register(Arc::new(RefusingChannel {
+            crate::channels::channel_registry().register(Arc::new(RefusingChannel {
                 name: spy_name,
-                refused: vec![RefusedMarker {
-                    marker: "[FILE:generated/report.pdf]".to_string(),
-                    reason: "file not found.".to_string(),
-                }],
+                refused: vec![RefusedMarker::new(
+                    "[FILE:generated/report.pdf]",
+                    "file not found.",
+                )],
                 failure,
             }) as Arc<dyn Channel>);
 
@@ -3465,10 +3454,7 @@ mod tests {
         let agent_id = user_message_agent_id(&user, Role::Assistant, &workspace);
         let mut rx = register_agent(&agent_id);
         let job = make_job(Role::Assistant, &workspace, &user, "gui");
-        let failure = RefusedMarker {
-            marker: "[FILE:generated/report.pdf]".to_string(),
-            reason: "file not found.".to_string(),
-        };
+        let failure = RefusedMarker::new("[FILE:generated/report.pdf]", "file not found.");
 
         announce_refused_attachments(&job, vec![failure.clone()], Delivery::Arrived);
         rx.try_recv().expect("the conversation is told");
@@ -3832,7 +3818,7 @@ mod tests {
         let spy_name = "__test_spy_unregistered_user";
         setup_response_test_infra().await;
         let (spy, sent) = crate::util::test::SpyChannel::new(spy_name);
-        crate::channel_registry().register(Arc::new(spy) as Arc<dyn crate::Channel>);
+        crate::channels::channel_registry().register(Arc::new(spy) as Arc<dyn Channel>);
 
         let job = AgentJob {
             content: "hello from unregistered user".to_string(),

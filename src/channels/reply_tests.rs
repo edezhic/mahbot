@@ -54,10 +54,7 @@ fn normalize_caps_at_exactly_snippet_max() {
 
 #[test]
 fn apply_reply_marker_precedes_forwarded_prefix() {
-    let reply = ReplyReference {
-        author: "alice".to_string(),
-        snippet: "hi".to_string(),
-    };
+    let reply = ReplyReference::new("alice", "hi");
     let content = "[Forwarded from @bob] hello";
     assert_eq!(
         apply_reply_marker(content, &reply),
@@ -79,10 +76,7 @@ async fn marker_injection_follows_link_enrichment() {
     // (applied only to the enriched pre-marker content), so it stays at the
     // very front of the routed content — before any URL summary prepended by
     // enrichment and before an embedded forward-attribution prefix.
-    let reply = ReplyReference {
-        author: "alice".to_string(),
-        snippet: "look".to_string(),
-    };
+    let reply = ReplyReference::new("alice", "look");
     let original = "[Forwarded from @bob] check https://example.com";
     let enriched = enrich_links(original, &mut LinkBudget::per_message())
         .await

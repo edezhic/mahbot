@@ -925,10 +925,10 @@ mod tests {
 
     /// A stand-in for the release stream: the listing at `?per_page=&page=`, and one
     /// release's files at `{base}/{tag}/SHA256SUMS` and `{base}/{tag}/{asset}`, with a
-    /// 404 for anything else. Shaped like `FakeTelegram` in
-    /// `channels/telegram_tests.rs` — a non-blocking accept loop polling a stop flag,
-    /// one thread and one answer per connection — because the installer is a real HTTP
-    /// client and no check may ask the real host.
+    /// 404 for anything else. Shaped like `FakeTelegram` in `channels/telegram/tests.rs`
+    /// — a non-blocking accept loop polling a stop flag, one thread and one answer per
+    /// connection — because the installer is a real HTTP client and no check may ask
+    /// the real host.
     #[cfg(unix)]
     struct FakeRelease {
         /// The base [`RELEASES_URL_ENV`] is pointed at.

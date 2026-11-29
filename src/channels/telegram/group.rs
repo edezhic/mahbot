@@ -14,11 +14,11 @@
 //! bound the group's size whatever is being prepared for it.
 //!
 //! Every release — a lone message's included — is recorded durably (see
-//! [`crate::channels::telegram_intake::BurstRecord`]).
+//! [`crate::channels::telegram::intake::BurstRecord`]).
 
-use crate::ChannelMessage;
+use crate::channels::ChannelMessage;
+use crate::channels::telegram::intake::{BurstRecord, Intake};
 use crate::channels::telegram::{ListenerFrame, is_control_message};
-use crate::channels::telegram_intake::{BurstRecord, Intake};
 use crate::util::UnwrapPoison;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
@@ -60,10 +60,6 @@ const MAX_PARTS: usize = 6;
 /// so this bounds the user's own text; an attachment payload is bounded by the inbound limits of
 /// one message, exactly as it is without grouping.
 const MAX_CHARS: usize = 4000;
-
-/// Boundary between the parts of a burst in the one request the assistant receives — explicit,
-/// because a blank line alone is indistinguishable from the user's own paragraph break.
-const PART_SEPARATOR: &str = "\n\n--- next message ---\n\n";
 
 /// How far the listener may run ahead of the pipeline: a stalled pipeline backpressures the poll
 /// loop through the collector, while one poll's worth of slack absorbs a batch.
@@ -321,7 +317,7 @@ impl Released {
                 serde_json::json!({
                     "sent_at": part
                         .message
-                        .update_date
+                        .sent_at
                         .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
                         .map(|at| at.to_rfc3339()),
                     "taken_at": chrono::DateTime::<chrono::Utc>::from(part.taken_at)
@@ -445,36 +441,19 @@ fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
     let user_name = newest.user_name.clone();
     let reply_target = newest.reply_target.clone();
     let channel = newest.channel.clone();
-    let update_ids = parts
+    let intake = parts
         .iter_mut()
-        .flat_map(|part| std::mem::take(&mut part.update_ids))
+        .flat_map(|part| std::mem::take(&mut part.intake))
         .collect();
     let urgent = parts.iter().any(|part| part.urgent);
-    let article = parts.iter().any(|part| part.article);
-    ChannelMessage {
-        user_name,
-        reply_target,
-        channel,
-        parts,
-        update_ids,
-        urgent,
-        article,
-        ..Default::default()
-    }
-}
-
-/// The one request the assistant receives for a collected burst: the parts in send order with an
-/// explicit boundary between them.
-#[must_use]
-pub fn compose_group_content(parts: Vec<ChannelMessage>) -> String {
-    match <[ChannelMessage; 1]>::try_from(parts) {
-        Ok([only]) => only.content,
-        Err(parts) => parts
-            .iter()
-            .map(|part| part.content.as_str())
-            .collect::<Vec<_>>()
-            .join(PART_SEPARATOR),
-    }
+    let rich = parts.iter().any(|part| part.rich);
+    let mut message = ChannelMessage::new(user_name, channel, String::new());
+    message.reply_target = reply_target;
+    message.parts = parts;
+    message.rich = rich;
+    message.urgent = urgent;
+    message.intake = intake;
+    message
 }
 
 /// Spawn the collector that turns the listener's stream of inbound messages into one message per
@@ -651,7 +630,7 @@ async fn send_to_pipeline(
     intake: &Intake,
     mut msg: ChannelMessage,
 ) -> bool {
-    let settled = std::mem::take(&mut msg.update_ids);
+    let settled = std::mem::take(&mut msg.intake);
     if output.send(msg).await.is_ok() {
         intake.settle(&settled).await;
         return true;
@@ -668,13 +647,9 @@ mod tests {
 
     /// Minimal burst part: only the fields the collector keys and merges on.
     fn part(user: &str, target: &str, content: &str) -> ChannelMessage {
-        ChannelMessage {
-            user_name: user.to_string(),
-            reply_target: target.to_string(),
-            channel: "telegram".to_string(),
-            content: content.to_string(),
-            ..Default::default()
-        }
+        let mut message = ChannelMessage::new(user, "telegram", content);
+        message.reply_target = target.to_string();
+        message
     }
 
     /// A frame of its own for the collector to own: the check has no listener to wait on.
@@ -823,11 +798,11 @@ mod tests {
     /// the store writes to an unlinked file.
     async fn test_intake() -> (
         Intake,
-        crate::channels::telegram_intake::TelegramIntakeStore,
+        crate::channels::telegram::intake::TelegramIntakeStore,
         tempfile::TempDir,
     ) {
         let (store, dir) = crate::open_test_store!(
-            crate::channels::telegram_intake::TelegramIntakeStore,
+            crate::channels::telegram::intake::TelegramIntakeStore,
             "telegram_intake"
         );
         let intake = Intake::new(store.clone(), std::sync::Arc::from("run-test"), "42");
@@ -921,10 +896,10 @@ mod tests {
         let mut first = part("alice", "chat", "[Forwarded from @bob] one");
         first.forwarded = true;
         first.attachment_dirs = vec!["dir-one".to_string()];
-        first.update_ids = vec![11];
+        first.intake = vec![11];
         let mut second = part("alice", "chat", "two");
         second.attachment_dirs = vec!["dir-two".to_string()];
-        second.update_ids = vec![12];
+        second.intake = vec![12];
         for id in [11, 12] {
             intake
                 .hold(&[&serde_json::json!({ "update_id": id })])
@@ -957,12 +932,15 @@ mod tests {
         // parts nor the message that reaches the pipeline keep them. That the
         // events really were settled is what the take-over at the end of this
         // check pins.
-        assert!(group.parts[0].update_ids.is_empty());
-        assert!(group.parts[1].update_ids.is_empty());
-        assert!(group.update_ids.is_empty());
+        assert!(group.parts[0].intake.is_empty());
+        assert!(group.parts[1].intake.is_empty());
+        assert!(group.intake.is_empty());
         assert_eq!(
-            compose_group_content(group.parts.clone()),
-            format!("[Forwarded from @bob] one{PART_SEPARATOR}two")
+            crate::channels::compose_group_content(group.parts.clone()),
+            format!(
+                "[Forwarded from @bob] one{}two",
+                crate::channels::GROUP_PART_SEPARATOR
+            )
         );
         // The collector leaves with the listener — which is also the point by
         // which the hand-over has settled the events: the released burst is
@@ -1083,9 +1061,9 @@ mod tests {
         let mut collector = Collector::default();
         let t0 = Instant::now();
         let mut first = part("alice", "chat", "one");
-        first.update_date = Some(1_700_000_000);
+        first.sent_at = Some(1_700_000_000);
         let mut second = part("alice", "chat", "two");
-        second.update_date = None;
+        second.sent_at = None;
         let pushed_at = SystemTime::now();
         collector.push(first, t0);
         collector.push(second, t0 + Duration::from_secs(1));

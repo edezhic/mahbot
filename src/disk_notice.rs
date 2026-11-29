@@ -111,10 +111,10 @@ static MIRROR: Mutex<Option<Ladder>> = Mutex::new(None);
 /// The low-disk notice's cadence loop, spawned once from the background-task set. The task-level
 /// guard in `spawn_cancellable` logs and ends it, and the next boot resumes from the record.
 pub async fn run_low_disk_notice_loop() {
-    // The owner is told through the channels the assistant replies on, so a boot waits for the
-    // transport: a self-hosted start opens before its server is published, and a notice handed over
-    // then could only reach the GUI.
-    if !crate::channels::telegram::wait_for_transport().await {
+    // The owner is told through the channels the assistant replies on, so a boot waits for them:
+    // a self-hosted start opens before its server is published, and a notice handed over then
+    // could only reach the GUI.
+    if !crate::channels::wait_for_user_delivery(crate::users::ADMIN_USER_NAME).await {
         return;
     }
     loop {

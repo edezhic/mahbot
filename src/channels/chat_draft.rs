@@ -154,10 +154,7 @@ mod tests {
     }
 
     fn reply(author: &str) -> ReplyReference {
-        ReplyReference {
-            author: author.to_string(),
-            snippet: "snippet".to_string(),
-        }
+        ReplyReference::new(author, "snippet")
     }
 
     #[test]

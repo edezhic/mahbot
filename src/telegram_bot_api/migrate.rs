@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{Health, Mode, api_cause, credentials, set_status};
+use crate::channels::channel_registry;
 
 /// How a step that failed may be retried.
 enum Step {
@@ -354,7 +355,7 @@ async fn block(journal: &mut Journal, reason: &str) {
 /// and whether a listener polls for it. A switch blocked before the cutover leaves the bot on
 /// the cloud, and calling it unreachable would be wrong.
 fn blocked_notice(reason: &str) -> String {
-    let listening = crate::channel_registry().get("telegram").is_some();
+    let listening = channel_registry().get("telegram").is_some();
     let reachability = match (super::serving_mode(), listening) {
         (Mode::Cloud, true) => {
             "The bot is still served by Telegram's cloud Bot API and keeps working."
@@ -399,7 +400,7 @@ fn cloud_logout_done(resumed: bool, cause: &str) -> bool {
 /// fails after the listener was taken away would otherwise leave the bot deaf until a retry.
 fn restore_cloud_listener() {
     // A listener that is already polling the cloud is what this asks for.
-    if crate::channel_registry().get("telegram").is_some() {
+    if channel_registry().get("telegram").is_some() {
         return;
     }
     let token = crate::config::CONFIG.telegram_bot_token();
@@ -488,7 +489,7 @@ async fn to_local(journal: &mut Journal) -> Result<(), Step> {
     // for the other's events. Cleared after the listener drained, so everything it could hand on
     // already was.
     if journal.intake_must_be_purged() {
-        crate::channels::telegram_intake::purge_all()
+        crate::channels::telegram::intake::purge_all()
             .await
             .map_err(|e| Step::Retry(format!("the intake record could not be cleared: {e}")))?;
         journal.intake_cleared = true;
@@ -575,7 +576,7 @@ async fn to_cloud(journal: &mut Journal) -> Result<(), Step> {
         // swallow the cloud's next event as a re-offer, and only once the bot has actually left it
         // — a revert that never cut over leaves the cloud record as the only thing deduping
         // re-offers.
-        crate::channels::telegram_intake::purge_all()
+        crate::channels::telegram::intake::purge_all()
             .await
             .map_err(|e| Step::Retry(format!("the intake record could not be cleared: {e}")))?;
         journal.intake_cleared = true;

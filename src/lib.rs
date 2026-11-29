@@ -70,6 +70,10 @@ pub(crate) mod pdf_marks;
 // The printed shape of a converted document: block headers, unit marks, stories.
 pub(crate) mod reader_output;
 
+// The staging root where a surface puts the files one inbound message owns, and the only place the
+// product may read, copy and delete on that message's behalf.
+pub mod staging;
+
 // The product's own ffmpeg and ffprobe, never the owner's copy: probing, frames, and the
 // conversion of a recording to the form the recogniser takes.
 pub mod ffmpeg;
@@ -90,8 +94,12 @@ pub mod providers;
 // The single retry authority for LLM calls: attempt schedules and backoff.
 pub(crate) mod retry;
 
-// The message plane: intake, enrichment, reply references, chat history, transports.
+// The message plane: the neutral channel interface, the transports that implement it, and the
+// middle that carries a message between a transport, the stores and the GUI.
 pub mod channels;
+// The self-hosted Telegram Bot API server: a product service the Telegram channel serves from,
+// with its own release stream, supervisor and migration journal. Not part of the channel.
+pub mod telegram_bot_api;
 
 // The `config_kv` and model-routing rows in the domain store.
 pub mod config_db;
@@ -148,6 +156,8 @@ pub mod detach;
 pub mod boot;
 // Whether the service runs with a window.
 pub mod service;
+// The guarded background tasks: which of them are running, stopped or failed.
+pub mod services;
 // Defaults, persisted overrides, model routing and the process-global handle.
 pub mod config;
 // The low-disk notice, raised when free space on the temp volume falls below 5%.
@@ -208,13 +218,11 @@ pub use speech::run_idle_release as run_speech_idle_release;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
 
 use crate::session::Session;
-use crate::util::UnwrapPoison;
 
 /// Discovered diagnostic commands for a workspace; `None` means the tooling was
 /// not detected.
@@ -450,204 +458,6 @@ pub(crate) fn is_generated_suffix(s: &str) -> bool {
     s.len() == 6 && s.bytes().all(|b| NANOID_ALPHABET.contains(&b))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BotCommand {
-    /// `/start` — show the welcome message.
-    Start,
-    /// `/clear` — reset the user's current session.
-    Clear,
-    /// `/image_models` — show image model selection keyboard.
-    ImageModels,
-    /// `/video_models` — show video model selection keyboard.
-    VideoModels,
-    /// `/board` — list every workspace's tickets (admin).
-    Board,
-    /// `/archive` — archive done & cancelled tickets from every workspace (admin).
-    Archive,
-    /// `/update` — self-update and restart the daemon (admin, only offered when the
-    /// shared availability cache confirms an update).
-    Update,
-    /// `/agents` — replies that there is nothing to switch; no longer in any command
-    /// menu, kept as a graceful reply.
-    Agents,
-}
-
-/// Parse a Telegram bot text command, case-insensitively. `None` for anything else,
-/// including other `/`-prefixed text, which is routed to the agent pipeline.
-#[must_use]
-pub fn parse_bot_command(content: &str) -> Option<BotCommand> {
-    let content = content.trim();
-    let cmd = content.split_once(' ').map_or(content, |(cmd, _)| cmd);
-    match cmd.to_ascii_lowercase().as_str() {
-        "/start" => Some(BotCommand::Start),
-        "/clear" => Some(BotCommand::Clear),
-        "/image_models" => Some(BotCommand::ImageModels),
-        "/video_models" => Some(BotCommand::VideoModels),
-        "/board" => Some(BotCommand::Board),
-        "/archive" => Some(BotCommand::Archive),
-        "/update" => Some(BotCommand::Update),
-        "/agents" => Some(BotCommand::Agents),
-        _ => None,
-    }
-}
-
-/// `Default` yields an **undeliverable** placeholder (all string fields empty): it
-/// exists only as a `..Default::default()` spread for local-source construction
-/// sites, keeping Telegram-only fields out of their literals. Never dispatch
-/// `ChannelMessage::default()` — an empty `channel`/`user_name`/`content` is not
-/// routable; the one shape that legitimately carries an empty `content` is a
-/// collected burst, whose text lives in its [`parts`](Self::parts). A new
-/// non-`Option` field is silently defaulted at every spread site.
-#[derive(Debug, Clone, Default)]
-#[expect(clippy::struct_excessive_bools)] // four independent facts about one message, not states
-pub struct ChannelMessage {
-    /// The user's canonical name, resolved from channel binding at auth time —
-    /// never derived from Telegram `@username`.
-    pub user_name: String,
-    pub reply_target: String,
-    pub content: String,
-    /// What the owner's own bubble shows, when it differs from [`content`](Self::content): a
-    /// video's timeline reaches the model with its pictures as ordinary `[IMAGE:]` markers, and
-    /// the bubble shows the same timeline without the pictures; a recording's transcript reaches
-    /// the model with the location it was saved at on the line under it, and the bubble shows the
-    /// transcript alone. `None` means the two are the same.
-    pub display_content: Option<String>,
-    /// The channel this message originated from (e.g. `"telegram"`, `"gui"`).
-    pub channel: String,
-    pub workspace: String,
-    /// Optimistic message ID set by the GUI sender for deduplication in the ChatEvent handler;
-    /// `None` for non-GUI channels.
-    pub optimistic_id: Option<String>,
-    /// Only set for Telegram callback queries (`__act__` prefix), to dismiss the
-    /// loading spinner.
-    pub callback_query_id: Option<String>,
-    pub reply_reference: Option<crate::channels::ReplyReference>,
-    /// Channel-side chat id of the originating message, so it can be addressed in
-    /// place (e.g. editing a picker keyboard after a callback).
-    pub chat_id: Option<String>,
-    /// Channel-side message id of the originating message (see [`Self::chat_id`]).
-    pub message_id: Option<i64>,
-    /// The staging directories this message owns inbound attachments for: one for a
-    /// single message, several for a merged album. The producer names them with
-    /// `util::telegram_staging_dir_name`, so this is the set the message may read,
-    /// copy from and delete.
-    pub attachment_dirs: Vec<String>,
-    /// The messages a collected burst is composed of, in send order, when the
-    /// Telegram channel merged several into one request (see
-    /// `channels::telegram_group`). Empty for a message delivered on its own. One
-    /// level deep — a part never carries parts.
-    pub parts: Vec<ChannelMessage>,
-    /// Telegram's own `message.date` (Unix seconds), never this product's clock.
-    pub update_date: Option<i64>,
-    /// Decided from Telegram's own fields (`forward_origin`, or the older
-    /// `forward_*`), never from rendered text: the burst collector gives a group its
-    /// longer window on this flag, and the intake's `[Forwarded from …]` prefix is
-    /// written from the same decision.
-    pub forwarded: bool,
-    /// The Telegram intake's record entries this message stands for, one per incoming
-    /// update it carries: the intake settles them once the message reaches the
-    /// pipeline, so one it never handed on stays held for a later run. Empty for
-    /// every other channel. One level deep, like `parts`.
-    pub update_ids: Vec<i64>,
-    /// `content` leads with a voice recording's transcript. Only the dispatch log
-    /// line differs, naming such a message without its content — spoken words stay
-    /// out of the logs.
-    pub dictated: bool,
-    /// The user's text opened with the urgent mark, which the surface consumed before
-    /// composing `content` (see `channels::take_urgent`): the message cuts the
-    /// Assistant's running turn instead of waiting behind it. Only a surface a user
-    /// types into sets it; anything the product composes or routes leaves it `false`.
-    pub urgent: bool,
-    /// `content` carries a Telegram article (Bot API 10.1's `rich_message`, flattened to text
-    /// by `channels::telegram_rich`). An article is content, never control input: a message
-    /// carrying one is not read as a command, an action payload or an urgent mark, so an
-    /// article's own body can never be dropped by being mistaken for one.
-    pub article: bool,
-}
-
-/// An outbound message to deliver on a channel.
-///
-/// `reply_markup` is Telegram inline_keyboard JSON, built in
-/// [`crate::channels::telegram::build_models_keyboard`]; other channels ignore it. The self-update
-/// path stores `reply_target` into `recipient` for admin notifications — see the channel's
-/// `resolve_recipient()`.
-#[derive(Debug, Clone)]
-pub struct SendMessage {
-    pub content: String,
-    pub recipient: String,
-    pub reply_markup: Option<serde_json::Value>,
-    /// Workspace roots anchoring outbound media markers: the authoring agent's
-    /// workspace plus, for relayed content, the one it originated in. A relative
-    /// `[IMAGE:]`/`[AUDIO:]`/`[VIDEO:]`/`[FILE:]` target names a file in the first
-    /// root that has it, and `[FILE:]` delivery is confined to these roots. Empty =
-    /// no workspace: no relative marker is deliverable and no file is authorized.
-    pub file_roots: Vec<std::path::PathBuf>,
-}
-
-/// One media marker a transport could not attach, reported so the conversation that wrote it can
-/// be told. `marker` is the marker as the reply wrote it — bounded, and without an address's
-/// credentials — or just `[KIND]` for an inline payload, which names no path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefusedMarker {
-    pub marker: String,
-    /// Why it could not be delivered, in the same words the display layer uses.
-    pub reason: String,
-}
-
-/// What one transport send did besides delivering: the markers it refused.
-#[derive(Debug, Clone, Default)]
-pub struct SendOutcome {
-    pub refused: Vec<RefusedMarker>,
-}
-
-/// A send that failed, carrying what it did before the failure: the markers it refused, and
-/// whether the message's text reached the owner. A transport that fails on one attachment has still
-/// delivered the text, and the note about a refused marker must say which happened — otherwise the
-/// assistant resends only the file and the reply's text is lost.
-#[derive(Debug)]
-pub struct SendFailure {
-    pub error: anyhow::Error,
-    /// Whether the message body reached the owner before the failure.
-    pub delivered: bool,
-    /// The markers refused before the failure, in the order they were found.
-    pub refused: Vec<RefusedMarker>,
-}
-
-impl std::fmt::Display for SendFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.error)
-    }
-}
-
-impl std::error::Error for SendFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.error.as_ref())
-    }
-}
-
-#[async_trait]
-pub trait Channel: Send + Sync {
-    /// The error carries the refusals collected before the failure, so no caller can lose them.
-    async fn send(&self, message: &SendMessage) -> Result<SendOutcome, SendFailure>;
-    async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()>;
-    fn name(&self) -> &'static str;
-
-    /// As `&dyn Any`, so the Telegram hot-reload path can swap the running channel
-    /// without losing update continuity.
-    fn as_any(&self) -> &dyn std::any::Any;
-
-    async fn start_typing(&self, _recipient: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// The address a known user is reachable at on this channel, or `None` if they
-    /// are not. The default is `reply_target` (the Telegram chat_id); GUI channels
-    /// override it with the user name.
-    fn resolve_recipient(&self, _user_name: &str, reply_target: &str) -> Option<String> {
-        Some(reply_target.to_string())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatDirection {
@@ -694,149 +504,13 @@ pub static CHAT_BROADCAST: OnceLock<broadcast::Sender<ChatEvent>> = OnceLock::ne
 
 /// Global sender for the pipeline message channel, set by `init_message_pipeline`;
 /// `GuiChannel::listen()` forwards GUI-originated messages through it.
-pub static MESSAGE_TX: OnceLock<tokio::sync::mpsc::Sender<ChannelMessage>> = OnceLock::new();
+pub static MESSAGE_TX: OnceLock<tokio::sync::mpsc::Sender<channels::ChannelMessage>> =
+    OnceLock::new();
 
 /// Global sender for GUI-to-channel messages: the Iced UI pushes `ChannelMessage`
 /// values here and `GuiChannel::listen()` drains them into the pipeline.
-pub static GUI_MESSAGE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<ChannelMessage>> =
+pub static GUI_MESSAGE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<channels::ChannelMessage>> =
     OnceLock::new();
-
-/// Registry of all active channels, keyed by [`Channel::name()`], routing outbound
-/// replies, agent responses and typing indicators.
-#[derive(Default)]
-pub struct ChannelRegistry {
-    channels: RwLock<HashMap<String, Arc<dyn Channel>>>,
-    /// What the replaces under each name have moved past: [`ReplacedChannels`].
-    replaced: RwLock<HashMap<String, Arc<ReplacedChannels>>>,
-}
-
-/// The channels a name's replaces have moved past and no replacement has confirmed
-/// stopped — what a replacement waits out before it takes over. Held per name by the
-/// registry, not by the channels: every replacement landing while an earlier one
-/// waits must wait for the same frames (see `channels::telegram`'s `stop_listeners`).
-///
-/// An entry stays alive until [`Self::retire`] drops it, and the registry holds one
-/// per name for the process's life: a second user of [`ChannelRegistry::replaced`]
-/// that records without retiring would pin its channels alive forever. The channel a
-/// hand-over is about to start is deliberately left in the list, so an entry may
-/// outlive the hand-over that first met it.
-#[derive(Default)]
-pub(crate) struct ReplacedChannels {
-    channels: Mutex<Vec<Arc<dyn Channel>>>,
-}
-
-impl ReplacedChannels {
-    /// The channels moved past so far, oldest first.
-    #[must_use]
-    pub(crate) fn snapshot(&self) -> Vec<Arc<dyn Channel>> {
-        self.channels.lock().unwrap_poison().clone()
-    }
-
-    /// Note a channel the registry has moved past. Recording one twice is a no-op: a
-    /// save and a token teardown can both move past it, and it must not be waited out twice.
-    pub(crate) fn record(&self, channel: Arc<dyn Channel>) {
-        let mut held = self.channels.lock().unwrap_poison();
-        if !held.iter().any(|held| Arc::ptr_eq(held, &channel)) {
-            held.push(channel);
-        }
-    }
-
-    /// Drop a channel, once a replacement has confirmed it stopped.
-    pub(crate) fn retire(&self, channel: &Arc<dyn Channel>) {
-        self.channels
-            .lock()
-            .unwrap_poison()
-            .retain(|held| !Arc::ptr_eq(held, channel));
-    }
-}
-
-impl ChannelRegistry {
-    /// Register a channel under its name; a duplicate name is skipped with a warning.
-    pub fn register(&self, channel: Arc<dyn Channel>) {
-        let name = channel.name().to_string();
-        let mut map = self.channels.write().unwrap_poison();
-        if let std::collections::hash_map::Entry::Vacant(entry) = map.entry(name.clone()) {
-            entry.insert(channel);
-        } else {
-            tracing::warn!(channel = %name, "Channel registry: duplicate name — skipping register");
-        }
-    }
-
-    pub fn get(&self, name: &str) -> Option<Arc<dyn Channel>> {
-        self.channels.read().unwrap_poison().get(name).cloned()
-    }
-
-    /// Replace a channel, returning the previous one if any and recording it as a
-    /// channel the new instance has to wait out (the name's `ReplacedChannels`, via
-    /// `Self::replaced`). Unlike [`Self::register`], this **always** inserts. Used to
-    /// hot-reload a channel (e.g. a Telegram bot token change) without a restart.
-    pub fn replace(&self, channel: Arc<dyn Channel>) -> Option<Arc<dyn Channel>> {
-        let name = channel.name().to_string();
-        let previous = self
-            .channels
-            .write()
-            .unwrap_poison()
-            .insert(name.clone(), channel);
-        if let Some(previous) = &previous {
-            self.replaced(&name).record(Arc::clone(previous));
-        }
-        previous
-    }
-
-    /// What the replaces under `name` have moved past. The same handle every time, so a
-    /// replacement landing while an earlier one waits reads — and records into — the
-    /// same list.
-    #[must_use]
-    pub(crate) fn replaced(&self, name: &str) -> Arc<ReplacedChannels> {
-        if let Some(held) = self.replaced.read().unwrap_poison().get(name) {
-            return Arc::clone(held);
-        }
-        let mut map = self.replaced.write().unwrap_poison();
-        Arc::clone(
-            map.entry(name.to_string())
-                .or_insert_with(|| Arc::new(ReplacedChannels::default())),
-        )
-    }
-
-    /// Remove a channel only if it is still `expected` — the instance the caller
-    /// stopped — and report whether it was. A teardown that runs after the registry has
-    /// moved on (a new token saved while the old listener winds down) must leave the
-    /// live channel in place, or every outbound send loses its channel and no later
-    /// restart reaches the listener actually running.
-    pub fn unregister_if(&self, expected: &Arc<dyn Channel>) -> bool {
-        let name = expected.name().to_string();
-        let mut map = self.channels.write().unwrap_poison();
-        if map
-            .get(&name)
-            .is_some_and(|current| Arc::ptr_eq(current, expected))
-        {
-            map.remove(&name);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Return a snapshot of all registered channels (name → Arc clone).
-    pub fn list(&self) -> Vec<(String, Arc<dyn Channel>)> {
-        self.channels
-            .read()
-            .unwrap_poison()
-            .iter()
-            .map(|(k, v)| (k.clone(), Arc::clone(v)))
-            .collect()
-    }
-}
-
-pub static CHANNEL_REGISTRY: OnceLock<ChannelRegistry> = OnceLock::new();
-
-/// The global channel registry. Panics if not initialized — call after bootstrap.
-#[must_use]
-pub fn channel_registry() -> &'static ChannelRegistry {
-    CHANNEL_REGISTRY
-        .get()
-        .expect("CHANNEL_REGISTRY not initialized — must be set during bootstrap")
-}
 
 #[derive(
     Debug,
@@ -1309,14 +983,14 @@ pub(crate) struct EngineerSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ToolSpec {
+pub struct ToolSpec {
     pub name: String,
     pub description: String,
     pub parameters: serde_json::Value,
 }
 
 #[async_trait]
-pub(crate) trait Tool: Send + Sync {
+pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
     /// Human-readable description of this tool: how to use it, why, and one clause about the shape
     /// of what it returns. Nothing else belongs here — output vocabulary, per-action nuance and
@@ -1395,6 +1069,25 @@ pub(crate) trait Tool: Send + Sync {
     /// Deliberate — agents are short-lived per run, and re-checking per turn would add latency.
     fn is_advertised(&self) -> bool {
         true
+    }
+
+    /// Whether this tool can run outside an agent turn — as an automation's check, where there is
+    /// no conversation, no round and no agent identity behind the call. `true` by default; a tool
+    /// that reads the calling turn's own identity (`tool_identity`, `tool_agent_id`) or that acts
+    /// through the turn's channel says `false`, so arming it as a trigger is refused instead of
+    /// deleting the automation on its first firing.
+    fn runs_as_a_check(&self) -> bool {
+        true
+    }
+
+    /// The call this tool reads, from any of the spellings it documents: the arguments as the tool
+    /// itself normalizes them before dispatching. The default resolves the action envelope every
+    /// multi-action tool declares (`tools::flatten_action`), which is also what those tools dispatch
+    /// through. A tool whose dispatch reads spellings *beyond* the envelope overrides this, so the
+    /// arming check sees the call the tool sees; until it does, the arming check reads such a call
+    /// conservatively — it can under-refuse, never refuse a call the tool would run.
+    fn normalized_arguments(&self, args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        crate::tools::flatten_action(args)
     }
 
     /// The prefix wrapping a generated file path in the agent's response content, e.g.
@@ -1748,96 +1441,5 @@ mod tests {
         assert_eq!(restored.type_check, original.type_check);
         assert_eq!(restored.build, original.build);
         assert_eq!(restored.unit_test, original.unit_test);
-    }
-
-    #[test]
-    fn parse_bot_command_coverage() {
-        use BotCommand::*;
-        let cases: Vec<(&str, Option<BotCommand>)> = vec![
-            ("/start", Some(Start)),
-            ("/STart", Some(Start)),
-            ("/Start", Some(Start)),
-            ("/START", Some(Start)),
-            ("/start foo", Some(Start)),
-            ("/start   ", Some(Start)),
-            ("  /start", Some(Start)),
-            ("  /start  ", Some(Start)),
-            ("  /start foo  ", Some(Start)),
-            ("/clear", Some(Clear)),
-            ("/CLEAR", Some(Clear)),
-            ("/clear session", Some(Clear)),
-            ("  /clear  ", Some(Clear)),
-            ("/image_models", Some(ImageModels)),
-            ("/IMAGE_MODELS", Some(ImageModels)),
-            ("/image_models foo", Some(ImageModels)),
-            ("  /image_models  ", Some(ImageModels)),
-            ("/video_models", Some(VideoModels)),
-            ("/Video_Models", Some(VideoModels)),
-            ("/video_models foo", Some(VideoModels)),
-            ("/board", Some(Board)),
-            ("/BOARD", Some(Board)),
-            ("/board foo", Some(Board)),
-            ("/archive", Some(Archive)),
-            ("/archive foo", Some(Archive)),
-            ("/update", Some(Update)),
-            ("/UPDATE", Some(Update)),
-            ("/update foo", Some(Update)),
-            ("  /update  ", Some(Update)),
-            ("/agents", Some(Agents)),
-            ("/AGENTS", Some(Agents)),
-            ("/agents foo", Some(Agents)),
-            ("  /agents  ", Some(Agents)),
-            // Partial /-prefix matches.
-            ("/", None),
-            ("/s", None),
-            ("/stard", None),
-            ("/started", None),
-            ("/cleared", None),
-            ("/model", None),
-            ("/models", None), // removed — falls through to the agent pipeline
-            ("/image", None),
-            ("/video", None),
-            ("/boardx", None),
-            // The workspace switcher, pipeline freeze and maintenance toggle are no longer
-            // commands in any spelling — they route as ordinary chat.
-            ("/workspace", None),
-            ("/WORKSPACE", None),
-            ("/workspace foo", None),
-            ("/pause", None),
-            ("/PAUSE", None),
-            ("/pause foo", None),
-            ("/unpause", None),
-            ("/Unpause foo", None),
-            ("/maintenance", None),
-            ("/maintenance on", None),
-            ("/maintenance off", None),
-            ("/maintenance_on", None),
-            ("/MAINTENANCE_ON", None),
-            ("/maintenance_off", None),
-            ("/Maintenance_Off foo", None),
-            ("/maintenance_onn", None),
-            ("/maintenance_o", None),
-            ("/updatex", None),
-            ("/updatee", None),
-            ("/engineerr", None),
-            ("/managr", None),
-            ("/artiste", None),
-            // Former per-role switch commands, removed.
-            ("/manager", None),
-            ("/engineer", None),
-            ("/artist", None),
-            ("/assistant", None),
-            ("/ reset", None),
-            // Missing slash or empty.
-            ("start", None),
-            ("clear", None),
-            ("models", None),
-            ("", None),
-            ("  ", None),
-            ("not a command", None),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(parse_bot_command(input), expected, "input: {input:?}");
-        }
     }
 }

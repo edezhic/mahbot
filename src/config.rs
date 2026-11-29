@@ -40,13 +40,18 @@
 //!
 //! Rows in `config_kv` without a [`ConfigData`] field are lazily purged on
 //! reload: each unknown key is logged at `debug`, then garbage rows are
-//! deleted best-effort (debug on success, warn without failing boot). The
-//! intentional shared namespaces — nightly-discovery marker, temp-cleanup
-//! cadence, update notice, low-disk notice ladder — are left untouched.
-//! Downgrade resurrection is therefore lost: orphans are deleted on first
-//! reboot instead of re-appearing. The settings path cannot create new ones
-//! because [`write_kv_and_update_config`] rejects unknown keys before any DB
-//! write. [`crate::providers::compatible`] sends the pinned provider — exactly
+//! deleted best-effort (debug on success, warn without failing boot). Two kinds
+//! of key are left untouched. The intentional shared namespaces —
+//! nightly-discovery marker, temp-cleanup cadence, update notice, low-disk
+//! notice ladder — are listed by name. And a key carrying a `':'` belongs to an
+//! integration's own namespace (`mail:api_key`), which this module must not
+//! judge: a transport or a tool written outside this crate keeps its
+//! configuration there, and nothing here can tell a live integration's key from
+//! a dead one, so every namespaced key is kept. Downgrade resurrection is
+//! therefore lost for an *unnamespaced* orphan: it is deleted on first reboot
+//! instead of re-appearing. The settings path cannot create new ones because
+//! [`write_kv_and_update_config`] rejects unknown unnamespaced keys before any
+//! DB write. [`crate::providers::compatible`] sends the pinned provider — exactly
 //! one entry, fallbacks disabled — as the OpenRouter body's provider block
 //! (`None` sends no block at all).
 
@@ -188,7 +193,7 @@ pub struct ConfigData {
     pub telegram_api_id: Option<String>,
     pub telegram_api_hash: Option<String>,
     /// Journal of a switch to or from the local server that has not finished
-    /// yet (JSON, see `channels::telegram_local`). Present only while a switch
+    /// yet (JSON, see `crate::telegram_bot_api`). Present only while a switch
     /// is in progress or blocked, so its presence is what makes a crashed
     /// switch resumable.
     pub telegram_local_migration: Option<String>,
@@ -987,15 +992,23 @@ pub async fn reload_from_db() -> Result<()> {
     Ok(())
 }
 
+/// Whether `key` belongs to an integration's own namespace rather than to [`ConfigData`]: a key
+/// carrying a `':'` (`mail:api_key`) is that integration's to own and name, so this module never
+/// purges it and the settings path never refuses it.
+fn is_integration_key(key: &str) -> bool {
+    key.contains(':')
+}
+
 /// Delete `config_kv` rows whose key is no longer a recognized field, so a stale
 /// value cannot resurface if the key is reintroduced. The shared namespaces above
-/// are left untouched. Delete failures are tolerated (transient, retried on the
-/// next reload).
+/// and every integration's namespaced key are left untouched. Delete failures are
+/// tolerated (transient, retried on the next reload).
 async fn purge_unknown_kv_orphans(store: &crate::config_db::ConfigStore, kvs: &[(String, String)]) {
     let orphans: Vec<String> = kvs
         .iter()
         .filter(|(key, _)| {
             !ConfigData::STRUCT_FIELDS_DEFAULT.has_string_field(key)
+                && !is_integration_key(key)
                 && key != crate::workspace::NIGHTLY_DISCOVERY_LAST_PASS_KV_KEY
                 && key != crate::temp::TEMP_CLEANUP_LAST_RUN_KV_KEY
                 && key != crate::temp::TEMP_CLEANUP_MODE_KV_KEY
@@ -1042,8 +1055,8 @@ pub(crate) fn warmup_warning(endpoint: &str, error: &anyhow::Error) -> String {
     format!("Saved, but {endpoint} is unreachable right now: {error:#}")
 }
 
-/// Persist one settled field; `key` must be a `config_kv` key
-/// ([`ConfigData::string_fields`]).
+/// Persist one settled field; `key` must be a `config_kv` key — one of [`ConfigData`]'s own
+/// ([`ConfigData::string_fields`]) or an integration's namespaced slot.
 pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<PersistOutcome> {
     let _guard = persist_lock().lock().await;
     let trimmed = value.trim().to_string();
@@ -1131,9 +1144,11 @@ pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<Pers
                 warning: None,
             });
         }
-        // Telegram token change hot-reloads the listener after the write.
-        CONFIG_KEY_TELEGRAM_BOT_TOKEN => {
-            let _ = write_telegram_token(&trimmed).await?;
+        // A channel credential is checked before the write and hot-reloads the channel that owns
+        // it after. Which keys those are is the installed claim's answer, never a key this module
+        // names.
+        _ if crate::channels::owns_credential(key) => {
+            write_channel_credential(key, trimmed_or_none(&trimmed).as_deref()).await?;
             return Ok(PersistOutcome {
                 value: canonical,
                 warning: None,
@@ -1151,42 +1166,44 @@ pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<Pers
     })
 }
 
-/// Save the Telegram bot token and name the bot it belongs to: the live check a changed token earns
-/// is one `getMe`, and that same answer is what names the account, so a caller that wants both does
-/// not ask the platform twice. Returns the identity described for a person, or `None` when nothing
-/// was checked (an unchanged token, or a local Bot API server with no endpoint yet).
-pub(crate) async fn persist_telegram_bot_token(token: &str) -> Result<Option<String>> {
+/// Save one channel credential and name what it identifies: the live check a changed value earns
+/// belongs to the channel that owns the key, and that same answer is what names the account, so a
+/// caller that wants both does not ask the platform twice. Returns the identity described for a
+/// person, or `None` when nothing was checked — an unchanged value, a cleared one, a key no channel
+/// owns, or a relay with no endpoint yet.
+pub(crate) async fn persist_credential(key: &str, value: &str) -> Result<Option<String>> {
     let _guard = persist_lock().lock().await;
-    write_telegram_token(token.trim()).await
+    write_channel_credential(key, trimmed_or_none(value.trim()).as_deref()).await
 }
 
-/// The Telegram token's write: validate a changed token (which is also the identity read), write
-/// the KV row, then hot-reload the listener.
+/// One channel credential's write: check a changed value through the channel that owns the key —
+/// the same call that names what the value identifies, so a caller wanting both asks once — then
+/// write the KV row and tell that channel its configuration moved.
+///
+/// Returns what the value identifies, or `None` when nothing was checked: an unchanged value, a
+/// cleared one, or a key no channel owns.
 ///
 /// # Precondition
 /// The caller holds [`persist_lock`]; this helper does not acquire it.
-async fn write_telegram_token(trimmed: &str) -> Result<Option<String>> {
-    let old_token = CONFIG.telegram_bot_token();
-    let new_token = trimmed_or_none(trimmed);
-    let identity = if new_token != old_token
-        && let Some(ref token) = new_token
-    {
-        crate::channels::telegram::TelegramChannel::validate_token(token)
+async fn write_channel_credential(key: &str, value: Option<&str>) -> Result<Option<String>> {
+    // Normalised on both sides, so a row cleared earlier in this process (stored as `""`, read back
+    // as `None` by the field's own accessor) compares as the same value it is.
+    let unchanged = trimmed_or_none(CONFIG.snapshot().get_string_field(key).unwrap_or_default())
+        .as_deref()
+        == value;
+    let identity = match value {
+        Some(value) if !unchanged => crate::channels::validate_credential(key, value)
             .await?
-            .map(|bot| crate::channels::telegram::describe_identity(&bot))
-    } else {
-        None
+            .filter(|description| !description.is_empty()),
+        _ => None,
     };
-    write_kv_and_update_config(CONFIG_KEY_TELEGRAM_BOT_TOKEN, trimmed).await?;
-    let persisted = CONFIG.telegram_bot_token();
-    if persisted != old_token
-        && let Err(e) = crate::channels::telegram::restart_telegram_listener(persisted.as_deref())
-    {
-        // The token is written and takes effect at the next start; only the hot-reload failed, so
+    write_kv_and_update_config(key, value.unwrap_or_default()).await?;
+    if !unchanged && let Err(e) = crate::channels::restart_owner_of(key).await {
+        // The value is written and takes effect at the next start; only the hot-reload failed, so
         // the save stands. No warning: that slot belongs to the endpoint arm.
         tracing::warn!(
-            key = CONFIG_KEY_TELEGRAM_BOT_TOKEN,
-            "Telegram listener restart failed (non-fatal, value saved): {e:#}"
+            key,
+            "Channel reload after a credential change failed (non-fatal, value saved): {e:#}"
         );
     }
     Ok(identity)
@@ -1256,8 +1273,9 @@ impl Drop for TestRoutingOrder {
 async fn write_kv_and_update_config(key: &str, trimmed: &str) -> Result<()> {
     // Reject unknown keys BEFORE touching the DB: `set_string_field` is lenient
     // (returns `false`, CONFIG untouched), so writing the row anyway would orphan
-    // a DB entry and silently diverge DB from CONFIG.
-    if !ConfigData::STRUCT_FIELDS_DEFAULT.has_string_field(key) {
+    // a DB entry and silently diverge DB from CONFIG. A namespaced key is an
+    // integration's own slot, written for it and never mirrored into CONFIG.
+    if !ConfigData::STRUCT_FIELDS_DEFAULT.has_string_field(key) && !is_integration_key(key) {
         anyhow::bail!("unknown config field: {key}");
     }
     let store = crate::config_db::store();
@@ -2023,6 +2041,58 @@ mod tests {
                 "state shared with another subsystem must survive the purge: {key}"
             );
         }
+    }
+
+    /// A `config_kv` key carrying a `':'` is an integration's own slot: a reload keeps it while an
+    /// unknown key with no namespace is still purged. The write guard agrees with the purge — the
+    /// same namespaced key is accepted and the same orphan refused.
+    #[tokio::test]
+    #[serial_test::serial(config_persist)]
+    async fn an_integration_namespace_survives_the_reload_that_purges_unknown_keys() {
+        crate::util::test::init_test_stores().await;
+        let store = crate::config_db::store();
+        // The reload below swaps the process-global CONFIG; a leftover one would leak into every
+        // parallel test that reads it.
+        let original = crate::config::CONFIG.snapshot();
+        let _ = store.delete_kv("mail:api_key").await;
+        let _ = store.delete_kv("video_transcription_model").await;
+
+        store.set_kv("mail:api_key", "k-123").await.unwrap();
+        store
+            .set_kv("video_transcription_model", "qwen/qwen3.7-flash")
+            .await
+            .unwrap();
+
+        crate::config::reload_from_db().await.unwrap();
+
+        assert_eq!(
+            store.get_kv("mail:api_key").await.unwrap().as_deref(),
+            Some("k-123"),
+            "a namespaced key belongs to an integration and must survive the reload"
+        );
+        assert_eq!(
+            store.get_kv("video_transcription_model").await.unwrap(),
+            None,
+            "an unknown unnamespaced key is still an orphan"
+        );
+
+        write_kv_and_update_config("mail:api_key", "k-456")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_kv("mail:api_key").await.unwrap().as_deref(),
+            Some("k-456"),
+            "the write guard accepts a namespaced key"
+        );
+        assert!(
+            write_kv_and_update_config("video_transcription_model", "x")
+                .await
+                .is_err(),
+            "the write guard still refuses an unknown unnamespaced key"
+        );
+
+        let _ = store.delete_kv("mail:api_key").await;
+        crate::config::CONFIG.swap(original);
     }
 
     /// A no-op when a slot holds the target default, a genuine override, or a

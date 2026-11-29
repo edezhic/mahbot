@@ -234,7 +234,7 @@ pub(crate) fn is_tool_name(name: &str) -> bool {
 }
 
 /// The catalogue folder: `<admin's personal workspace>/shared`.
-fn shared_dir() -> PathBuf {
+pub(crate) fn shared_dir() -> PathBuf {
     crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME).join(SHARED_DIR)
 }
 
@@ -609,10 +609,10 @@ impl CallRefusal {
                  calls only the custom tools its own tool list names"
             ),
             Self::NotUsable { name } => anyhow::anyhow!(
-                "not-found: custom tool \"{name}\" is not usable — hint: a tool is a \
+                "not-found: custom tool \"{name}\" is not usable — hint: a custom tool is a \
                  `{name}.ts` (or .js/.tsx/…) script in the admin's `shared` folder whose \
                  leading comment block declares a `@description` and one `@param` per \
-                 argument"
+                 argument; a built-in tool is called directly, never through this one"
             ),
             Self::Arguments(e) => e,
         }
@@ -636,46 +636,49 @@ fn check_name(name: &str) -> Result<(), CallRefusal> {
 /// Resolve `name` for `caller`'s account and validate `supplied` against the tool's declared
 /// interface, returning the script to run and the arguments it gets.
 ///
-/// Availability is settled before the catalogue is read, so no path that resolves a tool can
-/// be used to learn what exists. `strict` additionally refuses arguments the tool does not
-/// declare; the default ignores them and reports them back.
+/// The account's rule read now: the admin may call anything, a guest only what is granted. A failed
+/// read answers "not granted", which is the fail-closed direction for a live call. `strict`
+/// additionally refuses arguments the tool does not declare; the default ignores them and reports
+/// them back.
 pub(crate) async fn resolve_tool_call(
     caller: &str,
     name: &str,
     supplied: &Map<String, Value>,
     strict: bool,
 ) -> Result<ResolvedCall, CallRefusal> {
-    check_name(name)?;
-    // The admin may call anything; a guest only what is granted. The refusal comes before the
-    // catalogue is read so it cannot probe which tools exist or leak their parameters.
-    if !crate::users::is_admin(caller).await
-        && !crate::users::granted_tools(caller)
-            .await
-            .iter()
-            .any(|granted| granted == name)
-    {
-        return Err(CallRefusal::Unavailable {
-            name: name.to_string(),
-            caller: Caller::Account,
-        });
-    }
-    resolve_available(name, supplied, strict).await
+    // The admin's own rule reaches every script, so its grant list is never read.
+    let admin = crate::users::is_admin(caller).await;
+    let granted = if admin {
+        Vec::new()
+    } else {
+        crate::users::granted_tools(caller).await
+    };
+    ScriptGrant::Account { admin, granted }
+        .resolve(name, supplied, strict)
+        .await
 }
 
 /// Resolve a name whose availability is already settled — a custom role's own list has been
-/// checked — and validate its arguments against the tool's declared interface.
-async fn resolve_available(
+/// checked — against listings already read, and validate its arguments against the tool's declared
+/// interface. Taking the read as an argument is what lets a caller that has just read the folder
+/// resolve from that same read: one firing scans the folder once, and a scan that failed cannot be
+/// mistaken for a folder holding nothing.
+fn resolve_available(
+    listings: &[ToolListing],
     name: &str,
     supplied: &Map<String, Value>,
     strict: bool,
 ) -> Result<ResolvedCall, CallRefusal> {
-    let Some(tool) = catalogue().await.into_iter().find(|t| t.name == name) else {
+    let Some(tool) = listings.iter().find_map(|listing| match listing {
+        ToolListing::Usable(tool) if tool.name == name => Some(tool),
+        ToolListing::Usable(_) | ToolListing::Broken(_) => None,
+    }) else {
         return Err(CallRefusal::NotUsable {
             name: name.to_string(),
         });
     };
 
-    let ignored = ignored_arguments(&tool, supplied);
+    let ignored = ignored_arguments(tool, supplied);
     if strict && !ignored.is_empty() {
         // The note rides the refusal, exactly as it rides a refused run: the
         // assistant is shown which arguments were ignored.
@@ -687,12 +690,12 @@ async fn resolve_available(
             &ignored,
         )));
     }
-    let args = match check_arguments(&tool, supplied) {
+    let args = match check_arguments(tool, supplied) {
         Ok(args) => args,
         Err(e) => return Err(CallRefusal::Arguments(report_ignored_failure(e, &ignored))),
     };
     Ok(ResolvedCall {
-        path: tool.path,
+        path: tool.path.clone(),
         args,
         ignored,
     })
@@ -786,19 +789,79 @@ fn ignored_arguments(tool: &CustomToolEntry, supplied: &Map<String, Value>) -> V
     ignored
 }
 
-/// What a `custom` call may reach.
-enum ScriptScope {
-    /// An Assistant: the admin may call anything, a guest only its account's grants.
-    Account,
-    /// A custom role: exactly the scripts its record names.
-    Held(Vec<String>),
+/// What a caller may reach in the admin's shared folder, settled once.
+///
+/// The trigger path reads this once and resolves against it, so availability is never re-read on
+/// the way to a run — a store that failed to answer is reported as such rather than mistaken for a
+/// grant that was withdrawn.
+#[derive(Debug, Clone)]
+pub(crate) enum ScriptGrant {
+    /// An account's rule, with the facts that settle it already read: the admin may call any
+    /// script, a guest only the ones granted to it.
+    Account { admin: bool, granted: Vec<String> },
+    /// A custom role's own record: exactly the scripts it names.
+    Role(Vec<String>),
+}
+
+impl ScriptGrant {
+    /// Whether this grant reaches a script of that name — the armer's question, asked before the
+    /// shared folder is read so a refusal cannot reveal what the folder holds.
+    #[must_use]
+    pub(crate) fn reaches(&self, name: &str) -> bool {
+        match self {
+            Self::Account { admin, granted } => {
+                *admin || granted.iter().any(|granted| granted == name)
+            }
+            Self::Role(held) => held.iter().any(|held| held == name),
+        }
+    }
+
+    /// Resolve `name` under this grant against listings already read, validating `supplied` against
+    /// the script's declared interface.
+    ///
+    /// Availability is settled before the listing is consulted, so no path that resolves a tool can
+    /// be used to learn what exists.
+    pub(crate) fn resolve_in(
+        &self,
+        listings: &[ToolListing],
+        name: &str,
+        supplied: &Map<String, Value>,
+        strict: bool,
+    ) -> Result<ResolvedCall, CallRefusal> {
+        check_name(name)?;
+        if !self.reaches(name) {
+            return Err(CallRefusal::Unavailable {
+                name: name.to_string(),
+                caller: match self {
+                    Self::Account { .. } => Caller::Account,
+                    Self::Role(_) => Caller::Role,
+                },
+            });
+        }
+        resolve_available(listings, name, supplied, strict)
+    }
+
+    /// Resolve `name` under this grant, reading the folder now. A folder that cannot be read
+    /// answers "not usable", the fail-closed direction for a live call; a caller that has to tell
+    /// that apart from a script that is gone reads the listings itself and calls
+    /// [`Self::resolve_in`].
+    pub(crate) async fn resolve(
+        &self,
+        name: &str,
+        supplied: &Map<String, Value>,
+        strict: bool,
+    ) -> Result<ResolvedCall, CallRefusal> {
+        let listings = list_tool_listings().await.unwrap_or_default();
+        self.resolve_in(&listings, name, supplied, strict)
+    }
 }
 
 /// The single native tool that forwards a call to one admin-authored script. An Assistant holds it
 /// always (the account's grants decide each call); a custom role holds it exactly when its record
 /// names at least one script, and then only those.
 pub(crate) struct CustomTool {
-    scope: ScriptScope,
+    /// The scripts this dispatcher may reach; `None` is the account's own grant rule.
+    scripts: Option<Vec<String>>,
 }
 
 impl CustomTool {
@@ -808,16 +871,46 @@ impl CustomTool {
 
     /// The dispatcher of an Assistant session.
     pub(crate) const fn for_account() -> Self {
-        Self {
-            scope: ScriptScope::Account,
-        }
+        Self { scripts: None }
     }
 
     /// The dispatcher of a custom role, holding exactly `scripts`.
-    pub(crate) fn held(scripts: Vec<String>) -> Self {
+    pub(crate) const fn held(scripts: Vec<String>) -> Self {
         Self {
-            scope: ScriptScope::Held(scripts),
+            scripts: Some(scripts),
         }
+    }
+
+    /// Resolve one call of this dispatcher — the acting user, the named script, the scope rule and
+    /// the arguments — and return the name with the call.
+    ///
+    /// An agent's call is never strict: an argument the script does not declare is ignored and
+    /// reported back with the run.
+    async fn resolve(&self, caller: &str, args: &Value) -> Result<(String, ResolvedCall)> {
+        // The caller fails closed: an unresolvable identity is refused outright, never treated as
+        // the admin.
+        if caller.trim().is_empty() {
+            anyhow::bail!(
+                "forbidden: this call has no acting user — hint: custom tools are only \
+                 callable from a session with an acting user"
+            );
+        }
+
+        let name = super::get_str(args, "tool")?;
+        // The call's identity is settled before its arguments: a bad name outranks a malformed
+        // `args`.
+        check_name(name).map_err(CallRefusal::into_error)?;
+        let supplied = super::get_object(args, "args")?;
+        // A role's record is the whole grant; the account's own rule is read now.
+        let call = if let Some(held) = self.scripts.as_deref() {
+            ScriptGrant::Role(held.to_vec())
+                .resolve(name, &supplied, false)
+                .await
+        } else {
+            resolve_tool_call(caller, name, &supplied, false).await
+        }
+        .map_err(CallRefusal::into_error)?;
+        Ok((name.to_string(), call))
     }
 }
 
@@ -844,39 +937,10 @@ impl Tool for CustomTool {
     }
 
     async fn execute(&self, ws: &Workspace, args: Value) -> Result<String> {
-        // The caller is resolved from the live call and fails closed: an unresolvable identity is
-        // refused outright, never treated as the admin.
-        let caller = crate::agent::tool_user_name();
-        if caller.trim().is_empty() {
-            anyhow::bail!(
-                "forbidden: this call has no acting user — hint: custom tools are only \
-                 callable from a session with an acting user"
-            );
-        }
-
-        let name = super::get_str(&args, "tool")?;
-        // The call's identity is settled before its arguments: a bad name outranks a malformed
-        // `args`.
-        check_name(name).map_err(CallRefusal::into_error)?;
-        let supplied = super::get_object(&args, "args")?;
         // A normal call is not strict: an argument the tool does not declare is ignored and
         // reported back with the run rather than refused.
-        let resolved = match &self.scope {
-            ScriptScope::Account => resolve_tool_call(&caller, name, &supplied, false).await,
-            // A role's own list is its whole grant: anything else is refused before the catalogue
-            // is read, exactly as an account's grant is.
-            ScriptScope::Held(scripts) => {
-                if scripts.iter().all(|script| script != name) {
-                    Err(CallRefusal::Unavailable {
-                        name: name.to_string(),
-                        caller: Caller::Role,
-                    })
-                } else {
-                    resolve_available(name, &supplied, false).await
-                }
-            }
-        };
-        let call = resolved.map_err(CallRefusal::into_error)?;
+        let caller = crate::agent::tool_user_name();
+        let (name, call) = self.resolve(&caller, &args).await?;
 
         let Some(bun) = crate::tools::bun::bun_binary_path() else {
             return Err(report_ignored_failure(
@@ -898,6 +962,25 @@ impl Tool for CustomTool {
             Err(e) => Err(report_ignored_failure(e, &call.ignored)),
         }
     }
+}
+
+/// Run one already-resolved script as a service: a trigger-armed check is not an agent turn, so it
+/// gets no Windows job object and no spill, exactly as the automation layer always ran it. The
+/// run's own outcome is returned, so the trigger's verdict is the program's and not a rendering of
+/// it.
+pub(crate) async fn run_resolved(
+    ws: &Workspace,
+    call: &ResolvedCall,
+) -> anyhow::Result<crate::tools::shell::ProgramOutcome> {
+    let Some(bun) = crate::tools::bun::bun_binary_path() else {
+        anyhow::bail!("the managed bun runtime is unavailable");
+    };
+    Ok(crate::tools::shell::run_program_outcome(
+        ws.as_path(),
+        &bun,
+        &[call.path.display().to_string(), call.payload()],
+    )
+    .await)
 }
 
 /// Append the unrecognised-argument note to a run's output or a failure's

@@ -6,7 +6,7 @@
 
 use crate::Role;
 use crate::Workspace;
-use crate::channels::telegram_local::{self, Health, Mode};
+use crate::channels::telegram::binding;
 use crate::config::CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL;
 use crate::config::CONFIG_KEY_VOICE_ENABLED;
 use crate::config::{
@@ -17,6 +17,7 @@ use crate::config::{
 };
 use crate::custom_role::{CustomRole, CustomRoleBehavior};
 use crate::settings::routing_slots;
+use crate::telegram_bot_api::{self, Health, Mode};
 use crate::tools::custom::ToolListing;
 use crate::tools::media_catalog::image::validate_image_model;
 use crate::util::model_state::ModelState;
@@ -184,7 +185,7 @@ fn mode_name(mode: Mode) -> &'static str {
 
 /// The mode line, or `None` when there is nothing to report: a healthy local server is
 /// silent. Installing, starting, a switch in flight and every failure do say something.
-fn telegram_line(status: &telegram_local::Status) -> Option<String> {
+fn telegram_line(status: &telegram_bot_api::Status) -> Option<String> {
     let mode = mode_name(status.serving);
     let switching = status.target != status.serving;
     // Healthy is silence — installed, answering, nothing under way; a switch in flight is not.
@@ -223,7 +224,7 @@ fn telegram_line(status: &telegram_local::Status) -> Option<String> {
 }
 
 /// Only a local-server failure earns the way back to the cloud, never a quiet bot.
-fn telegram_escape(status: &telegram_local::Status) -> bool {
+fn telegram_escape(status: &telegram_bot_api::Status) -> bool {
     status.target == Mode::Local && status.last_error.is_some()
 }
 
@@ -1245,7 +1246,7 @@ impl SettingsState {
                 let api_id = self.telegram_api_id_input.text();
                 let api_hash = self.telegram_api_hash_input.text();
                 let (id_error, hash_error) =
-                    telegram_local::credential_problems(&api_id, &api_hash);
+                    telegram_bot_api::credential_problems(&api_id, &api_hash);
                 if id_error.is_some() || hash_error.is_some() {
                     // Both messages are already inline under their fields; nothing is saved.
                     return Task::none();
@@ -1278,7 +1279,7 @@ impl SettingsState {
                 self.telegram_switch_busy = true;
                 Task::perform(
                     async {
-                        telegram_local::request_switch(Mode::Cloud)
+                        telegram_bot_api::request_switch(Mode::Cloud)
                             .await
                             .map(|_| ())
                             .map_err(|e| e.to_string())
@@ -1295,11 +1296,11 @@ impl SettingsState {
                 }
                 // The direction comes from the journal, so a retry repeats what was asked for — a
                 // blocked revert stays a revert.
-                let target = telegram_local::status().target;
+                let target = telegram_bot_api::status().target;
                 self.telegram_switch_busy = true;
                 Task::perform(
                     async move {
-                        telegram_local::request_switch(target)
+                        telegram_bot_api::request_switch(target)
                             .await
                             .map(|_| ())
                             .map_err(|e| e.to_string())
@@ -1991,7 +1992,7 @@ impl SettingsState {
                 let user = &entry.record;
                 let is_admin = crate::users::is_admin_name(&user.name);
 
-                let telegram_binding = user.channels.iter().find(|c| c.channel == "telegram");
+                let telegram_binding = binding::of(&user.channels);
                 let telegram_elem: Element<'_, SettingsMessage> =
                     if let Some(err) = &entry.channels_error {
                         // The channel read failed — surface it instead of "Bind Telegram".
@@ -2045,9 +2046,9 @@ impl SettingsState {
                             .spacing(theme::SPACE_4)
                             .align_y(Alignment::Center)
                             .into()
-                    } else if let Some(binding) = telegram_binding {
+                    } else if let Some(bound) = telegram_binding {
                         // Bound — a passive label: muted send icon, the identifier as stored.
-                        let display = crate::users::settings_binding_label(&binding.identifier);
+                        let display = binding::label(&bound.identifier);
                         row![
                             lucide::send::<iced::Theme, iced::Renderer>()
                                 .size(theme::TEXT_11)
@@ -2069,10 +2070,7 @@ impl SettingsState {
                                     theme::TEXT_12,
                                     button::DEFAULT_PADDING,
                                     Some(SettingsMessage::UserMsg(
-                                        users::UsersMessage::UnbindChannel(
-                                            user.name.clone(),
-                                            binding.identifier.clone(),
-                                        ),
+                                        users::UsersMessage::UnbindChannel(user.name.clone()),
                                     )),
                                     Some("Unlink Telegram"),
                                 )
@@ -3733,7 +3731,7 @@ impl SettingsState {
                 false,
             ),
         ];
-        if let Some(area) = self.telegram_local_area() {
+        if let Some(area) = self.telegram_bot_api_area() {
             integrations = integrations.push(area);
         }
         section("Integrations", integrations)
@@ -3742,9 +3740,9 @@ impl SettingsState {
     /// The Telegram Bot API mode area: one line carrying the mode serving the bot, what it is
     /// doing and the controls this state allows — or nothing at all. The state is read at render
     /// time; every change publishes a runtime event the dashboard repaints on.
-    fn telegram_local_area(&self) -> Option<Element<'_, SettingsMessage>> {
+    fn telegram_bot_api_area(&self) -> Option<Element<'_, SettingsMessage>> {
         CONFIG.telegram_bot_token()?;
-        let status = telegram_local::status();
+        let status = telegram_bot_api::status();
         // A switch in flight, or a request this page just started: `busy` disables the controls
         // that would start a second one. A blocked switch is not busy by this definition.
         let busy = self.telegram_switch_busy || (status.migrating && status.blocked.is_none());
@@ -3773,7 +3771,7 @@ impl SettingsState {
     /// the way into the local mode, the repair a blocked switch needs, the way back to cloud.
     fn telegram_line_controls(
         &self,
-        status: &telegram_local::Status,
+        status: &telegram_bot_api::Status,
         busy: bool,
     ) -> Element<'static, SettingsMessage> {
         // Telegram refused the pasted pair — the switch blocks on the same test, and only that
@@ -3782,7 +3780,7 @@ impl SettingsState {
             && status
                 .last_error
                 .as_deref()
-                .is_some_and(telegram_local::credentials_rejected);
+                .is_some_and(telegram_bot_api::credentials_rejected);
         let control = |label: &'static str, on_press| {
             button(text(label).size(theme::TEXT_12))
                 .style(theme::button_secondary)
@@ -3841,7 +3839,7 @@ impl SettingsState {
     fn telegram_credentials_dialog(&self) -> Element<'_, SettingsMessage> {
         let api_id = self.telegram_api_id_input.text();
         let api_hash = self.telegram_api_hash_input.text();
-        let (id_error, hash_error) = telegram_local::credential_problems(&api_id, &api_hash);
+        let (id_error, hash_error) = telegram_bot_api::credential_problems(&api_id, &api_hash);
         let busy = self.telegram_switch_busy;
         // The shape check only gates the button: nothing starts until the owner submits.
         let ready = !busy && id_error.is_none() && hash_error.is_none();
@@ -4290,7 +4288,7 @@ async fn save_telegram_credentials_and_switch_local(
         .await;
         return Err(format!("api_hash could not be saved: {e}"));
     }
-    telegram_local::request_switch(Mode::Local)
+    telegram_bot_api::request_switch(Mode::Local)
         .await
         .map(|_| ())
         .map_err(|e| format!("the switch to the local server could not start: {e:#}"))
@@ -5235,8 +5233,8 @@ mod tests {
         health: Health,
         migrating: bool,
         error: Option<&str>,
-    ) -> telegram_local::Status {
-        telegram_local::Status {
+    ) -> telegram_bot_api::Status {
+        telegram_bot_api::Status {
             target,
             serving,
             health,

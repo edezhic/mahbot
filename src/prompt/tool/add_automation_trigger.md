@@ -1,1 +1,1 @@
-Optional check to run at fire time: one custom tool available to you, named by `tool`, with its arguments in `args`.
+Optional check to run at fire time: one tool you can call — a usable custom tool from your shared folder or one of the built-in tools your own tool list holds — named by `tool`, with its arguments in `args`. It runs with the access and entitlements of whoever armed it — yours, or a custom role's own — re-checked when it fires.

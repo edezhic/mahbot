@@ -33,6 +33,8 @@ pub(crate) mod rasterize;
 pub(crate) mod rasterize_html;
 pub(crate) mod read;
 pub(crate) mod read_document;
+// The name-keyed table of every tool a grant can build.
+pub mod registry;
 // A guest assistant's report of a capability its user needed and the toolset lacks.
 pub(crate) mod report_gap;
 pub(crate) mod research;
@@ -193,7 +195,7 @@ pub(crate) fn fit_request_body_budget(
     );
 }
 
-pub(crate) use analyze::{AnalyzeDepth, AnalyzeTool, DispatchMode};
+pub(crate) use analyze::{AnalyzeDepth, AnalyzeTool};
 pub(crate) use automations::{AddAutomationTool, ListAutomationsTool, RemoveAutomationTool};
 pub(crate) use chrome::ChromeTool;
 pub(crate) use computer::ComputerTool;
@@ -326,6 +328,10 @@ pub(crate) const REFERENCE_ACTION_HINT: &str =
 /// drift from it. `hint` says where the accepted fields are listed — not every tool has a
 /// `reference` action to point at.
 ///
+/// The names are the whole of this check: a tool whose calls need the action envelope resolved
+/// ([`crate::tools::automations::refuse_unusable_arguments`]) is checked there, once, rather than
+/// by a second reading of the same schema here.
+///
 /// # Errors
 ///
 /// The call names a field the schema's `properties` does not declare and gives it a non-null value.
@@ -347,6 +353,63 @@ pub(crate) fn refuse_unknown_fields(
         anyhow::bail!("unknown field '{key}' — {hint}");
     }
     Ok(())
+}
+
+/// The call a multi-action tool reads, from any of the spellings it documents: a call naming its
+/// action as a string may put that action's own fields beside it — the flat shape every such tool
+/// documents — or under the action's own key, and the nested `{"action": {"name": {…}}}` spelling
+/// means the same call. All three become the flat call.
+///
+/// The one statement of those spellings: [`crate::Tool::normalized_arguments`]'s default and
+/// `document`'s own normalizer both resolve a call through it, so a tool that dispatches through it
+/// reads the very call the arming check reads. A tool whose dispatch also reads spellings *beyond*
+/// these — `chrome`'s bare URL, stringified JSON, CDATA — is read conservatively by that check: it
+/// can under-refuse such a call, never refuse one the tool would run. It refuses only what no tool
+/// reads — an `action` object that does not name exactly one action, one whose arguments are not an
+/// object, and an `action` that is neither a string nor such an object. A *string* action is left as
+/// it is, because the tool is the one that knows whether its own name is there.
+///
+/// # Errors
+///
+/// The call spells `action` in a shape no tool reads.
+pub(crate) fn flatten_action(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    let Some(object) = args.as_object() else {
+        return Ok(args.clone());
+    };
+    let (action, fields) = match object.get("action") {
+        None => return Ok(args.clone()),
+        Some(serde_json::Value::String(action)) => match object.get(action.as_str()) {
+            Some(serde_json::Value::Object(fields)) => (action.as_str(), fields),
+            _ => return Ok(args.clone()),
+        },
+        Some(serde_json::Value::Object(inner)) => {
+            let Some((action, fields)) = one_action(inner) else {
+                anyhow::bail!("`action` must name exactly one action");
+            };
+            let Some(fields) = fields.as_object() else {
+                anyhow::bail!("`action` must name one action with its arguments");
+            };
+            (action, fields)
+        }
+        Some(_) => anyhow::bail!("`action` must name an action"),
+    };
+    let mut flat = object
+        .iter()
+        .filter(|(key, _)| key.as_str() != "action" && key.as_str() != action)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<serde_json::Map<String, serde_json::Value>>();
+    flat.extend(fields.clone());
+    flat.insert("action".to_owned(), serde_json::json!(action));
+    Ok(serde_json::Value::Object(flat))
+}
+
+/// The action an `action` object names and the arguments it carries: exactly one entry, because a
+/// call naming two actions is not a call any tool reads.
+pub(crate) fn one_action(
+    inner: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(&str, &serde_json::Value)> {
+    let (action, fields) = inner.iter().next().filter(|_| inner.len() == 1)?;
+    Some((action.as_str(), fields))
 }
 
 /// Build one `oneOf` action entry: the name wrapped in the object envelope with
@@ -1394,7 +1457,7 @@ pub(crate) fn envelope_attr(value: &str) -> String {
 /// A tool call's textual result together with the images it produced — what
 /// [`crate::Tool::execute_with_payloads`] returns.
 #[derive(Debug, Default)]
-pub(crate) struct ToolOutput {
+pub struct ToolOutput {
     pub text: String,
     /// Images produced by this call, injected by the agent loop as native
     /// image parts after the round's tool-result block.
@@ -1449,7 +1512,7 @@ pub(crate) struct ToolExecutionOutcome {
 /// Discriminates the tool that produced an [`ImagePayload`], so the loop labels the injected image
 /// with the right opening phrase without knowing which tool produced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImagePayloadSource {
+pub enum ImagePayloadSource {
     Read,
     /// Tool-produced image (image_gen, a rasterized page, an extracted document), or one derived
     /// from a marker.
@@ -1483,7 +1546,7 @@ impl ImagePayloadSource {
 /// as a synthetic persisted User-role message after the round. `picture_size` is the figure the
 /// annotation states for the picture; `copy_size` describes the JPEG the model is given.
 #[derive(Debug, Clone)]
-pub(crate) struct ImagePayload {
+pub struct ImagePayload {
     /// Canonical path of the image, surfaced in the annotation and the debug log. The dedup key is
     /// `data_uri`.
     pub path: String,
@@ -1667,7 +1730,7 @@ fn remap_arg_key(obj: &mut serde_json::Map<String, serde_json::Value>, from: &st
 /// operation as a failure reads: the agent path reads only `text`, the command line reads `partial`
 /// too and exits non-zero. `partial` is the tool's own honest report, never inferred from the
 /// wording.
-pub(crate) struct ToolAnswer {
+pub struct ToolAnswer {
     pub text: String,
     pub partial: bool,
 }
@@ -1688,7 +1751,10 @@ impl ToolAnswer {
     }
 }
 
-/// Look up a tool by name, resolving aliases via [`normalize_tool_name`].
+/// Look up a tool by name, resolving aliases via [`normalize_tool_name`]. The slice is the set
+/// [`crate::agent::role_tools_and_specs`] assembled — registry entries through
+/// [`registry::build`], the run-scoped tools (`chrome`, `reference`, a held `custom`) composed in
+/// place — so a registered tool is dispatched here without a second table.
 #[must_use]
 pub(crate) fn find_tool<'a>(tools: &'a [Box<dyn Tool>], name: &str) -> Option<&'a dyn Tool> {
     let normalized = normalize_tool_name(name);
@@ -2901,7 +2967,7 @@ mod tests {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let _ = crate::agent::message_router::init_global();
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         // The first call is held so the freeze lands while the round is in flight; the tool-call
@@ -2967,7 +3033,10 @@ mod tests {
         }
         crate::agent::registry::AGENT_REGISTRY.cancel_by_workspace_pause(&ws.name);
         gate.notify_one();
-        round.await.expect("the round finishes");
+        tokio::time::timeout(std::time::Duration::from_secs(30), round)
+            .await
+            .expect("the round finishes in time")
+            .expect("the round finishes");
 
         assert!(
             report.try_recv().is_err(),

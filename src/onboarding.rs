@@ -15,7 +15,7 @@
 //! ([`kickoff_onboarding`]) and the terminal setup (`crate::setup`), which closes the flow through
 //! [`finish_onboarding`] and sends no greeting — nothing is listening in a window it never opened.
 
-use crate::ChannelMessage;
+use crate::channels::ChannelMessage;
 use crate::config::{
     CONFIG_KEY_ONBOARDING_STATE, CONFIG_KEY_PROVIDER_ENDPOINT, CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
     CONFIG_KEY_PROVIDER_KEY, OnboardingState,
@@ -214,14 +214,9 @@ pub async fn kickoff_onboarding(user_name: &str) -> anyhow::Result<()> {
     // bridge so `Session::build_context_messages` still injects the onboarding
     // guide into exactly that session.
     mark_greeting_guide_pending();
-    let msg = ChannelMessage {
-        user_name: user_name.to_string(),
-        reply_target: user_name.to_string(),
-        content: "hi mah bot".to_string(),
-        channel: "gui".to_string(),
-        workspace: crate::users::personal_workspace_name(user_name),
-        ..Default::default()
-    };
+    let mut msg = ChannelMessage::new(user_name, "gui", "hi mah bot");
+    msg.reply_target = user_name.to_string();
+    msg.workspace = crate::users::personal_workspace_name(user_name);
     if let Some(tx) = crate::GUI_MESSAGE_TX.get()
         && let Err(e) = tx.send(msg)
     {

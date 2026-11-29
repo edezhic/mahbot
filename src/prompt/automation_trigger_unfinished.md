@@ -1,3 +1,3 @@
 <automation-notification>
-Your automation "{{text}}" (check: `{{trigger}}`) has now run past its time limit three attempts in a row without producing a result. The automation has NOT been removed: it stays armed and keeps being retried, and you will hear from it again as soon as a check reports a result or breaks. Tell the user that this check is not producing a result yet and that you are still waiting on it.
+Your automation "{{text}}" (check: `{{trigger}}`) has now made three attempts in a row without producing a result — the check ran past its time limit, could not be started because something it needs is not ready, or failed before it could report. The automation has NOT been removed: it stays armed and keeps being retried, and you will hear from it again as soon as a check reports a result or breaks. Tell the user that this check is not producing a result yet and that you are still waiting on it.
 </automation-notification>

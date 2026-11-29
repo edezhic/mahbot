@@ -2,13 +2,11 @@
 //! `add_automation` / `list_automations` / `remove_automation` tools and the periodic sweep that
 //! routes due automations back into the Assistant's own session as user-role messages.
 //!
-//! An automation optionally carries a [`StoredTrigger`] — one custom tool plus its arguments —
-//! which at fire time runs as the automation's owner in the owner's personal workspace, and only
-//! what the check reported decides whether the Assistant is woken at all. A check stopped by its
-//! time limit is not a verdict: nothing is delivered and the occurrence is retried after a
-//! cool-down. Every other non-clean outcome is a broken check and takes the automation with it.
-//! A check whose own process exited is judged by the status it gave, and a stored check that
-//! cannot be read is a check that cannot run.
+//! An automation optionally carries a [`StoredTrigger`] — one tool plus its arguments, either a
+//! shared-folder script or a built-in the arming role's own set holds — which at fire time runs as
+//! the automation's owner in the owner's personal workspace, and only what the check reported
+//! decides whether the Assistant is woken at all. [`TriggerOutcome`] is the one statement of what a
+//! check that did not report cleanly costs.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -21,7 +19,7 @@ use chrono::{DateTime, Duration as ChronoDuration};
 
 use crate::Workspace;
 use crate::db;
-use crate::tools::custom::CallRefusal;
+use crate::tools::custom::{CallRefusal, ScriptGrant};
 use crate::tools::shell::ProgramOutcome;
 use crate::util::UnwrapPoison;
 
@@ -93,17 +91,31 @@ pub(crate) struct AutomationTarget {
     pub workspace: Option<String>,
 }
 
-/// An automation's trigger: one custom tool plus the arguments it receives.
+/// An automation's trigger: one tool plus the arguments it receives.
 ///
-/// The tool is named exactly as a `custom` call names it and must be one the owner can call; one
-/// tool per automation — no chains. Arguments are stored as the tool's declared parameters,
-/// already coerced to their declared types.
+/// The tool is named exactly as a `custom` call names it, or as a built-in is named, and must be
+/// one the armer's own entitlement reaches — a script its record names, or a tool its own set
+/// holds; one tool per automation — no chains. Arguments are stored as the tool's declared
+/// parameters, checked against its own schema when the automation is armed.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Trigger {
     pub tool: String,
     /// Defaulted so a row written without the key still decodes; the product always stores it.
     #[serde(default)]
     pub args: serde_json::Map<String, serde_json::Value>,
+    /// Whether [`Self::tool`] names a built-in tool rather than a shared-folder script, settled when
+    /// the automation was armed. Recorded because the two namespaces overlap: a script that has
+    /// since been deleted must report itself broken rather than quietly become the built-in of the
+    /// same name. Defaulted so every row written before the bit was recorded keeps firing exactly as
+    /// it did — a script was the only thing a trigger could name then.
+    #[serde(default)]
+    pub builtin: bool,
+    /// The custom role whose record entitled the check, or `None` when the account's own Assistant
+    /// armed it. Recorded so the fire-time check rebuilds the very set the arming check built: a
+    /// role's grants are narrower than the owner's Assistant set, and the check fires with the
+    /// owner's identity. Defaulted so an older row is entitled as the account's Assistant.
+    #[serde(default)]
+    pub entitled_by_role: Option<String>,
 }
 
 impl Trigger {
@@ -893,26 +905,39 @@ fn fire_trigger_automation(automation: &Automation, trigger: &StoredTrigger, mis
 }
 
 /// What one trigger evaluation produced, as the notification and the automation's state see it.
+///
+/// This is where the one rule about a failing check lives, and every path that reaches a verdict
+/// forms it here: **only [`Self::Broken`] takes an automation with it, and only a fact about the
+/// check itself may produce it** — its name, its entitlement, its stored arguments, or the exit
+/// status of its own program. Everything a check merely *ran into* — a runtime not up, a store that
+/// could not be read, a tool reporting its own failure, a stop that is not its own verdict — is
+/// [`Self::Unfinished`]: retried and marked, never deleted.
 enum TriggerOutcome {
     /// The check ran and reported nothing at all — the automation stays armed, nothing is
     /// delivered.
     Silent,
-    /// The check ran and reported something: the run's own outcome.
+    /// A program the check ran: its own outcome.
     Ran(ProgramOutcome),
-    /// The check could not run at all: the reason the assistant is shown.
-    CouldNotRun(String),
-    /// The check was still running when its time limit stopped it: not a verdict about the
-    /// check, so nothing is delivered and the occurrence stays pending.
+    /// A tool the check named: the text it answered with.
+    Answered(String),
+    /// The check can never work again: the reason the assistant is shown, and the automation is
+    /// removed.
+    Broken(String),
+    /// The check could not produce a result now: nothing is delivered, the occurrence stays
+    /// pending, and the third attempt in a row says once that the check is not producing a result.
     Unfinished,
 }
 
 impl TriggerOutcome {
-    /// The wake decision over one finished run: only a clean run that reported nothing stays
-    /// silent. Everything else wakes the assistant — except a run the ceiling stopped, which the
-    /// retry rule settles.
-    fn from_run(outcome: ProgramOutcome) -> Self {
-        if outcome.timed_out() {
-            return Self::Unfinished;
+    /// The wake decision over one finished run of `tool`: only a clean run that reported nothing
+    /// stays silent. Everything else wakes the assistant — except a run the machine stopped, which
+    /// is not a verdict about the check.
+    fn from_run(tool: &str, outcome: ProgramOutcome) -> Self {
+        // A stop is the machine's own word, never the check's: the ceiling, the memory watchdog and
+        // a process that would not start all say the run did not happen, so the check is retried
+        // rather than deleted (see [`crate::tools::shell::ProgramOutcome::stopped`]).
+        if outcome.stopped() {
+            return Self::unfinished(tool, outcome.stop_reason());
         }
         if outcome.success && !outcome.has_output {
             Self::Silent
@@ -920,51 +945,243 @@ impl TriggerOutcome {
             Self::Ran(outcome)
         }
     }
+
+    /// A check that could not produce a result *now*, with the reason logged against the tool that
+    /// names it. The verdict itself is [`Self::Unfinished`] by definition; this exists so the
+    /// reason has one place to go instead of each branch logging its own.
+    fn unfinished(tool: &str, reason: &str) -> Self {
+        tracing::debug!(trigger = tool, reason, "Automation check deferred");
+        Self::Unfinished
+    }
 }
 
-/// Run one trigger: resolve the named custom tool for the automation's owner — the same
-/// availability rule, catalogue lookup and argument contract a normal `custom` call applies, with
-/// arguments the tool does not declare refused rather than ignored — then run it in the owner's
-/// personal workspace through the managed runtime.
+/// The tool a trigger names: a shared-folder script through the `custom` dispatcher, or a built-in
+/// tool from the crate's registry.
+enum TriggerTool {
+    /// A script, already resolved against the caller's availability and declared arguments.
+    Script(crate::tools::custom::ResolvedCall),
+    /// A registry tool, built under the grants of whoever armed the check.
+    Builtin(Box<dyn crate::Tool>),
+}
+
+/// What a check armed by one role may reach: that role's own scripts and built-in tools, built once
+/// so the arm-time and fire-time checks are the very same set. The account is carried, so a grant
+/// list can never be read for a different account than the admin flag; it is read only for a guest,
+/// whose grants are the whole of what it may reach in the shared folder.
 ///
-/// The run's own outcome alone drives the verdict ([`TriggerOutcome::from_run`]).
-async fn run_trigger(ws: &Workspace, user: &str, trigger: &Trigger) -> TriggerOutcome {
-    let call =
-        match crate::tools::custom::resolve_tool_call(user, &trigger.tool, &trigger.args, true)
-            .await
-        {
-            Ok(call) => call,
-            Err(CallRefusal::Unavailable { .. }) => {
-                return TriggerOutcome::CouldNotRun(format!(
-                    "the custom tool \"{}\" is no longer available to you",
-                    trigger.tool
-                ));
-            }
-            Err(CallRefusal::Name { .. } | CallRefusal::NotUsable { .. }) => {
-                return TriggerOutcome::CouldNotRun(format!(
-                    "the custom tool \"{}\" is no longer usable",
-                    trigger.tool
-                ));
-            }
-            Err(CallRefusal::Arguments(e)) => {
-                return TriggerOutcome::CouldNotRun(format!(
-                    "the stored arguments no longer fit \"{}\" — {e}",
-                    trigger.tool
+/// [`Self::of`] answers `Ok(None)` when a recorded role's record has gone: it entitles nothing, and
+/// falling back to the account's wider grants would hand the check a tool nobody checked.
+pub(crate) struct Entitlement {
+    /// The account whose Assistant armed the check.
+    user: String,
+    /// A custom role's declared tools; `None` for the account's own Assistant.
+    role_tools: Option<Vec<String>>,
+    /// The account's admin flag. A role's record is its whole set, so this cannot widen one.
+    admin: bool,
+}
+
+impl Entitlement {
+    /// Read the entitlement of a check armed by `role` for `user`: a recorded role's own record, or
+    /// the account's admin flag. A failed read is an error, never a narrower set.
+    pub(crate) async fn of(user: &str, role: Option<&str>) -> Result<Option<Self>> {
+        let user = user.to_string();
+        let Some(role) = role else {
+            let admin = crate::users::is_admin_checked(&user).await?;
+            return Ok(Some(Self {
+                user,
+                role_tools: None,
+                admin,
+            }));
+        };
+        let Some(record) = crate::custom_role::get(role).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            user,
+            role_tools: Some(record.tools),
+            admin: false,
+        }))
+    }
+
+    /// What this entitlement reaches in the admin's shared folder — the question asked before the
+    /// folder is read, so a refusal cannot reveal what the folder holds.
+    pub(crate) async fn scripts(&self) -> Result<ScriptGrant> {
+        if let Some(held) = &self.role_tools {
+            return Ok(ScriptGrant::Role(crate::tools::grants::scripts_of(held)));
+        }
+        Ok(ScriptGrant::Account {
+            admin: self.admin,
+            // The admin's own rule reaches every script, so its grant list is never consulted.
+            granted: if self.admin {
+                Vec::new()
+            } else {
+                crate::users::granted_tools_checked(&self.user).await?
+            },
+        })
+    }
+
+    /// The built-in tools this entitlement holds, built exactly as that role's own turn builds them,
+    /// so entitlement and the tool that fires are one construction.
+    pub(crate) fn tools(&self) -> Vec<Box<dyn crate::Tool>> {
+        crate::Role::check_tools(self.admin, self.role_tools.as_deref())
+    }
+}
+
+/// Resolve a trigger's tool for `user`, dispatching on the bit settled when it was armed: a script
+/// trigger is a script and nothing else — one that has since gone is refused, never quietly
+/// answered by the built-in of the same name — and a built-in is a built-in.
+///
+/// Each kind reads only what it needs — a built-in never asks the folder, a script never builds the
+/// built-in set — and the folder is read once, here, so a read that failed is the check's own
+/// "could not run now" rather than an empty folder. A script is resolved under the entitlement's own
+/// rule, exactly as a `custom` call is; a built-in is looked up in the set that entitled the check
+/// when it was armed ([`Trigger::entitled_by_role`]), built by the same construction, so the variant
+/// that runs is the variant that was checked, with the arguments the arming path accepted.
+async fn resolve_trigger_tool(
+    user: &str,
+    trigger: &Trigger,
+) -> Result<TriggerTool, TriggerOutcome> {
+    let tool = trigger.tool.as_str();
+    // A store that could not be asked says nothing about the check: it waits, rather than being
+    // deleted for a read that failed once.
+    let unresolvable = |error: anyhow::Error| {
+        TriggerOutcome::unfinished(tool, &format!("the check could not be resolved: {error}"))
+    };
+    let Some(entitlement) = Entitlement::of(user, trigger.entitled_by_role.as_deref())
+        .await
+        .map_err(unresolvable)?
+    else {
+        // The recorded role's record is gone: it entitles nothing, and the check can never run
+        // again.
+        return Err(no_longer_available(tool));
+    };
+    if !trigger.builtin {
+        let listings = match crate::tools::custom::list_tool_listings().await {
+            Ok(listings) => listings,
+            Err(error) => {
+                return Err(TriggerOutcome::unfinished(
+                    tool,
+                    &format!("the shared folder could not be read: {error}"),
                 ));
             }
         };
+        let grant = match entitlement.scripts().await {
+            Ok(grant) => grant,
+            Err(error) => return Err(unresolvable(error)),
+        };
+        return grant
+            .resolve_in(&listings, tool, &trigger.args, true)
+            .map(TriggerTool::Script)
+            .map_err(|refusal| broken(tool, refusal));
+    }
+    let found = entitlement
+        .tools()
+        .into_iter()
+        .find(|held| held.name() == tool);
+    let held = found.is_some();
+    match found.filter(|held| held.is_advertised()) {
+        Some(held) => {
+            // The arguments the arming path accepted are the ones stored: a release that changed a
+            // tool's parameters leaves a call that can never run, which is the same fact about the
+            // check a script's changed arguments are — not a run that failed.
+            crate::tools::automations::refuse_unusable_arguments(
+                held.as_ref(),
+                &serde_json::Value::Object(trigger.args.clone()),
+                "a stored check's arguments are fixed when it is armed",
+            )
+            .map_err(|error| arguments_no_longer_fit(tool, &error))?;
+            Ok(TriggerTool::Builtin(held))
+        }
+        None => Err(builtin_refusal(tool, held)),
+    }
+}
 
-    let Some(bun) = crate::tools::bun::bun_binary_path() else {
-        return TriggerOutcome::CouldNotRun("the managed bun runtime is unavailable".to_string());
+/// Why a built-in a check names cannot run: whether the armer's own set still holds it.
+///
+/// A tool the set holds but this machine cannot serve right now — a runtime being installed, a
+/// daemon that is down — is waited for: only the owner can tell that from one that will never come
+/// back, and the third attempt in a row tells them once. A name the set no longer holds — a
+/// withdrawn grant, or a tool this build does not carry — can never work again.
+fn builtin_refusal(tool: &str, held: bool) -> TriggerOutcome {
+    if held {
+        TriggerOutcome::unfinished(tool, "the tool is not available on this machine right now")
+    } else {
+        no_longer_available(tool)
+    }
+}
+
+/// A script refusal as the broken check it is: the script has gone, its header became unusable, or
+/// its declared arguments changed under the stored call.
+fn broken(tool: &str, refusal: CallRefusal) -> TriggerOutcome {
+    match refusal {
+        CallRefusal::Arguments(error) => arguments_no_longer_fit(tool, &error),
+        CallRefusal::Unavailable { .. } => no_longer_available(tool),
+        CallRefusal::Name { .. } | CallRefusal::NotUsable { .. } => {
+            TriggerOutcome::Broken(format!("the tool \"{tool}\" is no longer usable"))
+        }
+    }
+}
+
+/// The reason a check can no longer reach the tool it names: a withdrawn grant, a custom role whose
+/// record is gone, or a tool this build no longer carries. One fact, one sentence, for a script and
+/// a built-in alike.
+fn no_longer_available(tool: &str) -> TriggerOutcome {
+    TriggerOutcome::Broken(format!("the tool \"{tool}\" is no longer available to you"))
+}
+
+/// The reason a stored check can never run again: the tool's declared interface changed under the
+/// call that was armed. One fact for both namespaces, so a script and a built-in answer alike.
+fn arguments_no_longer_fit(tool: &str, error: &anyhow::Error) -> TriggerOutcome {
+    TriggerOutcome::Broken(format!(
+        "the stored arguments no longer fit \"{tool}\" — {error}"
+    ))
+}
+
+/// Run one trigger: resolve the named tool for the automation's owner — the same availability
+/// rule, folder lookup and argument contract a normal `custom` call applies, with arguments the
+/// tool does not declare refused rather than ignored, or a built-in tool by name — then run it in
+/// the owner's personal workspace.
+///
+/// A built-in tool has no program behind it: its answer is what it reported, and an empty answer is
+/// the silent case. A tool that reported a failure is not a broken check — the failure is the tool's
+/// own (a provider that is down, a machine with no desktop, a runtime mid-install).
+async fn run_trigger(ws: &Workspace, user: &str, trigger: &Trigger) -> TriggerOutcome {
+    let tool = trigger.tool.as_str();
+    let target = match resolve_trigger_tool(user, trigger).await {
+        Ok(target) => target,
+        // Resolution forms the verdict itself: what it could not settle is already `Broken` or
+        // `Unfinished`.
+        Err(verdict) => return verdict,
     };
-    TriggerOutcome::from_run(
-        crate::tools::shell::run_program_outcome(
-            ws.as_path(),
-            &bun,
-            &[call.path.display().to_string(), call.payload()],
-        )
-        .await,
-    )
+
+    // A background check has no agent turn behind it, so the acting user is scoped here for the
+    // tools that read it — the same identity an agent's own call would carry.
+    crate::agent::CURRENT_TOOL_USER_NAME
+        .scope(user.to_string(), async {
+            match target {
+                // The call was resolved above: the script runs as it was resolved, never
+                // re-resolved from the folder.
+                TriggerTool::Script(call) => {
+                    match crate::tools::custom::run_resolved(ws, &call).await {
+                        Ok(outcome) => TriggerOutcome::from_run(tool, outcome),
+                        // The script could not be started at all — the managed runtime is missing
+                        // or the process would not spawn. Neither is a verdict about the check.
+                        Err(error) => TriggerOutcome::unfinished(tool, &error.to_string()),
+                    }
+                }
+                TriggerTool::Builtin(builtin) => {
+                    match builtin
+                        .execute(ws, serde_json::Value::Object(trigger.args.clone()))
+                        .await
+                    {
+                        Ok(answer) if answer.trim().is_empty() => TriggerOutcome::Silent,
+                        Ok(answer) => TriggerOutcome::Answered(answer),
+                        Err(error) => TriggerOutcome::unfinished(tool, &error.to_string()),
+                    }
+                }
+            }
+        })
+        .await
 }
 
 /// Run a triggered automation's stored check in the owner's personal workspace and settle the
@@ -980,10 +1197,10 @@ async fn run_automation_trigger_task(
             let ws = crate::users::personal_workspace_struct(&automation.user_name);
             run_trigger(&ws, &automation.user_name, check).await
         }
-        // A stored check that cannot be read is a check that cannot run: nothing is run, and
-        // the reason goes to the assistant with the automation.
+        // A stored check that cannot be read can never run: nothing is run, the reason goes to the
+        // assistant with the automation, and the row is removed rather than retried forever.
         StoredTrigger::Unreadable => {
-            TriggerOutcome::CouldNotRun("the stored check cannot be read".to_string())
+            TriggerOutcome::Broken("the stored check cannot be read".to_string())
         }
     };
 
@@ -994,10 +1211,10 @@ async fn run_automation_trigger_task(
     }
 }
 
-/// Settle one finished attempt against its automation. A check that reported — or ran cleanly and
-/// said nothing — delivers what it produced and lets the automation resume its normal schedule. A
-/// broken check soft-deletes the automation and delivers why. An attempt that did not finish in
-/// time delivers nothing and keeps the occurrence pending.
+/// Settle one finished attempt against its automation: what a check produced is delivered, a broken
+/// check is delivered with its reason and the automation soft-deleted, and one that could not run is
+/// left pending. This match is the only place an automation is removed, so
+/// [`TriggerOutcome::Broken`] is the only way to lose one.
 async fn settle_trigger_attempt(
     automation: &Automation,
     trigger: &StoredTrigger,
@@ -1006,8 +1223,10 @@ async fn settle_trigger_attempt(
 ) -> Result<()> {
     match &outcome {
         TriggerOutcome::Unfinished => return defer_trigger_attempt(automation, trigger).await,
-        TriggerOutcome::Silent | TriggerOutcome::Ran(ProgramOutcome { success: true, .. }) => {}
-        TriggerOutcome::Ran(_) | TriggerOutcome::CouldNotRun(_) => {
+        TriggerOutcome::Silent
+        | TriggerOutcome::Answered(_)
+        | TriggerOutcome::Ran(ProgramOutcome { success: true, .. }) => {}
+        TriggerOutcome::Ran(_) | TriggerOutcome::Broken(_) => {
             // Track whether the delete actually committed — the notification must not claim a
             // deletion that didn't happen.
             let deletion = delete_automation_after_run(automation).await;
@@ -1111,9 +1330,22 @@ fn trigger_notification(
             };
             (status, format!("\n\n{shown}"))
         }
-        TriggerOutcome::CouldNotRun(reason) => {
+        TriggerOutcome::Broken(reason) => {
             (format!("The check could not run: {reason}."), String::new())
         }
+        // A built-in tool has no program to exit: it reports in words, and the notice says so
+        // rather than inventing a status the tool never gave.
+        TriggerOutcome::Answered(answer) => (
+            "The check reported:".to_string(),
+            format!(
+                "\n\n{}",
+                crate::util::truncate_sandwich(
+                    answer,
+                    crate::util::TOOL_OUTPUT_BUDGET_BYTES,
+                    "check output",
+                )
+            ),
+        ),
     };
     let deletion_line = match deletion {
         None => String::new(),
@@ -1122,7 +1354,8 @@ fn trigger_notification(
     };
     // Only a delivered result can be late for its occurrence — a broken check's notice reads
     // as it always has.
-    let reported = matches!(outcome, TriggerOutcome::Ran(run) if run.success);
+    let reported = matches!(outcome, TriggerOutcome::Answered(_))
+        || matches!(outcome, TriggerOutcome::Ran(run) if run.success);
     let timing = trigger_timing(automation, missed, reported);
     Some(crate::prompt::substitute(
         &crate::prompt::load_prompt("automation_trigger_notification.md"),
@@ -1412,6 +1645,8 @@ mod tests {
             args: args_of(
                 &serde_json::json!({ "city": "x".repeat(MAX_AUTOMATION_TRIGGER_CHARS + 1) }),
             ),
+            builtin: false,
+            entitled_by_role: None,
         })
         .await;
         assert!(err.contains("too long"), "got: {err}");
@@ -1420,6 +1655,8 @@ mod tests {
         let err = overlong(Trigger {
             tool: "x".repeat(MAX_AUTOMATION_TRIGGER_CHARS),
             args: args_of(&serde_json::json!({ "city": "Minsk" })),
+            builtin: false,
+            entitled_by_role: None,
         })
         .await;
         assert!(err.contains("too long"), "got: {err}");
@@ -1431,6 +1668,8 @@ mod tests {
         Trigger {
             tool: "weather".to_string(),
             args,
+            builtin: false,
+            entitled_by_role: None,
         }
     }
 
@@ -1461,6 +1700,304 @@ mod tests {
             has_output,
             stop: None,
         }
+    }
+
+    /// The retry rule is applied where the verdict is formed, not in each branch that reaches it: a
+    /// built-in that reports its own failure and a run the machine stopped are both *not* verdicts
+    /// about the check, so the automation survives them. Only a check's own exit status or a name
+    /// it no longer has takes it with it.
+    #[tokio::test]
+    async fn a_check_that_failed_to_run_is_retried_rather_than_deleted() {
+        crate::util::test::init_management_test_stores().await;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = crate::workspace::test_ws(tmp.path());
+
+        // A built-in reporting its own failure — a file that is not there — says nothing about
+        // whether the check works.
+        let trigger = Trigger {
+            tool: "read".to_string(),
+            args: serde_json::Map::from_iter([(
+                "path".to_string(),
+                serde_json::json!("definitely-not-here.txt"),
+            )]),
+            builtin: true,
+            entitled_by_role: None,
+        };
+        assert!(
+            matches!(
+                run_trigger(&ws, crate::users::ADMIN_USER_NAME, &trigger).await,
+                TriggerOutcome::Unfinished
+            ),
+            "a built-in's own failure must not delete the automation"
+        );
+
+        // Every stop is the machine's word, never the check's — the ceiling, the memory watchdog,
+        // and a process that would not start.
+        for stop in [
+            crate::tools::shell::Stop::Timeout,
+            crate::tools::shell::Stop::Spawn,
+            crate::tools::shell::Stop::Memory,
+        ] {
+            let stopped = ProgramOutcome {
+                stop: Some(stop),
+                ..ran(false, "stopped", "", false)
+            };
+            assert!(
+                matches!(
+                    TriggerOutcome::from_run("check", stopped),
+                    TriggerOutcome::Unfinished
+                ),
+                "{stop:?} is not a verdict about the check"
+            );
+        }
+
+        // A check's own non-zero exit is its verdict, and still wakes the owner and removes it.
+        assert!(matches!(
+            TriggerOutcome::from_run("check", ran(false, "exit status 2", "boom", true)),
+            TriggerOutcome::Ran(_)
+        ));
+    }
+
+    /// A trigger may name a built-in tool: it resolves through the registry, fires with its own
+    /// arguments, and its answer is what the check reported — never a fabricated program status for
+    /// a tool that ran no program.
+    #[tokio::test]
+    async fn a_registry_tool_runs_as_a_trigger_and_answers_in_words() {
+        crate::util::test::init_management_test_stores().await;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = crate::workspace::test_ws(tmp.path());
+        let trigger = Trigger {
+            tool: "sleep".to_string(),
+            args: serde_json::Map::new(),
+            builtin: true,
+            entitled_by_role: None,
+        };
+
+        let outcome = run_trigger(&ws, crate::users::ADMIN_USER_NAME, &trigger).await;
+        let TriggerOutcome::Answered(answer) = &outcome else {
+            panic!("a built-in tool must answer rather than report a run");
+        };
+        assert!(answer.contains("Zzz"), "got: {answer}");
+
+        // The notice says what happened: the tool reported, and no exit status is invented.
+        let content = trigger_notification(
+            &trigger_automation(),
+            &StoredTrigger::Tool(trigger),
+            &outcome,
+            None,
+            false,
+        )
+        .expect("an answer must be delivered");
+        assert!(content.contains("The check reported:"), "got: {content}");
+        assert!(content.contains("Zzz"), "got: {content}");
+        assert!(!content.contains("exit status"), "got: {content}");
+    }
+
+    /// A built-in trigger is entitled at fire time as well: a check whose owner no longer holds the
+    /// tool is refused rather than run.
+    #[tokio::test]
+    async fn a_builtin_the_owner_does_not_hold_is_refused_at_fire_time() {
+        crate::util::test::init_management_test_stores().await;
+        seed_owner("automation_builtin_guest").await;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = crate::workspace::test_ws(tmp.path());
+
+        // `say` is the admin Assistant's own voice: a guest's role never grants it.
+        let trigger = Trigger {
+            tool: "say".to_string(),
+            args: serde_json::Map::new(),
+            builtin: true,
+            entitled_by_role: None,
+        };
+        match run_trigger(&ws, "automation_builtin_guest", &trigger).await {
+            TriggerOutcome::Broken(reason) => assert!(
+                reason.contains("no longer available to you"),
+                "got: {reason}"
+            ),
+            _ => panic!("a tool the owner does not hold must not run"),
+        }
+    }
+
+    /// The recorded bit is what keeps the two namespaces apart: a check armed as a script stays a
+    /// script, so one that has gone reports itself broken instead of quietly firing the built-in of
+    /// the same name. A script whose header became unusable is refused at arming time
+    /// (`tools::automations::arming_refuses_a_broken_script_instead_of_the_builtin_of_the_same_name`).
+    #[tokio::test]
+    async fn a_gone_script_check_does_not_become_the_builtin_of_the_same_name() {
+        crate::util::test::init_management_test_stores().await;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = crate::workspace::test_ws(tmp.path());
+        let dir = crate::tools::custom::shared_dir();
+        std::fs::create_dir_all(&dir).expect("create the shared folder");
+        let script = |tool: &str| Trigger {
+            tool: tool.to_string(),
+            args: serde_json::Map::new(),
+            builtin: false,
+            entitled_by_role: None,
+        };
+
+        // `image_gen` is a built-in the admin's Assistant holds, and no script of that name exists:
+        // the bit is the only thing keeping the gone script's trigger from reaching it. A script
+        // whose header is unusable is a separate question, refused when it is armed (see
+        // `tools::automations::arming_refuses_a_broken_script_instead_of_the_builtin_of_the_same_name`).
+        match run_trigger(&ws, crate::users::ADMIN_USER_NAME, &script("image_gen")).await {
+            TriggerOutcome::Broken(reason) => {
+                assert!(reason.contains("no longer usable"), "got: {reason}");
+            }
+            _ => panic!("a deleted script must report itself broken, not fire the built-in"),
+        }
+    }
+
+    /// A row written before the bit was recorded carries no such field, and a script was the only
+    /// thing a trigger could name then: it decodes as a script, which is what keeps it firing as the
+    /// script it named.
+    #[test]
+    fn a_stored_trigger_without_the_bit_is_a_script() {
+        let stored: Trigger = serde_json::from_str(r#"{"tool":"weather","args":{}}"#)
+            .expect("a row from before the bit was recorded decodes");
+        assert!(!stored.builtin, "an older row names a script");
+        let builtin: Trigger = serde_json::from_str(r#"{"tool":"sleep","args":{},"builtin":true}"#)
+            .expect("a built-in row decodes");
+        assert!(builtin.builtin);
+    }
+
+    /// A built-in's stored arguments are fixed when it is armed, and a release that changes the
+    /// tool's parameters leaves a call that can never run: the same verdict a script's changed
+    /// arguments get, not a run that failed and is retried for ever.
+    #[tokio::test]
+    async fn a_builtins_stored_arguments_that_no_longer_fit_are_a_broken_check() {
+        crate::util::test::init_management_test_stores().await;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = crate::workspace::test_ws(tmp.path());
+        let trigger = Trigger {
+            tool: "read".to_string(),
+            args: serde_json::Map::from_iter([(
+                "no_such_field".to_string(),
+                serde_json::json!("x"),
+            )]),
+            builtin: true,
+            entitled_by_role: None,
+        };
+
+        match run_trigger(&ws, crate::users::ADMIN_USER_NAME, &trigger).await {
+            TriggerOutcome::Broken(reason) => {
+                assert!(reason.contains("no longer fit"), "got: {reason}");
+                assert!(reason.contains("no_such_field"), "got: {reason}");
+            }
+            _ => panic!("arguments that cannot run are the check's verdict"),
+        }
+    }
+
+    /// The set that entitled a trigger at arming is the set it fires under: a custom role's own
+    /// narrower grants, never the owner's wider Assistant set — the check runs with the owner's
+    /// identity, so a tool the role does not hold would run with privileges it never had.
+    #[tokio::test]
+    async fn a_custom_roles_trigger_is_fired_under_its_own_grants() {
+        crate::util::test::init_management_test_stores().await;
+        crate::custom_role::create(
+            "firing_role",
+            "Watch the machine.",
+            &["read".to_string()],
+            crate::custom_role::CustomRoleBehavior::OneOff,
+        )
+        .await
+        .expect("create the role");
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = crate::workspace::test_ws(tmp.path());
+
+        // `say` is the admin Assistant's own voice and no custom role is ever offered it.
+        let trigger = Trigger {
+            tool: "say".to_string(),
+            args: serde_json::Map::from_iter([(
+                "text".to_string(),
+                serde_json::json!("still here"),
+            )]),
+            builtin: true,
+            entitled_by_role: Some("firing_role".to_string()),
+        };
+        match run_trigger(&ws, crate::users::ADMIN_USER_NAME, &trigger).await {
+            TriggerOutcome::Broken(reason) => {
+                assert!(
+                    reason.contains("no longer available to you"),
+                    "got: {reason}"
+                );
+            }
+            _ => panic!("a tool the arming role does not hold must not run"),
+        }
+
+        // The account's own Assistant holds it, so the refusal above is the role's narrower record
+        // and not the tool: the same check is entitled there, and the test says so without running
+        // the voice aloud.
+        let account = crate::automations::Entitlement::of(crate::users::ADMIN_USER_NAME, None)
+            .await
+            .expect("the account's entitlement can be read")
+            .expect("an account always has a set")
+            .tools();
+        assert!(
+            account.iter().any(|tool| tool.name() == "say"),
+            "the owner's own Assistant holds the voice"
+        );
+    }
+
+    /// A grant withdrawn from the role that armed the check is honoured at fire time: the check is
+    /// refused rather than run under the owner's identity.
+    #[tokio::test]
+    async fn a_grant_withdrawn_from_the_arming_role_refuses_the_check() {
+        crate::util::test::init_management_test_stores().await;
+        crate::custom_role::create(
+            "withdrawn_role",
+            "Watch the machine.",
+            &["read".to_string(), "sleep".to_string()],
+            crate::custom_role::CustomRoleBehavior::OneOff,
+        )
+        .await
+        .expect("create the role");
+        crate::custom_role::update("withdrawn_role", None, Some(&["sleep".to_string()]), None)
+            .await
+            .expect("withdraw the grant");
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = crate::workspace::test_ws(tmp.path());
+        let trigger = Trigger {
+            tool: "read".to_string(),
+            args: serde_json::Map::from_iter([(
+                "path".to_string(),
+                serde_json::json!("README.md"),
+            )]),
+            builtin: true,
+            entitled_by_role: Some("withdrawn_role".to_string()),
+        };
+
+        match run_trigger(&ws, crate::users::ADMIN_USER_NAME, &trigger).await {
+            TriggerOutcome::Broken(reason) => {
+                assert!(
+                    reason.contains("no longer available to you"),
+                    "got: {reason}"
+                );
+            }
+            _ => panic!("a withdrawn grant must refuse the check"),
+        }
+    }
+
+    /// A check whose tool cannot run *right now* is waited for, and only one that can never work
+    /// again is broken: that distinction is what decides whether an automation survives a firing, so
+    /// it is stated once and tested as the table it is.
+    #[test]
+    fn a_check_that_cannot_run_right_now_is_waited_for_not_deleted() {
+        // The runtime is still being installed: the check waits, and the third attempt says once
+        // that it is not producing a result.
+        assert!(matches!(
+            builtin_refusal("document", true),
+            TriggerOutcome::Unfinished
+        ));
+        // The armer's set no longer holds it — a withdrawn grant, or a tool this build does not
+        // carry: the check can never work again.
+        let TriggerOutcome::Broken(reason) = builtin_refusal("document", false) else {
+            panic!("a gone tool must not be retried");
+        };
+        assert!(
+            reason.contains("no longer available to you"),
+            "got: {reason}"
+        );
     }
 
     /// One notice per outcome, and every notch of its wording: a clean run's success line with
@@ -1507,10 +2044,49 @@ mod tests {
         assert!(content.contains("not printable"), "got: {content}");
         assert!(!content.contains("(no output)"), "got: {content}");
 
+        // A built-in tool answers in words: the notice says the check reported, and the answer is
+        // the body — no program ran, so no exit status is invented for it.
         let content = trigger_notification(
             &automation,
             &trigger,
-            &TriggerOutcome::CouldNotRun("the custom tool \"weather\" is no longer usable".into()),
+            &TriggerOutcome::Answered("all quiet on the deploy".to_string()),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(content.contains("The check reported:"), "got: {content}");
+        assert!(
+            content.contains("all quiet on the deploy"),
+            "got: {content}"
+        );
+        assert!(!content.contains("exit status"), "got: {content}");
+        assert!(!content.contains("DELETED"), "got: {content}");
+        assert!(
+            content.contains("is due now (scheduled for 2026-09-04T12:00:00+00:00)."),
+            "an answer is a result like any other: {content}"
+        );
+
+        // An answer is a delivered result, so a report that finally arrives after retries is late
+        // for its occurrence — one lateness statement, never two.
+        let retried = Automation {
+            unfinished_attempts: 3,
+            ..trigger_automation()
+        };
+        let content = trigger_notification(
+            &retried,
+            &trigger,
+            &TriggerOutcome::Answered("all quiet".to_string()),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(content.contains("LATE"), "got: {content}");
+        assert!(!content.contains("MISSED"), "got: {content}");
+
+        let content = trigger_notification(
+            &automation,
+            &trigger,
+            &TriggerOutcome::Broken("the tool \"weather\" is no longer usable".into()),
             Some(&Ok(())),
             false,
         )
@@ -1529,7 +2105,7 @@ mod tests {
         for outcome in [
             TriggerOutcome::Ran(ran(true, "exit status 0", "all good", true)),
             TriggerOutcome::Ran(ran(false, "exit status 2", "boom", true)),
-            TriggerOutcome::CouldNotRun("the managed bun runtime is unavailable".to_string()),
+            TriggerOutcome::Broken("the tool \"weather\" is no longer usable".to_string()),
         ] {
             let content =
                 trigger_notification(&automation, &trigger, &outcome, None, true).unwrap();
@@ -1547,33 +2123,25 @@ mod tests {
     fn wake_decision_reads_only_whether_the_run_reported_anything() {
         let silent = |outcome| matches!(outcome, TriggerOutcome::Silent);
         assert!(
-            silent(TriggerOutcome::from_run(ran(
-                true,
-                "exit status 0",
-                "",
-                false
-            ))),
+            silent(TriggerOutcome::from_run(
+                "check",
+                ran(true, "exit status 0", "", false)
+            )),
             "a clean run that said nothing must not wake"
         );
         // Any output wakes — including output that merely resembles a credential.
-        assert!(!silent(TriggerOutcome::from_run(ran(
-            true,
-            "exit status 0",
-            "key: sk-live-1234",
-            true
-        ))));
-        assert!(!silent(TriggerOutcome::from_run(ran(
-            true,
-            "exit status 0",
-            "",
-            true
-        ))));
-        assert!(!silent(TriggerOutcome::from_run(ran(
-            false,
-            "exit status 2",
-            "",
-            false
-        ))));
+        assert!(!silent(TriggerOutcome::from_run(
+            "check",
+            ran(true, "exit status 0", "key: sk-live-1234", true)
+        )));
+        assert!(!silent(TriggerOutcome::from_run(
+            "check",
+            ran(true, "exit status 0", "", true)
+        )));
+        assert!(!silent(TriggerOutcome::from_run(
+            "check",
+            ran(false, "exit status 2", "", false)
+        )));
     }
 
     /// A broken check's notice reads as it always has, even when it settles an occurrence that
@@ -1588,7 +2156,7 @@ mod tests {
         let trigger = StoredTrigger::Tool(weather_trigger());
         for outcome in [
             TriggerOutcome::Ran(ran(false, "exit status 2", "boom", true)),
-            TriggerOutcome::CouldNotRun("the managed bun runtime is unavailable".to_string()),
+            TriggerOutcome::Broken("the tool \"weather\" is no longer usable".to_string()),
         ] {
             let content =
                 trigger_notification(&automation, &trigger, &outcome, Some(&Ok(())), true)
@@ -1828,7 +2396,7 @@ mod tests {
         settle_trigger_attempt(
             &automation,
             &trigger,
-            TriggerOutcome::from_run(stopped),
+            TriggerOutcome::from_run("check", stopped),
             false,
         )
         .await
@@ -1925,6 +2493,48 @@ mod tests {
             !is_due(&automation.id).await,
             "a broken check must never re-fire"
         );
+        crate::agent::message_router::unregister_agent(session);
+    }
+
+    /// A check that answered is a delivered result, not a broken check: the answer reaches the
+    /// assistant and the automation stays armed on its own schedule.
+    #[tokio::test]
+    async fn an_answered_check_delivers_its_answer_and_keeps_the_automation() {
+        let session = "assistant:automation-answered-it";
+        let mut automation =
+            arm_periodic_trigger_automation(session, "automation-answered", 3600).await;
+        let mut rx = crate::agent::message_router::register_agent(session);
+        let trigger = StoredTrigger::Tool(Trigger {
+            tool: "sleep".to_string(),
+            args: serde_json::Map::new(),
+            builtin: true,
+            entitled_by_role: None,
+        });
+        make_overdue(&automation.id).await;
+        automation = active_automation(session, &automation.id).await;
+
+        settle_trigger_attempt(
+            &automation,
+            &trigger,
+            TriggerOutcome::Answered("all quiet".to_string()),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let job = rx.try_recv().expect("an answer must be delivered");
+        assert!(
+            job.content.contains("The check reported:"),
+            "got: {}",
+            job.content
+        );
+        assert!(job.content.contains("all quiet"), "got: {}", job.content);
+        assert!(
+            !job.content.contains("DELETED"),
+            "an answer is not a broken check: {}",
+            job.content
+        );
+        assert_eq!(automation_status(&automation.id).await, "active");
         crate::agent::message_router::unregister_agent(session);
     }
 
@@ -2119,6 +2729,8 @@ mod tests {
             Some(Trigger {
                 tool: tool.to_string(),
                 args,
+                builtin: false,
+                entitled_by_role: None,
             }),
             None,
         )
@@ -2141,12 +2753,22 @@ mod tests {
     /// Write `name.ts` into the catalogue folder the tests read (the admin's
     /// `shared/`), removed again when the guard drops.
     fn catalogue_probe(name: &str, header: &str) -> ProbeFile {
-        let dir =
-            crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME).join("shared");
+        let dir = crate::tools::custom::shared_dir();
         std::fs::create_dir_all(&dir).expect("create the shared folder");
         let probe = ProbeFile(dir.join(format!("{name}.ts")));
         std::fs::write(&probe.0, header).expect("write the probe tool");
         probe
+    }
+
+    /// The next job routed into `rx`, bounded: a route that never arrives must fail the test
+    /// instead of parking a harness worker for the rest of the run.
+    async fn next_notice(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::message_router::AgentJob>,
+    ) -> crate::agent::message_router::AgentJob {
+        tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("the notice must route in time")
+            .expect("the notice must route")
     }
 
     /// Fire `automation`, wait for the notification the assistant must receive, and
@@ -2157,10 +2779,7 @@ mod tests {
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::message_router::AgentJob>,
     ) -> String {
         fire_automation(automation).await.unwrap();
-        let job = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
-            .await
-            .expect("check resolution must finish in time")
-            .expect("a check that could not run must notify");
+        let job = next_notice(rx).await;
         crate::agent::message_router::unregister_agent(session_id);
         assert!(job.content.contains("DELETED"), "got: {}", job.content);
         assert_eq!(
@@ -2193,7 +2812,7 @@ mod tests {
 
         fire_automation(&automation).await.unwrap();
 
-        let job = rx.recv().await.expect("plain automation notice must route");
+        let job = next_notice(&mut rx).await;
         assert!(job.content.contains("<automation-notification>"));
         assert!(job.content.contains("check the deploy"));
         assert!(
@@ -2248,7 +2867,7 @@ mod tests {
 
         fire_automation(stored).await.unwrap();
 
-        let job = rx.recv().await.expect("late automation notice must route");
+        let job = next_notice(&mut rx).await;
         crate::agent::message_router::unregister_agent(session);
         assert!(
             job.content
@@ -2404,7 +3023,7 @@ mod tests {
 
         let mut rx = crate::agent::message_router::register_agent(&automation.session_id);
         fire_automation(&automation).await.unwrap();
-        let job = rx.recv().await.expect("the owner must be told");
+        let job = next_notice(&mut rx).await;
         crate::agent::message_router::unregister_agent(&automation.session_id);
         assert!(job.content.contains("<automation-notification>"));
         assert!(
@@ -2496,6 +3115,8 @@ mod tests {
             content.contains("no_such_automation_tool"),
             "got: {content}"
         );
+        // A name the catalogue no longer has: the stored check names a script, so this is a script
+        // that is gone.
         assert!(content.contains("no longer usable"), "got: {content}");
 
         // A grant taken away between arming and firing is its own refusal: the

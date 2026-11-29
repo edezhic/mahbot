@@ -2326,7 +2326,7 @@ mod tests {
         let (mut retry_pauses, span) = (TEST_PAUSES, Duration::ZERO);
         retry_pauses[0] = Duration::from_millis(10);
 
-        crate::shutdown::drain_begin();
+        let _drain = crate::util::test::DrainGuard::begin();
         let attempts = failing_rounds(
             "core",
             &conn,

@@ -201,10 +201,10 @@ fn reply_reference_for(
     } else {
         agent_author_label(agent_role)
     };
-    ReplyReference {
-        author: author.replace(['<', '>'], ""),
-        snippet: normalize_reply_text(content),
-    }
+    ReplyReference::new(
+        author.replace(['<', '>'], ""),
+        normalize_reply_text(content),
+    )
 }
 
 /// Shared lead row of both reply renderings: reply glyph and muted snippet, already spaced and
@@ -1919,19 +1919,14 @@ impl HomeState {
         // after the send is queued (see below).
         let reply = self.pending_reply.clone();
 
-        let msg = crate::ChannelMessage {
-            user_name: sender.clone(),
-            reply_target: sender,
-            content,
-            channel: "gui".to_string(),
-            workspace: self.selected_workspace.clone().unwrap_or_default(),
-            attachment_dirs: dirs,
-            optimistic_id,
-            reply_reference: reply,
-            dictated: voice.is_some(),
-            urgent,
-            ..Default::default()
-        };
+        let mut msg = crate::channels::ChannelMessage::new(sender.clone(), "gui", content);
+        msg.reply_target = sender;
+        msg.workspace = self.selected_workspace.clone().unwrap_or_default();
+        msg.attachment_dirs = dirs;
+        msg.optimistic_id = optimistic_id;
+        msg.reply_reference = reply;
+        msg.dictated = voice.is_some();
+        msg.urgent = urgent;
 
         // Push to GUI_MESSAGE_TX. A send that never reaches the pipeline gives
         // its staged copy back, so a retry does not leave it in the temp root,
@@ -2510,10 +2505,7 @@ mod tests {
 
     /// A quoted reply the composer or the pipeline attached to a message.
     fn reply(author: &str, snippet: &str) -> ReplyReference {
-        ReplyReference {
-            author: author.to_string(),
-            snippet: snippet.to_string(),
-        }
+        ReplyReference::new(author, snippet)
     }
 
     /// An optimistic bubble carrying a quoted reply.

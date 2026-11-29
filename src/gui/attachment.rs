@@ -1,7 +1,7 @@
 //! Files the desktop chat composer attaches to a message.
 //!
 //! A send stages them the way the Telegram receive path stages inbound media — bytes copied into
-//! one directory under [`crate::util::telegram_files_root`] — so the message carries the same
+//! one directory under [`crate::staging::root`] — so the message carries the same
 //! `[IMAGE:…]` / `[VIDEO:…]` / `[FILE:…]` markers and `attachment_dirs` entry, and
 //! `channels::enrich_message` hands it to the agent with no channel-side special case.
 
@@ -145,13 +145,13 @@ pub struct Staged {
 }
 
 pub(crate) async fn stage(attachments: &[Attachment]) -> Result<Staged, String> {
-    let root = crate::util::telegram_files_root();
+    let root = crate::staging::root();
     if let Err(error) = tokio::fs::create_dir_all(&root).await {
         return Err(format!("Could not create the attachment folder: {error}"));
     }
     // The clock names the directory, and the claim keeps two sends apart if it repeats — it also
     // gives this send a directory of its own to clean up.
-    let base = crate::util::telegram_staging_dir_name(
+    let base = crate::staging::dir_name(
         "gui",
         i64::try_from(crate::util::unix_millis()).unwrap_or(i64::MAX),
     );
@@ -187,7 +187,7 @@ pub(crate) async fn stage(attachments: &[Attachment]) -> Result<Staged, String> 
 /// leave the first copy behind in the temp root. Asynchronous because a clear can land while a
 /// large staging copy is still running.
 pub(crate) async fn discard(dirs: &[String]) {
-    let root = crate::util::telegram_files_root();
+    let root = crate::staging::root();
     for dir in dirs {
         let _ = tokio::fs::remove_dir_all(root.join(dir)).await;
     }

@@ -476,6 +476,15 @@ impl AgentAddress {
         matches!(self, Self::CustomRole { .. } | Self::CustomRoleRun { .. })
     }
 
+    /// The custom role's name inside a custom role's address, when the id is one.
+    #[must_use]
+    pub(crate) fn custom_role_name(&self) -> Option<&str> {
+        match self {
+            Self::CustomRole { name, .. } | Self::CustomRoleRun { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
     /// The branch name inside a worker branch's address, when the id is one.
     #[must_use]
     pub(crate) fn branch_name(&self) -> Option<&str> {

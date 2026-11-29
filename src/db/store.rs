@@ -329,23 +329,25 @@ impl Rows {
     }
 }
 
+/// One row of a statement's result. Opaque on purpose: a cell is read by index through
+/// [`Self::get`], never as a borrowed slice of the engine's own value type.
 #[derive(Debug)]
-pub(crate) struct Row {
+pub struct Row {
     values: Vec<CoreValue>,
 }
 
 impl Row {
-    pub(crate) fn get_value(&self, index: usize) -> turso::Result<Value> {
+    pub fn get_value(&self, index: usize) -> turso::Result<Value> {
         Ok(self.value(index)?.clone().into())
     }
 
-    pub(crate) fn get<T: FromValue>(&self, index: usize) -> turso::Result<T> {
+    pub fn get<T: FromValue>(&self, index: usize) -> turso::Result<T> {
         T::from_sql(self.value(index)?.clone())
             .map_err(|err| turso::Error::ConversionFailure(err.to_string()))
     }
 
     #[must_use]
-    pub(crate) fn column_count(&self) -> usize {
+    pub fn column_count(&self) -> usize {
         self.values.len()
     }
 

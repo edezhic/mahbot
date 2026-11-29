@@ -2,7 +2,10 @@
 //! intake claims and Bot API HTML rendering.
 
 use super::*;
-use crate::channels::telegram_intake::{IN_PROGRESS, Intake, RETENTION_HOURS, TelegramIntakeStore};
+use crate::channels::telegram::commands::{control_input, is_control_message};
+use crate::channels::telegram::intake::{
+    IN_PROGRESS, Intake, RETENTION_HOURS, TelegramIntakeStore,
+};
 use crate::util::test::canonical_without_verbatim_prefix;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -27,7 +30,7 @@ fn test_update(overrides: &[(&str, serde_json::Value)]) -> serde_json::Value {
 }
 
 /// The rendering of each refusal the failure note carries, for the assertions below.
-fn refusal_lines(refused: &[crate::RefusedMarker]) -> Vec<String> {
+fn refusal_lines(refused: &[crate::channels::RefusedMarker]) -> Vec<String> {
     refused
         .iter()
         .map(|refusal| format!("{}: {}", refusal.marker, refusal.reason))
@@ -953,12 +956,10 @@ async fn a_video_reaches_the_chat_as_one_document_upload() {
     std::fs::write(&clip, b"fake-mov-bytes").unwrap();
 
     telegram
-        .send(&SendMessage {
-            content: format!("[VIDEO:{}]", clip.display()),
-            recipient: "42".to_string(),
-            reply_markup: None,
-            file_roots: Vec::new(),
-        })
+        .send(&SendMessage::new(
+            format!("[VIDEO:{}]", clip.display()),
+            "42".to_string(),
+        ))
         .await
         .expect("the video is delivered");
 
@@ -970,12 +971,10 @@ async fn a_video_reaches_the_chat_as_one_document_upload() {
     let url = format!("{}/file/bottoken-a/{}", fake.base, file_path_of("clip"));
 
     telegram
-        .send(&SendMessage {
-            content: format!("[VIDEO:{url}]"),
-            recipient: "42".to_string(),
-            reply_markup: None,
-            file_roots: Vec::new(),
-        })
+        .send(&SendMessage::new(
+            format!("[VIDEO:{url}]"),
+            "42".to_string(),
+        ))
         .await
         .expect("the remote video is delivered");
 
@@ -992,12 +991,10 @@ async fn an_image_by_address_keeps_the_photo_method() {
     let url = "https://example.com/pictures/sunset.png".to_string();
 
     telegram
-        .send(&SendMessage {
-            content: format!("[IMAGE:{url}]"),
-            recipient: "42".to_string(),
-            reply_markup: None,
-            file_roots: Vec::new(),
-        })
+        .send(&SendMessage::new(
+            format!("[IMAGE:{url}]"),
+            "42".to_string(),
+        ))
         .await
         .expect("the image is delivered");
 
@@ -1100,12 +1097,10 @@ async fn an_unfetchable_video_address_is_reported_not_pasted_as_a_link() {
     let address = "http://127.0.0.1:1/clip.mp4".to_string();
 
     telegram
-        .send(&SendMessage {
-            content: format!("[VIDEO:{address}]"),
-            recipient: "42".to_string(),
-            reply_markup: None,
-            file_roots: Vec::new(),
-        })
+        .send(&SendMessage::new(
+            format!("[VIDEO:{address}]"),
+            "42".to_string(),
+        ))
         .await
         .expect_err("a failed delivery is reported to the caller");
 
@@ -1129,12 +1124,13 @@ async fn a_refused_marker_leaves_no_notice_in_the_delivered_message() {
     let roots = vec![dir.path().to_path_buf()];
 
     let outcome = telegram
-        .send(&SendMessage {
-            content: "Here it is [FILE:missing.pdf]".to_string(),
-            recipient: "42".to_string(),
-            reply_markup: None,
-            file_roots: roots.clone(),
-        })
+        .send(
+            &SendMessage::new(
+                "Here it is [FILE:missing.pdf]".to_string(),
+                "42".to_string(),
+            )
+            .file_roots(roots.clone()),
+        )
         .await
         .expect("the surrounding text is delivered");
 
@@ -1145,12 +1141,9 @@ async fn a_refused_marker_leaves_no_notice_in_the_delivered_message() {
     assert_eq!(fake.sent_texts(), vec!["Here it is"]);
 
     let outcome = telegram
-        .send(&SendMessage {
-            content: "[FILE:missing.pdf]".to_string(),
-            recipient: "42".to_string(),
-            reply_markup: None,
-            file_roots: roots,
-        })
+        .send(
+            &SendMessage::new("[FILE:missing.pdf]".to_string(), "42".to_string()).file_roots(roots),
+        )
         .await
         .expect("nothing to deliver is not an error");
 
@@ -1173,13 +1166,13 @@ async fn a_failed_attachment_still_carries_the_refused_marker_report() {
     let roots = vec![dir.path().to_path_buf()];
 
     let failure = telegram
-        .send(&SendMessage {
-            content: "Here it is [FILE:missing.pdf] [VIDEO:http://127.0.0.1:1/clip.mp4]"
-                .to_string(),
-            recipient: "42".to_string(),
-            reply_markup: None,
-            file_roots: roots,
-        })
+        .send(
+            &SendMessage::new(
+                "Here it is [FILE:missing.pdf] [VIDEO:http://127.0.0.1:1/clip.mp4]".to_string(),
+                "42".to_string(),
+            )
+            .file_roots(roots),
+        )
         .await
         .expect_err("the attachment failure is reported");
 
@@ -1433,7 +1426,7 @@ async fn an_article_formatted_message_is_read_as_text() {
     )]);
 
     let msg = parsed_message(&ch, &update).await;
-    assert!(msg.article);
+    assert!(msg.rich);
     assert_eq!(
         msg.content,
         "Weekly report\n\nAll good.\n\n(picture: A cat)"
@@ -1461,7 +1454,7 @@ async fn plain_text_and_an_article_arrive_together() {
     )]);
 
     let msg = parsed_message(&ch, &update).await;
-    assert!(msg.article);
+    assert!(msg.rich);
     assert_eq!(msg.content, "look at this\n\nThe article.");
 }
 
@@ -1517,7 +1510,7 @@ async fn an_article_and_a_file_are_both_delivered() {
     )]);
 
     let msg = parsed_message(&ch, &update).await;
-    assert!(msg.article);
+    assert!(msg.rich);
     assert!(
         msg.content.starts_with("[File "),
         "the file's reading comes first: {}",
@@ -1870,7 +1863,7 @@ async fn only_an_unreadable_event_keeps_its_body() {
         .await
         .expect("a readable event is handed on");
     // The pipeline settles a message it took; the record drops the body with the decision.
-    intake.settle(&msg.update_ids).await;
+    intake.settle(&msg.intake).await;
     assert_eq!(
         recorded_payload(&store, "700", 1).await,
         None,
@@ -1958,14 +1951,18 @@ async fn parse_callback_query_returns_message_with_extracted_fields() {
     assert_eq!(msg.reply_target, "-100200300");
     assert_eq!(msg.content, "set_model|test-model");
     assert_eq!(msg.channel, "telegram");
-    assert_eq!(msg.callback_query_id.as_deref(), Some("12345"));
-    assert_eq!(msg.chat_id.as_deref(), Some("-100200300"));
-    assert_eq!(msg.message_id, Some(100));
+    let origin = msg
+        .origin
+        .as_ref()
+        .expect("the pressed message is addressable");
+    assert_eq!(origin.interaction.as_deref(), Some("12345"));
+    assert_eq!(origin.conversation, "-100200300");
+    assert_eq!(origin.message, Some(100));
 }
 
 /// What a callback query narrows on: absent/null data or message, and a sender nothing authorizes,
 /// are refused — while an empty-string data stays valid with empty content, and a null
-/// callback_query_id stays valid as `None`.
+/// interaction id stays valid as `None`.
 #[tokio::test]
 async fn parse_callback_query_narrows_only_on_absent_inputs() {
     let ch = test_channel().await;
@@ -1988,7 +1985,7 @@ async fn parse_callback_query_narrows_only_on_absent_inputs() {
 
     // Regression pair: the `?` guard rejects absent/null data but not an empty string (empty
     // content, distinct from `process_updates`' `unwrap_or("")` ACK check), and a null/absent
-    // `callback_query_id` stays valid as `None` — unlike missing data.
+    // interaction id stays valid as `None` — unlike missing data.
     let accepted = [
         (
             "empty-string data",
@@ -2011,7 +2008,11 @@ async fn parse_callback_query_narrows_only_on_absent_inputs() {
             .expect("parse the query")
             .unwrap_or_else(|| panic!("case {name}: expected a valid message"));
         assert_eq!(msg.content, *content, "case {name}");
-        assert_eq!(msg.callback_query_id.as_deref(), *cq_id, "case {name}");
+        assert_eq!(
+            msg.origin.as_ref().and_then(|o| o.interaction.as_deref()),
+            *cq_id,
+            "case {name}"
+        );
     }
 }
 
@@ -2172,7 +2173,7 @@ async fn usernameless_sender_is_authorized_by_a_numeric_binding() {
         .await
         .unwrap();
     store.add_user("num_user").await.unwrap();
-    store.bind_telegram("num_user", "31415926").await.unwrap();
+    binding::bind("num_user", "31415926").await.unwrap();
     assert_eq!(
         resolve_authorized_sender(
             &serde_json::json!({"from": {"id": 31_415_926}}),
@@ -2201,8 +2202,8 @@ async fn numeric_binding_outranks_a_nickname_bound_to_another_account() {
     // The nickname's row is visited first (the scan follows the `(channel, identifier)` unique
     // index, and `!` sorts before any digit), so returning the first matching row of either kind
     // would return the nickname's account: the number must win on identity.
-    store.bind_telegram("num_rank", "27182818").await.unwrap();
-    store.bind_telegram("nick_rank", "!ranknick").await.unwrap();
+    binding::bind("num_rank", "27182818").await.unwrap();
+    binding::bind("nick_rank", "!ranknick").await.unwrap();
 
     // The sender carries both identities, each bound to a different account: the number decides,
     // since it is the one that survives a rename.
@@ -2304,8 +2305,12 @@ async fn callback_query_authorizes_the_person_when_its_message_is_chat_attribute
         .expect("parse the query")
         .expect("the clicker's own identity authorizes");
     assert_eq!(msg.user_name, "alice");
-    assert_eq!(msg.chat_id.as_deref(), Some("-100200300"));
-    assert_eq!(msg.message_id, Some(100));
+    let origin = msg
+        .origin
+        .as_ref()
+        .expect("the pressed message is addressable");
+    assert_eq!(origin.conversation, "-100200300");
+    assert_eq!(origin.message, Some(100));
 }
 
 /// `build_reply_reference` is the composition around the shared normalization (asserted in
@@ -2442,7 +2447,7 @@ async fn reply_that_is_a_command_parses_as_command() {
     )]);
     let parsed = parsed_message(&ch, &update).await;
     assert_eq!(parsed.content, "/clear");
-    assert!(crate::parse_bot_command(&parsed.content).is_some());
+    assert!(crate::channels::telegram::commands::parse_bot_command(&parsed.content).is_some());
 }
 
 #[tokio::test]
@@ -2464,7 +2469,7 @@ async fn reply_to_command_keeps_reference() {
     let parsed = parsed_message(&ch, &update).await;
     // A non-command reply to a command message keeps its reference and routes to the agent.
     assert_eq!(parsed.content, "why did you clear?");
-    assert!(crate::parse_bot_command(&parsed.content).is_none());
+    assert!(crate::channels::telegram::commands::parse_bot_command(&parsed.content).is_none());
     let reply = parsed
         .reply_reference
         .expect("non-command reply keeps its reference");
@@ -2915,26 +2920,20 @@ fn poll_plan_places_each_album_and_keeps_a_button_press_out_of_it() {
 fn album_members_merge_into_one_message() {
     let first_chat = "-100";
     let second_chat = "-200";
-    let first = ChannelMessage {
-        message_id: Some(41),
-        chat_id: Some(first_chat.into()),
-        content: "a".into(),
-        attachment_dirs: vec![crate::util::telegram_staging_dir_name(first_chat, 41)],
-        update_ids: vec![7],
-        ..test_msg("alice", "", "telegram", "chat")
-    };
-    let second = ChannelMessage {
-        message_id: Some(42),
-        chat_id: Some(second_chat.into()),
-        content: "b".into(),
-        attachment_dirs: vec![
-            crate::util::telegram_staging_dir_name(second_chat, 42),
-            crate::util::telegram_staging_dir_name(second_chat, 43),
-        ],
-        update_ids: vec![8],
-        forwarded: true,
-        ..test_msg("bob", "", "telegram", "other")
-    };
+    let mut first = test_msg("alice", "", "telegram", "chat");
+    first.origin = Some(MessageOrigin::conversation(first_chat).message(41));
+    first.content = "a".into();
+    first.attachment_dirs = vec![crate::staging::dir_name(first_chat, 41)];
+    first.intake = vec![7];
+    let mut second = test_msg("bob", "", "telegram", "other");
+    second.origin = Some(MessageOrigin::conversation(second_chat).message(42));
+    second.content = "b".into();
+    second.attachment_dirs = vec![
+        crate::staging::dir_name(second_chat, 42),
+        crate::staging::dir_name(second_chat, 43),
+    ];
+    second.intake = vec![8];
+    second.forwarded = true;
 
     let album = merge_album_member(None, first.clone());
     assert_eq!(album.content, "a");
@@ -2953,15 +2952,15 @@ fn album_members_merge_into_one_message() {
     assert_eq!(
         album.attachment_dirs,
         vec![
-            crate::util::telegram_staging_dir_name(first_chat, 41),
-            crate::util::telegram_staging_dir_name(second_chat, 42),
-            crate::util::telegram_staging_dir_name(second_chat, 43),
+            crate::staging::dir_name(first_chat, 41),
+            crate::staging::dir_name(second_chat, 42),
+            crate::staging::dir_name(second_chat, 43),
         ]
     );
     // Every member's record entry comes along: an album is one incoming event whose parts are each
     // their own entry, and this merged message is what the hand-over settles — a member left off it
     // would stay held and be taken up a second time by a later run.
-    assert_eq!(album.update_ids, vec![7, 8]);
+    assert_eq!(album.intake, vec![7, 8]);
 }
 
 #[test]
@@ -3006,7 +3005,7 @@ fn is_control_message_covers_commands_and_callbacks() {
     }
 
     let mut callback = test_msg("alice", "anything", "telegram", "chat");
-    callback.callback_query_id = Some("1".to_string());
+    callback.origin = Some(MessageOrigin::conversation("chat").interaction("1"));
     assert!(is_control_message(&callback));
     // The press carries no control input of its own, so it still reaches the agent on the dispatch
     // path — it is only barred from being collected.
@@ -3031,6 +3030,101 @@ fn is_control_message_covers_commands_and_callbacks() {
     urgent_command.urgent = true;
     assert!(!is_control_message(&urgent_command));
     assert!(control_input(&urgent_command).is_none());
+}
+
+/// Every spelling a bot command is accepted in, and every near miss that must reach the agent.
+#[test]
+fn parse_bot_command_coverage() {
+    use crate::channels::telegram::commands::BotCommand;
+    use crate::channels::telegram::commands::BotCommand::*;
+    use crate::channels::telegram::commands::parse_bot_command;
+
+    let cases: Vec<(&str, Option<BotCommand>)> = vec![
+        ("/start", Some(Start)),
+        ("/STart", Some(Start)),
+        ("/Start", Some(Start)),
+        ("/START", Some(Start)),
+        ("/start foo", Some(Start)),
+        ("/start   ", Some(Start)),
+        ("  /start", Some(Start)),
+        ("  /start  ", Some(Start)),
+        ("  /start foo  ", Some(Start)),
+        ("/clear", Some(Clear)),
+        ("/CLEAR", Some(Clear)),
+        ("/clear session", Some(Clear)),
+        ("  /clear  ", Some(Clear)),
+        ("/image_models", Some(ImageModels)),
+        ("/IMAGE_MODELS", Some(ImageModels)),
+        ("/image_models foo", Some(ImageModels)),
+        ("  /image_models  ", Some(ImageModels)),
+        ("/video_models", Some(VideoModels)),
+        ("/Video_Models", Some(VideoModels)),
+        ("/video_models foo", Some(VideoModels)),
+        ("/board", Some(Board)),
+        ("/BOARD", Some(Board)),
+        ("/board foo", Some(Board)),
+        ("/archive", Some(Archive)),
+        ("/archive foo", Some(Archive)),
+        ("/update", Some(Update)),
+        ("/UPDATE", Some(Update)),
+        ("/update foo", Some(Update)),
+        ("  /update  ", Some(Update)),
+        ("/agents", Some(Agents)),
+        ("/AGENTS", Some(Agents)),
+        ("/agents foo", Some(Agents)),
+        ("  /agents  ", Some(Agents)),
+        // Partial /-prefix matches.
+        ("/", None),
+        ("/s", None),
+        ("/stard", None),
+        ("/started", None),
+        ("/cleared", None),
+        ("/model", None),
+        ("/models", None), // removed — falls through to the agent pipeline
+        ("/image", None),
+        ("/video", None),
+        ("/boardx", None),
+        // The workspace switcher, pipeline freeze and maintenance toggle are no longer
+        // commands in any spelling — they route as ordinary chat.
+        ("/workspace", None),
+        ("/WORKSPACE", None),
+        ("/workspace foo", None),
+        ("/pause", None),
+        ("/PAUSE", None),
+        ("/pause foo", None),
+        ("/unpause", None),
+        ("/Unpause foo", None),
+        ("/maintenance", None),
+        ("/maintenance on", None),
+        ("/maintenance off", None),
+        ("/maintenance_on", None),
+        ("/MAINTENANCE_ON", None),
+        ("/maintenance_off", None),
+        ("/Maintenance_Off foo", None),
+        ("/maintenance_onn", None),
+        ("/maintenance_o", None),
+        ("/updatex", None),
+        ("/updatee", None),
+        ("/engineerr", None),
+        ("/managr", None),
+        ("/artiste", None),
+        // Former per-role switch commands, removed.
+        ("/manager", None),
+        ("/engineer", None),
+        ("/artist", None),
+        ("/assistant", None),
+        ("/ reset", None),
+        // Missing slash or empty.
+        ("start", None),
+        ("clear", None),
+        ("models", None),
+        ("", None),
+        ("  ", None),
+        ("not a command", None),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(parse_bot_command(input), expected, "input: {input:?}");
+    }
 }
 
 #[tokio::test]
@@ -3097,7 +3191,7 @@ async fn a_lone_urgent_mark_is_control_input_not_unreadable_content() {
     let msg = parsed_message(&ch, &update).await;
     assert!(msg.urgent, "the cut must still happen");
     assert_eq!(msg.content, "");
-    assert!(!msg.article);
+    assert!(!msg.rich);
 }
 
 /// A caption is text the user typed, so it carries the mark like any message does; the album its
@@ -3121,29 +3215,15 @@ fn a_caption_carries_the_mark_and_the_album_keeps_it() {
     assert_eq!(plain.caption.as_deref(), Some("see this"));
     assert!(!plain.urgent);
 
-    let album = merge_album_member(
-        Some(ChannelMessage {
-            content: "a".into(),
-            ..ChannelMessage::default()
-        }),
-        ChannelMessage {
-            content: "b".into(),
-            urgent: true,
-            ..ChannelMessage::default()
-        },
-    );
+    let mut urgent = ChannelMessage::new("", "", "b");
+    urgent.urgent = true;
+    let album = merge_album_member(Some(ChannelMessage::new("", "", "a")), urgent);
     assert_eq!(album.content, "a\nb");
     assert!(album.urgent);
 
     let album = merge_album_member(
-        Some(ChannelMessage {
-            content: "a".into(),
-            ..ChannelMessage::default()
-        }),
-        ChannelMessage {
-            content: "b".into(),
-            ..ChannelMessage::default()
-        },
+        Some(ChannelMessage::new("", "", "a")),
+        ChannelMessage::new("", "", "b"),
     );
     assert_eq!(album.content, "a\nb");
     assert!(!album.urgent);
@@ -3417,7 +3497,7 @@ fn test_html_tag_scans_are_byte_offsets() {
     assert_eq!(strip_html_tags("ä <b x=\"ö>ü"), "ä ");
 }
 
-// `mirror_gui_message_to_telegram` returns early for each guard condition, and otherwise sends a
+// `mirror_to_user_channels` returns early for each guard condition, and otherwise sends a
 // blockquote-format message to the user's bindings; serialized on MIRROR_TEST_LOCK because the
 // channel registry and store singletons are global.
 
@@ -3442,8 +3522,9 @@ fn setup_spy_channel() -> &'static Arc<Mutex<Vec<SendMessage>>> {
     static SPY_SENT: OnceLock<Arc<Mutex<Vec<SendMessage>>>> = OnceLock::new();
     SPY_SENT.get_or_init(|| {
         let (spy, sent) = crate::util::test::SpyChannel::new("telegram");
-        let registry = crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
-        registry.register(Arc::new(spy) as Arc<dyn crate::Channel>);
+        let registry = crate::channels::CHANNEL_REGISTRY
+            .get_or_init(crate::channels::ChannelRegistry::default);
+        registry.register(Arc::new(spy) as Arc<dyn Channel>);
         sent
     })
 }
@@ -3481,27 +3562,10 @@ async fn setup_mirror_test_env() -> (
 /// Shared `ChannelMessage` constructor core; the `gui_msg`/`telegram_msg`/ `voice_msg` wrappers
 /// differ only in `channel` and `reply_target`.
 fn test_msg(user_name: &str, content: &str, channel: &str, reply_target: &str) -> ChannelMessage {
-    ChannelMessage {
-        user_name: user_name.to_string(),
-        reply_target: reply_target.to_string(),
-        content: content.to_string(),
-        display_content: None,
-        channel: channel.to_string(),
-        workspace: "test".to_string(),
-        optimistic_id: None,
-        callback_query_id: None,
-        reply_reference: None,
-        chat_id: None,
-        message_id: None,
-        attachment_dirs: Vec::new(),
-        parts: Vec::new(),
-        update_date: None,
-        forwarded: false,
-        update_ids: Vec::new(),
-        dictated: false,
-        urgent: false,
-        article: false,
-    }
+    let mut message = ChannelMessage::new(user_name, channel, content);
+    message.reply_target = reply_target.to_string();
+    message.workspace = "test".to_string();
+    message
 }
 
 fn gui_msg(user_name: &str, content: &str) -> ChannelMessage {
@@ -3524,7 +3588,7 @@ async fn mirror_single_to_binding(
     let (sent, _lock) = setup_mirror_test_env().await;
     setup_user_with_telegram_binding(user_name, reply_target, user_name).await;
 
-    super::mirror_gui_message_to_telegram(msg).await;
+    crate::channels::mirror_to_user_channels(msg).await;
 
     let guard = sent.lock().unwrap_poison();
     let our_msgs: Vec<_> = guard
@@ -3572,7 +3636,7 @@ async fn assert_mirror_skips(setup: MirrorSkipSetup, msg: &ChannelMessage, reaso
     };
     // msg.user_name must match the setup user, or the filter matches nothing.
     assert_eq!(msg.user_name, user, "case {reason}");
-    super::mirror_gui_message_to_telegram(msg).await;
+    crate::channels::mirror_to_user_channels(msg).await;
     let guard = sent.lock().unwrap_poison();
     let our_msgs: Vec<_> = guard
         .iter()
@@ -3628,10 +3692,7 @@ async fn mirror_skips_guard_cases() {
     // A reply reference must NOT rescue an entirely-empty message: the pre-strip trimmed-empty
     // guard still skips it regardless of a reference.
     let mut empty_ref = gui_msg("skip_ew", "");
-    empty_ref.reply_reference = Some(crate::channels::ReplyReference {
-        author: "alice".to_string(),
-        snippet: "hi".to_string(),
-    });
+    empty_ref.reply_reference = Some(crate::channels::ReplyReference::new("alice", "hi"));
     assert_mirror_skips(
         MirrorSkipSetup::BoundTo("skip_ew", "target_empty_ws"),
         &empty_ref,
@@ -3652,7 +3713,7 @@ async fn sends_blockquote_to_single_binding() {
         mirrored.content,
         "<blockquote>\nHello, world!\n</blockquote>"
     );
-    assert!(mirrored.reply_markup.is_none());
+    assert!(mirrored.keyboard.is_none());
 }
 
 #[tokio::test]
@@ -3669,7 +3730,7 @@ async fn mirrors_voice_transcript_to_telegram() {
         mirrored.content,
         "<blockquote>\nRecord this voice note\n</blockquote>"
     );
-    assert!(mirrored.reply_markup.is_none());
+    assert!(mirrored.keyboard.is_none());
 }
 
 #[tokio::test]
@@ -3695,7 +3756,7 @@ async fn sends_to_multiple_telegram_bindings() {
         .expect("update_channel_contact_2");
 
     let msg = gui_msg("multi_user", "Hi both!");
-    super::mirror_gui_message_to_telegram(&msg).await;
+    crate::channels::mirror_to_user_channels(&msg).await;
 
     let guard = sent.lock().unwrap_poison();
     let our_msgs: Vec<_> = guard
@@ -3767,10 +3828,7 @@ async fn preserves_markdown_formatting_in_blockquote() {
 #[tokio::test]
 async fn mirrors_reply_reference_header() {
     let mut msg = gui_msg("ref_user", "hello");
-    msg.reply_reference = Some(crate::channels::ReplyReference {
-        author: "alice".to_string(),
-        snippet: "hi there".to_string(),
-    });
+    msg.reply_reference = Some(crate::channels::ReplyReference::new("alice", "hi there"));
     let mirrored = mirror_single_to_binding("ref_user", "unique_ref", &msg).await;
     assert_eq!(
         mirrored.content,
@@ -3879,24 +3937,21 @@ async fn the_model_pickers_carry_model_buttons_only() {
         ),
     ] {
         let keyboard = build_models_keyboard(is_image, user).await;
-        let rows = keyboard["inline_keyboard"]
-            .as_array()
-            .expect("the picker is an inline keyboard");
 
         let mut marked: Vec<String> = Vec::new();
-        for row in rows {
-            let buttons = row.as_array().expect("a row of buttons");
-            assert_eq!(buttons.len(), 1, "each model sits on its own row");
-            let payload = buttons[0]["callback_data"]
-                .as_str()
-                .expect("a callback payload");
+        for row in &keyboard.rows {
+            assert_eq!(row.len(), 1, "each model sits on its own row");
+            let button = &row[0];
+            let payload = button.payload.as_deref().expect("a callback payload");
             let model = payload
                 .strip_prefix(action_prefix)
                 .expect("the picker's own action");
-            let text = buttons[0]["text"].as_str().expect("a label");
-            let label = text.strip_prefix("\u{2713} ").unwrap_or(text);
+            let label = button
+                .label
+                .strip_prefix("\u{2713} ")
+                .unwrap_or(&button.label);
             assert_eq!(label, model, "a row is labelled with its model");
-            if label != text {
+            if label != button.label {
                 marked.push(model.to_string());
             }
         }
@@ -4502,7 +4557,7 @@ async fn an_article_reaches_the_pipeline_through_the_listener() {
 
     let msg = next_message(&mut rx, "the article").await;
     assert_eq!(msg.content, "Trip plan\n\n1. Book the train");
-    assert!(msg.article);
+    assert!(msg.rich);
     listener.abort();
 }
 
@@ -4626,8 +4681,8 @@ fn run(store: &TelegramIntakeStore, claim_label: &str, account: &str) -> Intake 
 /// production keeps — a short quiet window, the longer extended wait, and a ceiling above both. The
 /// observation bound the negative cases here take is the production [`QUIET_WINDOW`] twice, so it
 /// stays where production has it.
-fn check_windows() -> crate::channels::telegram_group::Windows {
-    crate::channels::telegram_group::Windows {
+fn check_windows() -> crate::channels::telegram::group::Windows {
+    crate::channels::telegram::group::Windows {
         quiet: Duration::from_millis(300),
         extended: Duration::from_millis(600),
         ceiling: Duration::from_millis(1500),
@@ -4734,7 +4789,7 @@ async fn restart_takes_up_the_event_a_previous_listener_held() {
     assert_eq!(msg.content, "hello");
     assert_eq!(msg.channel, "telegram");
     assert!(
-        msg.update_ids.is_empty(),
+        msg.intake.is_empty(),
         "the hand-over must settle the entries it carries"
     );
 
@@ -4888,7 +4943,7 @@ async fn a_token_change_hands_over_what_the_replaced_listener_held_once() {
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let new: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-b", &fake, &store));
-    let registry = crate::ChannelRegistry::default();
+    let registry = crate::channels::ChannelRegistry::default();
     registry.register(std::sync::Arc::clone(&old));
     let frames = registry.replaced("telegram");
     registry.replace(std::sync::Arc::clone(&new));
@@ -4901,9 +4956,12 @@ async fn a_token_change_hands_over_what_the_replaced_listener_held_once() {
     })
     .await;
     assert!(
-        tokio::time::timeout(crate::channels::telegram_group::QUIET_WINDOW * 2, rx.recv())
-            .await
-            .is_err(),
+        tokio::time::timeout(
+            crate::channels::telegram::group::QUIET_WINDOW * 2,
+            rx.recv()
+        )
+        .await
+        .is_err(),
         "a recovered event must be handed on exactly once"
     );
     listener.abort();
@@ -4921,7 +4979,7 @@ async fn a_clear_then_set_releases_both_waiters_and_keeps_its_channel() {
     fake.push_batch("token-a", vec![test_update(&[])]);
     let (store, _dir) = test_store().await;
 
-    let registry = crate::ChannelRegistry::default();
+    let registry = crate::channels::ChannelRegistry::default();
 
     // The cleared listener holds a burst it cannot hand on: no pipeline room, so its frame is open.
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -4998,7 +5056,7 @@ async fn a_hand_over_never_stops_the_channel_it_is_about_to_start() {
     fake.push_batch("token-a", vec![test_text_update(1, "own")]);
     let (store, _dir) = test_store().await;
 
-    let registry = crate::ChannelRegistry::default();
+    let registry = crate::channels::ChannelRegistry::default();
     let frames = registry.replaced("telegram");
     let new: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-a", &fake, &store));
     // Two saves in a row, each replacing what the one before built: the second replaces `new`.
@@ -5033,7 +5091,7 @@ async fn a_cleared_token_takes_its_channel_out_of_the_registry() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
     let (store, _dir) = test_store().await;
 
-    let registry = crate::ChannelRegistry::default();
+    let registry = crate::channels::ChannelRegistry::default();
     let old: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-a", &fake, &store));
     registry.register(std::sync::Arc::clone(&old));
 
@@ -5064,7 +5122,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
     fake.push_batch("token-d", vec![test_text_update(4, "from-d")]);
     let (store, _dir) = test_store().await;
 
-    let registry = crate::ChannelRegistry::default();
+    let registry = crate::channels::ChannelRegistry::default();
 
     // The listener every save replaces holds a burst it cannot hand on (no pipeline room).
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -5084,10 +5142,14 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
     })
     .await;
 
-    let first: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-b", &fake, &store));
-    let second: std::sync::Arc<dyn Channel> =
-        std::sync::Arc::new(channel("token-c", &fake, &store));
-    let third: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-d", &fake, &store));
+    let first_channel = std::sync::Arc::new(channel("token-b", &fake, &store));
+    let second_channel = std::sync::Arc::new(channel("token-c", &fake, &store));
+    let third_channel = std::sync::Arc::new(channel("token-d", &fake, &store));
+    // The registry takes each as the interface; the checks below also hold the concrete channel,
+    // because only it can say whether its own listener began.
+    let first = std::sync::Arc::clone(&first_channel) as std::sync::Arc<dyn Channel>;
+    let second = std::sync::Arc::clone(&second_channel) as std::sync::Arc<dyn Channel>;
+    let third = std::sync::Arc::clone(&third_channel) as std::sync::Arc<dyn Channel>;
     let frames = registry.replaced("telegram");
 
     let (tx_first, mut rx_first) = tokio::sync::mpsc::channel(8);
@@ -5115,14 +5177,9 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
     // While the frame holding the event stays open, no later save's listener may begin, on pain of
     // taking that event over as it is handed on. The check holds the frame open while it looks, and
     // the negative wait is the shape the property takes: `probe` must not come true.
-    let save_listeners = [&first, &second, &third].map(|channel| {
-        channel
-            .as_any()
-            .downcast_ref::<TelegramChannel>()
-            .expect("the check's own channel")
-    });
+    let save_listeners = [&first_channel, &second_channel, &third_channel];
     assert!(
-        tokio::time::timeout(crate::channels::telegram_group::QUIET_WINDOW * 2, async {
+        tokio::time::timeout(crate::channels::telegram::group::QUIET_WINDOW * 2, async {
             while !save_listeners.iter().any(|listener| listener.running()) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -5170,7 +5227,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         "the event the replaced frame handed on must not reach the listener that came last: {carried:?}"
     );
     let handed_on_twice = tokio::time::timeout(
-        crate::channels::telegram_group::QUIET_WINDOW * 2,
+        crate::channels::telegram::group::QUIET_WINDOW * 2,
         rx_third.recv(),
     )
     .await;
@@ -5183,8 +5240,11 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         (&mut rx_first, "the first save's channel"),
         (&mut rx_second, "the second save's channel"),
     ] {
-        while let Ok(Some(msg)) =
-            tokio::time::timeout(crate::channels::telegram_group::QUIET_WINDOW * 2, rx.recv()).await
+        while let Ok(Some(msg)) = tokio::time::timeout(
+            crate::channels::telegram::group::QUIET_WINDOW * 2,
+            rx.recv(),
+        )
+        .await
         {
             let carried: Vec<&str> = std::iter::once(msg.content.as_str())
                 .chain(msg.parts.iter().map(|part| part.content.as_str()))
@@ -5304,9 +5364,12 @@ async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on
         let _ = replacement.listen(tx).await;
     });
     assert!(
-        tokio::time::timeout(crate::channels::telegram_group::QUIET_WINDOW * 2, rx.recv())
-            .await
-            .is_err(),
+        tokio::time::timeout(
+            crate::channels::telegram::group::QUIET_WINDOW * 2,
+            rx.recv()
+        )
+        .await
+        .is_err(),
         "the replacement must not hand on what the cancelled frame already settled"
     );
     listener.abort();
@@ -5386,15 +5449,6 @@ async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on()
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
-    /// Restores the process-global drain flag even when an assertion fails: a flag left set would
-    /// misclassify every later check that consults it.
-    struct DrainRestored;
-    impl Drop for DrainRestored {
-        fn drop(&mut self) {
-            crate::shutdown::drain_clear();
-        }
-    }
-
     let fake = FakeTelegram::start(&[("token-a", 700)]);
     fake.push_batch("token-a", vec![test_update(&[])]);
     let (store, _dir) = test_store().await;
@@ -5424,8 +5478,7 @@ async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
     .await;
     let polls_before = fake.count("getUpdates");
 
-    let _restored = DrainRestored;
-    crate::shutdown::drain_begin();
+    let _drain = crate::util::test::DrainGuard::begin();
 
     // The listener cannot finish here: its frame is the collector's, still holding the burst, so an
     // await would hang rather than fail. What the check can see while the frame is open is that the

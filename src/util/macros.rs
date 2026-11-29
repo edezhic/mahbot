@@ -83,7 +83,7 @@ macro_rules! columns {
 /// # Generated items
 ///
 /// The macro generates:
-/// - `#[derive(Clone, Debug)] pub struct $Store { pub(crate) conn: Connection }`
+/// - `#[derive(Clone, Debug)] pub struct $Store { pub conn: Connection }`
 /// - `impl $Store { pub async fn open(root: &Path) -> anyhow::Result<Self> { … } }`
 /// - A `static` [`OnceCell`] plus a `store()` accessor returning `&'static $Store`
 ///
@@ -109,7 +109,9 @@ macro_rules! define_store {
         $(#[$attr])*
         #[derive(Clone, Debug)]
         $vis struct $ty {
-            pub(crate) conn: $crate::db::Connection,
+            /// The store's connection. `pub` rather than `pub(crate)` so a store written outside
+            /// this crate can be built on the same handle.
+            pub conn: $crate::db::Connection,
         }
 
         impl $ty {

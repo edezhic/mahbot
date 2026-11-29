@@ -173,14 +173,65 @@ mod tests {
         command
     }
 
+    /// How long a child may run before it is killed: each one boots or refuses in seconds, and the
+    /// harness must never wait on one that wedged — these drivers hold the blocking env lock while
+    /// it runs, so a stuck child would park every later test that needs the same lock.
+    const CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+    /// Run `command` to completion, collecting its output like [`Command::output`] but killing it at
+    /// [`CHILD_TIMEOUT`] so a wedged child fails the test instead of hanging the run.
+    fn bounded_output(command: &mut Command) -> std::process::Output {
+        fn drain(stream: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+            let mut stream = stream;
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut stream, &mut buf);
+                buf
+            })
+        }
+
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the child");
+        let stdout = drain(child.stdout.take().expect("piped stdout"));
+        let stderr = drain(child.stderr.take().expect("piped stderr"));
+        let deadline = std::time::Instant::now() + CHILD_TIMEOUT;
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll the child") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                timed_out = true;
+                let _ = child.kill();
+                break child.wait().expect("reap the killed child");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let output = std::process::Output {
+            status,
+            stdout: stdout.join().expect("join the stdout reader"),
+            stderr: stderr.join().expect("join the stderr reader"),
+        };
+        assert!(
+            !timed_out,
+            "the child did not finish within {CHILD_TIMEOUT:?}:\n{}",
+            child_text(&output)
+        );
+        output
+    }
+
     /// Run the store bring-up in a child: creates the stores on a fresh root, and must refuse a
     /// root whose store another process holds.
     fn boot_stores(home: &tempfile::TempDir) -> std::process::Output {
-        child(home)
+        let mut command = child(home);
+        command
             .args(["--ignored", "--nocapture", "store_boot_child"])
-            .env(BOOT_CHILD_ENV, "1")
-            .output()
-            .expect("spawn the store boot child")
+            .env(BOOT_CHILD_ENV, "1");
+        bounded_output(&mut command)
     }
 
     /// The `core.db*` entries of a store directory (see [`dir_fingerprint`]).
@@ -238,11 +289,11 @@ mod tests {
         // under it.
         let _env = crate::util::test::env_lock().lock().unwrap_poison();
         let home = tempfile::TempDir::new().expect("hermetic home");
-        let output = child(&home)
+        let mut command = child(&home);
+        command
             .args(["--ignored", "--nocapture", "store_lock_check_child"])
-            .env(CHILD_ENV, "1")
-            .output()
-            .expect("spawn the child store-lock check");
+            .env(CHILD_ENV, "1");
+        let output = bounded_output(&mut command);
         let text = child_text(&output);
         assert!(
             output.status.success(),

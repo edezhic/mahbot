@@ -473,53 +473,27 @@ impl Tool for DocumentTool {
     }
 }
 
-/// A call's arguments flattened for the dispatch: the nested
-/// `{"action": {"pdf_rotate": {…}}}` shape and the chrome-shaped one both land here,
-/// with the shared `file_name` merged in; anything else is refused.
+/// A call's arguments flattened for the dispatch: the nested `{"action": {"pdf_rotate": {…}}}` shape
+/// and the chrome-shaped one both land here. The spellings are `super::flatten_action`'s — the same
+/// resolution the arming check reads a call through, so the two cannot drift — and the refusal is
+/// this tool's own, because it can list its actions.
+///
+/// An action-level `file_name` wins over one stated beside the action, because the action's own
+/// fields are extended last: the schema declares `file_name` at the tool's level, so a call stating
+/// both is already one the caller composed by hand.
 fn normalize_call(args: &Value) -> Result<Value> {
-    let nested_shape = || {
-        anyhow::anyhow!(
-            "usage: \"action\" must name one of {} as a string with the action's own arguments \
-             beside it, or as an object naming one action — hint: like {{\"action\": \"pdf_rotate\", \
-             \"path\": \"…\", \"degrees\": 90}} or {{\"action\": {{\"pdf_rotate\": {{…}}}}}}",
-            ACTIONS.join(", ")
-        )
-    };
-    let flattened = |name: &str, fields: &serde_json::Map<String, Value>| {
-        // The caller's other top-level keys come along; one the action does not take is
-        // refused by name afterwards.
-        let object = args
-            .as_object()
-            .expect("a call whose action matched is an object");
-        let mut flat = object
-            .iter()
-            .filter(|(key, _)| key.as_str() != "action" && key.as_str() != name)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<serde_json::Map<String, Value>>();
-        flat.extend(fields.clone());
-        flat.insert("action".to_owned(), json!(name));
-        if let Some(file_name) = args.get("file_name") {
-            flat.insert("file_name".to_owned(), file_name.clone());
-        }
-        Value::Object(flat)
-    };
-    match args.get("action") {
-        // The flat call, and the chrome-shaped one whose arguments sit under the
-        // action's key.
-        Some(Value::String(name)) => match args.get(name.as_str()) {
-            Some(Value::Object(fields)) => Ok(flattened(name, fields)),
-            _ => Ok(args.clone()),
-        },
-        // The nested call the schema describes: the one key names the action.
-        Some(Value::Object(action)) if action.len() == 1 => {
-            let (name, fields) = action.iter().next().expect("one key");
-            match fields {
-                Value::Object(fields) => Ok(flattened(name, fields)),
-                _ => Err(nested_shape()),
-            }
-        }
-        _ => Err(nested_shape()),
-    }
+    super::flatten_action(args)
+        .ok()
+        .filter(|call| call.get("action").and_then(Value::as_str).is_some())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "usage: \"action\" must name one of {} as a string with the action's own arguments \
+                 beside it, or as an object naming one action — hint: like {{\"action\": \
+                 \"pdf_rotate\", \"path\": \"…\", \"degrees\": 90}} or {{\"action\": \
+                 {{\"pdf_rotate\": {{…}}}}}}",
+                ACTIONS.join(", ")
+            )
+        })
 }
 
 /// Refuse an argument the action does not take: the interface is the contract, so a
@@ -5718,6 +5692,10 @@ mod tests {
             let err = normalize_call(&bad).expect_err("a shape the tool cannot read");
             assert!(err.to_string().contains("\"action\""), "{bad}: {err}");
         }
+        // A call naming no action at all is answered with the actions it could name, which the
+        // generic "missing required field" refusal cannot.
+        let err = normalize_call(&json!({ "path": "a.pdf" })).expect_err("a call with no action");
+        assert!(err.to_string().contains("pdf_rotate"), "{err}");
 
         // Dispatch follows the normalisation: the nested call meets the same refusal the flat one
         // does.

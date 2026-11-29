@@ -103,7 +103,7 @@ fn chat_history_entry_from_row(row: &Row) -> Result<ChatHistoryEntry> {
     let reply_author = row.get::<Option<String>>(COL_CH_REPLY_AUTHOR)?;
     let reply_snippet = row.get::<Option<String>>(COL_CH_REPLY_SNIPPET)?;
     let reply_reference = match (reply_author, reply_snippet) {
-        (Some(author), Some(snippet)) => Some(ReplyReference { author, snippet }),
+        (Some(author), Some(snippet)) => Some(ReplyReference::new(author, snippet)),
         _ => None,
     };
     Ok(ChatHistoryEntry {
@@ -564,10 +564,10 @@ mod tests {
                 broadcast_id: None,
                 workspace: "ws1".to_string(),
                 timestamp: Some(crate::db::now()),
-                reply_reference: Some(crate::channels::ReplyReference {
-                    author: "bob".to_string(),
-                    snippet: "earlier message".to_string(),
-                }),
+                reply_reference: Some(crate::channels::ReplyReference::new(
+                    "bob",
+                    "earlier message",
+                )),
             })
             .await
             .expect("insert should succeed");

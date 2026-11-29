@@ -53,6 +53,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::channels::channel_registry;
 use crate::config::CONFIG;
 use crate::util::UnwrapPoison;
 
@@ -348,7 +349,7 @@ pub(crate) async fn prepare_for_boot() -> Boot {
 
     if migrate::pending() {
         migrate::resume().await;
-        if crate::channel_registry().get("telegram").is_some() {
+        if channel_registry().get("telegram").is_some() {
             return Boot::Running;
         }
     }
@@ -416,17 +417,17 @@ fn api_cause(reason: &str) -> &str {
         .map_or(reason, |(_, cause)| cause)
 }
 
-/// Send one chat notice to the owner's own Telegram chat, when there is one.
+/// Send one chat notice to the owner, on the channels the account is bound to.
 ///
-/// Best-effort: `false` means no owner chat could be resolved or the send failed,
-/// and only the caller knows whether that is worth persisting.
+/// Best-effort: `false` means the owner could not be reached, and only the caller knows whether
+/// that is worth persisting.
 async fn send_owner_notice(text: &str) -> bool {
-    let Some(target) = crate::self_update::resolve_admin_telegram_target().await else {
-        tracing::info!("telegram-bot-api: no owner chat to notify");
-        return false;
-    };
-    match crate::channels::telegram::send_direct(&target, text.to_string(), None).await {
-        Ok(()) => true,
+    match crate::channels::notify_user(crate::users::ADMIN_USER_NAME, text).await {
+        Ok(crate::channels::Delivery::Delivered) => true,
+        Ok(crate::channels::Delivery::Unbound) => {
+            tracing::info!("telegram-bot-api: no owner channel to notify");
+            false
+        }
         Err(e) => {
             tracing::warn!(error = %e, "telegram-bot-api: the owner could not be notified");
             false
@@ -480,7 +481,7 @@ pub(crate) async fn request_switch(target: Mode) -> anyhow::Result<bool> {
 ///
 /// Its whole cost when everything is fine is one tokenless request a minute, and
 /// a `getMe` every five minutes to catch a server that answers but refuses the bot.
-pub(crate) async fn run_supervisor() {
+pub async fn run_supervisor() {
     let mut backoff = 0usize;
     // `None` means nothing is scheduled: the steady state wakes on the liveness
     // minute alone, and only a restart that failed wakes the loop earlier.
@@ -731,7 +732,7 @@ fn parse_version(reported: &str) -> Option<semver::Version> {
     crate::util::managed_bin::parse_short_version(numeric)
 }
 
-pub(crate) async fn stop_for_exit() {
+pub async fn stop_for_exit() {
     if configured_mode() == Mode::Local || server::read_record().is_some() {
         server::stop().await;
     }

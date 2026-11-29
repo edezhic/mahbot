@@ -632,7 +632,10 @@ mod tests {
 
         drain_once(&conn).await.unwrap();
 
-        let event = rx.recv().await.expect("change event");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the change event must arrive in time")
+            .expect("change event");
         assert_eq!(event.table, "t");
         assert_eq!(event.change_type, ChangeType::Insert);
         assert_eq!(event.pk, Pk::Text("mahbot-t".into()));

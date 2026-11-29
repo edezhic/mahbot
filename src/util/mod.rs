@@ -8,7 +8,7 @@ pub(crate) mod error;
 pub(crate) mod excerpt;
 pub(crate) mod folder_name;
 pub(crate) mod html;
-pub(crate) mod http;
+pub mod http;
 pub(crate) mod json;
 pub(crate) mod leftover_channels;
 pub mod lock;
@@ -1230,34 +1230,6 @@ pub(crate) const DELIVERABLE_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg",
 /// The product-level cap on one file wherever the product bounds one: the composer's attach limit,
 /// the read tool's document-container cap and the document tool's input cap. Not a transfer limit.
 pub(crate) const FILE_MAX_BYTES: u64 = 50 * 1024 * 1024;
-
-pub(crate) const TELEGRAM_FILES_DIR: &str = "mahbot_telegram_files";
-
-/// The temp directory inbound Telegram attachments are downloaded into: the receive path writes
-/// each message's attachments into its own `telegram_staging_dir_name` subdirectory below this
-/// root, and that is the inbound containment root for reading, copying and deleting. Under
-/// `cfg(test)` this resolves below the process-level test root: a test process can inherit the
-/// daemon's pinned `TMPDIR`, and a fixture must never touch a live daemon's directory.
-#[must_use]
-pub(crate) fn telegram_files_root() -> std::path::PathBuf {
-    #[cfg(test)]
-    {
-        crate::util::test::test_root().join(TELEGRAM_FILES_DIR)
-    }
-    #[cfg(not(test))]
-    {
-        std::env::temp_dir().join(TELEGRAM_FILES_DIR)
-    }
-}
-
-/// Name of the per-message subdirectory of `telegram_files_root` holding one message's inbound
-/// attachments. The producer — the Telegram receive path or the desktop composer — names the
-/// directory with it and records it on the message, so containment compares against the name
-/// created.
-#[must_use]
-pub(crate) fn telegram_staging_dir_name(chat_id: &str, message_id: i64) -> String {
-    format!("msg_{chat_id}_{message_id}")
-}
 
 /// A path's extension in the one form every format decision compares: lowercased, and `None` when
 /// the name carries none — a trailing dot included, which [`std::path::Path::extension`] reports as

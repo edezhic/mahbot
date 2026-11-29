@@ -83,7 +83,7 @@
 //! root — and the temp roots are removed before the lock release and spawn (see
 //! [`finalize_update_and_restart`]).
 
-use crate::ChannelMessage;
+use crate::channels::ChannelMessage;
 use crate::util::UnwrapPoison;
 use anyhow::{Context, Result, anyhow};
 use std::ffi::OsStr;
@@ -1412,7 +1412,7 @@ const SECOND_COPY_REMAINS: UnfinishedStep = UnfinishedStep {
 /// ([`crate::logs::IssueWrite::NotRecorded`]), because this path exits right after.
 /// Which notifies: only a row this call wrote; one the store already holds was told by
 /// the run that recorded it.
-async fn record_update_unfinished(admin_target: Option<&str>, step: UnfinishedStep) {
+async fn record_update_unfinished(step: UnfinishedStep) {
     let recorded = crate::logs::record_issue_once(
         UPDATE_UNFINISHED_MESSAGE,
         step.reason,
@@ -1439,7 +1439,7 @@ async fn record_update_unfinished(admin_target: Option<&str>, step: UnfinishedSt
         return;
     }
     let message = format!("⚠️ {UPDATE_UNFINISHED_MESSAGE}: {}.", step.reason);
-    notify_admin(&message, admin_target).await;
+    notify_admin(&message).await;
 }
 
 /// Set while [`execute_update`] runs its finalizing window (drain through `exit(0)`).
@@ -1472,25 +1472,6 @@ async fn verify_cargo_on_path(action: &str) -> Result<()> {
         Ok(status) if status.success() => Ok(()),
         _ => anyhow::bail!("cargo not found on PATH — cannot {action}"),
     }
-}
-
-/// Resolve the admin Telegram reply target, logging why when notifications cannot be
-/// sent. Per call — a DB round trip to find the admin and its channel bindings — and
-/// shared by both update paths.
-async fn resolve_update_admin_target() -> Option<String> {
-    let admin_target = resolve_admin_telegram_target().await;
-    if admin_target.is_none() {
-        if crate::config::CONFIG.telegram_bot_token().is_none() {
-            info!("No Telegram bot token configured — skipping update notifications");
-        } else {
-            warn!(
-                "Admin account 'admin' has no Telegram channel binding with a reply_target. \
-                 Update notifications will be skipped. \
-                 Bind a Telegram channel to the admin to receive update notifications."
-            );
-        }
-    }
-    admin_target
 }
 
 /// Execute a self-update, dispatching on the update mode: a source tree builds into a
@@ -1563,13 +1544,7 @@ async fn execute_source_tree_update() -> Result<()> {
 
     verify_cargo_on_path("build from source").await?;
 
-    let admin_target = resolve_update_admin_target().await;
-
-    notify_admin(
-        "🔄 Update started — building from source…",
-        admin_target.as_deref(),
-    )
-    .await;
+    notify_admin("🔄 Update started — building from source…").await;
 
     // Held in scope so an install/spawn failure RAII-cleans them; `exit(0)` on success
     // bypasses RAII, so the finalize tail removes them before the lock release and
@@ -1607,12 +1582,7 @@ async fn execute_source_tree_update() -> Result<()> {
     .await?;
 
     let fresh_binary = temp_bin_path(&install_root);
-    finalize_source_tree_update(
-        &fresh_binary,
-        admin_target.as_deref(),
-        vec![install_root, build_dir],
-    )
-    .await
+    finalize_source_tree_update(&fresh_binary, vec![install_root, build_dir]).await
 }
 
 /// The downloaded-copy self-update: fetch this system's ready-made release file, extract
@@ -1653,23 +1623,18 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
         latest
     };
 
-    // The admin every notification goes to, and the file the new version goes in place
-    // of — or is placed at: the standard per-user programs location the install scripts
-    // use. A location that cannot be resolved cannot be written to either, so it is the
-    // same failing step as a placement that fails, and nothing is downloaded.
-    let admin_target = resolve_update_admin_target().await;
+    // The file the new version goes in place of — or is placed at: the standard per-user
+    // programs location the install scripts use. A location that cannot be resolved cannot be
+    // written to either, so it is the same failing step as a placement that fails, and nothing
+    // is downloaded.
     let Some(dest) = crate::util::managed_bin::mahbot_install_dir()
         .map(|dir| dir.join(crate::util::managed_bin::product_file_name()))
     else {
-        record_update_unfinished(admin_target.as_deref(), STANDARD_DIR_UNUSABLE).await;
+        record_update_unfinished(STANDARD_DIR_UNUSABLE).await;
         anyhow::bail!("The standard install location could not be resolved — no update was made.");
     };
 
-    notify_admin(
-        "🔄 Update started — downloading the new version…",
-        admin_target.as_deref(),
-    )
-    .await;
+    notify_admin("🔄 Update started — downloading the new version…").await;
 
     // The temp dir is held in scope for the whole update (RAII on error; removed in the
     // finalize tail, before the lock release and spawn).
@@ -1719,13 +1684,13 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
         // The running file IS the standard location, so the swap rewrites it in place. A swap that
         // fails leaves the copy that is there working.
         if let Err(e) = self_replace::self_replace(&fresh) {
-            record_update_unfinished(admin_target.as_deref(), STANDARD_DIR_UNUSABLE).await;
+            record_update_unfinished(STANDARD_DIR_UNUSABLE).await;
             return Err(e).with_context(|| format!("Failed to swap binary at {}", fresh.display()));
         }
         (current_exe, false)
     } else {
         if let Err(reason) = crate::util::managed_bin::place_extracted(&fresh, &dest) {
-            record_update_unfinished(admin_target.as_deref(), STANDARD_DIR_UNUSABLE).await;
+            record_update_unfinished(STANDARD_DIR_UNUSABLE).await;
             anyhow::bail!("Could not put the new version at the standard location: {reason}");
         }
         (dest.clone(), true)
@@ -1740,23 +1705,23 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
     // failure carries the platform's own path and all.
     if relocated && let Err(e) = self_replace::self_delete() {
         debug!(error = %e, "Could not remove the copy this instance came from");
-        record_update_unfinished(admin_target.as_deref(), SECOND_COPY_REMAINS).await;
+        record_update_unfinished(SECOND_COPY_REMAINS).await;
     }
     if let Some(legacy) = legacy_copy(&dest)
         && let Err(e) = fs::remove_file(&legacy)
     {
         debug!(error = %e, "Could not remove the copy the old way of installing left behind");
-        record_update_unfinished(admin_target.as_deref(), SECOND_COPY_REMAINS).await;
+        record_update_unfinished(SECOND_COPY_REMAINS).await;
     }
 
     // Recorded for the first start of the new version; a release carrying no list is
     // recorded without one, and that start asks again. Neither case can fail the update.
     capture_update_announcement(crate::config_db::store(), &version, changes).await;
 
-    // Before the shutdown in [`finalize_update_and_restart`]: the Telegram channel must
+    // Before the shutdown in [`finalize_update_and_restart`]: the owner's channels must
     // still be live.
-    notify_admin(UPDATE_DOWNLOAD_COMPLETE_MSG, admin_target.as_deref()).await;
-    notify_admin(UPDATE_RESTART_MSG, admin_target.as_deref()).await;
+    notify_admin(UPDATE_DOWNLOAD_COMPLETE_MSG).await;
+    notify_admin(UPDATE_RESTART_MSG).await;
 
     // The temp dir is never the spawn target: that is always the file the update left in place.
     finalize_update_and_restart(&spawn_path, vec![temp_dir.path().to_path_buf()]).await
@@ -1804,7 +1769,6 @@ fn temp_bin_path(install_root: &Path) -> PathBuf {
 /// RAII on the success path.
 async fn finalize_source_tree_update(
     fresh_binary: &Path,
-    admin_target: Option<&str>,
     cleanup_paths: Vec<PathBuf>,
 ) -> Result<()> {
     let len = fs::metadata(fresh_binary)
@@ -1822,10 +1786,10 @@ async fn finalize_source_tree_update(
     self_replace::self_replace(fresh_binary)
         .with_context(|| format!("Failed to swap binary at {}", fresh_binary.display()))?;
 
-    // Both before the shutdown in [`finalize_update_and_restart`]: the Telegram channel
+    // Both before the shutdown in [`finalize_update_and_restart`]: the owner's channels
     // must still be live.
-    notify_admin(UPDATE_BUILD_COMPLETE_MSG, admin_target).await;
-    notify_admin(UPDATE_RESTART_MSG, admin_target).await;
+    notify_admin(UPDATE_BUILD_COMPLETE_MSG).await;
+    notify_admin(UPDATE_RESTART_MSG).await;
 
     finalize_update_and_restart(&current_exe, cleanup_paths).await
 }
@@ -1895,7 +1859,7 @@ async fn finalize_update_and_restart(spawn_path: &Path, cleanup_paths: Vec<PathB
     // The local Bot API server is a child of this process and this exit runs no
     // destructors: stopped BEFORE the lock is released, so the replacement cannot adopt
     // a server this process is about to kill.
-    crate::channels::stop_telegram_server().await;
+    crate::telegram_bot_api::stop_for_exit().await;
 
     release_instance_lock().await;
 
@@ -2042,41 +2006,19 @@ async fn run_cargo_with_timeout(
     }
 }
 
-/// The admin's Telegram reply target: `Some` only when a bot token is configured and the
-/// admin account has a Telegram binding with a non-null `reply_target`.
-pub async fn resolve_admin_telegram_target() -> Option<String> {
-    let _ = crate::config::CONFIG.telegram_bot_token()?;
-
-    let store = crate::users::store();
-    let bindings = store
-        .get_user_channels(crate::users::ADMIN_USER_NAME)
-        .await
-        .ok()?;
-    bindings
-        .into_iter()
-        .find(|b| b.channel == "telegram" && b.reply_target.is_some())
-        .and_then(|b| b.reply_target)
-}
-
-/// Send a notification to the admin via Telegram. Delivery does not depend on a
-/// registered listener: the transport falls back to a one-off channel on the base the
-/// current mode serves when none is registered, which is the case of a switch having
-/// taken the listener away. A failed send is logged and left alone, and this never waits
-/// — the one notice that must arrive waits for the transport itself (see
-/// [`announce_startup`]).
-pub async fn notify_admin(message: &str, target: Option<&str>) {
-    let Some(recipient) = target else {
-        return;
-    };
-
-    if let Err(e) =
-        crate::channels::telegram::send_direct(recipient, message.to_string(), None).await
-    {
+/// Send a notification to the admin, on every channel the account is bound to. A failed send is
+/// logged and left alone, and this never waits — the one notice that must arrive waits for the
+/// owner's channels itself (see [`announce_startup`]).
+///
+/// A notice with nowhere to go is not a fault: an admin with no channel binding is a dashboard-only
+/// install, so [`crate::channels::Delivery::Unbound`] produces no line at all.
+pub async fn notify_admin(message: &str) {
+    if let Err(e) = crate::channels::notify_user(crate::users::ADMIN_USER_NAME, message).await {
         error!(error = %e, "Failed to send update notification to admin");
     }
 }
 
-/// Compose the Telegram failure text: the marker plus one plain statement of what failed.
+/// Compose the update-failure text: the marker plus one plain statement of what failed.
 /// A failed cargo step names itself (see [`CargoStepFailure`]); every other failure
 /// reports its own error text. Shared by the three user-facing entry points, so the
 /// `/update` command, the window's button and the unattended trigger report the same
@@ -2090,12 +2032,11 @@ pub(crate) fn update_failure_notification(err: &anyhow::Error) -> String {
 }
 
 /// Report a failed update to the admin exactly as the manual callers do: the shared
-/// failure line, to the admin's bound Telegram target. For the callers with no surface
+/// failure line, to every channel the admin's account is bound to. For the callers with no surface
 /// of their own — the unattended trigger and the window's error toast — so a failure is
 /// never silent, and a caller that reports here composes no second sentence about it.
 pub(crate) async fn report_update_failure(err: &anyhow::Error) {
-    let admin_target = resolve_update_admin_target().await;
-    notify_admin(&update_failure_notification(err), admin_target.as_deref()).await;
+    notify_admin(&update_failure_notification(err)).await;
 }
 
 /// The ordinary "back online" start-up line, naming the running version's build — what
@@ -2113,20 +2054,21 @@ pub fn back_online_message(started_paused: bool) -> String {
 }
 
 /// Tell the owner this process is up, with the start-up line above. The notice waits for
-/// the transport first: the self-hosted address is published only once the server this
-/// same process starts has answered, so such a start always opens a window in which
-/// nothing can be sent. That wait is this notice's own — [`notify_admin`] serves the
-/// whole update flow and must not wait — and only shutdown ends it, so a slow server
-/// delays the notice rather than losing it.
+/// the owner's channels first: a listener prepares what it needs — the self-hosted server installs
+/// and starts, and only then does the channel register — so such a start always opens a window in
+/// which nothing can be sent. That wait is this notice's own — [`notify_admin`] serves the whole
+/// update flow and must not wait — and it ends only with the process, or with a channel that is
+/// registered but reports itself not ready, which is sent to anyway: a slow server delays the
+/// notice rather than losing it.
+///
+/// An admin with no channel to take it (a dashboard-only install) produces nothing: there was
+/// nothing to wait for and nothing to send.
 pub async fn announce_startup(started_paused: bool) {
-    let Some(target) = resolve_admin_telegram_target().await else {
-        return;
-    };
     // A wait that ends with the process is a notice nobody is left to read.
-    if !crate::channels::telegram::wait_for_transport().await {
+    if !crate::channels::wait_for_user_delivery(crate::users::ADMIN_USER_NAME).await {
         return;
     }
-    notify_admin(&back_online_message(started_paused), Some(&target)).await;
+    notify_admin(&back_online_message(started_paused)).await;
 }
 
 /// Reply used when a command requires the admin, shared by the bin's dispatch and the
@@ -2148,23 +2090,19 @@ const UPDATE_IN_PROGRESS_MSG: &str =
 /// confirmation modal — invoking `/update` from Telegram is itself sufficient.
 pub async fn handle_update_command(msg: &ChannelMessage) {
     if !crate::users::is_admin(&msg.user_name).await {
-        crate::channels::telegram::send_reply(&msg.reply_target, ADMIN_ONLY_CMD_MSG).await;
+        let _ = crate::channels::reply_to(msg, ADMIN_ONLY_CMD_MSG).await;
         return;
     }
 
     // Fast path for an already-running update, then the atomic claim below.
     let availability = update_availability();
     if availability.in_progress {
-        crate::channels::telegram::send_reply(&msg.reply_target, UPDATE_IN_PROGRESS_MSG).await;
+        let _ = crate::channels::reply_to(msg, UPDATE_IN_PROGRESS_MSG).await;
         return;
     }
 
     if !should_show_update(availability) {
-        crate::channels::telegram::send_reply(
-            &msg.reply_target,
-            "No update is available at the moment.",
-        )
-        .await;
+        let _ = crate::channels::reply_to(msg, "No update is available at the moment.").await;
         return;
     }
 
@@ -2176,11 +2114,7 @@ pub async fn handle_update_command(msg: &ChannelMessage) {
     if update_mode() == UpdateMode::SourceTree
         && let Err(e) = verify_cargo_on_path("perform the update").await
     {
-        crate::channels::telegram::send_reply(
-            &msg.reply_target,
-            &format!("Cannot start the update: {e}"),
-        )
-        .await;
+        let _ = crate::channels::reply_to(msg, format!("Cannot start the update: {e}")).await;
         return;
     }
 
@@ -2188,30 +2122,40 @@ pub async fn handle_update_command(msg: &ChannelMessage) {
     // the pre-check above and then lose `UPDATE_MUTEX.try_lock` inside `execute_update`,
     // reported as "An update is already in progress."
     if !claim_update_start() {
-        crate::channels::telegram::send_reply(&msg.reply_target, UPDATE_IN_PROGRESS_MSG).await;
+        let _ = crate::channels::reply_to(msg, UPDATE_IN_PROGRESS_MSG).await;
         return;
     }
 
-    crate::channels::telegram::send_reply(
-        &msg.reply_target,
+    let _ = crate::channels::reply_to(
+        msg,
         "✅ Update triggered — it will run in the background and restart the daemon when complete.",
     )
     .await;
 
     // Fire-and-forget: the update must not block the dispatch loop. Progress
-    // notifications route via the normal update notification path (the admin's
-    // bound Telegram target); on failure the invoking admin is
-    // also told directly so a non-primary invoker isn't left guessing.
+    // notifications route via the normal update notification path (every channel the
+    // admin is bound to); on failure the chat that invoked the update is also told
+    // directly so a non-primary invoker isn't left guessing.
+    let invoker_channel = msg.channel.clone();
     let invoker_target = msg.reply_target.clone();
     tokio::spawn(async move {
         if let Err(e) = execute_update(None).await {
-            // Single failure report: the admin's bound Telegram target (the normal update
-            // notification path), plus the invoking admin when they differ.
+            // Single failure report: the admin's channels (the normal update notification
+            // path), plus the invoking chat when the notice above did not already reach it.
             let failure = update_failure_notification(&e);
-            let admin_target = resolve_update_admin_target().await;
-            notify_admin(&failure, admin_target.as_deref()).await;
-            if admin_target.as_deref() != Some(invoker_target.as_str()) {
-                crate::channels::telegram::send_reply(&invoker_target, &failure).await;
+            notify_admin(&failure).await;
+            let reached = crate::users::store()
+                .get_user_channels(crate::users::ADMIN_USER_NAME)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|binding| {
+                    binding.channel == invoker_channel
+                        && binding.reply_target.as_deref() == Some(invoker_target.as_str())
+                });
+            if !reached {
+                let _ =
+                    crate::channels::send_text(&invoker_channel, &invoker_target, &failure).await;
             }
         }
     });

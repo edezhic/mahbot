@@ -20,7 +20,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::util::UnwrapPoison;
 
-pub(crate) use crate::db::store::Row;
+pub use crate::db::store::Row;
 pub(crate) use turso::{IntoParams, Value, params};
 
 pub(crate) mod cdc;
@@ -159,7 +159,7 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
     let config = crate::config_db::ConfigStore { conn: conn.clone() };
     let chat_history = crate::channels::chat_history::ChatHistoryStore { conn: conn.clone() };
     let telegram_intake =
-        crate::channels::telegram_intake::TelegramIntakeStore { conn: conn.clone() };
+        crate::channels::telegram::intake::TelegramIntakeStore { conn: conn.clone() };
     let automations = crate::automations::AutomationStore { conn: conn.clone() };
     let custom_roles = crate::custom_role::CustomRoleStore { conn: conn.clone() };
 
@@ -182,7 +182,7 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
         "CHAT_HISTORY",
     )?;
     init_cell(
-        &crate::channels::telegram_intake::TELEGRAM_INTAKE,
+        &crate::channels::telegram::intake::TELEGRAM_INTAKE,
         telegram_intake,
         "TELEGRAM_INTAKE",
     )?;
@@ -278,7 +278,7 @@ pub(crate) fn sql_in_placeholders(count: usize) -> String {
 /// `tx.begin_tx()`. A read issued by the very task holding the transaction is refused
 /// ([`Connection::run_read`]); any other task's read is unrelated and sees committed state.
 #[derive(Clone, Debug)]
-pub(crate) struct Connection {
+pub struct Connection {
     conn: Arc<tokio::sync::Mutex<store::Connection>>,
     has_dangling_tx: Arc<AtomicBool>,
     /// The task that opened the transaction on `conn`, cleared on commit or
@@ -676,7 +676,8 @@ impl Connection {
         })
     }
 
-    pub(crate) fn db_path(&self) -> &std::path::Path {
+    #[must_use]
+    pub fn db_path(&self) -> &std::path::Path {
         &self.db_path
     }
 
@@ -865,7 +866,7 @@ impl Connection {
 
     /// Execute a write through the engine's prepared-statement cache (turso re-parses SQL per
     /// call); see [`Self::query_cached`] for the cache contract.
-    pub(crate) async fn execute_cached(
+    pub async fn execute_cached(
         &self,
         sql: &str,
         params: impl IntoParams + Send + 'static,
@@ -880,7 +881,7 @@ impl Connection {
         .await
     }
 
-    pub(crate) async fn execute_batch(&self, sql: &str) -> turso::Result<()> {
+    pub async fn execute_batch(&self, sql: &str) -> turso::Result<()> {
         let sql = sql.to_owned();
         self.run_detached(move |conn| Box::pin(async move { conn.execute_batch(&sql).await }))
             .await
@@ -893,7 +894,7 @@ impl Connection {
     /// connection. The engine's `execute` discards rows, and reading a change's own result in the
     /// same statement settles a read-then-act sequence. The statement is prepared per call;
     /// [`Self::execute_rows_cached`] is for invariant SQL text.
-    pub(crate) async fn execute_rows(
+    pub async fn execute_rows(
         &self,
         sql: &str,
         params: impl IntoParams + Send + 'static,
@@ -903,7 +904,7 @@ impl Connection {
 
     /// [`Self::execute_rows`] through the prepared-statement cache (see [`Self::query_cached`] for
     /// the contract).
-    pub(crate) async fn execute_rows_cached(
+    pub async fn execute_rows_cached(
         &self,
         sql: &str,
         params: impl IntoParams + Send + 'static,
@@ -913,7 +914,7 @@ impl Connection {
 
     /// Execute a **change** that reads its own result back and must produce exactly one
     /// row — [`Self::execute_rows`] with [`Self::query_row`]'s no-row semantics.
-    pub(crate) async fn execute_one<T, E>(
+    pub async fn execute_one<T, E>(
         &self,
         sql: &str,
         params: impl IntoParams + Send + 'static,
@@ -928,7 +929,7 @@ impl Connection {
 
     /// Execute a **change** that reads its own result back and may produce no row —
     /// [`Self::execute_one`] with [`Self::query_optional`]'s `Ok(None)` semantics.
-    pub(crate) async fn execute_optional<T, E>(
+    pub async fn execute_optional<T, E>(
         &self,
         sql: &str,
         params: impl IntoParams + Send + 'static,
@@ -2254,7 +2255,7 @@ where
 /// It is the only place a read sees the transaction's own uncommitted writes: the read entry
 /// refuses a read issued by the task holding the guard ([`Connection::refuse_transaction_read`]) so
 /// a read cannot drift onto a reader behind the transaction's back.
-pub(crate) struct TxGuard<'a> {
+pub struct TxGuard<'a> {
     conn: tokio::sync::MutexGuard<'a, store::Connection>,
     /// Shared flag on the parent Connection; set in Drop to signal a deferred rollback on the next
     /// write, and set to None once the transaction is explicitly committed or rolled back so Drop

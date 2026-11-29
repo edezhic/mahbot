@@ -635,6 +635,12 @@ impl Tool for SendTool {
         "send"
     }
 
+    /// A dispatch goes into the calling turn's own conversation and channel; a check has neither,
+    /// so the round would run with nowhere to answer.
+    fn runs_as_a_check(&self) -> bool {
+        false
+    }
+
     /// Compose the description from shared fragments: the base text, the choice note, one
     /// note per held addressee, the async/sync note, and the on-demand pointer last.
     fn description(&self) -> String {
@@ -1195,7 +1201,7 @@ mod tests {
         ));
         // The response path of a branch that really runs reaches the channel
         // registry, exactly as the running service's bootstrap leaves it.
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
 
         let project_dir = tempfile::tempdir().unwrap();
         let project_path =
@@ -1625,7 +1631,7 @@ mod tests {
         let _provider = crate::util::test::install_fake_provider(Arc::new(
             crate::util::test::FakeProvider::new().ok("the work is done"),
         ));
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
 
         let home = tempfile::tempdir().unwrap();
         let caller = crate::workspace::test_ws_named(
@@ -1925,7 +1931,7 @@ mod tests {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
         let _provider =
             crate::util::test::install_fake_provider(Arc::new(GatedProvider { open: gate_rx }));
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
 
         let project_dir = tempfile::tempdir().unwrap();
         let project_path =
@@ -2176,7 +2182,7 @@ mod tests {
         let _provider = crate::util::test::install_fake_provider(Arc::new(
             crate::util::test::FakeProvider::new().ok("the work is done"),
         ));
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
 
         let project_dir = tempfile::tempdir().unwrap();
         let project_path =
@@ -2397,7 +2403,7 @@ mod tests {
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
         let _provider =
             crate::util::test::install_fake_provider(Arc::new(DyingProvider { open: gate_rx }));
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
 
         let home = tempfile::tempdir().unwrap();
         let caller = crate::workspace::test_ws_named(
@@ -2753,6 +2759,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(channel_registry, drain)] // serializes the process-global channel registry + shutdown drain flag
     async fn manager_send_stays_internal() {
+        use crate::channels::Channel;
         use crate::util::UnwrapPoison;
         use std::sync::Arc;
 
@@ -2775,8 +2782,9 @@ mod tests {
             .unwrap();
 
         let (spy, sent) = crate::util::test::SpyChannel::new("spy");
-        let registry = crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
-        registry.register(Arc::new(spy) as Arc<dyn crate::Channel>);
+        let registry = crate::channels::CHANNEL_REGISTRY
+            .get_or_init(crate::channels::ChannelRegistry::default);
+        registry.register(Arc::new(spy) as Arc<dyn Channel>);
 
         // Register the Manager consumer so the routed envelope lands here
         // instead of spawning a live consumer loop (the spy unregisters itself
@@ -2873,7 +2881,7 @@ mod tests {
     #[serial_test::serial(provider, channel_registry, drain)] // registers the admin assistant's conversation, which message_router's provider-serial tests use
     async fn the_admin_hands_one_message_to_a_guest_assistant() {
         crate::util::test::init_management_test_stores().await;
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let store = crate::users::store();
         store.add_user("guesty").await.unwrap();
 

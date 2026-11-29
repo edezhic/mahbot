@@ -76,7 +76,7 @@ pub(crate) struct BurstRecord {
     pub(crate) user_name: String,
     pub(crate) reply_target: String,
     pub(crate) parts: usize,
-    /// [`crate::channels::telegram_group`]'s `Release::as_str`: the window that
+    /// [`crate::channels::telegram::group`]'s `Release::as_str`: the window that
     /// applied, or the cap/control/stop that cut the group short of one.
     pub(crate) released_by: &'static str,
     pub(crate) released_at: String,

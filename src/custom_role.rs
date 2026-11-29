@@ -445,8 +445,7 @@ mod tests {
     #[tokio::test]
     async fn a_script_entry_is_validated_against_the_folder() {
         crate::util::test::init_test_stores().await;
-        let dir =
-            crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME).join("shared");
+        let dir = crate::tools::custom::shared_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let probe = crate::util::test::ProbeFile(dir.join("role_script_probe.ts"));
         std::fs::write(&probe.0, "// @description Probe.\n").unwrap();

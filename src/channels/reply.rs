@@ -2,20 +2,13 @@
 //! Telegram channel use to render a "reply to" quote header on a routed message.
 
 use crate::Role;
+use crate::channels::ReplyReference;
 use crate::util::html::decode_html_entities;
 use crate::util::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 use regex::Captures;
-use serde::{Deserialize, Serialize};
 
 /// Maximum length (in Unicode chars) of a normalized reply snippet.
 pub const REPLY_SNIPPET_MAX_CHARS: usize = 100;
-
-/// A reference to the message being replied to: the author's canonical name and a short snippet.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ReplyReference {
-    pub author: String,
-    pub snippet: String,
-}
 
 /// Normalize a raw reply snippet into the deterministic shared form both the GUI quote header and
 /// the Telegram channel use. Order matters (pinned by tests): decode HTML entities; strip a

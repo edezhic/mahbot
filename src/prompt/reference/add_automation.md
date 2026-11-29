@@ -5,7 +5,7 @@
 - `text` — the automation's own text, stored with it and delivered when it fires. On a role-addressed automation it is the role's launch message, so it must not be empty.
 - `fire_at` — the one-shot fire time: RFC3339/ISO-8601, UTC, in the future. Convert the user's local time to UTC; a time already past is refused.
 - `interval_seconds` — the periodic interval in seconds: at least 5, at most about 292 years. The first fire is one interval from now.
-- `trigger` — an optional check, `{"tool": …, "args": …}`: `tool` names one custom tool available to you and `args` holds the arguments a normal `custom` call would take, keyed by the parameter names that tool declares. A trigger names one tool, never a chain; an argument the named tool does not declare is refused when the automation is armed rather than stored. The whole stored trigger — the name plus its arguments as JSON — is limited to 2000 characters.
+- `trigger` — an optional check, `{"tool": …, "args": …}`: `tool` names one usable custom tool from your shared folder **or** one of the built-in tools your own tool list holds, and `args` holds the arguments a normal call of that tool would take, keyed by the parameter names it declares. A trigger names one tool, never a chain, and the whole stored trigger — the name plus its arguments as JSON — is limited to 2000 characters. *The trigger* below says which tools can be one and what is refused when the automation is armed.
 - `role` — address the automation to a custom role instead of yourself, by the role's name. Only the administrator may do this, and the role must exist.
 - `identifier` — that role's branch, created on first use; omit for the role's default behaviour. Only with `role`.
 - `workspace` — the folder the role works in: a managed workspace name, an absolute path, or `personal:<user>`; omit for your personal folder. Only with `role`.
@@ -22,11 +22,14 @@ A firing that comes due while the product is not running is delivered when it ne
 
 A triggered automation runs its check at fire time instead of only delivering `text`:
 
+- What can be a check: a usable script from your shared folder, or a built-in tool your own set holds that does its work on its own and reports back. A tool that acts on the conversation that armed it — adding, listing or removing automations, sending into it, starting an analysis round — cannot be one, and neither can a tool this machine cannot serve right now, or a script whose header is unusable: a broken script is never answered by the built-in of the same name.
+- The arguments are checked against the tool's own schema when the automation is armed: a field it does not declare, a required one left out, or a value of the wrong type is refused then rather than stored.
+- The check runs under the grants of whoever armed it — yours, or the custom role's own — and is re-checked at fire time, so a grant withdrawn in between refuses the check instead of running it.
 - Any output from the check wakes you with that output; a check that prints nothing delivers nothing and the automation stays armed.
-- A check that does not finish in time delivers nothing, stays pending and is retried after about a minute. After three such attempts you are told once that it is not producing a result, and it keeps retrying; a report that finally arrives after such retries is marked late and names the time it was due for.
-- Any other non-clean outcome wakes you with the reason and removes the automation: a non-zero exit, a memory stop, a failure to start, a tool no longer available or usable, arguments it no longer accepts, or a missing runtime.
+- A check that does not finish in time, is stopped by the machine rather than by its own verdict (the time limit, the memory watchdog, a process that would not start), or fails before it can report (a built-in tool whose own call failed, a managed runtime still being installed, a daemon that is down, a store that could not be read) delivers nothing, stays pending and is retried after about a minute. After three such attempts you are told once that it is not producing a result, and it keeps retrying; a report that finally arrives after such retries is marked late and names the time it was due for.
+- A verdict about the check itself wakes you with the reason and removes the automation: a non-zero exit of its own program, a tool no longer available or usable, or arguments it no longer accepts.
 
-The check runs as you, in your personal workspace, with the same custom tools and grants your own `custom` calls have.
+The check runs as you, in your personal workspace: a custom tool with the same grants your own `custom` calls have, and a built-in only while your own set still holds it — a tool it no longer holds is refused, not run.
 
 ## Role-addressed automations
 

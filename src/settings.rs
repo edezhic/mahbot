@@ -149,7 +149,7 @@ fn on_off(on: bool) -> &'static str {
 
 /// Parse a switch's new value: the words a person and a model both reach for. Anything else is a
 /// usage error rather than a silent "off". `local` / `cloud` are not switch words — they name the
-/// Telegram mode, which [`crate::channels::telegram_local::Mode::parse`] reads on its own.
+/// Telegram mode, which [`crate::telegram_bot_api::Mode::parse`] reads on its own.
 fn parse_switch(value: &str) -> anyhow::Result<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "on" | "true" | "yes" | "1" | "enabled" => Ok(true),
@@ -471,7 +471,7 @@ impl Setting {
             Self::ExaKey => mask(config.exa_key.as_deref()),
             Self::TelegramBotToken => mask(config.telegram_bot_token.as_deref()),
             Self::TelegramLocalServer => {
-                let status = crate::channels::telegram_local::status();
+                let status = crate::telegram_bot_api::status();
                 let mut line = status.serving.as_str().to_string();
                 if status.migrating {
                     let _ = write!(line, " (switching to {})", status.target.as_str());
@@ -854,9 +854,9 @@ async fn set_catalogue(setting: Setting, value: &str, validate: bool) -> anyhow:
 async fn set_telegram_credential(setting: Setting, value: &str) -> anyhow::Result<String> {
     if !value.is_empty() {
         let shape = if setting == Setting::TelegramApiId {
-            crate::channels::telegram_local::parse_api_id(value)
+            crate::telegram_bot_api::parse_api_id(value)
         } else {
-            crate::channels::telegram_local::parse_api_hash(value)
+            crate::telegram_bot_api::parse_api_hash(value)
         };
         if let Err(problem) = shape {
             bail!("usage: {}: {problem}", setting.name());
@@ -893,14 +893,14 @@ async fn set_search_provider(value: &str) -> anyhow::Result<String> {
 /// already in force is settled, and says so; and the side being served is read BEFORE the request,
 /// so "until it arrives" cannot be contradicted by a switch that already finished.
 async fn set_local_mode(value: &str) -> anyhow::Result<String> {
-    let Some(target) = crate::channels::telegram_local::Mode::parse(value) else {
+    let Some(target) = crate::telegram_bot_api::Mode::parse(value) else {
         bail!(
             "usage: telegram_local_server must be `local` or `cloud` — got '{value}' (see the \
              `reference` action)"
         );
     };
-    let serving = crate::channels::telegram_local::status().serving;
-    if crate::channels::telegram_local::request_switch(target).await? {
+    let serving = crate::telegram_bot_api::status().serving;
+    if crate::telegram_bot_api::request_switch(target).await? {
         Ok(format!(
             "Switch to the {} server requested; the bot is served from {} until it arrives. \
              `get telegram_local_server` reports both.",
@@ -1793,13 +1793,13 @@ mod tests {
             assert!(parse_switch(refused).is_err(), "{refused} is not a switch");
         }
         assert_eq!(
-            crate::channels::telegram_local::Mode::parse("local"),
-            Some(crate::channels::telegram_local::Mode::Local)
+            crate::telegram_bot_api::Mode::parse("local"),
+            Some(crate::telegram_bot_api::Mode::Local)
         );
         assert_eq!(
-            crate::channels::telegram_local::Mode::parse("cloud"),
-            Some(crate::channels::telegram_local::Mode::Cloud)
+            crate::telegram_bot_api::Mode::parse("cloud"),
+            Some(crate::telegram_bot_api::Mode::Cloud)
         );
-        assert_eq!(crate::channels::telegram_local::Mode::parse("on"), None);
+        assert_eq!(crate::telegram_bot_api::Mode::parse("on"), None);
     }
 }

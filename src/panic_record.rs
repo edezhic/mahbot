@@ -316,13 +316,14 @@ mod tests {
     use super::*;
     use crate::logs::LogStore;
 
+    /// A panic hook as the process holds it.
+    type PanicHook = std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
+
     /// The panic hook is process-global: every test here that installs one is marked
     /// `serial(panic_record)`. This guard puts the hook that was installed before the test back,
     /// even when an assertion fails — a hook left installed would keep writing records into a
     /// directory that no longer exists.
-    struct RestoreHook(
-        Option<std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>>,
-    );
+    struct RestoreHook(Option<PanicHook>);
 
     impl Drop for RestoreHook {
         fn drop(&mut self) {
@@ -336,8 +337,7 @@ mod tests {
     /// and hands every other panic to the previous hook, so a parallel test keeps its report. The
     /// returned guard restores that previous hook.
     fn counting_hook(marker: &'static str, reported: &'static AtomicU32) -> RestoreHook {
-        let previous: std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync> =
-            std::sync::Arc::from(std::panic::take_hook());
+        let previous: PanicHook = std::sync::Arc::from(std::panic::take_hook());
         let forwarded = std::sync::Arc::clone(&previous);
         std::panic::set_hook(Box::new(move |info| {
             if info.payload_as_str() == Some(marker) {

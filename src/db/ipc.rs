@@ -1650,7 +1650,7 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         // The handover reaches the owner as an ordinary incoming message, so it
         // mirrors to Telegram on the way — the registry must exist for that leg.
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         crate::cli::mark_ready();
         let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
         let root = dir.path().to_path_buf();

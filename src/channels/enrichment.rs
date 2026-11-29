@@ -11,7 +11,7 @@
 //!
 //! **Containment invariant**: every local read, copy and delete is scoped to the message's
 //! own staging directories ([`ChannelMessage::attachment_dirs`], built by
-//! `util::telegram_staging_dir_name`) — one for a single message, several for a merged
+//! `staging::dir_name`) — one for a single message, several for a merged
 //! album. A marker is in scope only when it names a file inside one of those; everything
 //! else (another chat's or message's attachment, a hand-typed marker, a message owning no
 //! directory) is inert text: IMAGE/AUDIO/VIDEO degrade to a plain annotation and
@@ -25,7 +25,7 @@
 //! copies (`None` disables copies) — the path that makes a clip's timeline possible, and the one
 //! place every kept copy lives, aged out by `research_cleanup::sweep_media`'s mention rule.
 
-use crate::ChannelMessage;
+use crate::channels::ChannelMessage;
 use crate::document::{DocOutcome, INLINE_TEXT_MAX_CHARS, convert_document_file};
 use crate::tools::chrome::ChromeTool;
 use crate::util::media_target::{self, MediaTarget};
@@ -271,7 +271,7 @@ async fn handle_image(
     }
 
     // Containment: only this message's own inbound attachment may be read, copied or deleted.
-    if !is_inbound_attachment(path_obj, staging_dirs).await {
+    if !crate::staging::is_staged(path_obj, staging_dirs).await {
         tracing::warn!(%path, "Image path outside this message's inbound attachments — annotating without copy");
         return ImageAction::Replace {
             replacement: format!("[Image attached: {}]", file_name_or_path(path)),
@@ -317,62 +317,6 @@ async fn handle_image(
     }
 }
 
-/// Canonical path of the daemon's Telegram attachment temp root; `None` when the directory
-/// does not exist (then nothing can be in scope).
-async fn canonical_telegram_files_root() -> Option<std::path::PathBuf> {
-    tokio::fs::canonicalize(crate::util::telegram_files_root())
-        .await
-        .ok()
-}
-
-/// A file inside one of the message's own staging directories under the Telegram temp root
-/// (see `util::telegram_staging_dir_name`).
-///
-/// This is the only legitimate source of inbound media, and the narrower of the two inbound
-/// containment predicates: [`has_inbound_temp_marker`] only widens which text is replaced in
-/// chat history, while this authorizes reading, copying and deleting, so it demands the exact
-/// owning directory. Anything else — another chat's or message's attachment, a hand-typed
-/// `[FILE:/etc/passwd]` — is inert text and is never read, copied or deleted.
-async fn is_inbound_attachment(path: &std::path::Path, staging_dirs: &[String]) -> bool {
-    if staging_dirs.is_empty() {
-        return false;
-    }
-    let Some(root) = canonical_telegram_files_root().await else {
-        return false;
-    };
-    // A path that exists must canonicalize inside the root on its own; the parent fallback
-    // applies ONLY to a path that is not there at all (an attachment deleted before
-    // enrichment, in the per-message directory the download created for it). A symlink
-    // planted in a per-message directory but pointing outside the root exists, so the
-    // fallback never rescues it and the marker is left inert.
-    let candidate = match tokio::fs::canonicalize(path).await {
-        Ok(canonical) => canonical,
-        Err(_) => match path.parent() {
-            Some(parent) => match tokio::fs::canonicalize(parent).await {
-                Ok(canonical) => canonical,
-                Err(_) => return false,
-            },
-            None => return false,
-        },
-    };
-    let Ok(relative) = candidate.strip_prefix(&root) else {
-        return false;
-    };
-    // Exact match: a prefix comparison would also accept a sibling directory of the same chat.
-    relative
-        .components()
-        .next()
-        .and_then(|component| component.as_os_str().to_str())
-        .is_some_and(|dir| staging_dirs.iter().any(|staging_dir| staging_dir == dir))
-}
-
-/// The only shape the receive path generates for a staging directory.
-/// [`ChannelMessage::attachment_dirs`] is a public field, and an empty or relative name would
-/// make the removal below target the shared Telegram root instead of a directory inside it.
-fn is_staging_dir_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(std::path::is_separator)
-}
-
 /// The replacement text, whether the source temp file was copied into the workspace uploads
 /// (so the agent can feed the clip to the video tool as the one to edit) and can be cleaned up, and the
 /// optional timeline annotation. HTTP(S) URLs, missing files and out-of-scope paths degrade to
@@ -409,7 +353,7 @@ async fn handle_video(
         tracing::warn!(%path, "Video file not found for enrichment");
         return VideoAction::annotation(format!("[Invalid video reference: {path}]"));
     }
-    if !is_inbound_attachment(path_obj, staging_dirs).await {
+    if !crate::staging::is_staged(path_obj, staging_dirs).await {
         tracing::warn!(%path, "Video path outside this message's inbound attachments — annotating without copy");
         return VideoAction::annotation(format!("[Video attached: {}]", file_name_or_path(path)));
     }
@@ -476,7 +420,7 @@ async fn handle_audio(
     staging_dirs: &[String],
     processing_bound: Option<u64>,
 ) -> (Annotation, bool) {
-    if !path_obj.is_file() || !is_inbound_attachment(path_obj, staging_dirs).await {
+    if !path_obj.is_file() || !crate::staging::is_staged(path_obj, staging_dirs).await {
         tracing::warn!(
             %path,
             "Audio marker is not an inbound attachment file — annotating without transcription"
@@ -534,7 +478,7 @@ fn audio_annotation(
     }
 }
 
-/// An inbound attachment the receive path saved under the daemon's Telegram temp dir. Returns
+/// An inbound attachment the receive path saved under the staging root. Returns
 /// the marker's replacement text, or `None` out of scope: a user-typed `[FILE:...]` is the
 /// user's own text, and another chat's or message's attachment is never read, copied or
 /// deleted. An in-scope attachment is copied into the workspace uploads dir under the sender's
@@ -550,7 +494,7 @@ async fn handle_file(
     batch: &mut EnrichmentBatch,
 ) -> Option<String> {
     // Containment: only this message's own inbound attachment may be read, copied or deleted.
-    if !is_inbound_attachment(path_obj, staging_dirs).await {
+    if !crate::staging::is_staged(path_obj, staging_dirs).await {
         // Also the vanished-staging-directory shape: the parent fallback needs that directory
         // to exist, so the path reads as hand-typed and its marker stays verbatim.
         tracing::warn!(%path, "File path outside this message's inbound attachment — leaving the marker untouched");
@@ -849,9 +793,9 @@ impl EnrichmentBatch {
         // `remove_dir` removes only an empty directory, so a staging directory still holding an
         // unconsumed artifact is left to the OS temp sweep; an already-gone directory is not an
         // error.
-        let root = crate::util::telegram_files_root();
+        let root = crate::staging::root();
         for staging_dir in staging_dirs {
-            if !is_staging_dir_name(staging_dir) {
+            if !crate::staging::is_dir_name(staging_dir) {
                 continue;
             }
             let _ = tokio::fs::remove_dir(root.join(staging_dir)).await;
@@ -930,11 +874,9 @@ pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&st
     // desktop composer. Empty when it has no attachment.
     let staging_dirs = msg.attachment_dirs.clone();
     // Automatic processing stops at the carrying transport's bound for the conversions that read
-    // the whole file into memory — a document, or a recording, whatever its codec.
-    // Only the Telegram side has one: a file above the cloud's download limit can only have come
-    // through the local Bot API server, and receiving it means keeping it.
-    let processing_bound = (msg.channel == "telegram")
-        .then_some(crate::channels::telegram::TELEGRAM_MAX_FILE_DOWNLOAD_BYTES);
+    // the whole file into memory — a document, or a recording, whatever its codec. Only a producer
+    // that puts a bound on what it delivers names one.
+    let processing_bound = msg.attachment_limit;
 
     for caps in MEDIA_MARKER_RE.captures_iter(&msg.content) {
         let whole = caps.get_match();
@@ -1025,17 +967,17 @@ pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&st
     msg.content = content;
 }
 
-/// A marker naming a path under the daemon's Telegram temp root.
+/// A marker naming a path under the staging root.
 ///
 /// [`crate::channels::persist_content`] uses it to decide what reaches chat history: those
 /// markers name the staging files a message arrived in — paths that are never what the enriched
 /// form refers to (a kept copy is named by its own `[Saved …]` line) — so the enriched content is
 /// persisted instead. Purely syntactic, and deliberately looser than
-/// [`is_inbound_attachment`]: a hand-typed marker naming that root also qualifies, which is
+/// [`crate::staging::is_staged`]: a hand-typed marker naming that root also qualifies, which is
 /// safe because this only decides which text is replaced — it never reads, copies or deletes.
 #[must_use]
 pub(crate) fn has_inbound_temp_marker(content: &str) -> bool {
-    let root = crate::util::telegram_files_root();
+    let root = crate::staging::root();
     MEDIA_MARKER_RE.captures_iter(content).any(|caps| {
         let (_, path) = parse_media_marker(&caps);
         std::path::Path::new(path).starts_with(&root)
@@ -1171,6 +1113,7 @@ pub async fn enrich_links<'a>(content: &'a str, budget: &mut LinkBudget) -> Cow<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels::MessageOrigin;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
 
@@ -1222,64 +1165,49 @@ mod tests {
     /// Carries [`TEST_CHAT_ID`] but no message id, so it owns no inbound attachment — containment
     /// is per message, and any inbound fixture is out of scope for it.
     fn test_msg(content: &str) -> ChannelMessage {
-        ChannelMessage {
-            user_name: "test".into(),
-            reply_target: "test".into(),
-            content: content.to_string(),
-            display_content: None,
-            channel: "test".into(),
-            workspace: "test".into(),
-            optimistic_id: None,
-            callback_query_id: None,
-            reply_reference: None,
-            chat_id: Some(TEST_CHAT_ID.into()),
-            message_id: None,
-            attachment_dirs: Vec::new(),
-            parts: Vec::new(),
-            update_date: None,
-            forwarded: false,
-            update_ids: Vec::new(),
-            dictated: false,
-            urgent: false,
-            article: false,
-        }
+        let mut message = ChannelMessage::new("test", "test", content);
+        message.reply_target = "test".into();
+        message.workspace = "test".into();
+        message.origin = Some(MessageOrigin::conversation(TEST_CHAT_ID));
+        message
     }
 
     /// Owning the staging directories of `message_ids` — one for a single message, several for
-    /// the album shape. `message_id` stays the first, as an album merge keeps the first.
+    /// the album shape. The origin's message id stays the first, as an album merge keeps the first.
     fn inbound_album_msg(message_ids: &[i64], content: &str) -> ChannelMessage {
-        ChannelMessage {
-            message_id: message_ids.first().copied(),
-            attachment_dirs: message_ids
-                .iter()
-                .map(|id| crate::util::telegram_staging_dir_name(TEST_CHAT_ID, *id))
-                .collect(),
-            ..test_msg(content)
-        }
+        let mut message = test_msg(content);
+        message.origin = message_ids
+            .first()
+            .map(|id| MessageOrigin::conversation(TEST_CHAT_ID).message(*id));
+        message.attachment_dirs = message_ids
+            .iter()
+            .map(|id| crate::staging::dir_name(TEST_CHAT_ID, *id))
+            .collect();
+        message
     }
 
     fn inbound_msg(message_id: i64, content: &str) -> ChannelMessage {
         inbound_album_msg(&[message_id], content)
     }
 
-    fn telegram_root() -> std::path::PathBuf {
-        crate::util::telegram_files_root()
+    fn staging_root() -> std::path::PathBuf {
+        crate::staging::root()
     }
 
-    /// Create the daemon's Telegram temp dir. The containment root must exist before path
-    /// canonicalization — a missing root makes every path look out of scope.
-    async fn ensure_telegram_files_dir() {
-        tokio::fs::create_dir_all(telegram_root()).await.unwrap();
+    /// Create the staging root. The containment root must exist before path canonicalization — a
+    /// missing root makes every path look out of scope.
+    async fn ensure_staging_dir() {
+        tokio::fs::create_dir_all(staging_root()).await.unwrap();
     }
 
-    /// A unique scratch dir under the system temp dir (outside the Telegram temp dir) with a fake
+    /// A unique scratch dir under the system temp dir (outside the staging root) with a fake
     /// workspace and one arbitrary media file. Returns `(tmp_root, ws_path, arbitrary_file)`.
     async fn out_of_scope_fixture(
         prefix: &str,
         file_name: &str,
         contents: &[u8],
     ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        ensure_telegram_files_dir().await;
+        ensure_staging_dir().await;
         let tmp_root = crate::util::test::test_root().join(prefix);
         let ws_path = tmp_root.join("myworkspace");
         tokio::fs::create_dir_all(&ws_path).await.unwrap();
@@ -1288,18 +1216,17 @@ mod tests {
         (tmp_root, ws_path, arbitrary)
     }
 
-    /// Exactly as the receive path delivers one: the file inside its own staging subdirectory of
-    /// the Telegram temp root. Each test uses its own message id, which is what the per-message
-    /// containment compares against. Returns `(msg_dir, attachment)`.
-    async fn telegram_attachment_fixture(
+    /// Exactly as a receive path delivers one: the file inside its own staging subdirectory of the
+    /// staging root. Each test uses its own message id, which is what the per-message containment
+    /// compares against. Returns `(msg_dir, attachment)`.
+    async fn staging_attachment_fixture(
         chat_id: &str,
         message_id: i64,
         file_name: &str,
         bytes: &[u8],
     ) -> (std::path::PathBuf, std::path::PathBuf) {
-        ensure_telegram_files_dir().await;
-        let msg_dir =
-            telegram_root().join(crate::util::telegram_staging_dir_name(chat_id, message_id));
+        ensure_staging_dir().await;
+        let msg_dir = staging_root().join(crate::staging::dir_name(chat_id, message_id));
         tokio::fs::create_dir_all(&msg_dir).await.unwrap();
         let attachment = msg_dir.join(file_name);
         tokio::fs::write(&attachment, bytes).await.unwrap();
@@ -1313,7 +1240,7 @@ mod tests {
         file_name: &str,
         bytes: &[u8],
     ) -> (std::path::PathBuf, std::path::PathBuf) {
-        telegram_attachment_fixture(TEST_CHAT_ID, message_id, file_name, bytes).await
+        staging_attachment_fixture(TEST_CHAT_ID, message_id, file_name, bytes).await
     }
 
     /// Set up an inbound attachment of [`TEST_CHAT_ID`] plus a workspace to ingest it into. Returns
@@ -1547,7 +1474,7 @@ mod tests {
         assert!(!msg.content.contains("[IMAGE:"));
         assert!(
             arbitrary.exists(),
-            "Source file outside the telegram temp dir must not be deleted"
+            "Source file outside the staging dir must not be deleted"
         );
         assert_eq!(
             tokio::fs::read(&arbitrary).await.unwrap(),
@@ -1602,7 +1529,7 @@ mod tests {
         assert!(!msg.content.contains("[VIDEO:"));
         assert!(
             arbitrary.exists(),
-            "Source file outside the telegram temp dir must not be deleted"
+            "Source file outside the staging dir must not be deleted"
         );
         assert_eq!(
             tokio::fs::read(&arbitrary).await.unwrap(),
@@ -1775,7 +1702,7 @@ mod tests {
 
         // A sparse file: the size is what the bound reads, and no page is materialized by writing it.
         let (msg_dir, tmp) = inbound_attachment_fixture(7027, "song.mp3", b"").await;
-        let oversized = crate::channels::telegram::TELEGRAM_MAX_FILE_DOWNLOAD_BYTES + 1;
+        let oversized = 4096;
         std::fs::OpenOptions::new()
             .write(true)
             .open(&tmp)
@@ -1783,9 +1710,9 @@ mod tests {
             .set_len(oversized)
             .unwrap();
 
-        // The bound only exists on the Telegram receive path.
+        // Only a producer that puts a bound on what it delivers names one.
         let mut msg = inbound_msg(7027, &format!("Song: [AUDIO:{}]", tmp.display()));
-        msg.channel = "telegram".into();
+        msg.attachment_limit = Some(oversized / 2);
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
 
         let uploads = ws_path.join("uploads");
@@ -2184,11 +2111,11 @@ mod tests {
         let ws_path = tmp_root.join("myworkspace");
         tokio::fs::create_dir_all(&ws_path).await.unwrap();
         let (other_msg_dir, other_attachment) =
-            telegram_attachment_fixture("2", 7014, "secret.md", b"# other chat").await;
+            staging_attachment_fixture("2", 7014, "secret.md", b"# other chat").await;
         let (longer_id_dir, longer_id_attachment) =
-            telegram_attachment_fixture("12", 7015, "secret.md", b"# chat 12").await;
+            staging_attachment_fixture("12", 7015, "secret.md", b"# chat 12").await;
         let (sibling_msg_dir, sibling_attachment) =
-            telegram_attachment_fixture(TEST_CHAT_ID, 7016, "secret.md", b"# sibling").await;
+            staging_attachment_fixture(TEST_CHAT_ID, 7016, "secret.md", b"# sibling").await;
         for attachment in [
             &other_attachment,
             &longer_id_attachment,
@@ -2228,7 +2155,7 @@ mod tests {
         let (tmp_root, ws_path, first_dir, first) =
             inbound_ingest_fixture("test_enrich_file_album", 7017, "first.md", b"# first").await;
         let (second_dir, second) =
-            telegram_attachment_fixture(TEST_CHAT_ID, 7018, "second.md", b"# second").await;
+            staging_attachment_fixture(TEST_CHAT_ID, 7018, "second.md", b"# second").await;
         let marker = format!(
             "Album [FILE:{}] and [FILE:{}]",
             first.display(),
@@ -2362,7 +2289,7 @@ mod tests {
         let (tmp_root, ws_path, outside) =
             out_of_scope_fixture("test_enrich_file_symlink", "secret.md", b"# top secret").await;
         let (msg_dir, _) =
-            telegram_attachment_fixture(TEST_CHAT_ID, 7019, "placeholder.bin", b"x").await;
+            staging_attachment_fixture(TEST_CHAT_ID, 7019, "placeholder.bin", b"x").await;
         let link = msg_dir.join("link.md");
         std::os::unix::fs::symlink(&outside, &link).expect("plant the symlink");
         let marker = format!("Look at [FILE:{}]", link.display());

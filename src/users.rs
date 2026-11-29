@@ -2,8 +2,8 @@
 //! consolidated domain database (`core.db`): `users` (canonical identity — `name`,
 //! `selected_workspace`, `granted_tools`) and `user_channels` (bindings mapping a
 //! channel+identifier to an account, with that channel's `reply_target` routing address).
-//! A Telegram identifier is either a nickname or a numeric id; an account holds at most
-//! one Telegram binding, so the two are alternatives.
+//! What an identifier may be is the channel's own policy — Telegram's is
+//! [`crate::channels::telegram::binding`].
 //!
 //! Account identity is independent of any external channel: changing a Telegram
 //! `@username` changes nothing. Accounts come from Settings → Users or the assistant's
@@ -33,143 +33,24 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use tracing::{error, warn};
 
-/// Sentinel that `extract_sender_user_name` substitutes for senders without an @username.
-/// Nobody can hold it: binding it is refused and it never matches a sender (such a sender
-/// is matched by numeric id, or not at all).
-pub(crate) const TELEGRAM_UNKNOWN_SENTINEL: &str = "unknown";
-
-/// Telegram's own non-person identities, refused as bindings and as senders: the anonymous
-/// group administrator (1087968824), a message attributed to a channel (136817688), and a
-/// channel post auto-forwarded into a linked discussion group (777000) — the same number as
-/// Telegram's own service account.
-const TELEGRAM_SERVICE_IDS: [&str; 3] = ["1087968824", "136817688", "777000"];
-
-/// The nicknames those identities carry (777000 has none), compared case-insensitively.
-const TELEGRAM_SERVICE_NICKNAMES: [&str; 2] = ["groupanonymousbot", "channel_bot"];
-
 /// The app's own admin account — the single owner identity the desktop GUI always acts as. Seeded
 /// idempotently by [`UserStore::ensure_admin_user`].
 pub(crate) const ADMIN_USER_NAME: &str = "admin";
-
-/// How a Telegram binding identifier is written.
-enum TelegramKey {
-    /// Canonical form: digits, no leading `+`, no leading zeros.
-    Number(String),
-    /// Byte-for-byte as entered or stored.
-    Nickname(String),
-}
-
-/// The digits of a number-shaped value: after trimming, a single optional leading `+`, nothing but
-/// digits.
-fn telegram_digits(value: &str) -> Option<&str> {
-    let digits = value.trim();
-    let digits = digits.strip_prefix('+').unwrap_or(digits);
-    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
-}
-
-/// A nickname is never a bare number, so the shape decides: a number-shaped value is a
-/// numeric id, canonicalised here so the same number written differently is one value.
-/// Anything else keeps its nickname meaning. `None` only for a value that is number-shaped
-/// yet nothing but zeros: no person's number.
-fn telegram_key(value: &str) -> Option<TelegramKey> {
-    let Some(digits) = telegram_digits(value) else {
-        return Some(TelegramKey::Nickname(value.to_string()));
-    };
-    let canonical = digits.trim_start_matches('0');
-    (!canonical.is_empty()).then(|| TelegramKey::Number(canonical.to_string()))
-}
-
-/// The canonical form of a numeric id — digits with the leading zeros removed. `None` when the
-/// value is not number-shaped or is nothing but zeros.
-fn canonical_telegram_number(value: &str) -> Option<String> {
-    match telegram_key(value) {
-        Some(TelegramKey::Number(number)) => Some(number),
-        _ => None,
-    }
-}
-
-/// Refuses what can never belong to a person: the reserved `unknown` sentinel, Telegram's
-/// own service identities under either spelling, and a value of nothing but zeros. A single
-/// leading `@` is stripped as it always has been; what remains decides the kind.
-pub(crate) fn normalize_telegram_binding(value: &str) -> anyhow::Result<String> {
-    let trimmed = value.trim();
-    let trimmed = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
-    match telegram_key(trimmed) {
-        Some(TelegramKey::Number(id)) => {
-            if is_telegram_service_id(&id) {
-                anyhow::bail!(
-                    "'{id}' is a Telegram service identity, not a person — pass the account's \
-                     own numeric id or @username instead"
-                );
-            }
-            Ok(id)
-        }
-        Some(TelegramKey::Nickname(nickname)) => {
-            if nickname.is_empty() {
-                anyhow::bail!(
-                    "Telegram binding is empty — pass the account's numeric id or @username"
-                );
-            }
-            if nickname == TELEGRAM_UNKNOWN_SENTINEL {
-                anyhow::bail!(
-                    "'unknown' is a reserved Telegram nickname, not an account — pass the \
-                     account's own numeric id or @username instead"
-                );
-            }
-            if is_telegram_service_nickname(&nickname) {
-                anyhow::bail!(
-                    "'@{nickname}' is a Telegram service identity, not a person — pass the \
-                     account's own numeric id or @username instead"
-                );
-            }
-            Ok(nickname)
-        }
-        None => anyhow::bail!(
-            "a Telegram id of nothing but zeros is not a person's number — pass the account's \
-             numeric id or @username"
-        ),
-    }
-}
-
-pub(crate) fn is_telegram_service_id(id: &str) -> bool {
-    TELEGRAM_SERVICE_IDS.contains(&id)
-}
-
-fn is_telegram_service_nickname(nickname: &str) -> bool {
-    let lowercase = nickname.to_ascii_lowercase();
-    TELEGRAM_SERVICE_NICKNAMES.contains(&lowercase.as_str())
-}
-
-/// Digits alone, however spelled. A stored value that is number-shaped but nothing but
-/// zeros binds nobody; it is still written as a number, so it shows as an id, never `@0`.
-pub(crate) fn telegram_identifier_is_number(identifier: &str) -> bool {
-    telegram_digits(identifier).is_some()
-}
-
-/// Name a Telegram binding in a message a person reads: a nickname keeps the `@` it is entered
-/// with; a number is labelled as an id.
-pub(crate) fn describe_telegram_binding(identifier: &str) -> String {
-    if telegram_identifier_is_number(identifier) {
-        format!("id {}", identifier.trim())
-    } else {
-        format!("@{identifier}")
-    }
-}
-
-/// The Settings → Users row's label for an account's Telegram binding: the nickname exactly as it
-/// has always been shown, a number labelled as an id so it can never read as a nickname.
-pub(crate) fn settings_binding_label(identifier: &str) -> String {
-    if telegram_identifier_is_number(identifier) {
-        describe_telegram_binding(identifier)
-    } else {
-        identifier.to_string()
-    }
-}
 
 crate::define_store! {
     pub static USER_STORE: UserStore,
     post_open = ensure_admin_user,
     expect = "USER_STORE not initialized — call init_all_stores() first",
+}
+
+/// The global store, or `None` while boot has not brought it up.
+///
+/// The failure reports run inside the bring-up itself — [`UserStore::ensure_admin_user`] creates
+/// the admin's personal workspace before [`USER_STORE`] is set — so they must ask rather than
+/// [`store`], which panics.
+#[must_use]
+pub(crate) fn store_if_ready() -> Option<&'static UserStore> {
+    USER_STORE.get()
 }
 
 // users table (3-column SELECT: name, selected_workspace, granted_tools)
@@ -199,18 +80,6 @@ pub enum AddUserOutcome {
     Complete,
     /// In place, but its folder could not be created — also reported out of band.
     WithoutPersonalWorkspace,
-}
-
-/// The refusal for a Telegram value another account already holds: `bind_channel` would silently
-/// take that account's routing away. What happened, and a remedy any surface can act on — unbind
-/// the binding already in place — because the same text reaches a tool caller, a terminal caller
-/// and the desktop's Users page.
-fn telegram_taken_refusal(identifier: &str, owner: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{} is already bound to user '{owner}' — a Telegram account reaches one user; unbind it \
-         from '{owner}' first",
-        describe_telegram_binding(identifier)
-    )
 }
 
 impl UserStore {
@@ -284,7 +153,7 @@ impl UserStore {
     }
 
     /// Report a personal workspace whose folder could not be created: a
-    /// failure-level record, plus a message on the account's own Telegram chats
+    /// failure-level record, plus a message on the channels the account is bound to
     /// (or, when the account has none, the admin's), so the owner is told
     /// rather than left with a workspace that silently never exists. The
     /// account itself survives — this is a complaint, not a refusal to serve.
@@ -292,7 +161,7 @@ impl UserStore {
     /// The search tool retries its account's folder on every call, so each of
     /// the two reports is claimed once per process; the owner's message is
     /// claimed only where a send is actually attempted, so a failure with nowhere to go still
-    /// reaches the owner once there is a transport.
+    /// reaches the owner once a channel is up.
     pub(crate) async fn report_personal_workspace_failure(
         &self,
         name: &str,
@@ -306,35 +175,70 @@ impl UserStore {
                 "Personal workspace folder could not be created"
             );
         }
-        // A report with nowhere to go must not spend the owner's one message: this runs
-        // inside USER_STORE's own bring-up, where `channel_registry()` panics rather than
-        // reporting no channels, and the channel may not be registered even then.
-        if crate::CHANNEL_REGISTRY
-            .get()
-            .and_then(|registry| registry.get("telegram"))
-            .is_none()
-        {
+        // Read the bindings through `self`, never the global store: this can run inside
+        // USER_STORE's own bring-up, where `store()` would panic. A report with nowhere to go
+        // must not spend the owner's one message, so reachability is settled first.
+        let Some((owner, bindings)) = self.owner_report_recipient(name).await else {
+            return;
+        };
+        if !claim_report(name, error, "owner") {
             return;
         }
-        // Read the bindings through `self`, never the global store: this can run inside
-        // USER_STORE's own bring-up, where `store()` would panic.
-        let mut targets =
-            telegram_reply_targets(self.get_user_channels(name).await.unwrap_or_default());
-        if targets.is_empty() && name != ADMIN_USER_NAME {
-            targets = telegram_reply_targets(
-                self.get_user_channels(ADMIN_USER_NAME)
-                    .await
-                    .unwrap_or_default(),
+        if let Err(e) =
+            crate::channels::notify_bindings(owner, bindings, owner_message(name, error)).await
+        {
+            error!(
+                user_name = %owner,
+                error = %e,
+                "Failed to report the personal workspace failure to the owner"
             );
         }
-        // Nothing to send through, so the message is not claimed — a later attempt (once the
-        // account has a binding) still reaches the owner.
-        if targets.is_empty() || !claim_report(name, error, "owner") {
-            return;
+    }
+
+    /// Where `name`'s workspace failure is reported: the account's own bindings when one of them
+    /// can take a message now, else the admin's. `None` when neither can — the channel registry is
+    /// not up, no binding has an address, or the store read failed — so the claim is not spent and
+    /// a later attempt still reaches the owner.
+    async fn owner_report_recipient<'a>(
+        &self,
+        name: &'a str,
+    ) -> Option<(&'a str, Vec<ChannelBinding>)> {
+        crate::channels::CHANNEL_REGISTRY.get()?;
+        // The account's own channels first, then the admin's — a guest whose account cannot be
+        // reached is reported to whoever runs the machine.
+        let candidates: &[&str] = if name == ADMIN_USER_NAME {
+            &[name]
+        } else {
+            &[name, ADMIN_USER_NAME]
+        };
+        for candidate in candidates {
+            // A read that failed falls through rather than ending the search: the other candidate
+            // may still be reachable, and the failure is already logged.
+            let Some(bindings) = self.report_bindings(candidate).await else {
+                continue;
+            };
+            if crate::channels::any_reachable(candidate, &bindings) {
+                return Some((candidate, bindings));
+            }
         }
-        let message = owner_message(name, error);
-        for target in targets {
-            crate::channels::telegram::send_reply(&target, &message).await;
+        None
+    }
+
+    /// The channels a workspace-failure report can be addressed to, `None` when the read failed.
+    ///
+    /// A failed read is logged rather than answered as "no bindings": the owner is owed the
+    /// difference between an account with nowhere to write and a store that could not be asked.
+    async fn report_bindings(&self, name: &str) -> Option<Vec<ChannelBinding>> {
+        match self.get_user_channels(name).await {
+            Ok(bindings) => Some(bindings),
+            Err(error) => {
+                error!(
+                    user_name = %name,
+                    %error,
+                    "Failed to read an account's channels for a workspace failure report"
+                );
+                None
+            }
         }
     }
 
@@ -392,10 +296,10 @@ impl UserStore {
         Ok(names)
     }
 
-    /// `(channel, identifier)` with, say, channel `"telegram"` and a nickname or canonical
-    /// numeric id. INSERT OR REPLACE, so a pair already bound to another user is silently
-    /// reassigned; user-facing Telegram paths go through [`UserStore::bind_telegram`], which
-    /// validates first (sentinel, service identities, at-most-one, anti-steal).
+    /// `(channel, identifier)` with that channel's own spelling of the identifier. INSERT OR
+    /// REPLACE, so a pair already bound to another user is silently reassigned; a channel whose
+    /// values carry a policy of their own validates first and then reaches this (Telegram's is
+    /// [`crate::channels::telegram::binding`]).
     pub async fn bind_channel(
         &self,
         user_name: &str,
@@ -410,209 +314,6 @@ impl UserStore {
             )
             .await?;
         Ok(())
-    }
-
-    /// Ready for [`UserStore::bind_channel`]. Refuses, in order: a value that can never
-    /// belong to a person ([`normalize_telegram_binding`]); an account that already holds a
-    /// Telegram binding (at most one — switching ways is remove-then-attach, so re-attaching
-    /// even the same value is refused); and a value bound to another account (anti-steal:
-    /// `bind_channel` would silently reassign it). The at-most-one rule is Telegram-only.
-    ///
-    /// Both refusals say what happened and name a remedy any surface can act on — unbind the
-    /// binding already in place — because the same text reaches the tool, the command line and the
-    /// desktop's Users page, and none of them can be named without being wrong on the others.
-    pub async fn validate_telegram_bind(&self, user_name: &str, value: &str) -> Result<String> {
-        let identifier = normalize_telegram_binding(value)?;
-        if let Some(existing) = self.telegram_binding(user_name).await? {
-            anyhow::bail!(
-                "'{user_name}' already has a Telegram binding ({}) — an account holds at most one; \
-                 unbind it first",
-                describe_telegram_binding(&existing)
-            );
-        }
-        // The at-most-one check above proved this account holds no Telegram row, so an owner
-        // found here is always someone else.
-        if let Some(owner) = self.telegram_binding_owner(&identifier).await? {
-            return Err(telegram_taken_refusal(&identifier, &owner));
-        }
-        Ok(identifier)
-    }
-
-    /// Validate, then record. Returns the normalized identifier (the number itself for a
-    /// numeric id).
-    pub async fn bind_telegram(&self, user_name: &str, value: &str) -> Result<String> {
-        let identifier = self.validate_telegram_bind(user_name, value).await?;
-        self.attach_telegram_binding(user_name, &identifier).await?;
-        Ok(identifier)
-    }
-
-    /// The admin's Telegram binding replaced in one step: the same account keeps at most one
-    /// binding, so this is remove-then-attach rather than the refusal
-    /// [`UserStore::validate_telegram_bind`] makes for a second attach — in one transaction, so a
-    /// failed attach cannot leave the admin with no binding at all.
-    ///
-    /// Idempotent — rebinding the value the admin already holds changes nothing, so a re-run of
-    /// `mahbot config setup --owner` leaves the binding, and the delivery address it has earned,
-    /// exactly as they were. The one exception is the legacy repair below, which writes to clear an
-    /// address an older bind stored as the nickname itself; the returned [`TelegramRebind`] says
-    /// which of the two happened, so a report of the run stays truthful. A value bound to ANOTHER
-    /// account is still refused (anti-steal: reattaching would silently take that account's routing
-    /// away).
-    pub(crate) async fn rebind_telegram_for_admin(&self, value: &str) -> Result<TelegramRebind> {
-        let identifier = normalize_telegram_binding(value)?;
-        if let Some(owner) = self.telegram_binding_owner(&identifier).await?
-            && owner != ADMIN_USER_NAME
-        {
-            return Err(telegram_taken_refusal(&identifier, &owner));
-        }
-        let Some(existing) = self.telegram_binding_row(ADMIN_USER_NAME).await? else {
-            self.attach_telegram_binding(ADMIN_USER_NAME, &identifier)
-                .await?;
-            return Ok(TelegramRebind {
-                identifier,
-                changed: true,
-            });
-        };
-        // Re-attaching a NUMBER would replace the row and drop the address it has earned, so the
-        // value the admin already holds is left exactly as it is. A nickname's own earned address
-        // (the chat id its first message recorded) is kept for the same reason; the one write worth
-        // making is the legacy repair — an address an older Settings bind stored as the nickname
-        // itself — which is cleared so the owner's first message records the real one and confirms
-        // the binding the report promised.
-        let replaced = existing.identifier != identifier;
-        let repaired = !replaced
-            && !telegram_identifier_is_number(&identifier)
-            && existing.reply_target.as_deref() == Some(identifier.as_str());
-        if !replaced && !repaired {
-            return Ok(TelegramRebind {
-                identifier,
-                changed: false,
-            });
-        }
-        let tx = self.conn.begin_tx().await?;
-        tx.execute(
-            "DELETE FROM user_channels \
-             WHERE user_name = ?1 AND channel = 'telegram' AND identifier = ?2",
-            db::params![ADMIN_USER_NAME, existing.identifier],
-        )
-        .await?;
-        attach_telegram_binding_in(&tx, ADMIN_USER_NAME, &identifier).await?;
-        tx.commit().await?;
-        Ok(TelegramRebind {
-            identifier,
-            changed: true,
-        })
-    }
-
-    /// Remove an account's Telegram binding, reporting whether one existed. Idempotent: an account
-    /// with no binding is the state asked for, not a failure.
-    pub async fn unbind_telegram(&self, user_name: &str) -> Result<bool> {
-        let Some(existing) = self.telegram_binding(user_name).await? else {
-            return Ok(false);
-        };
-        self.unbind_channel(user_name, "telegram", &existing)
-            .await?;
-        Ok(true)
-    }
-
-    /// When `identifier` is a number, that number is also the binding's delivery address: a
-    /// valid private-chat address from the start (Telegram still forbids a bot to open the
-    /// conversation until that person writes). A nickname has no address yet, so nothing is
-    /// recorded for it.
-    pub async fn attach_telegram_binding(&self, user_name: &str, identifier: &str) -> Result<()> {
-        let tx = self.conn.begin_tx().await?;
-        attach_telegram_binding_in(&tx, user_name, identifier).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// The account's Telegram binding identifier, if it holds one. An account holds at most one; a
-    /// legacy account with several reports the first.
-    pub(crate) async fn telegram_binding(&self, user_name: &str) -> Result<Option<String>> {
-        Ok(self
-            .telegram_binding_row(user_name)
-            .await?
-            .map(|binding| binding.identifier))
-    }
-
-    /// The account's whole Telegram binding row, address included: what a rebind needs to tell a
-    /// binding already in place from one whose stored address is a legacy artifact.
-    async fn telegram_binding_row(&self, user_name: &str) -> Result<Option<ChannelBinding>> {
-        Ok(self
-            .get_user_channels(user_name)
-            .await?
-            .into_iter()
-            .find(|c| c.channel == "telegram"))
-    }
-
-    /// The account that holds `identifier`, under any spelling of the same number, matched as on
-    /// the sender path.
-    async fn telegram_binding_owner(&self, identifier: &str) -> Result<Option<String>> {
-        let matched = match telegram_key(identifier) {
-            Some(TelegramKey::Number(number)) => {
-                self.resolve_telegram_user(Some(&number), None).await?
-            }
-            _ => self.resolve_telegram_user(None, Some(identifier)).await?,
-        };
-        Ok(matched.map(|matched| matched.user_name))
-    }
-
-    /// By the sender's OWN identity, never by the conversation the event arrived in: the
-    /// numeric id first (it belongs to that one person and survives a rename or a dropped
-    /// nickname), then the nickname, which decides only when no number matches. `nickname` is
-    /// `None` for a sender Telegram reports without one. The matched binding's stored
-    /// identifier comes back alongside the account, so the caller refreshes the address that
-    /// actually matched.
-    ///
-    /// A stored value is matched by the shape it was meant to have (`00123` is the number
-    /// 123); one equal to a service identity authorizes nobody.
-    pub async fn resolve_telegram_user(
-        &self,
-        numeric_id: Option<&str>,
-        nickname: Option<&str>,
-    ) -> Result<Option<TelegramMatch>> {
-        let numeric_id = numeric_id.and_then(canonical_telegram_number);
-        let rows = self
-            .conn
-            .query(
-                "SELECT user_name, identifier, reply_target FROM user_channels \
-                 WHERE channel = 'telegram'",
-                db::params![],
-            )
-            .await?;
-        let mut nickname_match = None;
-        for row in &rows {
-            let user_name: String = row.get(0)?;
-            let identifier: String = row.get(1)?;
-            let reply_target: Option<String> = row.get(2)?;
-            match telegram_key(&identifier) {
-                // A stored service identity authorizes nobody.
-                Some(TelegramKey::Number(number)) if !is_telegram_service_id(&number) => {
-                    if numeric_id.as_deref() == Some(number.as_str()) {
-                        return Ok(Some(TelegramMatch {
-                            user_name,
-                            identifier,
-                            reply_target,
-                        }));
-                    }
-                }
-                // The reserved sentinel is never a match: a binding with it
-                // authorizes nobody.
-                Some(TelegramKey::Nickname(nick))
-                    if nick != TELEGRAM_UNKNOWN_SENTINEL
-                        && nickname_match.is_none()
-                        && nickname == Some(nick.as_str()) =>
-                {
-                    nickname_match = Some(TelegramMatch {
-                        user_name,
-                        identifier,
-                        reply_target,
-                    });
-                }
-                _ => {}
-            }
-        }
-        Ok(nickname_match)
     }
 
     pub async fn unbind_channel(
@@ -898,16 +599,6 @@ fn claim_report(name: &str, error: &anyhow::Error, medium: &str) -> bool {
         .insert(format!("{medium}\u{0}{name}\u{0}{error}"))
 }
 
-/// The Telegram reply targets among a channel-binding read. A failed read yields no targets — never
-/// a partial send list.
-fn telegram_reply_targets(bindings: Vec<ChannelBinding>) -> Vec<String> {
-    bindings
-        .into_iter()
-        .filter(|b| b.channel == "telegram")
-        .filter_map(|b| b.reply_target)
-        .collect()
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GrantChange {
     /// No such `users` row — nothing was written, and none is inserted.
@@ -927,30 +618,6 @@ fn parse_grants(raw: Option<String>) -> Vec<String> {
     grants.sort();
     grants.dedup();
     grants
-}
-
-/// [`UserStore::attach_telegram_binding`] inside a transaction: the same two writes, on the guard
-/// that holds them.
-async fn attach_telegram_binding_in(
-    tx: &TxGuard<'_>,
-    user_name: &str,
-    identifier: &str,
-) -> Result<()> {
-    tx.execute(
-        "INSERT OR REPLACE INTO user_channels (user_name, channel, identifier) \
-         VALUES (?1, 'telegram', ?2)",
-        db::params![user_name, identifier],
-    )
-    .await?;
-    if telegram_identifier_is_number(identifier) {
-        tx.execute(
-            "UPDATE user_channels SET reply_target = ?1 \
-             WHERE channel = 'telegram' AND identifier = ?2",
-            db::params![identifier, identifier],
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 /// `field` MUST be a compile-time string literal to prevent SQL injection.
@@ -1097,30 +764,10 @@ pub(crate) fn validate_new_user_name(name: &str) -> Result<()> {
 pub struct ChannelBinding {
     /// The channel type (e.g. "telegram").
     pub channel: String,
-    /// The channel-specific identifier (a Telegram nickname, or a numeric id).
+    /// The channel-specific identifier (e.g. a Telegram nickname, or a numeric id).
     pub identifier: String,
     /// Routing address for replies on this channel (e.g. Telegram chat_id:thread_id).
     pub reply_target: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TelegramMatch {
-    pub user_name: String,
-    /// The stored identifier of the binding that matched — whose delivery address follows this
-    /// sender's conversation.
-    pub identifier: String,
-    /// The address the binding has earned so far (`None` until that account has written): read
-    /// with the match, since the caller's next question is always whether there is one.
-    pub reply_target: Option<String>,
-}
-
-/// What [`UserStore::rebind_telegram_for_admin`] left behind: the normalized identifier, and
-/// whether the store was written at all. A re-run of the value already in place writes nothing; the
-/// legacy repair clears a nickname stored as its own address, and says so.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct TelegramRebind {
-    pub identifier: String,
-    pub changed: bool,
 }
 
 /// The userspaces root, `<storage_root>/userspaces`: the single resolution point, shared by
@@ -1476,39 +1123,51 @@ pub async fn resolve_user_by_reply_target(channel: &str, target: &str) -> Option
         })
 }
 
-/// Exactly when the name is the admin's ([`is_admin_name`]) AND `store` holds its row. `None`
-/// (no store) and a failed read both answer false, so the answer never defaults to admin rights.
-async fn is_admin_in(store: Option<&UserStore>, user_name: &str) -> bool {
+/// Exactly when the name is the admin's ([`is_admin_name`]) AND `store` holds its row. A failed
+/// read is reported, so a caller deciding a grant can tell "not the admin" from "could not ask".
+///
+/// No store yet answers `false`: that is boot's ordering, not a failed read, and nothing is the
+/// admin before the store exists.
+async fn is_admin_in(store: Option<&UserStore>, user_name: &str) -> Result<bool> {
     if !is_admin_name(user_name) {
-        return false;
+        return Ok(false);
     }
     let Some(store) = store else {
-        return false;
+        return Ok(false);
     };
-    store.user_exists(user_name).await.unwrap_or_else(|e| {
+    store.user_exists(user_name).await
+}
+
+/// Whether `user_name` is the admin account — [`is_admin_in`] bound to the process-global account
+/// store, with a failed read reported.
+pub(crate) async fn is_admin_checked(user_name: &str) -> Result<bool> {
+    is_admin_in(USER_STORE.get(), user_name).await
+}
+
+/// Whether `user_name` is the admin account — [`is_admin_checked`] with a failed read answered
+/// `false`, for the call sites whose answer cannot wait. The answer never defaults to admin rights.
+pub async fn is_admin(user_name: &str) -> bool {
+    is_admin_checked(user_name).await.unwrap_or_else(|e| {
         warn!(error = %e, user_name, "Failed to read the admin account");
         false
     })
 }
 
-/// Whether `user_name` is the admin account — [`is_admin_in`] bound to the process-global account
-/// store.
-pub async fn is_admin(user_name: &str) -> bool {
-    is_admin_in(USER_STORE.get(), user_name).await
+/// The custom tools granted to `user_name`, with a failed read reported rather than answered as "no
+/// grants".
+pub(crate) async fn granted_tools_checked(user_name: &str) -> Result<Vec<String>> {
+    let Some(store) = USER_STORE.get() else {
+        return Ok(Vec::new());
+    };
+    store.get_grants(user_name).await
 }
 
 /// A failed read yields no grants, which fails every access decision closed.
 pub(crate) async fn granted_tools(user_name: &str) -> Vec<String> {
-    match USER_STORE.get() {
-        Some(store) => match store.get_grants(user_name).await {
-            Ok(grants) => grants,
-            Err(e) => {
-                tracing::warn!(error = %e, user_name, "Failed to read granted custom tools");
-                Vec::new()
-            }
-        },
-        None => Vec::new(),
-    }
+    granted_tools_checked(user_name).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, user_name, "Failed to read granted custom tools");
+        Vec::new()
+    })
 }
 
 /// Render a custom-tool grant list for display: `a, b`, or `none` when empty.
@@ -1644,34 +1303,37 @@ pub(crate) mod test_util {
 mod tests {
     use super::*;
 
-    /// The owner's Telegram delivery addresses, as the store holds them.
-    async fn owner_targets(store: &UserStore) -> Vec<String> {
-        telegram_reply_targets(store.get_user_channels(ADMIN_USER_NAME).await.unwrap())
-    }
-
     /// The admin test is the account's name, backed by the account's own row:
     /// a guest name, a name with no row, and a missing store are never the admin.
     #[tokio::test]
     async fn admin_test_is_the_account_name_backed_by_its_row() {
         let (store, _dir) = crate::open_test_store!(UserStore, "user");
         assert!(
-            is_admin_in(Some(&store), ADMIN_USER_NAME).await,
+            is_admin_in(Some(&store), ADMIN_USER_NAME)
+                .await
+                .expect("a readable store answers"),
             "the seeded admin account is the admin"
         );
 
         store.add_user("guest").await.unwrap();
         assert!(
-            !is_admin_in(Some(&store), "guest").await,
+            !is_admin_in(Some(&store), "guest")
+                .await
+                .expect("a readable store answers"),
             "a guest account is not the admin"
         );
 
         store.delete_user(ADMIN_USER_NAME).await.unwrap();
         assert!(
-            !is_admin_in(Some(&store), ADMIN_USER_NAME).await,
+            !is_admin_in(Some(&store), ADMIN_USER_NAME)
+                .await
+                .expect("a readable store answers"),
             "the admin's name without an account row is not the admin"
         );
         assert!(
-            !is_admin_in(None, ADMIN_USER_NAME).await,
+            !is_admin_in(None, ADMIN_USER_NAME)
+                .await
+                .expect("a missing store is not a failed read"),
             "a missing account store is not the admin"
         );
     }
@@ -1999,360 +1661,6 @@ mod tests {
         assert!(
             listed.iter().all(|(_, grants)| !grants.is_empty()),
             "a user with no grants must not be listed: {listed:?}"
-        );
-    }
-
-    #[test]
-    fn normalize_telegram_binding_rules() {
-        // Nicknames: trim, one leading '@' stripped, then trimmed again.
-        assert_eq!(normalize_telegram_binding("alice").unwrap(), "alice");
-        assert_eq!(normalize_telegram_binding("  alice  ").unwrap(), "alice");
-        assert_eq!(normalize_telegram_binding("@alice").unwrap(), "alice");
-        assert_eq!(normalize_telegram_binding(" @ alice ").unwrap(), "alice");
-        // Reserved sentinel is rejected (case-sensitively — "Unknown" stays bindable).
-        assert!(normalize_telegram_binding("unknown").is_err());
-        assert!(normalize_telegram_binding("   ").is_err());
-        assert!(normalize_telegram_binding("@").is_err());
-        assert_eq!(normalize_telegram_binding("Unknown").unwrap(), "Unknown");
-        // A nickname can never be a bare number, so digits are the number
-        // itself — however they are spelled.
-        assert_eq!(
-            normalize_telegram_binding("123456789").unwrap(),
-            "123456789"
-        );
-        assert_eq!(normalize_telegram_binding("  +00123 ").unwrap(), "123");
-        assert_eq!(normalize_telegram_binding("@123").unwrap(), "123");
-        assert_eq!(normalize_telegram_binding("alice123").unwrap(), "alice123");
-        // Nothing but zeros is no person's number.
-        assert!(normalize_telegram_binding("0").is_err());
-        assert!(normalize_telegram_binding("000").is_err());
-        assert!(normalize_telegram_binding("+000").is_err());
-        // Telegram's own service identities, under either spelling.
-        assert!(normalize_telegram_binding("777000").is_err());
-        assert!(normalize_telegram_binding("1087968824").is_err());
-        assert!(normalize_telegram_binding("136817688").is_err());
-        assert!(normalize_telegram_binding("@GroupAnonymousBot").is_err());
-        assert!(normalize_telegram_binding("channel_bot").is_err());
-    }
-
-    #[tokio::test]
-    async fn validate_telegram_bind_guards() {
-        crate::util::test::init_test_stores().await;
-        let store = store();
-        store.add_user("bind_guard_owner").await.unwrap();
-        store
-            .bind_channel("bind_guard_owner", "telegram", "guard_handle")
-            .await
-            .unwrap();
-
-        // Anti-steal: a different user cannot take over the handle.
-        let err = store
-            .validate_telegram_bind("bind_guard_other", "guard_handle")
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("bind_guard_owner"),
-            "error must name the current owner: {err}"
-        );
-
-        // At-most-one: even re-attaching the identical value is refused, and the refusal names the
-        // binding in the way — how to free it belongs to the surface, not to this message.
-        let err = store
-            .validate_telegram_bind("bind_guard_owner", "@guard_handle")
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("@guard_handle") && err.to_string().contains("at most one"),
-            "error must name the existing binding and the rule it breaks: {err}"
-        );
-
-        // Reserved sentinel is rejected, fail-closed.
-        let err = store
-            .validate_telegram_bind("bind_guard_owner", "unknown")
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("reserved"),
-            "error must mention 'reserved': {err}"
-        );
-    }
-
-    /// The admin's binding is replaceable in one step — that is what makes
-    /// `mahbot config setup --owner` runnable at any time — while another account's
-    /// binding stays untouchable, and a nickname starts with no delivery address so
-    /// the first message from that account is what confirms it.
-    #[tokio::test]
-    async fn rebinding_the_admin_replaces_its_binding_but_never_steals_one() {
-        let (store, _dir) = crate::open_test_store!(UserStore, "admin_rebind");
-        store.ensure_admin_user().await.unwrap();
-        store.add_user("rebind_other").await.unwrap();
-
-        let first = store
-            .rebind_telegram_for_admin("@first_owner")
-            .await
-            .unwrap();
-        assert_eq!(first.identifier, "first_owner");
-        assert!(first.changed, "a first binding is a write");
-        assert_eq!(
-            store.telegram_binding(ADMIN_USER_NAME).await.unwrap(),
-            Some("first_owner".to_string())
-        );
-        assert!(
-            owner_targets(&store).await.is_empty(),
-            "a nickname has no address until that account writes to the bot"
-        );
-
-        // Rebinding the same value is the idempotent re-run of the same command: it writes
-        // nothing, so a report of the run says nothing changed.
-        let again = store
-            .rebind_telegram_for_admin("first_owner")
-            .await
-            .unwrap();
-        assert_eq!(again.identifier, "first_owner");
-        assert!(!again.changed, "a value already in place is no write");
-        assert_eq!(
-            store
-                .get_user_channels(ADMIN_USER_NAME)
-                .await
-                .unwrap()
-                .len(),
-            1,
-            "a rebind must leave exactly one Telegram row"
-        );
-
-        // A different value replaces it rather than joining it.
-        let second = store
-            .rebind_telegram_for_admin("second_owner")
-            .await
-            .unwrap();
-        assert_eq!(second.identifier, "second_owner");
-        assert!(second.changed);
-        assert_eq!(
-            store.telegram_binding(ADMIN_USER_NAME).await.unwrap(),
-            Some("second_owner".to_string())
-        );
-
-        // A number is its own address from the start.
-        let numbered = store.rebind_telegram_for_admin(" 00123 ").await.unwrap();
-        assert_eq!(numbered.identifier, "123");
-        assert!(numbered.changed);
-        assert_eq!(owner_targets(&store).await, vec!["123".to_string()]);
-        // The idempotent re-run of that same command changes nothing — the address it earned
-        // stays, so the owner remains reachable and their next message is no first contact.
-        let unchanged = store.rebind_telegram_for_admin("123").await.unwrap();
-        assert_eq!(unchanged.identifier, "123");
-        assert!(!unchanged.changed);
-        assert_eq!(
-            owner_targets(&store).await,
-            vec!["123".to_string()],
-            "a same-value rebind must keep the delivery address"
-        );
-
-        // Anti-steal: another account's binding is never taken over.
-        store
-            .bind_telegram("rebind_other", "someone_else")
-            .await
-            .unwrap();
-        let err = store
-            .rebind_telegram_for_admin("@someone_else")
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("rebind_other"),
-            "the refusal must name the account that holds it: {err}"
-        );
-        assert_eq!(
-            store.telegram_binding(ADMIN_USER_NAME).await.unwrap(),
-            Some("123".to_string()),
-            "a refused rebind must leave the admin's own binding alone"
-        );
-    }
-
-    /// The two writers of the admin's binding agree on what "no address yet" means: a nickname has
-    /// none. An address an older Settings bind stored as the nickname itself is cleared by the
-    /// idempotent re-run, so the owner's first message records the real one and confirms the
-    /// binding the report promised.
-    #[tokio::test]
-    async fn a_rebind_clears_an_address_stored_as_the_nickname() {
-        let (store, _dir) = crate::open_test_store!(UserStore, "admin_rebind_legacy");
-        store.ensure_admin_user().await.unwrap();
-        store
-            .bind_telegram(ADMIN_USER_NAME, "legacy_owner")
-            .await
-            .unwrap();
-        // What the old Settings bind wrote: the nickname as its own starting address.
-        store
-            .update_channel_contact("telegram", "legacy_owner", "legacy_owner")
-            .await
-            .unwrap();
-        assert_eq!(
-            owner_targets(&store).await,
-            vec!["legacy_owner".to_string()]
-        );
-
-        let repaired = store
-            .rebind_telegram_for_admin("legacy_owner")
-            .await
-            .unwrap();
-        assert_eq!(repaired.identifier, "legacy_owner");
-        assert!(
-            repaired.changed,
-            "clearing the stored nickname is a write, and the report must say so"
-        );
-        assert!(
-            owner_targets(&store).await.is_empty(),
-            "a nickname is no delivery address, so the re-run must leave none"
-        );
-
-        // With the address gone, the same run is a true no-op.
-        let settled = store
-            .rebind_telegram_for_admin("legacy_owner")
-            .await
-            .unwrap();
-        assert!(!settled.changed);
-
-        // An address the account EARNED at first contact is not the legacy artifact: the same
-        // idempotent re-run keeps it, so the owner stays reachable.
-        store
-            .update_channel_contact("telegram", "legacy_owner", "424242")
-            .await
-            .unwrap();
-        let kept = store
-            .rebind_telegram_for_admin("legacy_owner")
-            .await
-            .unwrap();
-        assert!(!kept.changed, "an earned address is not a repair");
-        assert_eq!(owner_targets(&store).await, vec!["424242".to_string()]);
-    }
-
-    /// Unbinding the admin removes its one Telegram binding and is idempotent: an
-    /// admin with no binding is the state the command asks for.
-    #[tokio::test]
-    async fn unbinding_the_admin_reports_whether_a_binding_was_there() {
-        let (store, _dir) = crate::open_test_store!(UserStore, "admin_unbind");
-        store.ensure_admin_user().await.unwrap();
-
-        assert!(
-            !store.unbind_telegram(ADMIN_USER_NAME).await.unwrap(),
-            "nothing was bound, so nothing was removed"
-        );
-
-        store
-            .rebind_telegram_for_admin("owner_to_remove")
-            .await
-            .unwrap();
-        assert!(store.unbind_telegram(ADMIN_USER_NAME).await.unwrap());
-        assert_eq!(store.telegram_binding(ADMIN_USER_NAME).await.unwrap(), None);
-        assert!(
-            !store.unbind_telegram(ADMIN_USER_NAME).await.unwrap(),
-            "the second run finds nothing to remove"
-        );
-    }
-
-    /// A binding by number is kept as the number itself, carries its own
-    /// delivery address from the moment it is attached, and matches a sender by
-    /// that number.
-    #[tokio::test]
-    async fn numeric_telegram_bindings_match_by_sender_identity() {
-        let (store, _dir) = crate::open_test_store!(UserStore, "numeric_telegram_bind");
-        for name in ["num_owner", "nick_owner", "num_taker"] {
-            store.add_user(name).await.unwrap();
-        }
-
-        store.bind_telegram("nick_owner", "frank").await.unwrap();
-        assert_eq!(
-            store.bind_telegram("num_owner", " +00123 ").await.unwrap(),
-            "123",
-            "the number itself is what is kept"
-        );
-        assert_eq!(
-            store.get_user_channels("num_owner").await.unwrap()[0]
-                .reply_target
-                .as_deref(),
-            Some("123"),
-            "a number is its own deliverable address"
-        );
-        // The same number written differently is the same value: another
-        // account cannot take it over by spelling it differently.
-        let err = store
-            .validate_telegram_bind("num_taker", " 00123 ")
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("num_owner"),
-            "a differently spelled number is the same binding: {err}"
-        );
-
-        // A sender with no nickname is matched by their number alone. (The
-        // number outranking a bound nickname is pinned end-to-end in the
-        // `channels::telegram` tests.)
-        let matched = store
-            .resolve_telegram_user(Some("123"), None)
-            .await
-            .unwrap()
-            .expect("the number binds");
-        assert_eq!(matched.user_name, "num_owner");
-        assert_eq!(matched.identifier, "123");
-
-        // The nickname decides where no number matches.
-        let matched = store
-            .resolve_telegram_user(Some("124"), Some("frank"))
-            .await
-            .unwrap()
-            .expect("a nickname-only sender matches their nickname");
-        assert_eq!(matched.user_name, "nick_owner");
-
-        // An unbound identity matches nobody.
-        assert!(
-            store
-                .resolve_telegram_user(Some("124"), Some("frank_ish"))
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        // A stored spelling of the same number is the same binding.
-        store
-            .unbind_channel("num_owner", "telegram", "123")
-            .await
-            .unwrap();
-        store
-            .bind_channel("nick_owner", "telegram", "00123 ")
-            .await
-            .unwrap();
-        let matched = store
-            .resolve_telegram_user(Some("123"), None)
-            .await
-            .unwrap()
-            .expect("a stored non-canonical spelling is matched as the number");
-        assert_eq!(matched.user_name, "nick_owner");
-
-        // A stored service identity authorizes nobody.
-        store
-            .bind_channel("nick_owner", "telegram", "777000")
-            .await
-            .unwrap();
-        assert!(
-            store
-                .resolve_telegram_user(Some("777000"), None)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        // A legacy row holding the reserved sentinel stays inert: it is never a
-        // nickname match, so a sender reporting that nickname cannot authorize
-        // through it.
-        store
-            .bind_channel("nick_owner", "telegram", "unknown")
-            .await
-            .unwrap();
-        assert!(
-            store
-                .resolve_telegram_user(None, Some("unknown"))
-                .await
-                .unwrap()
-                .is_none()
         );
     }
 

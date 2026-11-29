@@ -1380,7 +1380,7 @@ mod tests {
 
         // Drive the sync analyze dispatch under the caller's task-local pin with
         // an active drain: it leaves the durable job launched (DrainCut).
-        crate::shutdown::drain_begin();
+        let _drain = crate::util::test::DrainGuard::begin();
         let tool = crate::tools::analyze::AnalyzeTool::new(
             crate::tools::analyze::DispatchMode::Sync,
             crate::Role::Engineer,
@@ -1477,7 +1477,7 @@ mod tests {
         // The router's consumer-loop path (typing setup / unregistered delivery) needs the
         // channel registry; a default (empty) one is enough — no telegram channel exists
         // and the recovery response is persisted without a transport.
-        let _ = crate::CHANNEL_REGISTRY.set(crate::ChannelRegistry::default());
+        let _ = crate::channels::CHANNEL_REGISTRY.set(crate::channels::ChannelRegistry::default());
         let ws = crate::util::test::create_test_workspace(
             "/tmp/dead_session_e2e_ws",
             "dead_session_e2e_ws",

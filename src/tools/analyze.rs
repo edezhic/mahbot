@@ -155,6 +155,12 @@ impl Tool for AnalyzeTool {
         "analyze"
     }
 
+    /// A round is started, watched and cancelled through the calling turn's session, which a check
+    /// does not have.
+    fn runs_as_a_check(&self) -> bool {
+        false
+    }
+
     /// Compose from shared fragments: base text, the quick note, the depth note, the
     /// `place` note, the async note and — only where cancel is offered — the cancel
     /// note. The deep note always carries the long-running warning and the
@@ -2794,7 +2800,7 @@ mod tests {
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let _provider_guard =
             install_fake_provider(Arc::new(FakeProvider::new().ok("ANALYST FINDING")));
-        crate::CHANNEL_REGISTRY.get_or_init(crate::ChannelRegistry::default);
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
 
         let home = tempfile::tempdir().unwrap();
         let caller = crate::workspace::test_ws_named(
@@ -4402,7 +4408,7 @@ mod tests {
         let pin = "sync_analyze_draincut_pin";
         let conn = &crate::session::store().conn;
 
-        crate::shutdown::drain_begin();
+        let _drain = crate::util::test::DrainGuard::begin();
         let tool = AnalyzeTool::new(DispatchMode::Sync, crate::Role::Engineer);
         let res = crate::agent::CURRENT_TOOL_AGENT_ID
             .scope(Some(pin.to_string()), async {

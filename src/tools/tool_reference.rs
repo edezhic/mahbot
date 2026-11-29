@@ -19,9 +19,6 @@ const PREFIX: &str = "reference/";
 /// every tool asks the same way.
 const POINTER_ASSET: &str = "tool/reference_pointer.md";
 
-/// This tool's own name: it keeps no detail behind itself, so it asks no pointer of its own.
-const SELF: &str = "reference";
-
 /// Tools that already answer for themselves: their own `reference` action returns their detail,
 /// so the shared entry point refuses to become a second route to the same text.
 const SELF_SERVING: &[&str] = &["mahbot_config", "workspace", "hyperframes"];
@@ -61,7 +58,7 @@ pub(crate) fn pointer(tool: &str) -> String {
 /// that asset.
 #[must_use]
 pub(crate) fn keeps_detail(tool: &str) -> bool {
-    tool != SELF && !SELF_SERVING.contains(&tool)
+    tool != ReferenceTool::NAME && !SELF_SERVING.contains(&tool)
 }
 
 /// A tool's standing description: its own text, then that pointer. Generated here rather than
@@ -98,6 +95,9 @@ const ARGUMENT_DETAIL: &[(&str, &[&str])] = &[(
 )];
 
 impl ReferenceTool {
+    /// This tool's own name: it keeps no detail behind itself, so it asks no pointer of its own.
+    pub(crate) const NAME: &'static str = "reference";
+
     #[must_use]
     pub(crate) fn new(holders: Vec<&'static str>, owner_arguments: bool) -> Self {
         Self {
@@ -146,7 +146,7 @@ impl ReferenceTool {
 #[async_trait::async_trait]
 impl Tool for ReferenceTool {
     fn name(&self) -> &'static str {
-        SELF
+        Self::NAME
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -265,7 +265,7 @@ mod tests {
             all_tools()
                 .iter()
                 .map(|tool| tool.name())
-                .filter(|name| *name != SELF)
+                .filter(|name| *name != ReferenceTool::NAME)
                 .collect(),
             false,
         )

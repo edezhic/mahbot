@@ -3059,7 +3059,7 @@ mod tests {
         agent.stop.fire(StopReason::Cancelled);
         assert_eq!(agent.stop(), Some(StopReason::Cancelled));
 
-        crate::shutdown::drain_begin();
+        let _drain = crate::util::test::DrainGuard::begin();
         let stop = agent.stop();
         crate::shutdown::drain_clear();
         assert_eq!(
@@ -3147,7 +3147,7 @@ mod tests {
         // Drain flag unset: normal classification.
         assert_eq!(failure_classification(&agent, None), "runtime");
         // Set the drain flag for the duration of the assertion.
-        crate::shutdown::drain_begin();
+        let _drain = crate::util::test::DrainGuard::begin();
         assert_eq!(
             failure_classification(&agent, None),
             "drain",
@@ -4321,7 +4321,7 @@ mod tests {
         };
 
         // The drain flag is process-global: set, then restore (never fire the token here).
-        crate::shutdown::drain_begin();
+        let _drain = crate::util::test::DrainGuard::begin();
         let exhausted = agent
             .recover_reasoning_only_stop(vec![], first, "agent-continuation")
             .await
@@ -4574,7 +4574,7 @@ mod tests {
         cancelled.maybe_summarize_after_delivery().await;
 
         // Going down: no destructive compaction during the drain window.
-        crate::shutdown::drain_begin();
+        let _drain = crate::util::test::DrainGuard::begin();
         over_threshold(crate::Role::Assistant)
             .maybe_summarize_after_delivery()
             .await;
@@ -5788,7 +5788,7 @@ mod tests {
 
         // Drive the sync analyze dispatch under the caller's task-local pin with
         // an active drain: it leaves the durable job launched (DrainCut).
-        crate::shutdown::drain_begin();
+        let _drain = crate::util::test::DrainGuard::begin();
         let tool = crate::tools::analyze::AnalyzeTool::new(
             crate::tools::analyze::DispatchMode::Sync,
             crate::Role::Engineer,

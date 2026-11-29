@@ -234,16 +234,11 @@ impl Role {
 use crate::Tool;
 use crate::Workspace;
 use crate::config::CONFIG;
-use crate::tools::SayTool;
-use crate::tools::path::PathAccess;
+use crate::tools::registry::ToolGrant;
 use crate::tools::{
-    AddAutomationTool, AddCommentTool, Addressee, AnalyzeDepth, AnalyzeTool, ChromeTool,
-    ComputerTool, CreateTicketTool, CustomTool, DispatchMode, DocumentTool, EditTool, FilesTool,
-    GetTicketTool, HyperframesTool, ImageGenTool, ListAutomationsTool, ListTicketsTool,
-    MahbotConfigTool, MahbotDebugTool, PhotocraftTool, RasterizeTool, ReadTool, ReferenceTool,
-    RemoveAutomationTool, ReportGapTool, SearchArchivedTicketsTool, SearchTool, SendTool,
-    ShellMode, ShellTool, ShowTabTool, SleepTool, UpdateTicketTool, VideoGenTool, WebSearchTool,
-    WorkspaceTool,
+    AddCommentTool, Addressee, AnalyzeDepth, AnalyzeTool, ChromeTool, CreateTicketTool, CustomTool,
+    GetTicketTool, ListTicketsTool, ReferenceTool, SendTool, ShellMode, UpdateTicketTool,
+    WebSearchTool,
 };
 
 /// Tools in the admin Assistant's set that a custom role is never offered or built: the `computer`
@@ -257,10 +252,16 @@ impl Role {
     /// workspace, so none gets `edit`; they differ only in the shell mode, and a guest's Analyst
     /// loses the shell entirely.
     fn inspector_core_tools(shell: Option<ShellMode>) -> Vec<Box<dyn Tool>> {
-        let mut tools: Vec<Box<dyn Tool>> =
-            vec![Box::new(ReadTool::general()), Box::new(SearchTool)];
+        let mut tools: Vec<Box<dyn Tool>> = vec![
+            Self::from_registry("read", ToolGrant::PathAllowlisted),
+            Self::from_registry("search", ToolGrant::Default),
+        ];
         if let Some(mode) = shell {
-            tools.push(Box::new(ShellTool::new(mode)));
+            let grant = match mode {
+                ShellMode::Full => ToolGrant::ShellFull,
+                ShellMode::ReadOnly => ToolGrant::ShellReadOnly,
+            };
+            tools.push(Self::from_registry("shell", grant));
         }
         tools
     }
@@ -282,11 +283,19 @@ impl Role {
 
     fn full_core_tools() -> Vec<Box<dyn Tool>> {
         vec![
-            Box::new(ShellTool::new(ShellMode::Full)),
-            Box::new(ReadTool::general()),
-            Box::new(EditTool::confined()),
-            Box::new(SearchTool),
+            Self::from_registry("shell", ToolGrant::ShellFull),
+            Self::from_registry("read", ToolGrant::PathAllowlisted),
+            Self::from_registry("edit", ToolGrant::PathWorkspace),
+            Self::from_registry("search", ToolGrant::Default),
         ]
+    }
+
+    /// Build a registered tool in the variant the role uses. A name missing from the registry is a
+    /// programming error: the role composition and the registry are one table, and the registry's
+    /// own test pins every entry.
+    fn from_registry(name: &'static str, grant: ToolGrant) -> Box<dyn Tool> {
+        crate::tools::registry::build(name, grant)
+            .unwrap_or_else(|| panic!("tool `{name}` is not registered"))
     }
 
     /// The Assistant's static core tool set: the admin's own minus `web_search` ([`Role::tools`]
@@ -299,79 +308,108 @@ impl Role {
         // The optional `place` argument belongs to the admin's Assistant: a guest's round always
         // runs in its own workspace, and a custom role's dispatch tools come from its own grants.
         let analyze = if is_admin {
-            AnalyzeTool::admin(Role::Assistant)
+            Self::from_registry("analyze", ToolGrant::AnalyzeAdmin)
         } else {
-            AnalyzeTool::new(DispatchMode::Async, Role::Assistant)
+            Self::from_registry("analyze", ToolGrant::AnalyzeGuest)
         };
         // The admin's Assistant reaches the machine; a guest's is confined to its own workspace.
-        let file_access = if is_admin {
-            PathAccess::Unrestricted
+        let path = if is_admin {
+            ToolGrant::PathUnrestricted
         } else {
-            PathAccess::Workspace
+            ToolGrant::PathWorkspace
         };
         let mut t: Vec<Box<dyn Tool>> = vec![
-            Box::new(analyze),
-            Box::new(AddAutomationTool),
-            Box::new(ListAutomationsTool),
-            Box::new(RemoveAutomationTool),
-            Box::new(EditTool::new(file_access)),
-            Box::new(SearchTool),
-            Box::new(SleepTool),
+            analyze,
+            Self::from_registry("add_automation", ToolGrant::Default),
+            Self::from_registry("list_automations", ToolGrant::Default),
+            Self::from_registry("remove_automation", ToolGrant::Default),
+            Self::from_registry("edit", path),
+            Self::from_registry("search", ToolGrant::Default),
+            Self::from_registry("sleep", ToolGrant::Default),
             // Media tools serve every Assistant alike: the models they use resolve per-user.
-            Box::new(ImageGenTool),
-            Box::new(VideoGenTool),
+            Self::from_registry("image_gen", ToolGrant::Default),
+            Self::from_registry("video_gen", ToolGrant::Default),
             // The rasterizer serves every account: it reads the file and its resources under the
             // caller's own access and writes into that caller's workspace.
-            Box::new(RasterizeTool::new(file_access)),
+            Self::from_registry("rasterize", path),
             // Likewise the document tool: outputs stay in the agent's workspace, input paths follow
             // the access.
-            Box::new(DocumentTool::new(file_access)),
-            Box::new(HyperframesTool::new(file_access)),
+            Self::from_registry("document", path),
+            Self::from_registry("hyperframes", path),
             // PhotoCraft takes no access: it holds no boundary on a path, for the admin and a
             // guest alike, so it is built without one.
-            Box::new(PhotocraftTool),
+            Self::from_registry("photocraft", ToolGrant::Default),
         ];
         // A guest's Assistant has no shell, so arranging its own files needs a tool of its own.
         if !is_admin {
-            t.push(Box::new(FilesTool));
+            t.push(Self::from_registry("files", ToolGrant::Default));
             // Nor has it any mail, calendar or shell to offer a user who asks for one, so that
             // gap needs a route to the owner. The report grants nothing — it is a notice.
-            t.push(Box::new(ReportGapTool));
+            t.push(Self::from_registry("report_gap", ToolGrant::Default));
         }
         // The grant-gated forwarding tool: the grant (or admin rights) decides what each call may
         // reach.
-        t.push(Box::new(CustomTool::for_account()));
+        t.push(Self::from_registry("custom", ToolGrant::Default));
         // A guest's read access is workspace-bounded; the admin's reaches any path the shell could
         // name.
-        t.push(Box::new(ReadTool::new(file_access)));
+        t.push(Self::from_registry("read", path));
         if is_admin {
-            t.push(Box::new(ShellTool::new(ShellMode::Full)));
+            t.push(Self::from_registry("shell", ToolGrant::ShellFull));
             // The worker and branch surface, the Manager/custom-role addressees, and the one-way
             // handover to a guest's own assistant — one tool, chosen per call.
-            t.push(Box::new(SendTool::admin(Role::Assistant)));
+            t.push(Self::from_registry("send", ToolGrant::SendAdmin));
             // The admin's session is a trusted local one, so the Assistant may also observe/act on
             // the local GUI. No authorization gate beyond `is_admin`, matching the full shell
             // widening; on macOS the privacy grants belong to the terminal the daemon runs from and
             // are requested per call. A custom role is never offered it.
-            t.push(Box::new(ComputerTool));
+            t.push(Self::from_registry("computer", ToolGrant::Default));
             // Raising a browser tab takes the owner's focus, and no CLI verb could carry it: a
             // command-line verb would be open to anything that can run a command. So it stays with
             // the admin's Assistant like `computer`, and the chrome tool never holds it because an
             // analyst's tool reaches guest workspaces and has no identity to refuse on.
-            t.push(Box::new(ShowTabTool));
+            t.push(Self::from_registry("show_tab", ToolGrant::Default));
             // The admin's settings surface: `mahbot_config` (every setting, the setup, accounts,
             // grants and custom roles) and the read-only DB query tool.
-            t.push(Box::new(MahbotConfigTool));
-            t.push(Box::new(MahbotDebugTool));
+            t.push(Self::from_registry("mahbot_config", ToolGrant::Default));
+            t.push(Self::from_registry("mahbot_debug", ToolGrant::Default));
             // The admin's own project view and each workspace's settings: the reading actions, the
             // pipeline controls, and the project's own settings — every action the tool's
             // `reference` lists.
-            t.push(Box::new(WorkspaceTool));
+            t.push(Self::from_registry("workspace", ToolGrant::Default));
             // The voice: one short phrase spoken aloud, for the admin's own Assistant only — a
             // custom role is never offered it.
-            t.push(Box::new(SayTool));
+            t.push(Self::from_registry("say", ToolGrant::Default));
         }
         t
+    }
+
+    /// The tools an automation's check may name, built exactly as the armer's own turn builds them:
+    /// entitlement and the tool that fires are one construction, so a variant is never checked
+    /// under one grant and run under another. `launch` is a custom role's record; `None` is the
+    /// caller's own Assistant set.
+    ///
+    /// A tool that needs the turn's own identity ([`Tool::runs_as_a_check`]) and the two entry
+    /// points that are not checks at all — the `custom` dispatcher, since a trigger names a script
+    /// directly, and `reference` — are absent. Whether the machine can serve a tool right now
+    /// ([`Tool::is_advertised`]) is the caller's question, because the answer changes between
+    /// arming and firing: arming refuses such a tool, while a check whose runtime is being
+    /// installed waits for it.
+    #[must_use]
+    pub(crate) fn check_tools(is_admin: bool, launch: Option<&[String]>) -> Vec<Box<dyn Tool>> {
+        let tools = if let Some(entries) = launch {
+            Self::custom_role_tools(entries)
+        } else {
+            let mut tools = Self::assistant_core_tools(is_admin);
+            Self::add_web_search_tool(&mut tools);
+            tools
+        };
+        tools
+            .into_iter()
+            .filter(|tool| {
+                tool.runs_as_a_check()
+                    && !matches!(tool.name(), CustomTool::NAME | ReferenceTool::NAME)
+            })
+            .collect()
     }
 
     /// The admin Assistant's own set as a custom role sees it: the same list minus
@@ -407,11 +445,11 @@ impl Role {
         let mut tools: Vec<Box<dyn Tool>> = match self {
             Role::Engineer => {
                 let mut t = Self::full_core_tools();
-                t.push(Box::new(AnalyzeTool::new(
-                    DispatchMode::Sync,
-                    Role::Engineer,
-                )));
-                t.push(Box::new(SendTool::engineer()));
+                t.push(Self::from_registry(
+                    "analyze",
+                    ToolGrant::AnalyzeSyncEngineer,
+                ));
+                t.push(Self::from_registry("send", ToolGrant::SendEngineer));
                 t
             }
             Role::Manager => {
@@ -422,11 +460,11 @@ impl Role {
                     Box::new(ListTicketsTool::new(ws)),
                     Box::new(GetTicketTool::new(reporter, ws)),
                     Box::new(AddCommentTool::new(ws)),
-                    Box::new(SearchArchivedTicketsTool),
-                    Box::new(AnalyzeTool::new(DispatchMode::Async, Role::Manager)),
+                    Self::from_registry("search_archived_tickets", ToolGrant::Default),
+                    Self::from_registry("analyze", ToolGrant::AnalyzeAsyncManager),
                     // The Manager often has nothing to say until a ticket advances or an async
                     // analysis lands.
-                    Box::new(SleepTool),
+                    Self::from_registry("sleep", ToolGrant::Default),
                 ]
             }
             Role::Analyst => {
@@ -448,16 +486,16 @@ impl Role {
                 // filesystem artifacts, and a `search` over the temp tree would index junk and
                 // start watchers.
                 vec![
-                    Box::new(ReadTool::general()),
-                    Box::new(ShellTool::new(ShellMode::ReadOnly)),
+                    Self::from_registry("read", ToolGrant::PathAllowlisted),
+                    Self::from_registry("shell", ToolGrant::ShellReadOnly),
                 ]
             }
             Role::Maintainer => {
                 let mut t = Self::inspector_core_tools(Some(ShellMode::ReadOnly));
-                t.push(Box::new(AnalyzeTool::new(
-                    DispatchMode::Sync,
-                    Role::Maintainer,
-                )));
+                t.push(Self::from_registry(
+                    "analyze",
+                    ToolGrant::AnalyzeSyncMaintainer,
+                ));
                 t.push(Box::new(CreateTicketTool::new("maintainer", ws)));
                 t
             }
@@ -641,6 +679,57 @@ mod tests {
             super::role_info(&crate::Role::Qa).display_label,
             "QA",
             "QA's display label is not its snake_case name"
+        );
+    }
+
+    /// A trigger's entitlement is the caller's own set, built: the admin's and a guest's differ
+    /// exactly where their Assistants do, the tools that need the turn's own identity are absent,
+    /// and neither the `custom` dispatcher nor the `reference` entry point is offered as a check.
+    #[test]
+    fn check_tools_is_the_callers_own_set_minus_what_cannot_be_a_check() {
+        let names = |tools: Vec<Box<dyn crate::Tool>>| -> Vec<&'static str> {
+            tools.iter().map(|tool| tool.name()).collect()
+        };
+        let admin = names(Role::check_tools(true, None));
+        let guest = names(Role::check_tools(false, None));
+
+        for name in [
+            "shell",
+            "computer",
+            "say",
+            "show_tab",
+            "mahbot_config",
+            "workspace",
+        ] {
+            assert!(admin.contains(&name), "the admin holds `{name}`");
+            assert!(!guest.contains(&name), "a guest does not hold `{name}`");
+        }
+        for name in ["read", "search", "sleep", "image_gen"] {
+            assert!(guest.contains(&name), "a guest holds `{name}`");
+        }
+        for absent in [
+            // Acting on the calling session's own automations, or answering through its channel.
+            "add_automation",
+            "list_automations",
+            "remove_automation",
+            "send",
+            "analyze",
+            CustomTool::NAME,
+            ReferenceTool::NAME,
+        ] {
+            assert!(!admin.contains(&absent), "`{absent}` is not a check");
+            assert!(!guest.contains(&absent), "`{absent}` is not a check");
+        }
+
+        // A custom role's own record is the entitlement, so a withheld tool stays out however it
+        // is asked for.
+        assert_eq!(
+            names(Role::check_tools(
+                true,
+                Some(&["read".to_string(), "computer".to_string()])
+            )),
+            vec!["read"],
+            "a custom role's checks are the tools its record grants, minus what cannot be a check"
         );
     }
 

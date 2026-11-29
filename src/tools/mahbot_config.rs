@@ -14,6 +14,12 @@
 //! short description: the whole text — every action, every field, and what is inert where — is the
 //! `reference` action, one embedded asset ([`crate::settings::reference`]) that the terminal's
 //! `mahbot config reference` prints too, so the two cannot drift.
+//!
+//! `bind_telegram` and `unbind_telegram` are named after the channel they configure, because that is
+//! how the owner asks for them; the policy behind them — what a Telegram identifier may be, which
+//! identities can never belong to a person, that an account holds at most one — lives in the channel
+//! module ([`crate::channels::telegram::binding`]), never here.
+use crate::channels::telegram::binding;
 use crate::config::{
     CONFIG_KEY_DEEPSEEK_KEY, CONFIG_KEY_EXA_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
     CONFIG_KEY_WEB_SEARCH_PROVIDER,
@@ -367,7 +373,7 @@ impl MahbotConfigTool {
         if !store.user_exists(user).await? {
             return Err(err(format!("not-found: no user '{user}'")));
         }
-        Ok(if store.unbind_telegram(user).await? {
+        Ok(if binding::unbind(user).await? {
             format!(
                 "Unbound {user}'s Telegram account — messages from it no longer reach the service."
             )
@@ -409,13 +415,8 @@ impl MahbotConfigTool {
         Ok(users
             .iter()
             .map(|entry| {
-                let telegram = match entry
-                    .record
-                    .channels
-                    .iter()
-                    .find(|c| c.channel == "telegram")
-                {
-                    Some(binding) => crate::users::describe_telegram_binding(&binding.identifier),
+                let telegram = match binding::of(&entry.record.channels) {
+                    Some(bound) => binding::describe(&bound.identifier),
                     None => "no Telegram binding — no way in yet".to_string(),
                 };
                 let role = if entry.record.name == ADMIN_USER_NAME {
@@ -455,12 +456,12 @@ impl MahbotConfigTool {
             return Err(err(format!("not-found: no user '{user}'")));
         }
 
-        let identifier = store.bind_telegram(user, &value).await?;
+        let identifier = binding::bind(user, &value).await?;
 
         Ok(format!(
             "Bound Telegram {} to '{user}'. Messages sent to the bot from that account will now \
              be routed there{}.",
-            crate::users::describe_telegram_binding(&identifier),
+            binding::describe(&identifier),
             if user == ADMIN_USER_NAME {
                 ""
             } else {
@@ -487,11 +488,11 @@ impl MahbotConfigTool {
         let exists = store.user_exists(name).await?;
         // A name that already exists and already holds a Telegram binding is a duplicate account
         // the retry cannot complete: say what is there, and how to free it.
-        if exists && let Some(existing) = store.telegram_binding(name).await? {
+        if exists && let Some(existing) = binding::binding(name).await? {
             return Err(err(format!(
                 "A user named '{name}' already exists, with the Telegram binding {} — remove \
                  that binding with `unbind_telegram` first, then attach the new one",
-                crate::users::describe_telegram_binding(&existing)
+                binding::describe(&existing)
             )));
         }
 
@@ -519,16 +520,16 @@ impl MahbotConfigTool {
         // Guard the reserved sentinel, the service identities, an existing binding of this
         // account, and a value owned by another account. `exists` then only decides what is
         // reported, since a row holding no binding is a half-finished earlier run.
-        let identifier = store.validate_telegram_bind(name, &value).await?;
+        let identifier = binding::validate(name, &value).await?;
 
         let outcome = store.add_user(name).await?;
-        store.attach_telegram_binding(name, &identifier).await?;
+        binding::attach(name, &identifier).await?;
 
-        let binding = crate::users::describe_telegram_binding(&identifier);
+        let bound = binding::describe(&identifier);
         let account = if exists {
-            format!("Bound {binding} to the existing user '{name}'.")
+            format!("Bound {bound} to the existing user '{name}'.")
         } else {
-            format!("Created guest account '{name}' and bound {binding} to them.")
+            format!("Created guest account '{name}' and bound {bound} to them.")
         };
         let answer =
             format!("{account} They are a guest — they chat with the Assistant agent only.");
@@ -1120,7 +1121,7 @@ mod tests {
         let store = crate::users::store();
         assert!(store.user_exists(name).await.unwrap());
         assert_eq!(
-            store.telegram_binding(name).await.unwrap(),
+            binding::binding(name).await.unwrap(),
             None,
             "an account created without a binding holds none"
         );
@@ -1143,7 +1144,7 @@ mod tests {
             .unwrap();
         assert!(bound.contains(name) && bound.contains(handle), "{bound}");
         assert_eq!(
-            store.telegram_binding(name).await.unwrap().as_deref(),
+            binding::binding(name).await.unwrap().as_deref(),
             Some(handle)
         );
 
@@ -1166,7 +1167,7 @@ mod tests {
             .await
             .unwrap();
         assert!(unbound.contains("no longer reach"), "{unbound}");
-        assert_eq!(store.telegram_binding(name).await.unwrap(), None);
+        assert_eq!(binding::binding(name).await.unwrap(), None);
 
         let deleted = tool
             .execute(&ws, json!({ "action": "delete_user", "user": name }))
@@ -1196,8 +1197,7 @@ mod tests {
         crate::util::test::init_test_stores().await;
         let tool = MahbotConfigTool;
         let ws = test_ws("/tmp/test_ws");
-        let dir =
-            crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME).join("shared");
+        let dir = crate::tools::custom::shared_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let probe = crate::util::test::ProbeFile(dir.join("kind_script_probe.ts"));
         std::fs::write(&probe.0, "// @description Probe.\n").unwrap();
