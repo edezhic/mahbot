@@ -59,6 +59,14 @@
 //! * The UAC secure desktop and the lock screen live on another desktop: nothing can be read
 //!   or actuated there, and no workaround is attempted.
 //!
+//! The core desktop gate asks a third question that is not one of those two refusals:
+//! [`Backend::off_active_desktop`], answered per call by the shell's `IVirtualDesktopManager`. A
+//! window on a virtual desktop that is not showing cannot be captured or point-aimed at — the
+//! compositor would hand back whatever occupies its coordinates on the desktop that is — so a
+//! still and point-aimed input are refused as `other-desktop`, while a question the shell does
+//! not answer (a window it does not manage, an unavailable service, an apartment thread that could
+//! not take the call in time) is never a refusal.
+//!
 //! [`window::ensure_not_own_window`] adds the one refusal that is ours alone: an ELEMENT
 //! ACTION on a window of mahbot itself. UI Automation answers our own process in-process, and
 //! this backend has no path onto the interface thread the dashboard owns, so a press or a
@@ -96,9 +104,12 @@
 //! Check, in order: the dashboard starts; `observe` with no target returns a
 //! `[Surface: app=… window=…]` tree (not "unknown tool"); a Notepad tree carries the typed
 //! sentence as a `value`; a Calculator button `click { ref }` and `press { keys }` behave;
-//! `screenshot`/`zoom` return the window and a minimized one is refused as `degraded`; an
-//! elevated Notepad is refused `permission-denied` for input and still captures, and a locked
-//! workstation answers `desktop-unavailable` rather than hanging; and
+//! `screenshot`/`zoom` return the window and a minimized one is refused as `degraded`; a Notepad
+//! window moved to another virtual desktop is refused `other-desktop` for a still and for a
+//! coordinate click while its `observe` still works, and a Notepad window opened a moment ago is
+//! captured rather than refused; an elevated Notepad is refused
+//! `permission-denied` for input and still captures, and a locked workstation answers
+//! `desktop-unavailable` rather than hanging; and
 //! `cargo test --lib tools::computer::windows` passes with the harness alive — the three
 //! `seh` tests cover a null-read fault, a foreign C++ throw and a Rust panic.
 
@@ -186,6 +197,17 @@ impl Backend for WindowsBackend {
     /// as this refusal instead of the hang it is.
     async fn desktop_unavailable(&self) -> Option<String> {
         (desktop_probe().await == Some(false)).then(|| SECURE_DESKTOP_REASON.to_string())
+    }
+
+    /// The virtual-desktop question, asked on the apartment thread, where the COM object that
+    /// answers it lives. A window on a desktop that is not showing would otherwise be captured as
+    /// whatever occupies its coordinates on the one that is; a call the manager does not answer
+    /// leaves the call exactly as it was.
+    async fn off_active_desktop(&self, target: &TargetSpec) -> Option<bool> {
+        let call = Call::DesktopVisibility {
+            target: target.clone(),
+        };
+        thread::submit(call, LIST_TIMEOUT).await.ok().flatten()
     }
 
     /// Whether an interactive desktop is attached — per call, never cached per target: a

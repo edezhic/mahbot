@@ -337,6 +337,11 @@ pub(crate) const ERR_SELF_TARGET: &str = "self-target";
     expect(dead_code)
 )]
 pub(crate) const ERR_BLOCKED: &str = "blocked";
+/// The window a call names sits on a desktop no display is showing — a macOS Space, a Windows
+/// virtual desktop. Its own word because nothing this tool can do clears it: the owner has to
+/// bring that desktop into view, and every other route (another capture, a retry) reaches the
+/// same hidden window.
+pub(crate) const ERR_OTHER_DESKTOP: &str = "other-desktop";
 
 #[must_use]
 pub(crate) fn taxonomy_error(kind: &str, msg: impl fmt::Display) -> anyhow::Error {
@@ -481,6 +486,19 @@ pub(crate) fn not_brought_forward(surface: impl fmt::Display) -> anyhow::Error {
         format!(
             "{surface} could not be brought to the front — the input would have gone to another \
              window, so nothing was sent; bring the window forward and repeat the action"
+        ),
+    )
+}
+
+/// The refusal for a still or a point-aimed action whose window is on a desktop no display is
+/// showing. Whether it is ([`Backend::off_active_desktop`]) is the platform's answer; this owns
+/// only how the failure reads, and it names the one step that clears it.
+pub(crate) fn other_desktop(surface: impl fmt::Display) -> anyhow::Error {
+    taxonomy_error(
+        ERR_OTHER_DESKTOP,
+        format!(
+            "{surface} is on a desktop no display is showing — the owner has to bring that desktop \
+             into view, since this tool does not change desktops; nothing was captured or sent"
         ),
     )
 }
@@ -3215,6 +3233,16 @@ pub(crate) trait Backend: Send + Sync {
     /// platform publishes: `None` for a state it cannot tell, since a false refusal on a working
     /// session is worse.
     async fn desktop_unavailable(&self) -> Option<String>;
+    /// Whether the window this target names sits on a desktop no display is showing — a macOS
+    /// Space, a Windows virtual desktop: `Some(true)` only when this platform positively
+    /// established that, `Some(false)` when it established the opposite, `None` when it cannot
+    /// tell. A false refusal on a window the person can see costs more than the failure it
+    /// prevents, so an unanswerable question leaves the call behaving as it always has. Asked at
+    /// the moment of acting, never cached per target: a window moves between desktops while the
+    /// session lives.
+    async fn off_active_desktop(&self, _target: &TargetSpec) -> Option<bool> {
+        None
+    }
     /// Prompt-free capture-channel probe (the screen-recording grant on macOS); cached with a TTL.
     async fn capture_available(&self) -> bool;
     /// Actionable diagnosis for an unavailable capture channel (missing grant, or an OS too old).

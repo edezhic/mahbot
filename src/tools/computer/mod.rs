@@ -70,6 +70,16 @@
 //! tag is not `degraded` on purpose: its guidance is to retry, and a retry into such a state
 //! cannot succeed, so the model would loop instead of telling the owner.
 //!
+//! # A window on a desktop nobody is looking at is refused, not captured
+//!
+//! A still of a window, and input aimed at a point on one, ask
+//! [`Backend::off_active_desktop`] at the moment of acting and fail with `other-desktop`: such a
+//! window captures blank or stale, and a point sent to it lands on whatever sits at those
+//! coordinates on the desktop that is showing. Observing a window and acting on its elements are
+//! untouched, and a platform that cannot answer leaves the call as it was — a window under Stage
+//! Manager, of a hidden application, pinned to every desktop or only just created is never
+//! refused on a guess.
+//!
 //! # Manual check
 //!
 //! Computer use is offered only to the admin's Assistant, so what is checked automatically is
@@ -77,8 +87,13 @@
 //! bounds by those on [`validate_action`] and [`check_action_fields`], and the other platforms
 //! by the cross-compile lanes in `scripts/`. One live pass per platform covers the
 //! screenshot/zoom/observe shapes, a target stopped with `kill -STOP` ending inside its
-//! budget, an out-of-range argument refused before anything happens, and a locked screen
-//! answering `desktop-unavailable` while `apps` still lists.
+//! budget, an out-of-range argument refused before anything happens, a locked screen
+//! answering `desktop-unavailable` while `apps` still lists, and a window parked on a desktop
+//! that is not showing refused as `other-desktop` for a still and for a coordinate click while
+//! its observation still works. A window the person can still see must stay capturable
+//! throughout: one on a second display's own Space, a minimized one (its own refusal), one of a
+//! hidden application, one pinned to every Space, one just created, and — on macOS — one Stage
+//! Manager is holding in its strip.
 
 mod core;
 mod linux;
@@ -902,6 +917,36 @@ async fn ensure_interactive_desktop() -> anyhow::Result<()> {
     ))
 }
 
+/// Post input aimed at a point through the surface it addresses, refused when that surface is on a
+/// desktop no display is showing: the point goes to the desktop that is active at that moment, so on
+/// a window elsewhere it would land on whatever occupies those coordinates there.
+async fn deliver_aimed(
+    surface: &TargetSpec,
+    input: core::RawInput,
+) -> anyhow::Result<core::Actuation> {
+    ensure_active_desktop(surface).await?;
+    backend().raw_input(surface, input).await
+}
+
+/// The desktop gate ([`core::Backend::off_active_desktop`]), asked per call and never cached: a
+/// window moves between desktops while the session lives.
+async fn ensure_active_desktop(target: &TargetSpec) -> anyhow::Result<()> {
+    // The screen is the desktop that is showing, by definition; only a window can be elsewhere.
+    if matches!(target, TargetSpec::Screen) {
+        return Ok(());
+    }
+    desktop_verdict(target, backend().off_active_desktop(target).await)
+}
+
+/// The gate over the platform's answer: only a positive "off every shown desktop" refuses, so a
+/// question the platform cannot answer leaves the call exactly as it was.
+fn desktop_verdict(target: &TargetSpec, off_active: Option<bool>) -> anyhow::Result<()> {
+    match off_active {
+        Some(true) => Err(core::other_desktop(target.describe())),
+        _ => Ok(()),
+    }
+}
+
 /// The one place a `framework-failed` answer gains its next step: a listing or a cursor read is
 /// worth one retry, a capture is not helped by being taken again, and the rest check the surface
 /// first. The constructor stays plain because a framework failure during an actuation is folded
@@ -1020,7 +1065,7 @@ async fn press(keys: &str) -> anyhow::Result<Delivered> {
 async fn drag(from: (f64, f64), to: (f64, f64), target: Option<&str>) -> anyhow::Result<Delivered> {
     let surface = resolve_in_place(target).await?;
     let gesture = core::RawInput::Drag { from, to };
-    let actuation = backend().raw_input(&surface, gesture.clone()).await?;
+    let actuation = deliver_aimed(&surface, gesture.clone()).await?;
     let mut text = match &actuation.placed {
         Some(placed) => format!(
             "dragged {}{} — input {} to {}",
@@ -1650,7 +1695,7 @@ async fn click(
     };
     // What the point lies over is checked by the backend when it sends, after its own raise: only
     // there is "in front" the state the click meets. The call reports the position it put.
-    let actuation = backend().raw_input(&target, input.clone()).await?;
+    let actuation = deliver_aimed(&target, input).await?;
     let mut text = match &actuation.placed {
         Some(placed) => format!(
             "clicked at {}{}",
@@ -1757,7 +1802,7 @@ async fn scroll(
         direction,
         amount,
     };
-    let actuation = backend().raw_input(&surface, input.clone()).await?;
+    let actuation = deliver_aimed(&surface, input.clone()).await?;
     let mut text = match &actuation.placed {
         Some(placed) => format!(
             "scrolled {amount} ticks {direction:?} at {}{}",
@@ -1826,6 +1871,9 @@ async fn capture(target: Option<&str>, region: Option<&Region>) -> anyhow::Resul
     // One resolution for the whole call: the surface captured, the geometry the region is mapped
     // against and the surface pinned afterwards are the same.
     let target = resolve_surface(target).await?;
+    // A still is the read a hidden desktop makes lie — the window would come back blank or stale
+    // and be handed over as an ordinary success.
+    ensure_active_desktop(&target).await?;
     // One allowance for everything this call holds at once — the frame, the composite and the
     // crop — so no reported geometry can drive an allocation the process cannot survive.
     let budget = core::CaptureBudget::default();
@@ -2453,5 +2501,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The gate refuses only on the platform's positive answer, under its own word, naming the
+    /// window — so the model can tell it from a permission or capture failure and knows a retry
+    /// cannot clear it. A positive "on a shown desktop" and an unanswerable question both leave the
+    /// call exactly as it was.
+    #[test]
+    fn only_a_positive_off_desktop_answer_refuses() {
+        let surface = core::TargetSpec::Window {
+            app_pid: Some(10),
+            app_name: "Chrome".to_string(),
+            key: core::WindowKey::new("k1"),
+            label: "Inbox".to_string(),
+        };
+        let err = desktop_verdict(&surface, Some(true)).expect_err("a window elsewhere is refused");
+        let text = err.to_string();
+        assert!(text.starts_with(core::ERR_OTHER_DESKTOP), "{text}");
+        assert!(text.contains("window \"Inbox\" of Chrome"), "{text}");
+        assert!(text.contains("desktop no display is showing"), "{text}");
+        assert!(text.contains("nothing was captured or sent"), "{text}");
+        assert!(desktop_verdict(&surface, Some(false)).is_ok());
+        assert!(desktop_verdict(&surface, None).is_ok());
     }
 }

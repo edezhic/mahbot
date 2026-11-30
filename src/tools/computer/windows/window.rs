@@ -9,6 +9,9 @@
 //! ([`window_key`]): a `TargetSpec::Window` either lands on that very window or fails with
 //! [`core::ERR_SURFACE_GONE`] — never on another window of the application. `TargetSpec::App`
 //! names an application and is resolved per call: its own active window, else its frontmost.
+//! Whether that window sits on a virtual desktop the person is not looking at is answered by the
+//! compositor's cloak state and the shell's own manager ([`off_active_desktop`]), and a question
+//! neither can answer is not a refusal.
 
 use super::super::core::{
     self, AppInfo, AppListing, SurfaceGeometry, TargetSpec, UnreadWindows, WindowInfo, WindowKey,
@@ -34,6 +37,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Shell::IVirtualDesktopManager;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
     GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
@@ -96,6 +100,29 @@ pub(super) fn resolve(target: &TargetSpec) -> anyhow::Result<TargetWindow> {
         }
         TargetSpec::Window { app_name, key, .. } => resolve_key(app_name, key),
     }
+}
+
+/// Whether the target's window is on a virtual desktop the person is not looking at, or `None`
+/// when the platform cannot say. DWM answers the allow first: the shell cloaks a window on another
+/// virtual desktop, so an uncloaked window is on the one that is showing — which is also what a
+/// window that has only just appeared needs, since `IsWindowOnCurrentVirtualDesktop` reports those
+/// as elsewhere for a moment. A cloaked window is then put to `IVirtualDesktopManager`, whose
+/// failure (a window it does not manage, an unavailable service) leaves the question open: a false
+/// refusal on a window the person can see costs more than the still it prevents. Asked per call,
+/// never cached, and a minimized window never reaches either question — [`resolve`] refuses it
+/// first, so it keeps the answer it already gets.
+pub(super) fn off_active_desktop(
+    manager: &IVirtualDesktopManager,
+    target: &TargetSpec,
+) -> Option<bool> {
+    let hwnd = resolve(target).ok()?.hwnd;
+    if !is_cloaked(hwnd) {
+        return Some(false);
+    }
+    // SAFETY: `hwnd` is a live top-level handle this frame does not own; the call only reads which
+    // virtual desktop it is on.
+    let on_current = unsafe { manager.IsWindowOnCurrentVirtualDesktop(hwnd) }.ok()?;
+    Some(!on_current.as_bool())
 }
 
 /// The refusal for an `a` id that names no window right now: the application quit or closed.

@@ -28,9 +28,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutomation2};
+use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::core::Interface as _;
 
 /// Client-side bound on one provider connection (a UIA call into a busy application). The
@@ -67,6 +68,9 @@ pub(super) enum Call {
         input: RawInput,
     },
     CursorPosition,
+    DesktopVisibility {
+        target: TargetSpec,
+    },
     Capture {
         target: TargetSpec,
         /// The call's one pixel allowance, carried across so the buffers the thread builds are
@@ -94,7 +98,8 @@ impl Call {
             | Call::Observe { target }
             | Call::Act { target, .. }
             | Call::RawInput { target, .. }
-            | Call::Capture { target, .. } => target.describe(),
+            | Call::Capture { target, .. }
+            | Call::DesktopVisibility { target } => target.describe(),
             Call::CursorPosition => "the pointer".to_string(),
         }
     }
@@ -113,6 +118,9 @@ pub(super) enum Reply {
     Input(Box<Actuation>),
     Point(f64, f64),
     Capture(Box<Capture>),
+    /// Whether the target's window is on a desktop the person is not looking at, or `None` when
+    /// the shell cannot say.
+    Desktop(Option<bool>),
 }
 
 /// The payload one [`Call`] shape answers with. A wrong shape is an internal bug, reported as
@@ -144,6 +152,7 @@ from_reply! {
     Actuation: Reply::Input(value) => *value,
     (f64, f64): Reply::Point(x, y) => (x, y),
     Capture: Reply::Capture(value) => *value,
+    Option<bool>: Reply::Desktop(value) => value,
 }
 
 fn reply_mismatch() -> anyhow::Error {
@@ -495,6 +504,10 @@ fn framework_failed(what: &str, code: u32) -> anyhow::Error {
 struct Ctx {
     uia: IUIAutomation,
     capture: CaptureContext,
+    /// The shell object that answers which virtual desktop a window is on, created on the first
+    /// question and retried after a failure: an activation that failed once must not leave the
+    /// question unanswerable for the life of the daemon.
+    desktop: Option<IVirtualDesktopManager>,
 }
 
 impl Ctx {
@@ -539,7 +552,27 @@ impl Ctx {
         Ok(Self {
             uia,
             capture: CaptureContext::default(),
+            desktop: None,
         })
+    }
+
+    /// The shell object that answers the virtual-desktop question, created once on this thread,
+    /// where every COM object here lives. A failure only leaves that question unanswerable for
+    /// this call, which the tool reads as "no refusal".
+    fn desktop(&mut self) -> Option<&IVirtualDesktopManager> {
+        if self.desktop.is_none() {
+            // SAFETY: the apartment was initialized on this thread by `open`, the shell registers
+            // the class reachable from it, and the interface never leaves this thread.
+            self.desktop = unsafe {
+                CoCreateInstance(
+                    &VirtualDesktopManager,
+                    None::<&windows::core::IUnknown>,
+                    CLSCTX_ALL,
+                )
+            }
+            .ok();
+        }
+        self.desktop.as_ref()
     }
 
     fn execute(&mut self, call: Call, placed: Option<&PlacementMemo>) -> anyhow::Result<Reply> {
@@ -576,6 +609,12 @@ impl Ctx {
             Call::Capture { target, budget } => Ok(Reply::Capture(Box::new(
                 self.capture.capture(&target, &budget)?,
             ))),
+            Call::DesktopVisibility { target } => {
+                let answer = self
+                    .desktop()
+                    .and_then(|manager| window::off_active_desktop(manager, &target));
+                Ok(Reply::Desktop(answer))
+            }
         }
     }
 }

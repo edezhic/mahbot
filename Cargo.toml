@@ -343,7 +343,9 @@ windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win3
 # fallback for stills. The crate is already in the lock at 0.62 (pulled by the
 # cross-platform GUI/audio dependencies), so this adds no new version — only the
 # features below, and only for this target. `Win32_System_WinRT_Graphics_Capture`
-# carries the capture item's activation interop.
+# carries the capture item's activation interop. `Win32_UI_Shell` carries
+# `IVirtualDesktopManager` and its `VirtualDesktopManager` class — the virtual-desktop
+# question the Computer tool's desktop gate asks (`windows::Win32::UI::Shell`).
 windows = { version = "0.62", features = [
     "Graphics_Capture",
     "Graphics_DirectX",
@@ -365,6 +367,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

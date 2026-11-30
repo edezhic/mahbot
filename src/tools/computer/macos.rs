@@ -72,6 +72,13 @@
 //! lands somewhere unexpected. The addressed window is recognised by its frame
 //! ([`core::same_frame`]), never by its title.
 //!
+//! A window on a Space no display is showing is a third question, answered by the window
+//! server's own records ([`off_active_desktop`]): a still, or a point-aimed action, aimed at a
+//! window on none of the shown Spaces is refused ([`core::other_desktop`]). A minimized window
+//! keeps its own refusal, and a question the window server cannot answer — no SkyLight, a window
+//! in no Space, Stage Manager moving a window off screen inside its own Space — is never a
+//! refusal.
+//!
 //! # Availability
 //!
 //! macOS 14 is the product's floor and the ScreenCaptureKit still API is exactly that
@@ -142,7 +149,7 @@ use objc2_core_graphics::{
     CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
     CGRequestPostEventAccess, CGRequestScreenCaptureAccess, CGScrollEventUnit,
     CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
-    kCGWindowOwnerPID,
+    kCGWindowNumber, kCGWindowOwnerPID,
 };
 use objc2_foundation::{NSArray, NSError, NSString, NSURL};
 use objc2_screen_capture_kit::{
@@ -1009,12 +1016,17 @@ pub(crate) fn forget_agent_windows(agent: &str) {
 
 /// Refuse a minimized window: it has no visible pixels, and its frame is its pre-minimized one.
 fn refuse_minimized(window: &AXUIElement) -> Result<(), anyhow::Error> {
-    if !attribute_bool(window, &axc(AX_MINIMIZED)).unwrap_or(false) {
+    if !is_minimized(window) {
         return Ok(());
     }
     Err(core::minimized_window(
         &window_title(window).unwrap_or_default(),
     ))
+}
+
+/// Whether a window is minimized: the one predicate the refusal and the desktop question share.
+fn is_minimized(window: &AXUIElement) -> bool {
+    attribute_bool(window, &axc(AX_MINIMIZED)).unwrap_or(false)
 }
 
 // The two questions the module header names, each answered by the system that can answer it:
@@ -1055,21 +1067,14 @@ fn compositor_windows() -> Option<Vec<(u32, SurfaceGeometry)>> {
         kCGNullWindowID,
     )?;
     let mut out = Vec::new();
-    // SAFETY: an array's members are Core Foundation objects and `CFType` is the root of
-    // them all — the cast makes no claim about a member's own type, which the `downcast`
-    // below checks.
     let members: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(list) };
     for entry in members.iter() {
         let Ok(dict) = entry.downcast::<CFDictionary>() else {
             continue;
         };
-        // SAFETY: a dictionary's generic parameters are a phantom type over one layout,
-        // and the compositor's documented keys are CFStrings whose values are CFTypes —
-        // exactly what the handle is told to expect before it is read.
-        let dict: CFRetained<CFDictionary<CFString, CFType>> =
-            unsafe { CFRetained::cast_unchecked(dict) };
-        let pid = compositor_number(&dict, owner).and_then(|pid| u32::try_from(pid).ok());
-        if let (Some(pid), Some(frame)) = (pid, compositor_frame(&dict, bounds)) {
+        let dict = string_keyed(&dict);
+        let pid = compositor_number(dict, owner).and_then(|pid| u32::try_from(pid).ok());
+        if let (Some(pid), Some(frame)) = (pid, compositor_frame(dict, bounds)) {
             out.push((pid, frame));
         }
     }
@@ -1119,6 +1124,206 @@ fn attribute_order(windows: &mut [WindowInfo]) -> core::WindowOrder {
     } else {
         core::WindowOrder::Partial
     }
+}
+
+// Which desktop a window is on, read from the window server's own records through the private
+// SkyLight entry points every Spaces-aware tool uses: `SLSCopyManagedDisplaySpaces` for the Space
+// each attached display is showing, `CGSCopySpacesForWindows` for the Spaces a window belongs to,
+// and `_AXUIElementGetWindow` for the window number those two speak. The compositor's on-screen
+// list is asked first, because a window it has on screen right now is on a desktop the person is
+// looking at whatever the Space records say.
+
+/// `kCGSAllSpacesMask`: the user, system and full-screen Spaces a window can be in.
+const ALL_SPACES: i32 = 7;
+
+/// The Space rule over facts: a window is off the active desktops only when its own Spaces are
+/// known and none of them is one a display is showing.
+fn off_every_shown_space(spaces: &[i64], current: &[i64]) -> Option<bool> {
+    if spaces.is_empty() || current.is_empty() {
+        return None;
+    }
+    Some(spaces.iter().all(|space| !current.contains(space)))
+}
+
+/// A window-server record read as what it is: a dictionary keyed by `CFString` whose values are
+/// `CFType`s. The generic parameters are a phantom type over one layout, so the cast claims
+/// nothing the reads through it do not check.
+fn string_keyed(dict: &CFDictionary) -> &CFDictionary<CFString, CFType> {
+    // SAFETY: a dictionary's generic parameters are a phantom type over one layout, and the
+    // window server's documented keys are CFStrings whose values are CFTypes — exactly what the
+    // handle is told to expect before it is read.
+    unsafe { dict.cast_unchecked::<CFString, CFType>() }
+}
+
+/// The private entry points, resolved once. Their absence — a system that does not export them —
+/// is why the desktop answer is three-valued rather than a refusal.
+struct SkyLight {
+    connection: i32,
+    display_spaces: unsafe extern "C" fn(i32) -> *mut CFArray<CFType>,
+    spaces_for_windows:
+        unsafe extern "C" fn(i32, i32, *const CFArray<CFNumber>) -> *mut CFArray<CFNumber>,
+}
+
+static SKY_LIGHT: LazyLock<Option<SkyLight>> = LazyLock::new(|| {
+    // SAFETY: the framework is loaded by path and every symbol is looked up by name; a missing
+    // framework or symbol answers null and becomes `None`. The image is never unloaded: the
+    // connection it hands out is used for the rest of the process's life.
+    let framework = unsafe {
+        libc::dlopen(
+            c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight".as_ptr(),
+            libc::RTLD_LAZY,
+        )
+    };
+    if framework.is_null() {
+        return None;
+    }
+    let symbol = |name: &std::ffi::CStr| {
+        // SAFETY: `framework` is the handle above, and the name is a NUL-terminated literal.
+        unsafe { libc::dlsym(framework, name.as_ptr()) }
+    };
+    let connection = symbol(c"CGSMainConnectionID");
+    let display_spaces = symbol(c"SLSCopyManagedDisplaySpaces");
+    let spaces_for_windows = symbol(c"CGSCopySpacesForWindows");
+    if connection.is_null() || display_spaces.is_null() || spaces_for_windows.is_null() {
+        return None;
+    }
+    // SAFETY: each symbol is the entry point it is named after, and each signature below is the
+    // one the window server publishes: `CGSMainConnectionID` takes nothing and returns this
+    // process's connection, the two copy functions take that connection and return +1 retained
+    // arrays.
+    Some(SkyLight {
+        connection: unsafe {
+            std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> i32>(connection)()
+        },
+        display_spaces: unsafe {
+            std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn(i32) -> *mut CFArray<CFType>,
+            >(display_spaces)
+        },
+        spaces_for_windows: unsafe {
+            std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn(i32, i32, *const CFArray<CFNumber>) -> *mut CFArray<CFNumber>,
+            >(spaces_for_windows)
+        },
+    })
+});
+
+impl SkyLight {
+    /// The Space each attached display is showing, as the window server records it. `None` when any
+    /// display's record could not be read: a partial list can omit the Space a display is actually
+    /// showing, which would judge a window in front of the person off every shown Space and refuse
+    /// it — the false refusal a three-valued answer exists to avoid.
+    fn current_spaces(&self) -> Option<Vec<i64>> {
+        let current_key = CFString::from_static_str("Current Space");
+        let managed_key = CFString::from_static_str("ManagedSpaceID");
+        let id_key = CFString::from_static_str("id64");
+        // SAFETY: the call takes this process's connection and returns a +1 retained array of
+        // display records (Create rule), or null when the window server will not answer.
+        let displays = unsafe { (self.display_spaces)(self.connection) };
+        let displays = unsafe { CFRetained::from_raw(std::ptr::NonNull::new(displays)?) };
+        let mut out = Vec::new();
+        for display in displays.iter() {
+            let display = display.downcast_ref::<CFDictionary>()?;
+            let current = string_keyed(display).get(&current_key)?;
+            let current = string_keyed(current.downcast_ref::<CFDictionary>()?);
+            out.push(
+                compositor_number(current, &managed_key)
+                    .or_else(|| compositor_number(current, &id_key))?,
+            );
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// The Spaces a window belongs to, by the window server's own numbering. An empty array is a
+    /// real answer — the window is in no Space, as a minimized or helper window is — so only a
+    /// call that returned nothing at all is `None`.
+    fn spaces_of_window(&self, window: u32) -> Option<Vec<i64>> {
+        let number = CFNumber::new_i32(i32::try_from(window).ok()?);
+        let windows = CFArray::from_retained_objects(&[number]);
+        let windows: &CFArray<CFNumber> = &windows;
+        // SAFETY: the connection is this process's, `ALL_SPACES` is the documented mask for every
+        // Space a window can be in, and the one-element array outlives the call.
+        let spaces = unsafe { (self.spaces_for_windows)(self.connection, ALL_SPACES, windows) };
+        let spaces = unsafe { CFRetained::from_raw(std::ptr::NonNull::new(spaces)?) };
+        Some(spaces.iter().filter_map(|space| space.as_i64()).collect())
+    }
+}
+
+/// The window server's own number for an AX window: the identity the compositor's list and the
+/// Space lists speak, which AX elements do not carry. `None` when the system does not export the
+/// private symbol or the element will not name its window.
+fn ax_window_number(window: &AXUIElement) -> Option<u32> {
+    type GetWindow = unsafe extern "C" fn(*const AXUIElement, *mut u32) -> AXError;
+    static GET_WINDOW: LazyLock<Option<GetWindow>> = LazyLock::new(|| {
+        // SAFETY: `RTLD_DEFAULT` searches the images this process already has, and the symbol is
+        // looked up by name only; a missing symbol answers null, which becomes `None`.
+        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_AXUIElementGetWindow".as_ptr()) };
+        if symbol.is_null() {
+            return None;
+        }
+        // SAFETY: the symbol is the accessibility framework's own `_AXUIElementGetWindow`, whose
+        // signature is this one: an element in, the window server's number out.
+        Some(unsafe { std::mem::transmute::<*mut libc::c_void, GetWindow>(symbol) })
+    });
+    let get_window = (*GET_WINDOW)?;
+    let mut number = 0u32;
+    // SAFETY: `window` is a live AX element and `number` is a valid out-pointer.
+    let err = unsafe { get_window(window, &mut number) };
+    (err == AXError::Success && number != 0).then_some(number)
+}
+
+/// The windows the window server has on screen right now, by its own numbering — the same
+/// compositor list [`compositor_windows`] ranks, read here for identity.
+fn onscreen_window_numbers() -> Option<Vec<u32>> {
+    // SAFETY: `kCGWindowNumber` is a plain CFString constant the framework owns.
+    let key = unsafe { kCGWindowNumber };
+    let list = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        kCGNullWindowID,
+    )?;
+    // SAFETY: an array's members are Core Foundation objects and `CFType` is the root of them
+    // all — the cast makes no claim about a member's own type, which the `downcast` below
+    // checks.
+    let members: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(list) };
+    let mut out = Vec::new();
+    for entry in members.iter() {
+        let Ok(dict) = entry.downcast::<CFDictionary>() else {
+            continue;
+        };
+        let number = compositor_number(string_keyed(&dict), key)
+            .and_then(|number| u32::try_from(number).ok());
+        if let Some(number) = number {
+            out.push(number);
+        }
+    }
+    Some(out)
+}
+
+/// Whether the window this target names is on a Space no display is showing, asked of the window
+/// server. `None` whenever the question cannot be answered: no Accessibility, no window number, no
+/// SkyLight, a display record that cannot be read, a window in no Space at all, or a minimized
+/// window — whose own answer (restore it first) must stay the one it gets today.
+fn off_active_desktop_blocking(target: &TargetSpec, budget: &core::Budget) -> Option<bool> {
+    // The budget is owned so it can cross to the main thread a self target is resolved on.
+    let lookup = budget.clone();
+    let (number, minimized) = with_target(target, move |target| {
+        let (window, _app) = resolve_window(target, &lookup)?;
+        Ok((ax_window_number(&window), is_minimized(&window)))
+    })
+    .ok()?;
+    let number = number?;
+    if minimized {
+        return None;
+    }
+    // The compositor's on-screen list is the positive allow, and it costs no window-server
+    // round-trip.
+    if onscreen_window_numbers().is_some_and(|numbers| numbers.contains(&number)) {
+        return Some(false);
+    }
+    let sky = SKY_LIGHT.as_ref()?;
+    off_every_shown_space(&sky.spaces_of_window(number)?, &sky.current_spaces()?)
 }
 
 /// The window a screen point lies over, from the system's own hit test, and through it the
@@ -2697,18 +2902,14 @@ fn desktop_unavailable_blocking() -> Option<String> {
                 .to_string(),
         );
     };
-    // SAFETY: a CFDictionary's generic parameters are a phantom type over one layout,
-    // and this dictionary's documented keys are CFStrings whose values are CFTypes —
-    // which is exactly what the handle is told to expect before it is read.
-    let dict: CFRetained<CFDictionary<CFString, CFType>> =
-        unsafe { CFRetained::cast_unchecked(dict) };
-    if session_flag(&dict, "kCGSSessionOnConsoleKey") == Some(false) {
+    let dict = string_keyed(&dict);
+    if session_flag(dict, "kCGSSessionOnConsoleKey") == Some(false) {
         return Some(
             "another logged-in user is on this Mac's screen — this session is not on the console"
                 .to_string(),
         );
     }
-    if session_flag(&dict, "CGSSessionScreenIsLocked") == Some(true) {
+    if session_flag(dict, "CGSSessionScreenIsLocked") == Some(true) {
         return Some("the screen is locked".to_string());
     }
     None
@@ -2726,6 +2927,19 @@ impl Backend for MacOsBackend {
     async fn desktop_unavailable(&self) -> Option<String> {
         with_platform("read the session state", || {
             Ok(desktop_unavailable_blocking())
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// The Space question, asked of the window server: a window on a Space no display is showing
+    /// captures blank or stale and takes point-aimed input meant for another Space's pixels, so a
+    /// still and a point action refuse it. Anything the window server cannot answer leaves the
+    /// call exactly as it was.
+    async fn off_active_desktop(&self, target: &TargetSpec) -> Option<bool> {
+        let budget = core::Budget::new(core::LIST_BUDGET, "surface lookup", target.describe());
+        with_platform("read the window's desktop", || {
+            Ok(off_active_desktop_blocking(target, &budget))
         })
         .ok()
         .flatten()
@@ -3116,6 +3330,20 @@ mod tests {
             &corners[..],
             "corners: top-left red, top-right green, bottom-left blue, bottom-right white"
         );
+    }
+
+    /// The evidence for the desktop rule: it refuses only a window whose own Spaces are known and
+    /// none of them is one a display is showing. A window sharing a shown Space is not refused, and
+    /// a question missing either half — no Space of its own, no display read — stays unanswered.
+    #[test]
+    fn the_desktop_rule_refuses_only_a_window_off_every_shown_space() {
+        // Known Spaces, none of them one a display shows.
+        assert_eq!(off_every_shown_space(&[2], &[1]), Some(true));
+        // A second display showing its own Space is still a desktop in front of the person.
+        assert_eq!(off_every_shown_space(&[2, 3], &[1, 3]), Some(false));
+        // Either half missing leaves the question open, never a refusal.
+        assert_eq!(off_every_shown_space(&[], &[1]), None);
+        assert_eq!(off_every_shown_space(&[2], &[]), None);
     }
 
     #[test]
