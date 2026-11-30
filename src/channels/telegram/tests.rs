@@ -3,9 +3,7 @@
 
 use super::*;
 use crate::channels::telegram::commands::{control_input, is_control_message};
-use crate::channels::telegram::intake::{
-    IN_PROGRESS, Intake, RETENTION_HOURS, TelegramIntakeStore,
-};
+use crate::intake_ledger::{Intake, IntakeLedgerStore, RETENTION_HOURS};
 use crate::util::test::canonical_without_verbatim_prefix;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -1865,7 +1863,7 @@ async fn only_an_unreadable_event_keeps_its_body() {
     // The pipeline settles a message it took; the record drops the body with the decision.
     intake.settle(&msg.intake).await;
     assert_eq!(
-        recorded_payload(&store, "700", 1).await,
+        store.payload_of("700", 1).await,
         None,
         "a read event keeps only its decision"
     );
@@ -1883,7 +1881,8 @@ async fn only_an_unreadable_event_keeps_its_body() {
         ),
     ]);
     assert!(take_one(&ch, &store, &unreadable).await.is_none());
-    let kept = recorded_payload(&store, "700", 2)
+    let kept = store
+        .payload_of("700", 2)
         .await
         .expect("an unreadable event keeps its body");
     assert!(
@@ -4596,7 +4595,7 @@ fn test_album_member(update_id: i64, group: &str, text: &str) -> serde_json::Val
 /// update that produced no message.
 async fn take_one(
     ch: &TelegramChannel,
-    store: &TelegramIntakeStore,
+    store: &IntakeLedgerStore,
     update: &serde_json::Value,
 ) -> Option<ChannelMessage> {
     let intake = run(store, "run-check", "700");
@@ -4604,25 +4603,6 @@ async fn take_one(
     intake.hold(&[update]).await.expect("hold the event");
     ch.take_event(&intake, BatchOrigin::Fresh, update_id, update)
         .await
-}
-
-/// The body the record kept for an update, when it kept one.
-async fn recorded_payload(
-    store: &TelegramIntakeStore,
-    account: &str,
-    update_id: i64,
-) -> Option<String> {
-    store
-        .conn
-        .query(
-            "SELECT payload FROM telegram_intake WHERE account_id = ?1 AND update_id = ?2",
-            crate::db::params![account, update_id],
-        )
-        .await
-        .expect("read the record")
-        .into_iter()
-        .next()
-        .and_then(|row| row.get::<Option<String>>(0).ok().flatten())
 }
 
 /// A forwarded photo from alice as Telegram sends one: the attachment is what a slow fetch is
@@ -4665,16 +4645,16 @@ fn forwarded_photo_update(
 
 /// A store of this check's own plus the `TempDir` holding its rows, one per check. The store comes
 /// back because a restarting check builds a second record over the same durable rows.
-async fn test_store() -> (TelegramIntakeStore, tempfile::TempDir) {
+async fn test_store() -> (IntakeLedgerStore, tempfile::TempDir) {
     // Alice must be bound to Telegram for a parsed update to authorize her.
     crate::users::test_util::init_test_store().await;
-    crate::open_test_store!(TelegramIntakeStore, "telegram_intake")
+    crate::open_test_store!(IntakeLedgerStore, "intake_ledger")
 }
 
 /// A run's own handle onto `store` — a listener's, or a check's own probe. `claim_label` names the
 /// run it stands for: a restart, or a row a previous run left, must claim under another id.
-fn run(store: &TelegramIntakeStore, claim_label: &str, account: &str) -> Intake {
-    Intake::new(store.clone(), Arc::from(claim_label), account)
+fn run(store: &IntakeLedgerStore, claim_label: &str, account: &str) -> Intake {
+    Intake::new(store.clone(), NAME, Arc::from(claim_label), account)
 }
 
 /// The burst windows a check's listener runs with: all three shortened, keeping the order
@@ -4698,51 +4678,9 @@ const CHECK_RECORD_FAILURE_BACKOFF: Duration = Duration::from_millis(400);
 /// A listener pointed at `fake`, recording and claiming through `store`. Its claim is its own, as
 /// for a product listener, so a second listener over one store is a restart's other run. It
 /// collects a burst with [`check_windows`].
-fn channel(token: &str, fake: &FakeTelegram, store: &TelegramIntakeStore) -> TelegramChannel {
+fn channel(token: &str, fake: &FakeTelegram, store: &IntakeLedgerStore) -> TelegramChannel {
     TelegramChannel::for_test(token.into(), fake.base.clone(), store.clone())
         .with_windows(check_windows())
-}
-
-async fn still_held(store: &TelegramIntakeStore, account: &str) -> Vec<i64> {
-    let rows = store
-        .conn
-        .query(
-            "SELECT update_id FROM telegram_intake \
-             WHERE account_id = ?1 AND state = ?2",
-            crate::db::params![account, IN_PROGRESS],
-        )
-        .await
-        .expect("read the record");
-    rows.into_iter()
-        .map(|row| row.get::<i64>(0).expect("update_id"))
-        .collect()
-}
-
-struct BurstRow {
-    user_name: String,
-    parts: i64,
-    released_by: String,
-    part_times: Vec<serde_json::Value>,
-}
-
-async fn burst_rows(store: &TelegramIntakeStore) -> Vec<BurstRow> {
-    let rows = store
-        .conn
-        .query(
-            "SELECT user_name, parts, released_by, part_times FROM telegram_bursts ORDER BY id",
-            (),
-        )
-        .await
-        .expect("read the burst record");
-    rows.into_iter()
-        .map(|row| BurstRow {
-            user_name: row.get::<String>(0).expect("user_name"),
-            parts: row.get::<i64>(1).expect("parts"),
-            released_by: row.get::<String>(2).expect("released_by"),
-            part_times: serde_json::from_str(&row.get::<String>(3).expect("part_times"))
-                .expect("part_times is JSON"),
-        })
-        .collect()
 }
 
 /// An event recorded but not handed on when the process died is taken up by the next run; otherwise
@@ -4769,13 +4707,13 @@ async fn restart_takes_up_the_event_a_previous_listener_held() {
     drop(rx);
 
     until("the record holds the event", || async {
-        !still_held(&store, "700").await.is_empty()
+        !store.held_ids("700").await.is_empty()
     })
     .await;
     listener.abort();
     let _ = listener.await;
     assert!(
-        !still_held(&store, "700").await.is_empty(),
+        !store.held_ids("700").await.is_empty(),
         "the event must survive the process that never handed it on"
     );
 
@@ -4794,7 +4732,7 @@ async fn restart_takes_up_the_event_a_previous_listener_held() {
     );
 
     until("the hand-over settles the recovered event", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
     listener.abort();
@@ -4828,7 +4766,7 @@ async fn an_album_is_taken_up_and_settled_as_one_event() {
     );
     // Both members are settled by that one hand-over: the record keeps no part behind.
     until("the album is settled whole", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
 
@@ -4868,7 +4806,7 @@ async fn a_recovered_album_is_taken_up_as_one_event() {
         "a recovered album's members must reach the pipeline as one message"
     );
     until("the recovered album is settled whole", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
     assert!(
@@ -4911,7 +4849,7 @@ async fn a_token_change_to_another_account_takes_its_own_backlog() {
         "the previous account's event was taken up under the new account"
     );
     assert!(
-        !still_held(&store, "700").await.is_empty(),
+        !store.held_ids("700").await.is_empty(),
         "the previous account's held event must be left alone"
     );
     listener.abort();
@@ -4937,7 +4875,7 @@ async fn a_token_change_hands_over_what_the_replaced_listener_held_once() {
     });
     drop(rx);
     until("the record holds the event", || async {
-        !still_held(&store, "700").await.is_empty()
+        !store.held_ids("700").await.is_empty()
     })
     .await;
 
@@ -4952,7 +4890,7 @@ async fn a_token_change_hands_over_what_the_replaced_listener_held_once() {
     let msg = next_message(&mut rx, "the event the replaced listener held").await;
     assert_eq!(msg.content, "hello");
     until("the hand-over settles the recovered event", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
     assert!(
@@ -4995,7 +4933,7 @@ async fn a_clear_then_set_releases_both_waiters_and_keeps_its_channel() {
         }
     });
     until("the intake takes the event on", || async {
-        !still_held(&store, "700").await.is_empty()
+        !store.held_ids("700").await.is_empty()
     })
     .await;
 
@@ -5138,7 +5076,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         }
     });
     until("the intake takes the event on", || async {
-        !still_held(&store, "700").await.is_empty()
+        !store.held_ids("700").await.is_empty()
     })
     .await;
 
@@ -5197,7 +5135,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
     let msg = next_message(&mut rx, "the event the replaced listener held").await;
     assert_eq!(msg.content, "hello");
     until("the replaced frame settles the event", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
     tokio::time::timeout(OBSERVABLE_TIMEOUT, hand_over_first)
@@ -5281,14 +5219,7 @@ async fn an_event_the_retention_bound_swept_is_not_taken_for_a_repeat() {
         .expect("hold the old event");
     previous.settle(&[1]).await;
     let old = (chrono::Utc::now() - chrono::Duration::hours(RETENTION_HOURS + 1)).to_rfc3339();
-    store
-        .conn
-        .execute(
-            "UPDATE telegram_intake SET decided_at = ?1",
-            crate::db::params![old],
-        )
-        .await
-        .expect("age the decision past the bound");
+    store.backdate(None, &old).await;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let telegram = channel("token-a", &fake, &store);
@@ -5326,7 +5257,7 @@ async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on
     });
 
     until("the intake takes the event on", || async {
-        !still_held(&store, "700").await.is_empty()
+        !store.held_ids("700").await.is_empty()
     })
     .await;
 
@@ -5350,7 +5281,7 @@ async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on
         .await
         .expect("the frame must end once what it held was handed on");
     until("the hand-over settles the event", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
     listener.abort();
@@ -5406,7 +5337,7 @@ async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on()
     // wait past its own quiet window guarantees. A full pipeline then blocks the hand-over, so the
     // frame cannot end under the abort.
     until("the intake took the event on", || async {
-        !still_held(&store, "700").await.is_empty()
+        !store.held_ids("700").await.is_empty()
     })
     .await;
     tokio::time::sleep(check_windows().quiet + Duration::from_millis(100)).await;
@@ -5437,7 +5368,7 @@ async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on()
         .await
         .expect("the frame must end once what it held was handed on");
     until("the hand-over settles the event", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
 }
@@ -5484,7 +5415,7 @@ async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
     // await would hang rather than fail. What the check can see while the frame is open is that the
     // event is still in the record — the wind-down dropped nothing already taken on.
     assert_eq!(
-        still_held(&store, "700").await,
+        store.held_ids("700").await,
         vec![1],
         "the wind-down must keep the event the intake already took on"
     );
@@ -5497,7 +5428,7 @@ async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
     let msg = next_message(&mut rx, "the event the wind-down flushed").await;
     assert_eq!(msg.content, "hello");
     until("the wind-down settles the event", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
 
@@ -5559,7 +5490,7 @@ async fn an_event_the_record_already_holds_is_not_taken_up_again() {
     );
 
     until("the hand-over settles the event", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
     listener.abort();
@@ -5586,7 +5517,7 @@ async fn recovered_control_input_is_not_executed_out_of_context() {
     });
 
     until("the recovered command is settled", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
 
@@ -5639,7 +5570,7 @@ async fn control_input_anywhere_in_a_backlog_is_not_executed() {
     })
     .await;
     until("the backlog is settled", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
 
@@ -5681,7 +5612,7 @@ async fn control_input_of_this_runs_own_poll_is_dispatched() {
         "a command of this run's own poll is carried out, not refused"
     );
     until("the dispatched command is settled", || async {
-        still_held(&store, "700").await.is_empty()
+        store.held_ids("700").await.is_empty()
     })
     .await;
     listener.abort();
@@ -5700,14 +5631,7 @@ async fn control_input_in_a_reoffered_batch_is_not_executed() {
         fake.push_batch("token-a", vec![test_text_update(1, "/clear")]);
     }
     let (store, _dir) = test_store().await;
-    store
-        .conn
-        .execute(
-            "ALTER TABLE telegram_intake RENAME TO telegram_intake_hidden",
-            (),
-        )
-        .await
-        .expect("make the record unwritable");
+    store.hide_events().await;
     let telegram =
         channel("token-a", &fake, &store).with_record_failure_backoff(CHECK_RECORD_FAILURE_BACKOFF);
 
@@ -5720,14 +5644,7 @@ async fn control_input_in_a_reoffered_batch_is_not_executed() {
         fake.count("getUpdates") >= 2
     })
     .await;
-    store
-        .conn
-        .execute(
-            "ALTER TABLE telegram_intake_hidden RENAME TO telegram_intake",
-            (),
-        )
-        .await
-        .expect("restore the record");
+    store.restore_events().await;
 
     until_within(
         BACKOFF_OBSERVABLE_TIMEOUT,
@@ -5742,7 +5659,7 @@ async fn control_input_in_a_reoffered_batch_is_not_executed() {
     until_within(
         BACKOFF_OBSERVABLE_TIMEOUT,
         "the re-offered command is settled",
-        || async { still_held(&store, "700").await.is_empty() },
+        || async { store.held_ids("700").await.is_empty() },
     )
     .await;
     assert!(
@@ -5765,11 +5682,7 @@ async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_c
     fake.push_batch("token-a", vec![test_update(&[])]);
     fake.push_batch("token-a", vec![test_update(&[])]);
     let (store, _dir) = test_store().await;
-    store
-        .conn
-        .execute("DROP TABLE telegram_intake", ())
-        .await
-        .expect("make the record unwritable");
+    store.drop_events().await;
     let telegram = channel("token-a", &fake, &store);
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -5886,10 +5799,10 @@ async fn a_comment_and_a_slow_forwarded_attachment_reach_the_assistant_as_one_tu
     // a quiet window apart and the attachment a turn of its own. A fetch apart is only possible
     // because the group was held while the fetch ran.
     until_within(AT_MOST_ONE_TURN, "the release is recorded", || async {
-        !burst_rows(&store).await.is_empty()
+        !store.bursts().await.is_empty()
     })
     .await;
-    let rows = burst_rows(&store).await;
+    let rows = store.bursts().await;
     assert_eq!(rows.len(), 1, "one burst must be recorded for the one turn");
     assert_eq!(rows[0].user_name, "alice");
     assert_eq!(rows[0].parts, 2);
@@ -5964,10 +5877,10 @@ async fn a_slow_forwarded_attachment_and_its_comment_reach_the_assistant_as_one_
     assert_eq!(msg.parts[1].content, "my comment");
 
     until_within(AT_MOST_ONE_TURN, "the release is recorded", || async {
-        !burst_rows(&store).await.is_empty()
+        !store.bursts().await.is_empty()
     })
     .await;
-    let rows = burst_rows(&store).await;
+    let rows = store.bursts().await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].parts, 2);
     listener.abort();
@@ -6039,10 +5952,10 @@ async fn two_plain_messages_in_quick_succession_still_merge_and_a_later_one_is_i
     assert_eq!(later.content, "later");
 
     until("both releases are recorded", || async {
-        burst_rows(&store).await.len() == 2
+        store.bursts().await.len() == 2
     })
     .await;
-    let rows = burst_rows(&store).await;
+    let rows = store.bursts().await;
     assert_eq!(rows[0].parts, 2, "the pair's own row comes first");
     assert_eq!(rows[1].parts, 1, "the lone message is recorded too");
     assert_eq!(rows[1].released_by, "quiet_window");
@@ -6087,10 +6000,10 @@ async fn a_command_in_a_burst_leaves_the_group_ahead_of_itself() {
     );
 
     until("the group's release is recorded", || async {
-        !burst_rows(&store).await.is_empty()
+        !store.bursts().await.is_empty()
     })
     .await;
-    let rows = burst_rows(&store).await;
+    let rows = store.bursts().await;
     assert_eq!(rows.len(), 1, "only the group's own release is recorded");
     assert_eq!(rows[0].released_by, "control");
     assert_eq!(rows[0].parts, 1);

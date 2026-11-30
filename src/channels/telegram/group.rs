@@ -14,11 +14,11 @@
 //! bound the group's size whatever is being prepared for it.
 //!
 //! Every release — a lone message's included — is recorded durably (see
-//! [`crate::channels::telegram::intake::BurstRecord`]).
+//! [`crate::intake_ledger::BurstRecord`]).
 
 use crate::channels::ChannelMessage;
-use crate::channels::telegram::intake::{BurstRecord, Intake};
 use crate::channels::telegram::{ListenerFrame, is_control_message};
+use crate::intake_ledger::{BurstRecord, Intake};
 use crate::util::UnwrapPoison;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
@@ -644,6 +644,7 @@ async fn send_to_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intake_ledger::IntakeLedgerStore;
 
     /// Minimal burst part: only the fields the collector keys and merges on.
     fn part(user: &str, target: &str, content: &str) -> ChannelMessage {
@@ -796,16 +797,14 @@ mod tests {
     /// An intake of its own, recording into a store no other test touches, plus
     /// that store and its backing directory — the directory must stay bound, or
     /// the store writes to an unlinked file.
-    async fn test_intake() -> (
-        Intake,
-        crate::channels::telegram::intake::TelegramIntakeStore,
-        tempfile::TempDir,
-    ) {
-        let (store, dir) = crate::open_test_store!(
-            crate::channels::telegram::intake::TelegramIntakeStore,
-            "telegram_intake"
+    async fn test_intake() -> (Intake, IntakeLedgerStore, tempfile::TempDir) {
+        let (store, dir) = crate::open_test_store!(IntakeLedgerStore, "intake_ledger");
+        let intake = Intake::new(
+            store.clone(),
+            crate::channels::telegram::NAME,
+            std::sync::Arc::from("run-test"),
+            "42",
         );
-        let intake = Intake::new(store.clone(), std::sync::Arc::from("run-test"), "42");
         (intake, store, dir)
     }
 
@@ -947,11 +946,16 @@ mod tests {
         // resolved in the record, so a later run has nothing to take up.
         assert!(output_rx.recv().await.is_none());
         assert!(
-            Intake::new(store.clone(), std::sync::Arc::from("later-run"), "42")
-                .take_over()
-                .await
-                .expect("take over")
-                .is_empty(),
+            Intake::new(
+                store.clone(),
+                crate::channels::telegram::NAME,
+                std::sync::Arc::from("later-run"),
+                "42",
+            )
+            .take_over()
+            .await
+            .expect("take over")
+            .is_empty(),
             "the hand-over must settle the events so no later run takes them up"
         );
     }

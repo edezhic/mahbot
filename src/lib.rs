@@ -97,6 +97,9 @@ pub(crate) mod retry;
 // The message plane: the neutral channel interface, the transports that implement it, and the
 // middle that carries a message between a transport, the stores and the GUI.
 pub mod channels;
+// The intake ledger: the product's durable record of what a channel's inbound stream handed over,
+// addressed by channel name so a second channel calls the same operations.
+pub(crate) mod intake_ledger;
 // The self-hosted Telegram Bot API server: a product service the Telegram channel serves from,
 // with its own release stream, supervisor and migration journal. Not part of the channel.
 pub mod telegram_bot_api;

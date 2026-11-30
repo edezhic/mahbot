@@ -83,6 +83,9 @@ const DOMAIN_STORE_NAMES: &[&str] = &[
     "chat_history",
     "automations",
     "custom_roles",
+    // The intake ledger's selector keeps its historical name, and so do its tables: renaming them
+    // would rewrite every install's store for no behaviour, so the stage that brings a second
+    // channel decides (see [`crate::intake_ledger`]).
     "telegram_intake",
 ];
 
@@ -158,8 +161,7 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
     let workspace = crate::workspace::WorkspaceStore { conn: conn.clone() };
     let config = crate::config_db::ConfigStore { conn: conn.clone() };
     let chat_history = crate::channels::chat_history::ChatHistoryStore { conn: conn.clone() };
-    let telegram_intake =
-        crate::channels::telegram::intake::TelegramIntakeStore { conn: conn.clone() };
+    let intake_ledger = crate::intake_ledger::IntakeLedgerStore { conn: conn.clone() };
     let automations = crate::automations::AutomationStore { conn: conn.clone() };
     let custom_roles = crate::custom_role::CustomRoleStore { conn: conn.clone() };
 
@@ -182,9 +184,9 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
         "CHAT_HISTORY",
     )?;
     init_cell(
-        &crate::channels::telegram::intake::TELEGRAM_INTAKE,
-        telegram_intake,
-        "TELEGRAM_INTAKE",
+        &crate::intake_ledger::INTAKE_LEDGER,
+        intake_ledger,
+        "INTAKE_LEDGER",
     )?;
     init_cell(&crate::automations::AUTOMATIONS, automations, "AUTOMATIONS")?;
     init_cell(

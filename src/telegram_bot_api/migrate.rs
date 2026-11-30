@@ -489,7 +489,7 @@ async fn to_local(journal: &mut Journal) -> Result<(), Step> {
     // for the other's events. Cleared after the listener drained, so everything it could hand on
     // already was.
     if journal.intake_must_be_purged() {
-        crate::channels::telegram::intake::purge_all()
+        crate::intake_ledger::purge_all(crate::channels::telegram::NAME)
             .await
             .map_err(|e| Step::Retry(format!("the intake record could not be cleared: {e}")))?;
         journal.intake_cleared = true;
@@ -576,7 +576,7 @@ async fn to_cloud(journal: &mut Journal) -> Result<(), Step> {
         // swallow the cloud's next event as a re-offer, and only once the bot has actually left it
         // — a revert that never cut over leaves the cloud record as the only thing deduping
         // re-offers.
-        crate::channels::telegram::intake::purge_all()
+        crate::intake_ledger::purge_all(crate::channels::telegram::NAME)
             .await
             .map_err(|e| Step::Retry(format!("the intake record could not be cleared: {e}")))?;
         journal.intake_cleared = true;

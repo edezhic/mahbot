@@ -179,9 +179,9 @@ pub struct ChannelMessage {
     pub urgent: bool,
     /// Where the message lives in its channel, when the channel can address it in place.
     pub origin: Option<MessageOrigin>,
-    /// The intake journal's record entries this message stands for, one per incoming update it
-    /// carries: the journal settles them once the message reaches the pipeline, so one it never
-    /// handed on stays held for a later run. Empty for a channel without a journal.
+    /// The intake ledger's entries this message stands for, one per incoming update it carries:
+    /// the ledger settles them once the message reaches the pipeline, so one it never handed on
+    /// stays held for a later run. Empty for a channel with no ledger.
     pub intake: Vec<i64>,
 }
 

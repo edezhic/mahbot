@@ -1,6 +1,7 @@
 //! Telegram, in one place: the Bot API transport (long polling, update decoding, send and edit
-//! with Telegram's HTML subset, media up/down), the forward-only intake ledger that stops an
-//! update being handled twice, the burst collector and the rich-message flattening. The
+//! with Telegram's HTML subset, media up/down), the burst collector and the rich-message
+//! flattening. What the intake records durably — the forward-only ledger that stops an update being
+//! handled twice — is product storage ([`crate::intake_ledger`]), not part of this transport. The
 //! self-hosted Bot API server this channel can be served from is a product service of its own
 //! ([`crate::telegram_bot_api`]), not part of the transport.
 //!
@@ -16,18 +17,17 @@
 pub(crate) mod binding;
 pub mod commands;
 pub(crate) mod group;
-pub(crate) mod intake;
 mod rich;
 use commands::is_control_message;
 
 use crate::channels::ReplyReference;
 use crate::channels::reply::normalize_reply_text;
 use crate::channels::telegram::commands::ACTION_PREFIX;
-use crate::channels::telegram::intake::{Intake, TelegramIntakeStore, listener_claim};
 use crate::channels::{
     Capabilities, Channel, ChannelMessage, ChannelRegistry, Keyboard, MessageOrigin, RefusedMarker,
     SendFailure, SendMessage, SendOutcome, channel_registry,
 };
+use crate::intake_ledger::{Intake, IntakeLedgerStore, listener_claim};
 use crate::pipeline::board::{Ticket, TicketPhase};
 use crate::util::html::{decode_html_entities, escape_html, push_escaped};
 use crate::util::media_target::{self, MarkerTarget, MediaTarget};
@@ -42,6 +42,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use strum::IntoEnumIterator;
+
+/// The name this channel is registered under and records its intake ledger under: one spelling for
+/// the ledger's channel argument, so the purge and the listener cannot disagree about it.
+pub(crate) const NAME: &str = "telegram";
 
 const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
 /// Room for the continuation markers `send_text_chunks` adds: 29 chars worst case (a middle chunk),
@@ -1774,8 +1778,8 @@ pub struct TelegramChannel {
     /// differ. Not `api_base != CLOUD_API_BASE`, so a channel pointed at an endpoint of its own in
     /// a check is still a cloud channel.
     local: bool,
-    /// The intake's durable store, resolved on the first listener run.
-    intake_store: std::sync::OnceLock<TelegramIntakeStore>,
+    /// The intake ledger, resolved on the first listener run.
+    intake_store: std::sync::OnceLock<IntakeLedgerStore>,
     /// The claim this listener's rows are recorded under: minted per listener, so the one that
     /// replaces this takes over what it left held.
     intake_claim: std::sync::Arc<str>,
@@ -2156,9 +2160,9 @@ impl TelegramChannel {
         }
     }
 
-    fn intake_store(&self) -> TelegramIntakeStore {
+    fn intake_store(&self) -> IntakeLedgerStore {
         self.intake_store
-            .get_or_init(|| crate::channels::telegram::intake::store().clone())
+            .get_or_init(|| crate::intake_ledger::store().clone())
             .clone()
     }
 
@@ -2167,7 +2171,7 @@ impl TelegramChannel {
     /// claim is minted as for a product listener.
     #[cfg(test)]
     #[must_use]
-    fn for_test(bot_token: String, api_base: String, store: TelegramIntakeStore) -> Self {
+    fn for_test(bot_token: String, api_base: String, store: IntakeLedgerStore) -> Self {
         Self {
             intake_store: std::sync::OnceLock::from(store),
             ..Self::new_with(bot_token, api_base, false)
@@ -3927,15 +3931,10 @@ impl TelegramChannel {
         .await
     }
 
-    /// Age the record out: the intake's own retention job.
+    /// Age the ledger out: the intake's own retention job.
     async fn age_out_record(&self) {
-        match self.intake_store().age_out().await {
-            Ok(0) => {}
-            Ok(dropped) => tracing::debug!(
-                dropped,
-                "Telegram intake: aged rows out of the intake's record"
-            ),
-            Err(err) => tracing::warn!(%err, "Telegram intake: could not age the record"),
+        if let Err(err) = self.intake_store().age_out(NAME).await {
+            tracing::warn!(%err, "Telegram intake: could not age the record");
         }
     }
 
@@ -4214,7 +4213,7 @@ fn poll_plan(updates: &[serde_json::Value]) -> Vec<PollPlacement> {
 #[async_trait]
 impl Channel for TelegramChannel {
     fn name(&self) -> &'static str {
-        "telegram"
+        NAME
     }
 
     async fn send(&self, message: &SendMessage) -> Result<SendOutcome, SendFailure> {
@@ -4332,6 +4331,7 @@ impl Channel for TelegramChannel {
 
         let intake = Intake::new(
             self.intake_store(),
+            NAME,
             self.intake_claim.clone(),
             &slot.account_id,
         );
