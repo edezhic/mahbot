@@ -317,9 +317,9 @@ fn preview(attachment: &Attachment) -> Option<(image::Handle, f32)> {
     reason = "a preview is a few hundred pixels, so its pixel counts fit and its proportions are screen magnitudes"
 )]
 fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut picture = crate::util::media_target::decode_raster_image(
+    let mut picture = crate::channels::contract::media_target::decode_raster_image(
         bytes,
-        crate::util::media_target::raster_decode_limits(),
+        crate::channels::contract::media_target::raster_decode_limits(),
     )
     .ok()?;
     if let Some(orientation) = crate::util::exif_orientation(bytes) {

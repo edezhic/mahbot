@@ -7,7 +7,6 @@ pub(crate) mod display_server;
 pub(crate) mod error;
 pub(crate) mod excerpt;
 pub(crate) mod folder_name;
-pub(crate) mod html;
 pub mod http;
 pub(crate) mod json;
 pub(crate) mod leftover_channels;
@@ -15,7 +14,6 @@ pub mod lock;
 pub(crate) mod macros;
 pub(crate) mod managed_bin;
 pub(crate) mod markdown;
-pub(crate) mod media_target;
 pub(crate) mod model_state;
 pub(crate) mod owner_path;
 #[cfg(any(target_os = "linux", windows))]
@@ -39,28 +37,20 @@ use anyhow::{Context as _, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tracing::error;
 
-use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
-
-/// Extension trait to unwrap poisoned lock results, replacing the long form with
-/// `.unwrap_poison()`.
-pub trait UnwrapPoison {
-    type Inner;
-    /// Unwrap the lock result, recovering the inner value even if the lock is poisoned.
-    #[must_use]
-    fn unwrap_poison(self) -> Self::Inner;
-}
-
-impl<T> UnwrapPoison for Result<T, std::sync::PoisonError<T>> {
-    type Inner = T;
-    fn unwrap_poison(self) -> T {
-        self.unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-/// Placeholder that replaces an inline image data URI wherever bounded, displayable text is
-/// persisted (see [`strip_data_uris`]). `gui::media_markers` recognises it by this prefix alone;
-/// the byte count that follows is display-only.
-pub(crate) const DATA_URI_OMITTED_PREFIX: &str = "<data-uri omitted";
+// The product's historical spellings of the shared vocabulary. The definitions live in the channel
+// interface ([`crate::channels::contract`]); these aliases keep every product call site on its own
+// import path. `UnwrapPoison` and `truncate` stay `pub` because they were public here before the
+// move; the rest are the crate's own. A doc link or a test with no code use names the definition
+// directly instead.
+pub(crate) use crate::channels::contract::{
+    DATA_URI_OMITTED_PREFIX, DELIVERABLE_IMAGE_EXTENSIONS, INBOUND_IMAGE_MAX_INPUT_BYTES,
+    RECORDED_PATH_MAX_CHARS, canonical_or_self, caseless_name_key, decode_html_entities,
+    escape_html, extension_of, file_name_or_path, has_extension, image_format_native_label,
+    is_http_url, is_line_break, is_video_extension, name_stem, neutralized_name, none_if_empty,
+    normalize_reply_text, strip_verbatim_prefix, take_urgent, truncate_bytes, with_block_in_place,
+};
+use crate::channels::contract::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
+pub use crate::channels::contract::{UnwrapPoison, truncate};
 
 /// The note a picture leaves behind when it is not delivered: the marker's byte size, so the model
 /// can see a picture was attached at this point and how big it was. Shared by [`strip_data_uris`]
@@ -152,33 +142,6 @@ pub(crate) fn injected_image_user_message(markers: &[String]) -> String {
     message
 }
 
-/// Truncate to at most `max_chars` Unicode characters, appending "…" if truncated — the ellipsis
-/// counts against the cap, trailing whitespace at the cut is stripped, `max_chars == 0` yields
-/// empty, and an input that already fits comes back unchanged.
-#[must_use]
-pub fn truncate(input: &str, max_chars: usize) -> String {
-    let Some(last_kept) = max_chars.checked_sub(1) else {
-        return String::new();
-    };
-    let mut chars = input.char_indices();
-    let Some((cut, _)) = chars.nth(last_kept) else {
-        return input.to_string();
-    };
-    if chars.next().is_none() {
-        return input.to_string();
-    }
-    format!("{}…", input[..cut].trim_end())
-}
-
-#[must_use]
-pub(crate) fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        s
-    } else {
-        &s[..s.floor_char_boundary(max_bytes)]
-    }
-}
-
 /// [`truncate_bytes`] with the cut marked by an ellipsis that counts against `max_bytes`, so a
 /// caller composing byte-bounded output can trust the bound; nothing is left of a text with no room
 /// for it.
@@ -190,15 +153,6 @@ pub(crate) fn cut_bytes(text: &str, max_bytes: usize) -> String {
     match max_bytes.checked_sub('…'.len_utf8()) {
         Some(room) => format!("{}…", truncate_bytes(text, room)),
         None => String::new(),
-    }
-}
-
-#[must_use]
-pub(crate) fn none_if_empty(s: &str) -> Option<String> {
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_string())
     }
 }
 
@@ -343,31 +297,6 @@ pub(crate) fn wide_path(path: &Path) -> Option<Vec<u16>> {
     (!wide.contains(&0)).then_some(wide)
 }
 
-/// Strip the Windows verbatim (`\\?\`) prefix that `std::fs::canonicalize` produces, so the path
-/// can be handed to a shell child or rendered into a prompt. Only the two forms a canonicalized
-/// *local* path takes are rewritten — a drive path (`\\?\C:\…`) and the UNC form
-/// (`\\?\UNC\srv\share`) — and the drive form only when a separator follows the colon: `\\?\C:`
-/// alone is drive-relative. Anything else (a volume-GUID or `GLOBALROOT` device path), a path
-/// without the prefix, and one that cannot be spelled exactly comes back unchanged. The trade-off
-/// is deliberate: a child process cannot reach past the platform's classic path-length limit once
-/// the verbatim form is gone, which is accepted.
-#[must_use]
-pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let Some(raw) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = raw.strip_prefix(r"\\?\")
-        && rest.as_bytes().get(1) == Some(&b':')
-        && matches!(rest.as_bytes().get(2), Some(b'\\' | b'/'))
-    {
-        return PathBuf::from(rest);
-    }
-    path.to_path_buf()
-}
-
 /// Whether `candidate` is `base` itself or lies below it, compared after both sides have dropped
 /// the Windows verbatim prefix ([`strip_verbatim_prefix`]) — that strip is what makes a
 /// canonicalized candidate and a stored base comparable. Lexical, component-wise and case-sensitive
@@ -403,75 +332,6 @@ pub(crate) fn strip_suffix_ignoring_case<'a>(s: &'a str, suffix: &str) -> Option
         .then(|| &s[..cut])
 }
 
-/// What makes two paths one file: canonicalized when it exists, as written otherwise. Every file
-/// identity — a decode-cache key, two markers naming one target — is compared through this, so two
-/// spellings of one path never read as two files.
-#[must_use]
-pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-#[cfg(test)]
-mod verbatim_prefix_tests {
-    use super::strip_verbatim_prefix;
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn strips_only_the_verbatim_prefix() {
-        assert_eq!(
-            strip_verbatim_prefix(Path::new("/tmp/mahbot")),
-            PathBuf::from("/tmp/mahbot")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\C:\a\b")),
-            PathBuf::from(r"C:\a\b")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\C:\")),
-            PathBuf::from(r"C:\")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\UNC\srv\share")),
-            PathBuf::from(r"\\srv\share")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\C:")),
-            PathBuf::from(r"\\?\C:")
-        );
-        for device in [
-            r"\\?\Volume{0000}\dir",
-            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
-        ] {
-            assert_eq!(
-                strip_verbatim_prefix(Path::new(device)),
-                PathBuf::from(device)
-            );
-        }
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\")),
-            PathBuf::from(r"\\?\")
-        );
-    }
-
-    /// A path that cannot be spelled exactly comes back untouched: a lossy rewrite would name a
-    /// *different* path. The path here is a verbatim drive form with one invalid byte appended.
-    #[cfg(unix)]
-    #[test]
-    fn leaves_a_path_it_cannot_spell_exactly() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt as _;
-
-        let mut bytes = br"\\?\C:\a\b".to_vec();
-        bytes.push(0xff);
-        let raw = OsStr::from_bytes(&bytes);
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(raw)),
-            PathBuf::from(raw),
-            "an unspellable path must not be rewritten lossily"
-        );
-    }
-}
-
 /// Write a JSON record to `path` atomically: the whole payload to a sibling `json.tmp`, then a
 /// rename. A reader never sees a torn file, and a crash — a self-update kill included — leaves
 /// the previous record in place rather than half of a new one. The caller owns the payload and
@@ -484,23 +344,6 @@ pub(crate) fn write_json_record(path: &Path, json: &str) -> std::io::Result<()> 
     }
     std::fs::write(&tmp, json)?;
     std::fs::rename(tmp, path)
-}
-
-/// Run a blocking I/O operation with awareness of the current Tokio runtime: on a multi-threaded
-/// runtime it wraps the call in [`tokio::task::block_in_place`] so the blocking thread can be
-/// rescheduled; on a current-thread runtime or with no runtime it calls `f()` directly
-/// (`block_in_place` would panic there).
-///
-/// Use this instead of a bare `std::fs::canonicalize` inside async functions; prefer it over
-/// [`tokio::task::spawn_blocking`] for operations under ~1 ms.
-#[must_use]
-pub(crate) fn with_block_in_place<T>(f: impl FnOnce() -> T) -> T {
-    if let Ok(handle) = tokio::runtime::Handle::try_current()
-        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        return tokio::task::block_in_place(f);
-    }
-    f()
 }
 
 /// Extract a human-readable message from a panic payload returned by
@@ -666,14 +509,6 @@ fn data_uri_of(path: &std::path::Path, bytes: &[u8]) -> String {
 pub(crate) const INBOUND_IMAGE_MAX_SIDE: u32 = 1024;
 const INBOUND_IMAGE_JPEG_QUALITY: u8 = 85;
 
-/// Input-size ceiling for the inbound-photo decode, aligned with the reference-image path's
-/// pattern: a
-/// decoded bitmap can be far larger than its file, so over-cap files are refused from metadata
-/// BEFORE the
-/// read. Shared by inbound compression, the media-target classifier and the GUI render path; a
-/// decode budget, never a transfer limit — no outgoing attachment is refused on it.
-pub(crate) const INBOUND_IMAGE_MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
-
 /// Result of bounded inbound-image compression: the encoded copy, both sizes from the one decode,
 /// and the source-format label, all for annotation rendering.
 pub(crate) struct CompressedImageMeta {
@@ -713,20 +548,6 @@ pub(crate) async fn local_image_to_compressed_data_uri_with_meta(
         sizes,
         format,
     })
-}
-
-/// Map a decodable raster format to its uppercase annotation label (`"PNG" | "JPEG" | "WEBP"`);
-/// `None` for a format mahbot does not attach natively (GIF/BMP/...). The read tool's content
-/// sniff, the inbound-compression path and `mime_for_raster_bytes` all derive their decision here.
-#[must_use]
-pub(crate) fn image_format_native_label(fmt: image::ImageFormat) -> Option<&'static str> {
-    use image::ImageFormat;
-    match fmt {
-        ImageFormat::Png => Some("PNG"),
-        ImageFormat::Jpeg => Some("JPEG"),
-        ImageFormat::WebP => Some("WEBP"),
-        _ => None,
-    }
 }
 
 /// A decoded raster's two sizes. They differ only when the longest side had to be downscaled.
@@ -1124,18 +945,10 @@ fn flatten_alpha_onto_white(img: &image::DynamicImage) -> image::RgbImage {
     rgb
 }
 
-/// The containers a picture stream rides in, by name — what an arrival calls a video before the
-/// probe settles what the file holds. `.ts` and `.mts` are deliberately absent: they are source
-/// files here, and one must not pay a probe — or a refusal — on every read.
-pub(crate) const VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "m4v", "mov", "mkv", "avi", "webm", "flv", "wmv", "mpg", "mpeg", "ogv", "3gp", "3g2",
-    "vob", "rm", "rmvb", "asf", "f4v", "divx", "m2ts",
-];
-
-/// The containers a sound rides in, as the managed ffmpeg reads them — the counterpart of
-/// [`VIDEO_EXTENSIONS`] for the media path, and the recognise route's accept-set
-/// ([`crate::speech::decode`]): a name decides only that a file is a recording. Which codec it
-/// holds, and so whether the process decodes it itself, comes from its bytes.
+/// The containers a sound rides in, as the managed ffmpeg reads them — the counterpart of the
+/// channel interface's `VIDEO_EXTENSIONS` table for the media path, and the recognise route's
+/// accept-set ([`crate::speech::decode`]): a name decides only that a file is a recording. Which
+/// codec it holds, and so whether the process decodes it itself, comes from its bytes.
 pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "mp3", "ogg", "oga", "m4a", "m4b", "aac", "flac", "opus", "wma", "aiff", "aif", "amr",
     "caf", "ac3",
@@ -1147,43 +960,9 @@ pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
 /// OOXML reader's media classification.
 pub(crate) const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "heic", "heif"];
 
-/// Extensions of the pictures the product DELIVERS as pictures: a produced file of one of these
-/// formats travels to the user as one, and an embedded picture of one is written through to the
-/// document reader's output verbatim. Every other format would need a transcoding the readings
-/// avoid, and a reading names it instead.
-///
-/// The one statement of the set, so none of its callers can drift from the others: the photo
-/// tool's delivery marker, both document readers' write-through ([`crate::legacy`],
-/// [`crate::ooxml`]), the Telegram receive path's routing — by name and by declared media type —
-/// and the desktop composer's classification. PNG/JPEG/WebP are the only codecs the product
-/// decodes locally; gif and bmp are not (the GIF picker's clips take the video path), so neither
-/// is a delivery picture. [`IMAGE_EXTENSIONS`] is the wider set of what can be read.
-pub(crate) const DELIVERABLE_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
-
 /// The product-level cap on one file wherever the product bounds one: the composer's attach limit,
 /// the read tool's document-container cap and the document tool's input cap. Not a transfer limit.
 pub(crate) const FILE_MAX_BYTES: u64 = 50 * 1024 * 1024;
-
-/// A path's extension in the one form every format decision compares: lowercased, and `None` when
-/// the name carries none — a trailing dot included, which [`std::path::Path::extension`] reports as
-/// an empty one.
-#[must_use]
-pub(crate) fn extension_of(path: &std::path::Path) -> Option<String> {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .filter(|ext| !ext.is_empty())
-}
-
-#[must_use]
-pub(crate) fn has_extension(path: &std::path::Path, table: &[&str]) -> bool {
-    extension_of(path).is_some_and(|ext| table.contains(&ext.as_str()))
-}
-
-#[must_use]
-pub(crate) fn is_video_extension(path: &std::path::Path) -> bool {
-    has_extension(path, VIDEO_EXTENSIONS)
-}
 
 #[must_use]
 pub(crate) fn is_audio_extension(path: &std::path::Path) -> bool {
@@ -1193,11 +972,6 @@ pub(crate) fn is_audio_extension(path: &std::path::Path) -> bool {
 #[must_use]
 pub(crate) fn is_image_extension(path: &std::path::Path) -> bool {
     has_extension(path, IMAGE_EXTENSIONS)
-}
-
-#[must_use]
-pub(crate) fn is_http_url(target: &str) -> bool {
-    target.starts_with("http://") || target.starts_with("https://")
 }
 
 pub(crate) fn mime_for_extension(path: &std::path::Path) -> &'static str {
@@ -1218,37 +992,6 @@ pub(crate) fn mime_for_extension(path: &std::path::Path) -> &'static str {
         Some("webm") => "video/webm",
         _ => "application/octet-stream",
     }
-}
-
-#[must_use]
-pub(crate) fn file_name_or_path(path: &str) -> &str {
-    Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(path)
-}
-
-/// `NFD(toCasefold(NFD(name)))`, the Unicode canonical caseless matching: the full fold, so `ß`
-/// and `ss` (and `ﬃ` and `ffi`) are one key, and canonical decomposition, so composed and
-/// decomposed accents are one key. Two names are the same name exactly when their keys are.
-#[must_use]
-pub(crate) fn caseless_name_key(name: &str) -> String {
-    use unicode_normalization::UnicodeNormalization as _;
-    let decomposed: String = name.nfd().collect();
-    unicase::UniCase::new(decomposed)
-        .to_folded_case()
-        .nfd()
-        .collect()
-}
-
-/// Whether `character` is a break a text stack may start a line at: the mandatory breaks of UAX
-/// #14. A rendered answer's lines come from untrusted text, so escaping must account for every one.
-#[must_use]
-pub(crate) fn is_line_break(character: char) -> bool {
-    matches!(
-        character,
-        '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    )
 }
 
 /// `text` as one line, for a value or name taken from an untrusted document: every break a text
@@ -1273,31 +1016,6 @@ pub(crate) fn one_line(text: String) -> String {
         }
     }
     out
-}
-
-/// Neutralize a name taken from an untrusted source before reuse: every control character, every
-/// break a
-/// text stack may take ([`is_line_break`]), both path separators, and the `[`/`]` a media marker is
-/// built from become `_` — safe both as a path component and inside a `[KIND:...]` marker.
-#[must_use]
-pub(crate) fn neutralized_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_control() || is_line_break(c) || matches!(c, '/' | '\\' | '[' | ']') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-#[must_use]
-pub(crate) fn name_stem(name: &str) -> &str {
-    match name.rsplit_once('.') {
-        Some((stem, _)) if !stem.is_empty() => stem,
-        _ => name,
-    }
 }
 
 #[must_use]
@@ -1625,21 +1343,6 @@ mod media_mime_tests {
 #[cfg(test)]
 mod truncate_tests {
     use super::*;
-
-    #[test]
-    fn truncate_keeps_the_cap_including_the_ellipsis() {
-        // Cap 0 has no room for anything, not even the marker.
-        assert_eq!(truncate("hello", 0), "");
-        // Cap 1 is the marker alone.
-        assert_eq!(truncate("hello", 1), "…");
-        // A cut inside a multi-byte char never splits it.
-        assert_eq!(truncate("😀😀😀", 2), "😀…");
-        assert_eq!(truncate("ааааа", 4), "ааа…");
-        assert_eq!(truncate("hello", 5), "hello");
-        assert_eq!(truncate("", 5), "");
-        assert_eq!(truncate("ab   cd", 4), "ab…");
-        assert_eq!(truncate("hello world", 5), "hell…");
-    }
 
     #[test]
     fn sandwich_large_input() {

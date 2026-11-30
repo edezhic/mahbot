@@ -7,7 +7,8 @@ use crate::Role;
 use crate::audio::voice::RecordingEvent;
 use crate::channels::ReplyReference;
 use crate::channels::chat_history::ChatHistoryEntry;
-use crate::channels::reply::{agent_author_label, normalize_reply_text};
+use crate::channels::reply::agent_author_label;
+use crate::util::normalize_reply_text;
 use chrono::{DateTime, Utc};
 use futures_util::SinkExt;
 use iced::widget::rule;
@@ -1857,7 +1858,7 @@ impl HomeState {
         // dictated part and the attachment markers are composed around it, so
         // the optimistic bubble and the stored history show the message without
         // it. A transcript never decides urgency.
-        let (typed, urgent) = crate::channels::take_urgent(trimmed);
+        let (typed, urgent) = crate::util::take_urgent(trimmed);
         let content = compose_content(voice, &markers, &typed);
 
         // Generate an optimistic ID for non-command messages so the Home page can show the user's
@@ -3175,9 +3176,8 @@ mod tests {
                 assert_eq!(reply.snippet, snippet, "case {name}: snippet");
             }
             if case.capped {
-                let len = reply.snippet.chars().count();
-                let max = crate::channels::reply::REPLY_SNIPPET_MAX_CHARS;
-                assert!(len <= max, "case {name}: capped, got {len}");
+                // The cap itself is pinned by `normalize_reply_text`'s own check; here only that
+                // the snippet was cut matters.
                 assert!(reply.snippet.ends_with('…'), "case {name}: ends with …");
             }
         }

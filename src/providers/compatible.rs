@@ -402,9 +402,9 @@ impl ChatCompletionRequest {
 /// Only data-URI payloads that decode to a jpeg/png/webp raster are extracted
 /// (and stripped from the cleaned text) — those become [`MessagePart::ImageUrl`].
 /// The decode-validated
-/// [`is_native_data_uri`](crate::util::media_target::is_native_data_uri) gate is
+/// [`is_native_data_uri`](crate::channels::contract::media_target::is_native_data_uri) gate is
 /// used directly rather than the shared
-/// [`classify_media_image_target`](crate::util::media_target::classify_media_image_target)
+/// [`classify_media_image_target`](crate::channels::contract::media_target::classify_media_image_target)
 /// because that classifier would read a local file during request serialization,
 /// whereas here an inline data-URI raster is the only accepted payload and a
 /// local path / remote-URL marker must stay as prose text.
@@ -424,7 +424,7 @@ fn parse_image_markers(content: &str) -> (String, Vec<String>) {
             let path = path.trim();
 
             if kind == crate::channels::MediaMarkerKind::Image
-                && crate::util::media_target::is_native_data_uri(path)
+                && crate::channels::contract::media_target::is_native_data_uri(path)
             {
                 refs.push(path.to_string());
                 // Native IMAGE payloads are stripped — they become image parts.

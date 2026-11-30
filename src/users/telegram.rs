@@ -1,10 +1,11 @@
-//! The Telegram channel's own account-binding policy: how a Telegram identifier is spelled and
-//! canonicalised ([`normalize`]), which identities can never belong to a person
-//! ([`UNKNOWN_SENTINEL`], [`is_service_id`]), that an account holds at most one binding, and the
-//! store operations that apply those rules ([`bind`], [`rebind_for_admin`], [`unbind`],
-//! [`resolve_user`]). The account store ([`crate::users`]) itself knows only
+//! The product's Telegram account-binding policy: how a Telegram identifier is spelled and
+//! canonicalised ([`normalize`]), which identities can never belong to a person (the reserved
+//! [`SENDER_HANDLE_UNKNOWN`], [`is_service_id`]), that an account holds at most one binding, and
+//! the store operations that apply those rules ([`bind`], [`rebind_for_admin`], [`unbind`],
+//! [`resolve_sender`]). The account store ([`crate::users`]) itself knows only
 //! `(channel, identifier, reply_target)`.
 
+use crate::channels::contract::SENDER_HANDLE_UNKNOWN;
 use crate::db::{self, TxGuard};
 use crate::users::{ADMIN_USER_NAME, ChannelBinding, UserStore};
 use anyhow::Result;
@@ -16,11 +17,6 @@ fn store() -> Result<&'static UserStore> {
     crate::users::store_if_ready()
         .ok_or_else(|| anyhow::anyhow!("the account store is not running yet"))
 }
-
-/// Sentinel that `extract_sender_user_name` substitutes for senders without an @username.
-/// Nobody can hold it: binding it is refused and it never matches a sender (such a sender
-/// is matched by numeric id, or not at all).
-pub(crate) const UNKNOWN_SENTINEL: &str = "unknown";
 
 /// Telegram's own non-person identities, refused as bindings and as senders: the anonymous
 /// group administrator (1087968824), a message attributed to a channel (136817688), and a
@@ -90,7 +86,7 @@ pub(crate) fn normalize(value: &str) -> anyhow::Result<String> {
                     "Telegram binding is empty — pass the account's numeric id or @username"
                 );
             }
-            if nickname == UNKNOWN_SENTINEL {
+            if nickname == SENDER_HANDLE_UNKNOWN {
                 anyhow::bail!(
                     "'unknown' is a reserved Telegram nickname, not an account — pass the \
                      account's own numeric id or @username instead"
@@ -112,7 +108,7 @@ pub(crate) fn normalize(value: &str) -> anyhow::Result<String> {
 }
 
 /// Whether `id` is one of Telegram's own non-person identities.
-pub(crate) fn is_service_id(id: &str) -> bool {
+fn is_service_id(id: &str) -> bool {
     SERVICE_IDS.contains(&id)
 }
 
@@ -332,11 +328,19 @@ async fn binding_owner(identifier: &str) -> Result<Option<String>> {
 ///
 /// A stored value is matched by the shape it was meant to have (`00123` is the number
 /// 123); one equal to a service identity authorizes nobody.
-pub(crate) async fn resolve_user(
+async fn resolve_user(
     numeric_id: Option<&str>,
     nickname: Option<&str>,
 ) -> Result<Option<TelegramMatch>> {
     let numeric_id = numeric_id.and_then(canonical_number);
+    // A sender that *is* one of Telegram's own non-person identities authorizes nobody, whatever
+    // handle it carries: the anonymous group administrator and a channel-attributed post both
+    // present a `from` naming a real person.
+    if let Some(id) = &numeric_id
+        && is_service_id(id)
+    {
+        return Ok(None);
+    }
     let rows = store()?
         .conn
         .query(
@@ -364,7 +368,7 @@ pub(crate) async fn resolve_user(
             // The reserved sentinel is never a match: a binding with it
             // authorizes nobody.
             Some(Key::Nickname(nick))
-                if nick != UNKNOWN_SENTINEL
+                if nick != SENDER_HANDLE_UNKNOWN
                     && nickname_match.is_none()
                     && nickname == Some(nick.as_str()) =>
             {
@@ -378,6 +382,52 @@ pub(crate) async fn resolve_user(
         }
     }
     Ok(nickname_match)
+}
+
+/// Resolve a sender as the product decides them, record the address the message arrived from, and
+/// confirm a nickname binding the moment its account first proves it owns it.
+///
+/// The channel reports only what Telegram told it — the numeric id and the handle; everything that
+/// decides which account that is, and what the owner is told, is here.
+pub(crate) async fn resolve_sender(
+    sender: &crate::channels::SenderIdentity,
+    address: &str,
+) -> Result<Option<String>> {
+    let Some(matched) =
+        resolve_user(sender.numeric_id.as_deref(), sender.nickname.as_deref()).await?
+    else {
+        return Ok(None);
+    };
+    // A nickname binding starts with no delivery address, so its first message is the moment that
+    // account proves it owns the binding — the one moment worth a confirmation, and only to the
+    // owner: a guest's first message confirms nothing. Read before the update below writes the
+    // address, and read per message: a binding that already had an address (every numeric id, and
+    // every account that has written before) never confirms. The address came with the match, so
+    // this asks the table nothing.
+    let first_contact =
+        crate::users::is_admin_name(&matched.user_name) && matched.reply_target.is_none();
+    // Update reply_target for future message delivery. The write is what makes the confirmation
+    // final: a failed one is logged and the confirmation withheld, so the owner is told the binding
+    // is confirmed only once the address that carries the reply is actually stored.
+    let recorded =
+        crate::users::update_channel_contact("telegram", &matched.identifier, address).await;
+    if let Err(e) = &recorded {
+        tracing::warn!(error = %e, "a Telegram address could not be recorded for delivery");
+    }
+    if first_contact && recorded.is_ok() {
+        // Best-effort: the owner's message is processed whatever the confirmation's own delivery
+        // does, so a failed send is only a log line here.
+        if let Err(e) = crate::channels::send_text(
+            "telegram",
+            address,
+            "Owner confirmed — this Telegram account now owns MahBot.",
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "the first-contact confirmation could not be sent");
+        }
+    }
+    Ok(Some(matched.user_name))
 }
 
 /// [`attach`] inside a transaction: the same two writes, on the guard that holds them.
@@ -678,9 +728,8 @@ mod tests {
             "a differently spelled number is the same binding: {err}"
         );
 
-        // A sender with no nickname is matched by their number alone. (The
-        // number outranking a bound nickname is pinned end-to-end in the
-        // `channels::telegram::tests`.)
+        // A sender with no nickname is matched by their number alone. (The number outranking a
+        // bound nickname is pinned by `a_number_outranks_a_nickname_bound_to_another_account`.)
         let matched = resolve_user(Some("123"), None)
             .await
             .unwrap()
@@ -742,5 +791,62 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// The sender's own number decides over a nickname bound to another account, whichever row
+    /// the scan visits first: a rename must never hand a message to the wrong account.
+    #[tokio::test]
+    async fn a_number_outranks_a_nickname_bound_to_another_account() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+        let store = store().expect("the test store is up");
+        for name in ["num_rank", "nick_rank"] {
+            store.add_user(name).await.unwrap();
+        }
+        // `!` sorts before any digit, so the nickname's row is visited first: returning the first
+        // matching row of either kind would hand the message to `nick_rank`.
+        bind("num_rank", "27182818").await.unwrap();
+        bind("nick_rank", "!ranknick").await.unwrap();
+        let sender = crate::channels::SenderIdentity::new(
+            Some("27182818".to_string()),
+            Some("!ranknick".to_string()),
+        );
+        assert_eq!(
+            resolve_sender(&sender, "42").await.unwrap(),
+            Some("num_rank".to_string()),
+            "the number must outrank the nickname"
+        );
+        for (name, identifier) in [("num_rank", "27182818"), ("nick_rank", "!ranknick")] {
+            store
+                .unbind_channel(name, "telegram", identifier)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A sender that is one of Telegram's own service identities authorizes nobody, whatever
+    /// nickname it carries — even one bound to an account.
+    #[tokio::test]
+    async fn a_service_identity_sender_authorizes_nobody() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+        let store = store().expect("the test store is up");
+        store.add_user("service_owner").await.unwrap();
+        bind("service_owner", "!servicebound").await.unwrap();
+        for service_id in SERVICE_IDS {
+            let sender = crate::channels::SenderIdentity::new(
+                Some(service_id.to_string()),
+                Some("!servicebound".to_string()),
+            );
+            assert_eq!(
+                resolve_sender(&sender, "42").await.unwrap(),
+                None,
+                "{service_id} is a service identity, not a person"
+            );
+        }
+        store
+            .unbind_channel("service_owner", "telegram", "!servicebound")
+            .await
+            .unwrap();
     }
 }

@@ -15,20 +15,24 @@
 //! the display layer and the transport's post-accept failure notices.
 //!
 //! Consumers deciding whether a target is a "real image" use
-//! [`classify_media_image_target`] (Telegram and enrichment, which offload the blocking decode
-//! off the async path). Two deliberately do not: the GUI render path (a full decode would run
+//! [`classify_media_image_target`] (the transport and the enrichment path, which offload the decode
+//! off the async path). Two deliberately do not: the desktop render path (a full decode would run
 //! on the render thread — the display layer decides from [`resolve_marker_target`] and
 //! [`repaired_local_target`] whether a marker is a row, decoding nothing, and the viewer does
-//! the bounded decode itself) and the provider's agent-context scanner (`compatible.rs`, which
+//! the bounded decode itself) and the provider's agent-context scanner (which
 //! must never read a local file during request serialization and calls [`is_native_data_uri`]
 //! directly). No workspace-boundary containment — a valid raster anywhere on disk is valid.
 //! Local files are validated by a real raster decode (memoized per canonical path + mtime),
 //! remote URLs by well-formedness. A `data:...` URI is NOT classified here: it is an inline
 //! payload validated by its own [`is_native_data_uri`] gate, which only the provider uses
 //! directly.
+//!
+//! The raster decode lives here rather than with the product because the classifier *is* the
+//! transport's gate and it decodes. The marker grammar and its target semantics are therefore one
+//! shared module both sides import directly — the transport for its markers, the product's display,
+//! document and provider paths for the same rule — so there is one implementation and one rule.
 
-use crate::channels::MediaMarkerKind;
-use crate::util::UnwrapPoison;
+use super::{INBOUND_IMAGE_MAX_INPUT_BYTES, MediaMarkerKind};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
@@ -43,7 +47,8 @@ use std::sync::{LazyLock, Mutex};
 /// A classified `[IMAGE:...]` marker target: what consumers match on. The value itself
 /// (canonical path / URL / URI) is re-read from the marker text by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MediaTarget {
+#[non_exhaustive]
+pub enum MediaTarget {
     /// Absolute path to an existing regular file that decodes as a genuine PNG/JPEG/WebP
     /// raster — a corrupt-but-magic-valid file is not accepted.
     LocalImage,
@@ -56,22 +61,22 @@ pub(crate) enum MediaTarget {
 
 /// Encoded-payload ceiling for any `data:...;base64,...` URI. Over-cap payloads are refused from
 /// length alone — never decoded — so no thread buffers a huge payload.
-pub(crate) const MAX_DATA_URI_ENCODED_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_DATA_URI_ENCODED_BYTES: usize = 20 * 1024 * 1024;
 
 /// Shared raster-decode allocation budget: bounded so a header bomb is refused, generous enough
 /// that a legitimate tall screenshot decodes. With [`RASTER_DECODE_MAX_DIMENSION_PX`] it is the
 /// one raster envelope the inbound pipeline decodes under.
-pub(crate) const RASTER_DECODE_MAX_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+pub const RASTER_DECODE_MAX_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Longest side (px) the shared decode accepts — rejects a dimension bomb from the header
 /// before any pixel buffer is allocated.
-pub(crate) const RASTER_DECODE_MAX_DIMENSION_PX: u32 = 16384;
+pub const RASTER_DECODE_MAX_DIMENSION_PX: u32 = 16384;
 
 /// The shared [`image::Limits`]: a dimension and alloc cap so a header bomb is refused before
 /// any pixel buffer. Used by the provider's data-URI gate ([`is_native_data_uri`]), the
 /// classifier's local decode, and the GUI render decode + downscale.
 #[must_use]
-pub(crate) fn raster_decode_limits() -> image::Limits {
+pub fn raster_decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(RASTER_DECODE_MAX_ALLOC_BYTES);
     limits.max_image_width = Some(RASTER_DECODE_MAX_DIMENSION_PX);
@@ -82,7 +87,7 @@ pub(crate) fn raster_decode_limits() -> image::Limits {
 /// Classify a raw `[IMAGE:...]` marker target. A `data:...` URI is not a target this
 /// classifier handles (it is an inline payload for [`is_native_data_uri`]).
 #[must_use]
-pub(crate) fn classify_media_image_target(target: &str) -> MediaTarget {
+pub fn classify_media_image_target(target: &str) -> MediaTarget {
     let trimmed = target.trim();
     if is_valid_remote_url(trimmed) {
         MediaTarget::RemoteUrl
@@ -95,7 +100,8 @@ pub(crate) fn classify_media_image_target(target: &str) -> MediaTarget {
 
 /// Where a `[KIND:…]` marker target points after workspace-relative resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MarkerTarget {
+#[non_exhaustive]
+pub enum MarkerTarget {
     /// A bare word naming no file — `[IMAGE:path]`, the form prose uses to explain the
     /// syntax. Kept as written.
     NotAReference,
@@ -110,14 +116,14 @@ pub(crate) enum MarkerTarget {
 /// What an http(s) address becomes for a marker of `kind`: the address itself (the surface
 /// renders its own form) or the notice a user reads instead.
 #[must_use]
-pub(crate) fn resolve_marker_target(target: &str, roots: &[PathBuf]) -> MarkerTarget {
+pub fn resolve_marker_target(target: &str, roots: &[PathBuf]) -> MarkerTarget {
     let target = target.trim();
     // The stripped-payload placeholder is a data URI's stand-in: still a value, never a path
     // or an address.
     if is_inline_payload(target) {
         return MarkerTarget::Inline;
     }
-    if crate::util::is_http_url(target) {
+    if super::is_http_url(target) {
         return MarkerTarget::Remote;
     }
     let raw = Path::new(target);
@@ -155,7 +161,7 @@ const REPAIR_MARGIN: usize = 2;
 /// This is the one repair both delivery and the desktop's display layer apply, so a marker they
 /// show is the same file.
 #[must_use]
-pub(crate) fn repaired_local_target(path: &Path) -> Option<PathBuf> {
+pub fn repaired_local_target(path: &Path) -> Option<PathBuf> {
     // A trailing separator names a directory, so repairing it would turn it into the file of that
     // name — never the marker's meaning.
     if !path.is_absolute() || path.to_string_lossy().ends_with(['/', '\\']) || !is_missing(path) {
@@ -197,11 +203,11 @@ fn is_missing(path: &Path) -> bool {
 }
 
 /// The one directory in `directory` that `name` is a clear misspelling of, judged by
-/// [`edit_distance_within`] over [`crate::util::caseless_name_key`] so case and composition are
+/// [`edit_distance_within`] over [`super::caseless_name_key`] so case and composition are
 /// not the typo. The nearest must be within half the name's length and the next-nearest at least
 /// [`REPAIR_MARGIN`] edits behind it.
 fn unique_near_directory(directory: &Path, name: &str) -> Option<OsString> {
-    let written: Vec<char> = crate::util::caseless_name_key(name).chars().collect();
+    let written: Vec<char> = super::caseless_name_key(name).chars().collect();
     let limit = (written.len() / 2).max(1);
     let mut best: Option<(usize, OsString)> = None;
     let mut runner_up = usize::MAX;
@@ -215,7 +221,7 @@ fn unique_near_directory(directory: &Path, name: &str) -> Option<OsString> {
         let Some(text) = candidate.to_str() else {
             continue;
         };
-        let lowered: Vec<char> = crate::util::caseless_name_key(text).chars().collect();
+        let lowered: Vec<char> = super::caseless_name_key(text).chars().collect();
         let Some(distance) = edit_distance_within(&written, &lowered, limit) else {
             continue;
         };
@@ -263,8 +269,8 @@ fn edit_distance_within(a: &[char], b: &[char], limit: usize) -> Option<usize> {
 /// True when `target` is a value rather than a location: a `data:` payload, or the placeholder
 /// left where one was stripped.
 #[must_use]
-pub(crate) fn is_inline_payload(target: &str) -> bool {
-    target.starts_with("data:") || target.starts_with(crate::util::DATA_URI_OMITTED_PREFIX)
+pub fn is_inline_payload(target: &str) -> bool {
+    target.starts_with("data:") || target.starts_with(super::DATA_URI_OMITTED_PREFIX)
 }
 
 /// True when a target names something: it has a path separator, or its last segment carries an
@@ -279,7 +285,7 @@ fn names_a_reference(target: &str) -> bool {
 }
 
 /// What an http(s) address becomes for a marker of `kind`.
-pub(crate) enum RemoteMarker {
+pub enum RemoteMarker {
     /// The address is the whole target; the surface renders its own form of it.
     Deliverable,
     /// Not a supported target for this kind: why it was refused.
@@ -290,7 +296,7 @@ pub(crate) enum RemoteMarker {
 /// `[IMAGE:…]` address must be well-formed. Every delivering surface asks this, so none states
 /// the rule itself.
 #[must_use]
-pub(crate) fn remote_marker(kind: MediaMarkerKind, target: &str) -> RemoteMarker {
+pub fn remote_marker(kind: MediaMarkerKind, target: &str) -> RemoteMarker {
     let reason = match kind {
         MediaMarkerKind::File => FILE_URL_REASON,
         MediaMarkerKind::Image if !is_valid_remote_url(target) => INVALID_ADDRESS_REASON,
@@ -304,7 +310,7 @@ pub(crate) fn remote_marker(kind: MediaMarkerKind, target: &str) -> RemoteMarker
 /// The notice for a target that is a value rather than a location: an inline payload cannot be
 /// attached as the kind it claims.
 #[must_use]
-pub(crate) fn inline_marker_refusal(kind: MediaMarkerKind) -> String {
+pub fn inline_marker_refusal(kind: MediaMarkerKind) -> String {
     marker_refusal(&kind.noun(), INLINE_PAYLOAD_REASON)
 }
 
@@ -313,7 +319,7 @@ pub(crate) fn inline_marker_refusal(kind: MediaMarkerKind) -> String {
 /// No size cap applies — an outgoing attachment's only size gate is the transport's own.
 /// Delivery only: the desktop display layer never asks this.
 #[must_use]
-pub(crate) fn local_refusal(kind: MediaMarkerKind, path: &Path) -> Option<&'static str> {
+pub fn local_refusal(kind: MediaMarkerKind, path: &Path) -> Option<&'static str> {
     if kind == MediaMarkerKind::Image {
         image_target_refusal(path)
     } else {
@@ -367,22 +373,22 @@ fn image_target_refusal(path: &Path) -> Option<&'static str> {
 
 /// Why a marker could not be delivered. Every surface quotes the same reasons, so a refusal
 /// reads identically wherever it is shown.
-pub(crate) const FILE_NOT_FOUND_REASON: &str = "file not found.";
-pub(crate) const DIRECTORY_REASON: &str = "it is a directory.";
-pub(crate) const NO_WORKSPACE_REASON: &str = "the message's workspace is unknown.";
-pub(crate) const UNREADABLE_REASON: &str = "it could not be read.";
-pub(crate) const INLINE_PAYLOAD_REASON: &str = "it carries an inline payload, not a file.";
-pub(crate) const NOT_AN_IMAGE_REASON: &str = "it is not an image.";
-pub(crate) const NOT_A_FILE_REASON: &str = "it is not a regular file.";
-pub(crate) const INVALID_ADDRESS_REASON: &str = "it is not a valid address.";
-pub(crate) const FILE_URL_REASON: &str = "an address is not a local file.";
+pub const FILE_NOT_FOUND_REASON: &str = "file not found.";
+pub const DIRECTORY_REASON: &str = "it is a directory.";
+pub const NO_WORKSPACE_REASON: &str = "the message's workspace is unknown.";
+pub const UNREADABLE_REASON: &str = "it could not be read.";
+pub const INLINE_PAYLOAD_REASON: &str = "it carries an inline payload, not a file.";
+pub const NOT_AN_IMAGE_REASON: &str = "it is not an image.";
+pub const NOT_A_FILE_REASON: &str = "it is not a regular file.";
+pub const INVALID_ADDRESS_REASON: &str = "it is not a valid address.";
+pub const FILE_URL_REASON: &str = "an address is not a local file.";
 
 /// The name a refusal quotes: the target's last path component, bounded so a malformed marker
 /// cannot dump an arbitrary blob into the chat.
 #[must_use]
-pub(crate) fn marker_name(target: &str) -> String {
-    crate::util::truncate(
-        crate::util::file_name_or_path(without_credentials(target).as_ref()),
+pub fn marker_name(target: &str) -> String {
+    super::truncate(
+        super::file_name_or_path(without_credentials(target).as_ref()),
         60,
     )
 }
@@ -392,7 +398,7 @@ pub(crate) fn marker_name(target: &str) -> String {
 /// URI or its omitted-placeholder form names no path, and its text is a payload rather than
 /// something to record. The caller bounds the result.
 #[must_use]
-pub(crate) fn recordable_target(target: &str) -> Option<Cow<'_, str>> {
+pub fn recordable_target(target: &str) -> Option<Cow<'_, str>> {
     let target = target.trim();
     // An inline payload names no path, and every other reader takes a scheme as written, so a
     // `DATA:`-cased payload is guarded here too.
@@ -426,13 +432,13 @@ fn without_credentials(target: &str) -> Cow<'_, str> {
 /// conversation that wrote it is told instead — the note quotes the reason, not this line. The
 /// desktop still draws this line where it refuses a marker itself.
 #[must_use]
-pub(crate) fn marker_refusal(name: &str, reason: &str) -> String {
+pub fn marker_refusal(name: &str, reason: &str) -> String {
     format!("Could not send \"{name}\": {reason}")
 }
 
 /// [`marker_refusal`] for a raw marker target, named by [`marker_name`].
 #[must_use]
-pub(crate) fn marker_refusal_for(target: &str, reason: &str) -> String {
+pub fn marker_refusal_for(target: &str, reason: &str) -> String {
     marker_refusal(&marker_name(target), reason)
 }
 
@@ -441,7 +447,7 @@ pub(crate) fn marker_refusal_for(target: &str, reason: &str) -> String {
 /// brackets. Deliberately STRICTER than the config endpoint check (which defers embedded-space
 /// hosts to warmup).
 #[must_use]
-pub(crate) fn is_valid_remote_url(target: &str) -> bool {
+pub fn is_valid_remote_url(target: &str) -> bool {
     let Some(rest) = target
         .strip_prefix("https://")
         .or_else(|| target.strip_prefix("http://"))
@@ -509,7 +515,7 @@ fn split_authority_host_port(authority: &str) -> Option<(&str, &str)> {
 /// URI, or when the payload exceeds [`MAX_DATA_URI_ENCODED_BYTES`] (refused from length alone).
 /// Shared with the GUI viewer so the cap and extraction live in one place.
 #[must_use]
-pub(crate) fn data_uri_base64_payload(uri: &str) -> Option<&str> {
+pub fn data_uri_base64_payload(uri: &str) -> Option<&str> {
     let rest = uri.strip_prefix("data:")?;
     let payload_start = rest.rfind(";base64,")? + ";base64,".len();
     let payload = &rest[payload_start..];
@@ -523,7 +529,7 @@ fn declared_data_uri_format(target: &str) -> Option<image::ImageFormat> {
     let rest = target.strip_prefix("data:image/")?;
     let subtype = rest.split(';').next().unwrap_or("").trim();
     let declared = image::ImageFormat::from_extension(subtype)?;
-    crate::util::image_format_native_label(declared)
+    super::image_format_native_label(declared)
         .is_some()
         .then_some(declared)
 }
@@ -546,10 +552,7 @@ fn parse_native_data_uri(uri: &str) -> Option<(image::ImageFormat, Vec<u8>)> {
 /// so the GUI renderer and the provider's gate reach the same verdict. `None` also on a decode
 /// failure under `limits`.
 #[must_use]
-pub(crate) fn decode_native_data_uri(
-    uri: &str,
-    limits: image::Limits,
-) -> Option<(u32, u32, Vec<u8>)> {
+pub fn decode_native_data_uri(uri: &str, limits: image::Limits) -> Option<(u32, u32, Vec<u8>)> {
     let (_, bytes) = parse_native_data_uri(uri)?;
     decode_raster_bytes(&bytes, limits)
 }
@@ -557,7 +560,7 @@ pub(crate) fn decode_native_data_uri(
 /// The shared [`image::Limits`]: a dimension and alloc cap so a header bomb is refused before any
 /// pixel buffer.
 #[must_use]
-pub(crate) fn is_native_data_uri(target: &str) -> bool {
+pub fn is_native_data_uri(target: &str) -> bool {
     parse_native_data_uri(target)
         .is_some_and(|(_, bytes)| decode_raster(&bytes, raster_decode_limits()).is_some())
 }
@@ -589,13 +592,13 @@ fn decode_base64_payload(s: &str) -> Option<Vec<u8>> {
 /// Decode `bytes` as a native raster (PNG/JPEG/WebP) under `limits`: the single shared decode
 /// path, gated through [`image_format_native_label`]. The failure is kept for a caller that
 /// reports it (computer-use's portal capture names the cap that refused).
-pub(crate) fn decode_raster_image(
+pub fn decode_raster_image(
     bytes: &[u8],
     limits: image::Limits,
 ) -> anyhow::Result<image::DynamicImage> {
     let format = image::guess_format(bytes)
         .map_err(|e| anyhow::anyhow!("not a recognisable image format ({e})"))?;
-    if crate::util::image_format_native_label(format).is_none() {
+    if super::image_format_native_label(format).is_none() {
         anyhow::bail!(
             "{} is not one of the formats this tool decodes (PNG, JPEG, WEBP)",
             format
@@ -618,10 +621,7 @@ fn decode_raster(bytes: &[u8], limits: image::Limits) -> Option<image::DynamicIm
 /// Decode `bytes` as a native raster under `limits`, returning `(width, height, RGBA8 pixels)`.
 /// Used where actual pixels are needed (the GUI viewer).
 #[must_use]
-pub(crate) fn decode_raster_bytes(
-    bytes: &[u8],
-    limits: image::Limits,
-) -> Option<(u32, u32, Vec<u8>)> {
+pub fn decode_raster_bytes(bytes: &[u8], limits: image::Limits) -> Option<(u32, u32, Vec<u8>)> {
     let img = decode_raster(bytes, limits)?;
     let rgba = img.to_rgba8();
     Some((rgba.width(), rgba.height(), rgba.into_raw()))
@@ -650,7 +650,7 @@ fn is_decodable_local_raster(target: &str) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() > crate::util::INBOUND_IMAGE_MAX_INPUT_BYTES {
+    if !meta.is_file() || meta.len() > INBOUND_IMAGE_MAX_INPUT_BYTES {
         return false;
     }
     let Ok(mtime) = meta.modified() else {
@@ -658,17 +658,21 @@ fn is_decodable_local_raster(target: &str) -> bool {
     };
     // Canonicalize so the same file reached through different spellings (the /tmp →
     // /private/tmp symlink) shares one cache slot.
-    let canonical = crate::util::canonical_or_self(path);
+    let canonical = super::canonical_or_self(path);
     let key = (canonical.clone(), mtime);
     {
-        let cache = LOCAL_RASTER_DECODE_CACHE.lock().unwrap_poison();
+        let cache = LOCAL_RASTER_DECODE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(&result) = cache.get(&key) {
             return result;
         }
     }
     // Blocking decode, deliberately outside the cache lock.
     let result = is_decodable_raster_file(&canonical);
-    let mut cache = LOCAL_RASTER_DECODE_CACHE.lock().unwrap_poison();
+    let mut cache = LOCAL_RASTER_DECODE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache.len() >= LOCAL_RASTER_CACHE_MAX_ENTRIES {
         cache.clear();
     }
@@ -924,7 +928,7 @@ mod tests {
         std::fs::File::options()
             .write(true)
             .open(&png)
-            .and_then(|file| file.set_len(crate::util::INBOUND_IMAGE_MAX_INPUT_BYTES + 1))
+            .and_then(|file| file.set_len(INBOUND_IMAGE_MAX_INPUT_BYTES + 1))
             .expect("a sparse oversized raster");
         assert_eq!(local_refusal(MediaMarkerKind::Image, &png), None);
         let _ = std::fs::remove_file(&png);

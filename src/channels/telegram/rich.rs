@@ -12,7 +12,7 @@
 //! A block type this product does not render, and any malformed shape, is skipped silently: a
 //! message must never fail to arrive because one block of it was written by a newer Bot API.
 
-use crate::util::none_if_empty;
+use crate::channels::contract::none_if_empty;
 use serde_json::{Map, Value};
 
 /// How deep a block tree may nest. The tree comes from a peer, so it is never trusted to be

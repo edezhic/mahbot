@@ -1,55 +1,9 @@
-//! Reply-reference plumbing: the shared snippet normalization and marker formatting the GUI and the
-//! Telegram channel use to render a "reply to" quote header on a routed message.
+//! Reply-reference plumbing: the marker formatting and author labelling the GUI and a transport
+//! share. The snippet normalization itself is the shared vocabulary of
+//! [`crate::channels::contract`].
 
 use crate::Role;
 use crate::channels::ReplyReference;
-use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
-use crate::util::html::decode_html_entities;
-use regex::Captures;
-
-/// Maximum length (in Unicode chars) of a normalized reply snippet.
-pub const REPLY_SNIPPET_MAX_CHARS: usize = 100;
-
-/// Normalize a raw reply snippet into the deterministic shared form both the GUI quote header and
-/// the Telegram channel use. Order matters (pinned by tests): decode HTML entities; strip a
-/// `<blockquote>…</blockquote>` wrapper (GUI-mirrored messages); remove all `<`/`>`; collapse
-/// `\r\n` and
-/// `\n` to single spaces (other whitespace untouched); map media markers inline (IMAGE→`[Photo]`,
-/// AUDIO→`[Voice message]`, VIDEO→`[Video]`, FILE→`[File]`); cap at [`REPLY_SNIPPET_MAX_CHARS`],
-/// the ellipsis inside the cap and whitespace at the cut trimmed. It operates on the raw content —
-/// callers invoke it before any markdown preprocessing so a live data-URI marker still maps.
-#[must_use]
-pub fn normalize_reply_text(raw: &str) -> String {
-    let mut text = decode_html_entities(raw);
-
-    let trimmed = text.trim();
-    let unwrapped: String =
-        if trimmed.starts_with("<blockquote>") && trimmed.ends_with("</blockquote>") {
-            let start = "<blockquote>".len();
-            let end = trimmed.len() - "</blockquote>".len();
-            &trimmed[start..end]
-        } else {
-            trimmed
-        }
-        .trim()
-        .to_string();
-    text = unwrapped;
-
-    text.retain(|c| c != '<' && c != '>');
-
-    text = text.replace("\r\n", " ").replace('\n', " ");
-
-    text = MEDIA_MARKER_RE
-        .replace_all(&text, |caps: &Captures| match parse_media_marker(caps).0 {
-            MediaMarkerKind::Image => "[Photo]",
-            MediaMarkerKind::Audio => "[Voice message]",
-            MediaMarkerKind::Video => "[Video]",
-            MediaMarkerKind::File => "[File]",
-        })
-        .into_owned();
-
-    crate::util::truncate(&text, REPLY_SNIPPET_MAX_CHARS)
-}
 
 /// Render the reply marker prefix prepended to a routed message; the trailing colon is intentional.
 #[must_use]

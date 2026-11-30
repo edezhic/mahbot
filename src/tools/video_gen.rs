@@ -454,8 +454,8 @@ fn offers_default(info: Option<&VideoModelInfo>) -> bool {
         })
 }
 
-/// The containers the editing provider takes as an uploaded clip. Narrower than the product's own
-/// [`crate::util::VIDEO_EXTENSIONS`], which is what an arrival reads: a local clip is uploaded as
+/// The containers the editing provider takes as an uploaded clip. Narrower than the channel
+/// interface's `VIDEO_EXTENSIONS` table, which is what an arrival reads: a local clip is uploaded as
 /// `video/mp4`, so a container outside this set would be refused by the provider after the upload
 /// was paid for.
 const UPLOADABLE_CLIPS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm"];

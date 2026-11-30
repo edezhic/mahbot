@@ -37,7 +37,8 @@ pub mod pipeline;
 pub(crate) mod git;
 // Conversation persistence: the in-memory session, its store, the transcript snapshots.
 pub mod session;
-// The account row: a preferred workspace and channel recipients.
+// The account row, its channel bindings and the per-channel policy for what a binding may be
+// (Telegram's is `users::telegram`).
 pub mod users;
 // Workspace records, discovery and analysis, and the editor's open tabs.
 pub mod workspace;

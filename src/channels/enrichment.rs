@@ -26,10 +26,10 @@
 //! place every kept copy lives, aged out by `research_cleanup::sweep_media`'s mention rule.
 
 use crate::channels::ChannelMessage;
+use crate::channels::contract::media_target::{self, MediaTarget};
 use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 use crate::document::{DocOutcome, INLINE_TEXT_MAX_CHARS, convert_document_file};
 use crate::tools::chrome::ChromeTool;
-use crate::util::media_target::{self, MediaTarget};
 use crate::util::{file_name_or_path, is_http_url};
 use regex::Regex;
 use std::borrow::Cow;

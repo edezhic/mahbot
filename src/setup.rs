@@ -18,12 +18,12 @@
 //!
 //! The same action serves the terminal command and the admin's Assistant: on a server the
 //! assistant is the only way in, and it holds a shell that could run the command anyway.
-use crate::channels::telegram::binding;
 use crate::config::{
     CONFIG, CONFIG_KEY_PROVIDER_ENDPOINT, CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
     CONFIG_KEY_PROVIDER_KEY, OnboardingState,
 };
 use crate::users::ADMIN_USER_NAME;
+use crate::users::telegram;
 use crate::util::json::{get_bool, get_opt_str_strict};
 use anyhow::Context as _;
 use std::fmt::Write as _;
@@ -148,7 +148,7 @@ impl SetupArgs {
         // (`unknown`, a service identity) is refused before any provider or token write lands,
         // rather than after them on the most likely typo.
         if let Some(owner) = &parsed.owner {
-            binding::normalize(owner).map_err(|e| anyhow::anyhow!("usage: \"owner\": {e:#}"))?;
+            telegram::normalize(owner).map_err(|e| anyhow::anyhow!("usage: \"owner\": {e:#}"))?;
         }
         Ok(parsed)
     }
@@ -368,8 +368,8 @@ impl Report {
 /// the start; a nickname is only that account's claim until the account writes to the bot — that
 /// first message is what proves it, and the bot's reply there confirms it.
 fn owner_binding_line(identifier: &str) -> String {
-    let described = binding::describe(identifier);
-    if binding::is_number(identifier) {
+    let described = telegram::describe(identifier);
+    if telegram::is_number(identifier) {
         format!("owner bound to {described}")
     } else {
         format!(
@@ -582,13 +582,13 @@ async fn apply(
         apply_telegram_token(token, changed, warnings, bot).await?;
     }
 
-    if args.unbind_owner && binding::unbind(ADMIN_USER_NAME).await? {
+    if args.unbind_owner && telegram::unbind(ADMIN_USER_NAME).await? {
         changed.push("owner Telegram binding removed".to_string());
     }
     if let Some(value) = &args.owner {
         // The store says whether it wrote: the value already in place writes nothing, and the one
         // repair that does (clearing a legacy address) is a change the report must name.
-        let rebound = binding::rebind_for_admin(value).await?;
+        let rebound = telegram::rebind_for_admin(value).await?;
         if rebound.changed {
             changed.push(owner_binding_line(&rebound.identifier));
         }
@@ -642,8 +642,8 @@ pub(crate) async fn run(args: &serde_json::Value) -> anyhow::Result<String> {
         bot,
         // Read back after the writes, and never with `?`: a store failure here must not replace the
         // report of what already landed, and it is its own answer rather than a missing binding.
-        owner: match binding::binding(ADMIN_USER_NAME).await {
-            Ok(Some(identifier)) => OwnerBinding::Bound(binding::describe(&identifier)),
+        owner: match telegram::binding(ADMIN_USER_NAME).await {
+            Ok(Some(identifier)) => OwnerBinding::Bound(telegram::describe(&identifier)),
             Ok(None) => OwnerBinding::None,
             Err(e) => OwnerBinding::Unreadable(format!("{e:#}")),
         },

@@ -1,5 +1,13 @@
 //! Telegram transport tests: update and callback decoding, attachment markers, listener framing,
 //! intake claims and Bot API HTML rendering.
+//!
+//! A check of the transport's own decision uses a test double of the interface
+//! ([`crate::channels::contract`]) — the sender mapping, the staging rule and the marker wording are
+//! asserted on what the transport reports and asks for, while the product's answers are tested where
+//! they live. Two groups still run the product's own services ([`crate::channels::product`]): the
+//! wiring checks (intake over a store, the full service bundle), because that wiring is what the
+//! owner runs, and the six marker-log checks, because the row they compare is written by the
+//! product's Issues view.
 
 use super::*;
 use crate::channels::LocalRelay;
@@ -10,6 +18,11 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The Issues-view wording the transport's checks pin: the product owns the strings, and a change
+/// to one must be a visible change here too.
+const REFUSED_MARKER_MESSAGE: &str = "a media marker was refused";
+const REPAIRED_MARKER_MESSAGE: &str = "a media marker's directory was repaired";
 
 pub(crate) fn test_update(overrides: &[(&str, serde_json::Value)]) -> serde_json::Value {
     let mut update = serde_json::json!({
@@ -92,29 +105,21 @@ fn test_markdown_to_telegram_html() {
     assert_eq!(r, "<a href=\"https://example.com\">docs</a>");
 }
 
-/// The `/board` listing converts the joined text line by line: a hostile title must never unbalance
-/// another line's HTML, which would make Telegram reject it all.
+/// The board listing is converted line by line, so a hostile title must never unbalance another
+/// line's HTML — Telegram would reject the whole listing. The lines are the shape the product's
+/// listing hands over (phase emoji, monospace id, title); its wording is pinned where it is built.
 #[test]
-fn board_listing_isolates_hostile_titles() {
-    // Pin the production format string — if `handle_board_listing`'s helper drifts, this test fails
-    // instead of silently covering a stale fixture.
-    assert_eq!(
-        format_board_line(&TicketPhase::InDevelopment, "mahbot-123", "Title"),
-        "🔨 `mahbot-123` Title"
-    );
-
-    let state = TicketPhase::InDevelopment;
+fn a_hostile_line_never_unbalances_another_line() {
     let lines = [
-        format_board_line(&state, "mahbot-1", "Fix * unclosed italic"),
-        format_board_line(&state, "mahbot-2", "Use `git status` and *pair* ok"),
-        format_board_line(&state, "mahbot-3", "<script>alert(1)</script> & tags"),
-        format_board_line(&state, "mahbot-4", "Bold **crash** inside title"),
-        format_board_line(&state, "mahbot-5", "[link](https://example.com/x?y=1&z=2)"),
-        format_board_line(&state, "mahbot-6", "backtick ` unclosed"),
-        format_board_line(&state, "mahbot-7", "Normal ticket"),
+        "🔨 `mahbot-1` Fix * unclosed italic",
+        "🔨 `mahbot-2` Use `git status` and *pair* ok",
+        "🔨 `mahbot-3` <script>alert(1)</script> & tags",
+        "🔨 `mahbot-4` Bold **crash** inside title",
+        "🔨 `mahbot-5` [link](https://example.com/x?y=1&z=2)",
+        "🔨 `mahbot-6` backtick ` unclosed",
+        "🔨 `mahbot-7` Normal ticket",
     ];
-    let listing = lines.join("\n");
-    let html = markdown_to_telegram_html(&listing);
+    let html = markdown_to_telegram_html(&lines.join("\n"));
 
     // Every line keeps its phase emoji and monospace ID.
     for line in html.split('\n') {
@@ -297,7 +302,8 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     let roots = vec![dir.path().to_path_buf()];
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         "use `[IMAGE:path]` or `[VIDEO:...]`",
         &roots,
         TransferLimits::CLOUD,
@@ -307,7 +313,8 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     assert!(refusals.is_empty());
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!(
             "Here are files [IMAGE:{}] and [AUDIO:{}]",
             png.display(),
@@ -325,7 +332,8 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     assert_eq!(att[1].target, ogg.to_string_lossy());
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         "See [VIDEO:https://example.com/vid.mp4] and [IMAGE:https://example.com/a.png]",
         &roots,
         TransferLimits::CLOUD,
@@ -339,7 +347,8 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     assert_eq!(att[1].target, "https://example.com/a.png");
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         "[IMAGE:https://example.com:bad/x.png]",
         &roots,
         TransferLimits::CLOUD,
@@ -352,7 +361,8 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     );
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         "Report [UNKNOWN:/tmp/a.bin]",
         &roots,
         TransferLimits::CLOUD,
@@ -362,7 +372,8 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     assert!(refusals.is_empty());
 
     let (cleaned, att, _) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("[image:{}]", png.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -377,7 +388,8 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     let nonimg = dir.path().join("note.txt");
     std::fs::write(&nonimg, b"not an image").unwrap();
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("[image:{}]", nonimg.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -407,7 +419,8 @@ fn a_relative_media_marker_resolves_against_the_messages_workspace() {
     let roots = vec![dir.path().to_path_buf()];
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         "[IMAGE:generated/a.png] [AUDIO:voice.ogg] [VIDEO:clip.mp4]",
         &roots,
         TransferLimits::CLOUD,
@@ -427,7 +440,8 @@ fn a_relative_media_marker_resolves_against_the_messages_workspace() {
     let relayed = other.path().join("relayed.png");
     write_test_png(&relayed);
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         "[IMAGE:relayed.png]",
         &[dir.path().to_path_buf(), other.path().to_path_buf()],
         TransferLimits::CLOUD,
@@ -456,7 +470,8 @@ fn a_mistyped_directory_is_delivered_and_a_mistyped_name_is_refused() {
         .join("shot.png");
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("Look [IMAGE:{}]", typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -469,7 +484,8 @@ fn a_mistyped_directory_is_delivered_and_a_mistyped_name_is_refused() {
     // `[FILE:]` is workspace-confined: the repair is judged by the roots like any other path, so
     // it never makes an outside file deliverable.
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("[FILE:{}]", typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -482,7 +498,8 @@ fn a_mistyped_directory_is_delivered_and_a_mistyped_name_is_refused() {
     );
     let elsewhere = tempfile::tempdir().unwrap();
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("[FILE:{}]", typo.display()),
         &[elsewhere.path().to_path_buf()],
         TransferLimits::CLOUD,
@@ -498,7 +515,8 @@ fn a_mistyped_directory_is_delivered_and_a_mistyped_name_is_refused() {
 
     // The repaired marker and the correct one name one file, whichever kind each is written as.
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!(
             "[IMAGE:{}] [FILE:{}] [IMAGE:{}]",
             typo.display(),
@@ -515,7 +533,8 @@ fn a_mistyped_directory_is_delivered_and_a_mistyped_name_is_refused() {
     // guessed and the refusal stands.
     let name_typo = generated.join("shot.pgn");
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("[IMAGE:{}]", name_typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -555,7 +574,8 @@ async fn a_delivered_file_leaves_one_repair_record() {
 
     // Two kinds, two spellings, one file: one attachment and one repair record.
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        crate::channels::product::operations(),
+        test_staging(),
         &format!(
             "[IMAGE:{}] [FILE:{}] [IMAGE:{}]",
             typo.display(),
@@ -568,7 +588,7 @@ async fn a_delivered_file_leaves_one_repair_record() {
     assert!(refusals.is_empty());
     assert_eq!(att.len(), 1, "one file, one attachment");
     crate::telemetry::drain_for_test().await;
-    let repair_rows = marker_row_workspaces(&store, MARKER_REPAIRED_MESSAGE, &typo).await;
+    let repair_rows = marker_row_workspaces(&store, REPAIRED_MARKER_MESSAGE, &typo).await;
     assert_eq!(repair_rows.len(), 1, "one file, one repair record");
     assert_eq!(
         repair_rows[0],
@@ -578,7 +598,8 @@ async fn a_delivered_file_leaves_one_repair_record() {
 
     // A correct marker first and a repaired twin after still names one delivered file: one row.
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        crate::channels::product::operations(),
+        test_staging(),
         &format!("[IMAGE:{}] [IMAGE:{}]", png.display(), other_typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -587,7 +608,7 @@ async fn a_delivered_file_leaves_one_repair_record() {
     assert_eq!(att.len(), 1);
     crate::telemetry::drain_for_test().await;
     assert_eq!(
-        marker_row_workspaces(&store, MARKER_REPAIRED_MESSAGE, &other_typo)
+        marker_row_workspaces(&store, REPAIRED_MARKER_MESSAGE, &other_typo)
             .await
             .len(),
         1,
@@ -601,7 +622,8 @@ async fn a_delivered_file_leaves_one_repair_record() {
         .join("generated")
         .join("clip.mp4");
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        crate::channels::product::operations(),
+        test_staging(),
         &format!("[IMAGE:{}]", clip_typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -610,7 +632,7 @@ async fn a_delivered_file_leaves_one_repair_record() {
     assert_eq!(refusals.len(), 1);
     crate::telemetry::drain_for_test().await;
     assert!(
-        marker_row_workspaces(&store, MARKER_REPAIRED_MESSAGE, &clip_typo)
+        marker_row_workspaces(&store, REPAIRED_MARKER_MESSAGE, &clip_typo)
             .await
             .is_empty(),
         "a repaired marker the gate refused is not a repair"
@@ -630,7 +652,8 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
 
     let missing = outside.path().join("gone.png");
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        crate::channels::product::operations(),
+        test_staging(),
         &format!("[IMAGE:{}]", missing.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -643,7 +666,8 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
     write_test_png(&pictures.join("shot.png"));
     let typo = outside.path().join("picturrs").join("shot.png");
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        crate::channels::product::operations(),
+        test_staging(),
         &format!("[IMAGE:{}]", typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -653,12 +677,12 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
 
     crate::telemetry::drain_for_test().await;
     assert_eq!(
-        marker_row_workspaces(&store, MARKER_REFUSED_MESSAGE, &missing).await,
+        marker_row_workspaces(&store, REFUSED_MARKER_MESSAGE, &missing).await,
         vec![String::new()],
         "a refusal under no workspace names none"
     );
     assert_eq!(
-        marker_row_workspaces(&store, MARKER_REPAIRED_MESSAGE, &typo).await,
+        marker_row_workspaces(&store, REPAIRED_MARKER_MESSAGE, &typo).await,
         vec![String::new()],
         "a repair under no workspace names none"
     );
@@ -670,7 +694,8 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
         .join(outside.path().file_name().unwrap())
         .join("gone.png");
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        crate::channels::product::operations(),
+        test_staging(),
         &format!("[IMAGE:{}]", escaped.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -679,7 +704,7 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
     assert_eq!(refusals.len(), 1);
     crate::telemetry::drain_for_test().await;
     assert_eq!(
-        marker_row_workspaces(&store, MARKER_REFUSED_MESSAGE, &escaped).await,
+        marker_row_workspaces(&store, REFUSED_MARKER_MESSAGE, &escaped).await,
         vec![String::new()],
         "a `..` does not make an outside path belong to the workspace it is spelled under"
     );
@@ -725,7 +750,8 @@ fn one_refused_marker_does_not_cost_the_others() {
     std::fs::write(&vid, b"fake-mp4").unwrap();
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!(
             "Two of three [IMAGE:generated/a.png] ok [IMAGE:missing/a.png] [VIDEO:{}]",
             vid.display()
@@ -758,7 +784,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     std::fs::write(&pdf, b"fake-pdf").unwrap();
     let canonical = canonical_without_verbatim_prefix(&pdf);
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("Here: [FILE:{}]", pdf.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -770,7 +797,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     assert_eq!(att[0].target, canonical.to_string_lossy());
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         "[FILE:specs.pdf]",
         &roots,
         TransferLimits::CLOUD,
@@ -786,7 +814,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     let relayed = other.path().join("relayed.pdf");
     std::fs::write(&relayed, b"fake-pdf").unwrap();
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         "[FILE:relayed.pdf]",
         &[dir.path().to_path_buf(), other.path().to_path_buf()],
         TransferLimits::CLOUD,
@@ -800,7 +829,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     );
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("[FILE:{}]", escape.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -811,7 +841,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     assert_eq!(refusal_lines(&refusals), vec![outside_marker]);
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         "[FILE:missing.pdf]",
         &roots,
         TransferLimits::CLOUD,
@@ -826,7 +857,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     let sub = dir.path().join("reports");
     std::fs::create_dir(&sub).unwrap();
     let (_, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("[FILE:{}]", sub.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -838,7 +870,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     );
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         "[FILE:http://x/y.pdf]",
         &roots,
         TransferLimits::CLOUD,
@@ -852,7 +885,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
 
     // No roots → no workspace to authorize a local file (the plain-text/mirror sends).
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("[FILE:{}]", pdf.display()),
         &[],
         TransferLimits::CLOUD,
@@ -868,7 +902,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     // An inline payload is not a file to hand over, and the marker never echoes it back.
     let blob = format!("[FILE:data:application/pdf;base64,{}]", "A".repeat(500));
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &blob,
         &roots,
         TransferLimits::CLOUD,
@@ -894,7 +929,8 @@ fn parse_file_markers_refuse_symlink_out_of_workspace() {
     std::os::unix::fs::symlink(&escape, &link).unwrap();
 
     let (cleaned, att, refusals) = parse_attachment_markers(
-        crate::channels::product::staging(),
+        test_operations(),
+        test_staging(),
         &format!("[FILE:{}]", link.display()),
         &[dir.path().to_path_buf()],
         TransferLimits::CLOUD,
@@ -2178,103 +2214,88 @@ fn splitting_respects_the_telegram_limit() {
 }
 
 #[tokio::test]
-async fn usernameless_sender_stays_unauthorized_despite_legacy_binding() {
-    let _ch = test_channel().await;
-    crate::users::store()
-        .bind_channel("alice", "telegram", "unknown")
-        .await
-        .unwrap();
-    // The sender carries no nickname at all and no numeric binding exists, so the legacy "unknown"
-    // row must not authorize them.
+async fn a_sender_reports_its_number_and_nickname_and_the_chat_address() {
+    let accounts = RecordingAccounts::answering(Some("alice"));
+    let resolved = resolve_authorized_sender(
+        &accounts,
+        &serde_json::json!({"from": {"id": 31_415_926, "username": "alice"}}),
+        &serde_json::json!({"chat": {"id": 42}}),
+    )
+    .await
+    .expect("resolve the sender");
+    assert_eq!(
+        resolved,
+        Some(("alice".to_string(), "42".to_string(), "42".to_string()))
+    );
+    assert_eq!(
+        accounts.seen(),
+        vec![(
+            Some("31415926".to_string()),
+            Some("alice".to_string()),
+            "42".to_string()
+        )],
+        "the product is told the sender's own identity and the chat's address"
+    );
+}
+
+/// A sender with no nickname and one whose only handle is the reserved sentinel both reach the
+/// product with no nickname at all: the transport never offers the sentinel as an identity.
+#[tokio::test]
+async fn a_sender_without_a_real_nickname_reports_only_its_number() {
     for sender in [
         serde_json::json!({"from": {"id": 1}}),
         serde_json::json!({"from": {"id": 1, "username": "unknown"}}),
     ] {
+        let accounts = RecordingAccounts::answering(None);
         assert!(
-            resolve_authorized_sender(&sender, &serde_json::json!({"chat": {"id": 42}}))
-                .await
-                .expect("resolve the sender")
-                .is_none(),
-            "the reserved sentinel must never authorize: {sender}"
+            resolve_authorized_sender(
+                &accounts,
+                &sender,
+                &serde_json::json!({"chat": {"id": 42}}),
+            )
+            .await
+            .expect("resolve the sender")
+            .is_none()
+        );
+        assert_eq!(
+            accounts.seen(),
+            vec![(Some("1".to_string()), None, "42".to_string())],
+            "the reserved sentinel is never reported as a nickname: {sender}"
         );
     }
-    crate::users::store()
-        .unbind_channel("alice", "telegram", "unknown")
-        .await
-        .unwrap();
 }
 
+/// Both identities are reported; which one decides is the product's question, covered where the
+/// account store lives.
 #[tokio::test]
-async fn usernameless_sender_is_authorized_by_a_numeric_binding() {
-    // The same sender as the sentinel test above, but bound by number: the no-nickname refusal
-    // belongs to the nickname way only, so the legacy "unknown" row (still bound to alice here)
-    // must not swallow a numeric match. The message itself carries no nickname at all.
-    let _ch = test_channel().await;
-    let store = crate::users::store();
-    store
-        .bind_channel("alice", "telegram", "unknown")
-        .await
-        .unwrap();
-    store.add_user("num_user").await.unwrap();
-    binding::bind("num_user", "31415926").await.unwrap();
-    assert_eq!(
-        resolve_authorized_sender(
-            &serde_json::json!({"from": {"id": 31_415_926}}),
-            &serde_json::json!({"chat": {"id": 42}}),
-        )
-        .await
-        .expect("resolve the sender"),
-        Some(("num_user".to_string(), "42".to_string(), "42".to_string())),
-    );
-    store
-        .unbind_channel("num_user", "telegram", "31415926")
-        .await
-        .unwrap();
-    store
-        .unbind_channel("alice", "telegram", "unknown")
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn numeric_binding_outranks_a_nickname_bound_to_another_account() {
-    let _ch = test_channel().await;
-    let store = crate::users::store();
-    store.add_user("num_rank").await.unwrap();
-    store.add_user("nick_rank").await.unwrap();
-    // The nickname's row is visited first (the scan follows the `(channel, identifier)` unique
-    // index, and `!` sorts before any digit), so returning the first matching row of either kind
-    // would return the nickname's account: the number must win on identity.
-    binding::bind("num_rank", "27182818").await.unwrap();
-    binding::bind("nick_rank", "!ranknick").await.unwrap();
-
-    // The sender carries both identities, each bound to a different account: the number decides,
-    // since it is the one that survives a rename.
-    let authorized = resolve_authorized_sender(
+async fn a_sender_reports_both_its_number_and_nickname() {
+    let accounts = RecordingAccounts::answering(Some("num_rank"));
+    let resolved = resolve_authorized_sender(
+        &accounts,
         &serde_json::json!({"from": {"id": 27_182_818, "username": "!ranknick"}}),
         &serde_json::json!({"chat": {"id": 42}}),
     )
     .await
     .expect("resolve the sender")
-    .expect("the number binds");
-    assert_eq!(authorized.0, "num_rank");
-
-    store
-        .unbind_channel("num_rank", "telegram", "27182818")
-        .await
-        .unwrap();
-    store
-        .unbind_channel("nick_rank", "telegram", "!ranknick")
-        .await
-        .unwrap();
+    .expect("the product answers");
+    assert_eq!(resolved.0, "num_rank");
+    assert_eq!(
+        accounts.seen(),
+        vec![(
+            Some("27182818".to_string()),
+            Some("!ranknick".to_string()),
+            "42".to_string()
+        )]
+    );
 }
 
+/// A bot sender is refused before the product is asked: it is no person to resolve.
 #[tokio::test]
-async fn bot_sender_is_refused_even_when_its_nickname_is_bound() {
-    // "alice" is bound to alice in the shared fixtures, so only the bot identity can refuse.
-    let _ch = test_channel().await;
+async fn a_bot_sender_never_reaches_the_product() {
+    let accounts = RecordingAccounts::answering(Some("alice"));
     assert!(
         resolve_authorized_sender(
+            &accounts,
             &serde_json::json!({
                 "from": {"id": 424_242, "username": "alice", "is_bot": true}
             }),
@@ -2284,15 +2305,17 @@ async fn bot_sender_is_refused_even_when_its_nickname_is_bound() {
         .expect("resolve the sender")
         .is_none()
     );
+    assert!(accounts.seen().is_empty());
 }
 
+/// A message that speaks for the chat rather than for a person (`sender_chat`) is refused before
+/// the product is asked, even when its `from` names a bound nickname.
 #[tokio::test]
-async fn chat_attributed_message_is_refused_even_when_its_sender_is_bound() {
-    // A channel post (or the anonymous group administrator) cites a `from` naming the bound
-    // nickname, yet the message speaks for the chat, not for that person.
-    let _ch = test_channel().await;
+async fn a_chat_attributed_sender_never_reaches_the_product() {
+    let accounts = RecordingAccounts::answering(Some("alice"));
     assert!(
         resolve_authorized_sender(
+            &accounts,
             &serde_json::json!({
                 "sender_chat": {"id": -100_200_300, "type": "channel", "title": "Chan"},
                 "from": {"id": 424_243, "username": "alice"}
@@ -2303,29 +2326,7 @@ async fn chat_attributed_message_is_refused_even_when_its_sender_is_bound() {
         .expect("resolve the sender")
         .is_none()
     );
-}
-
-#[tokio::test]
-async fn telegram_service_identity_senders_are_refused() {
-    let _ch = test_channel().await;
-    // Each carries a bound nickname too, so only the identity itself can produce the refusal.
-    let cases = [
-        ("anonymous group administrator", 1_087_968_824_i64),
-        ("message attributed to a channel", 136_817_688),
-        ("auto-forwarded channel post", 777_000),
-    ];
-    for (name, id) in cases {
-        assert!(
-            resolve_authorized_sender(
-                &serde_json::json!({"from": {"id": id, "username": "alice"}}),
-                &serde_json::json!({"chat": {"id": 42}}),
-            )
-            .await
-            .expect("resolve the sender")
-            .is_none(),
-            "case {name}: expected rejection"
-        );
-    }
+    assert!(accounts.seen().is_empty());
 }
 
 #[tokio::test]
@@ -2966,14 +2967,14 @@ fn album_members_merge_into_one_message() {
     let mut first = test_msg("alice", "", "telegram", "chat");
     first.origin = Some(MessageOrigin::conversation(first_chat).message(41));
     first.content = "a".into();
-    first.attachment_dirs = vec![crate::channels::product::staging().dir_name(first_chat, 41)];
+    first.attachment_dirs = vec![test_staging().dir_name(first_chat, 41)];
     first.intake = vec![7];
     let mut second = test_msg("bob", "", "telegram", "other");
     second.origin = Some(MessageOrigin::conversation(second_chat).message(42));
     second.content = "b".into();
     second.attachment_dirs = vec![
-        crate::channels::product::staging().dir_name(second_chat, 42),
-        crate::channels::product::staging().dir_name(second_chat, 43),
+        test_staging().dir_name(second_chat, 42),
+        test_staging().dir_name(second_chat, 43),
     ];
     second.intake = vec![8];
     second.forwarded = true;
@@ -2995,9 +2996,9 @@ fn album_members_merge_into_one_message() {
     assert_eq!(
         album.attachment_dirs,
         vec![
-            crate::channels::product::staging().dir_name(first_chat, 41),
-            crate::channels::product::staging().dir_name(second_chat, 42),
-            crate::channels::product::staging().dir_name(second_chat, 43),
+            test_staging().dir_name(first_chat, 41),
+            test_staging().dir_name(second_chat, 42),
+            test_staging().dir_name(second_chat, 43),
         ]
     );
     // Every member's record entry comes along: an album is one incoming event whose parts are each
@@ -3890,7 +3891,8 @@ async fn user_command_entries_reflect_admin_state() {
     // The admin: no role-switch entry (the Assistant is every account's only role), the two
     // workspace-independent admin commands and the model commands. The SourceTree test env's
     // availability cache seeds `available = true`, so `/update` is present.
-    let admin_entries = user_command_entries(admin).await;
+    let services = crate::channels::product::services(NAME, cloud_relay());
+    let admin_entries = user_command_entries(&services, admin).await;
     let cmds: Vec<&str> = admin_entries.iter().map(|(c, _)| c.as_str()).collect();
     assert!(cmds.contains(&"board"));
     assert!(cmds.contains(&"archive"));
@@ -3923,14 +3925,14 @@ async fn user_command_entries_reflect_admin_state() {
     // process-local single source of truth). The RAII guard restores the SourceTree default.
     {
         let _guard = crate::self_update::set_update_cache_for_test(false, false);
-        let hidden = user_command_entries(admin).await;
+        let hidden = user_command_entries(&services, admin).await;
         let hidden_cmds: Vec<&str> = hidden.iter().map(|(c, _)| c.as_str()).collect();
         assert!(!hidden_cmds.contains(&"update"));
     }
 
     // bob: a guest — no admin commands and, the Assistant being the only role, no role-switch entry
     // either. Model commands remain available.
-    let bob = user_command_entries("bob").await;
+    let bob = user_command_entries(&services, "bob").await;
     let cmds: Vec<&str> = bob.iter().map(|(c, _)| c.as_str()).collect();
     for cmd in [
         "agents",
@@ -3967,21 +3969,21 @@ async fn the_model_pickers_carry_model_buttons_only() {
         .await
         .expect("the account's own image model is set");
 
-    for (is_image, active, action_prefix) in [
+    for (kind, active, action_prefix) in [
         (
-            true,
+            GenerationKind::Image,
             crate::users::resolve_image_gen_model(user).await,
             "__act__set_image_model|",
         ),
         (
-            false,
+            GenerationKind::Video,
             crate::users::resolve_video_model(user).await,
             "__act__set_video_model|",
         ),
     ] {
         let keyboard = build_models_keyboard(
             &crate::channels::product::services(NAME, cloud_relay()),
-            is_image,
+            kind,
             user,
         )
         .await;
@@ -4742,22 +4744,17 @@ impl LocalRelay for FakeRelay {
     }
 }
 
-/// The product's settings with a fixture token: these checks store no configuration. Everything
-/// else, the model catalogue included, is the product's own.
-struct TokenSettings(crate::channels::product::Settings);
+/// The product's credential with a fixture token: these checks store no configuration.
+struct TokenCredential;
 
-impl crate::channels::ChannelSettings for TokenSettings {
-    fn credential(&self) -> Option<String> {
+impl crate::channels::ChannelCredential for TokenCredential {
+    fn value(&self) -> Option<String> {
         Some("token".to_string())
-    }
-
-    fn media_models(&self, kind: crate::channels::GenerationKind) -> Vec<String> {
-        self.0.media_models(kind)
     }
 }
 
 /// The services a check's channel is built with: the check's own intake store, the relay it
-/// presents, and the product's staging, outbound http and configuration.
+/// presents, and the product's staging, outbound http, configuration and control-plane answers.
 fn test_services(
     store: &IntakeLedgerStore,
     base: &str,
@@ -4805,7 +4802,7 @@ fn a_channel_is_built_from_the_relay_state() {
             }),
         );
         // The product's settings read the live configuration, which this check does not set.
-        services.settings = Arc::new(TokenSettings(crate::channels::product::Settings::new(NAME)));
+        services.credential = Arc::new(TokenCredential);
         services
     };
 
@@ -5900,4 +5897,296 @@ async fn a_decode_failure_never_names_the_token() {
         text.contains("Failed to parse Telegram API response"),
         "{text}"
     );
+}
+
+// --- The control plane hands every decision to the product -------------------------------------
+
+/// The product's control-plane answers, recording what a handler asked it and returning the reply
+/// it is told to show.
+struct RecordingOperations {
+    /// `None` when a check only needs the answers: nothing then accumulates in the process-global
+    /// [`test_operations`] keeps.
+    calls: Option<std::sync::Mutex<Vec<String>>>,
+    reply: &'static str,
+}
+
+impl RecordingOperations {
+    /// A control plane that answers `reply` and records what it is asked.
+    fn answering(reply: &'static str) -> Self {
+        Self {
+            calls: Some(std::sync::Mutex::new(Vec::new())),
+            reply,
+        }
+    }
+
+    /// A control plane that answers nothing and records nothing.
+    const SILENT: Self = Self {
+        calls: None,
+        reply: "",
+    };
+
+    fn record(&self, call: String) {
+        if let Some(calls) = &self.calls {
+            calls.lock().unwrap().push(call);
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls
+            .as_ref()
+            .map(|calls| calls.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::channels::Operations for RecordingOperations {
+    async fn board_listing(&self, user_name: &str) -> String {
+        self.record(format!("board:{user_name}"));
+        self.reply.to_string()
+    }
+
+    async fn archive(&self, user_name: &str, command: &str, stray: bool) -> String {
+        self.record(format!("archive:{user_name}:{command}:{stray}"));
+        self.reply.to_string()
+    }
+
+    async fn clear_session(&self, message: &ChannelMessage) {
+        self.record(format!("clear:{}", message.user_name));
+    }
+
+    fn unreadable_notice(&self) -> &'static str {
+        "unreadable"
+    }
+
+    async fn note_unreadable(&self, _user_name: &str, _kind: &'static str) {}
+
+    async fn request_update(&self, message: &ChannelMessage) {
+        self.record(format!("update:{}", message.user_name));
+    }
+
+    fn media_models(&self, _kind: GenerationKind) -> Vec<String> {
+        Vec::new()
+    }
+
+    async fn active_media_model(&self, _user_name: &str, _kind: GenerationKind) -> String {
+        String::new()
+    }
+
+    async fn set_media_model(
+        &self,
+        _user_name: &str,
+        _kind: GenerationKind,
+        _model: &str,
+    ) -> Result<String, String> {
+        Ok(String::new())
+    }
+
+    fn record_refused_marker(
+        &self,
+        _written: &str,
+        _reason: &str,
+        _path: &std::path::Path,
+        _roots: &[std::path::PathBuf],
+    ) {
+    }
+
+    fn record_repaired_marker(
+        &self,
+        _written: &str,
+        _repaired: &std::path::Path,
+        _roots: &[std::path::PathBuf],
+    ) {
+    }
+}
+
+/// The identity a check saw the transport report: numeric id, nickname, chat address.
+type SeenIdentity = (Option<String>, Option<String>, String);
+
+/// The product's account answers, recording the identity a check reported and returning a fixed
+/// account name. Which account that identity is, is the product's question, tested where the
+/// account store lives.
+struct RecordingAccounts {
+    name: Option<String>,
+    seen: std::sync::Mutex<Vec<SeenIdentity>>,
+}
+
+impl RecordingAccounts {
+    fn answering(name: Option<&str>) -> Self {
+        Self {
+            name: name.map(str::to_string),
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen(&self) -> Vec<SeenIdentity> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::channels::Accounts for RecordingAccounts {
+    async fn resolve_sender(
+        &self,
+        sender: &SenderIdentity,
+        address: &str,
+    ) -> anyhow::Result<Option<String>> {
+        self.seen.lock().unwrap().push((
+            sender.numeric_id.clone(),
+            sender.nickname.clone(),
+            address.to_string(),
+        ));
+        Ok(self.name.clone())
+    }
+
+    async fn resolve_address(&self, _channel: &str, _address: &str) -> Option<String> {
+        None
+    }
+
+    async fn command_menu(&self, _user_name: &str) -> Vec<MenuCommand> {
+        Vec::new()
+    }
+}
+
+/// The channel's delivery surface, recording what the channel sent.
+#[derive(Default)]
+struct RecordingOutbound {
+    replies: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl RecordingOutbound {
+    fn replies(&self) -> Vec<(String, String)> {
+        self.replies.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::channels::Outbound for RecordingOutbound {
+    async fn send(&self, _channel: &str, _message: &SendMessage) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn reply(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()> {
+        self.replies
+            .lock()
+            .unwrap()
+            .push((message.channel.clone(), content.to_string()));
+        Ok(())
+    }
+
+    fn can_edit(&self, _channel: &str) -> bool {
+        false
+    }
+
+    async fn edit(
+        &self,
+        _channel: &str,
+        _origin: &crate::channels::MessageOrigin,
+        _message: &SendMessage,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn can_answer(&self, _channel: &str) -> bool {
+        false
+    }
+
+    async fn answer(
+        &self,
+        _channel: &str,
+        _origin: &crate::channels::MessageOrigin,
+        _text: Option<String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// A bundle whose control plane and delivery are the checks' own, over the product's other services.
+fn recording_services(
+    operations: Arc<RecordingOperations>,
+    outbound: Arc<RecordingOutbound>,
+) -> crate::channels::ChannelServices {
+    let mut services = crate::channels::product::services(NAME, cloud_relay());
+    services.operations = operations;
+    services.outbound = outbound;
+    services
+}
+
+/// The staging rule a marker check needs: lexical containment over the roots it is handed. The
+/// product's own containment rule is tested where it lives.
+struct TestStaging;
+
+impl Staging for TestStaging {
+    fn root(&self) -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    fn dir_name(&self, scope: &str, id: i64) -> String {
+        format!("msg_{scope}_{id}")
+    }
+
+    fn contains(&self, path: &Path, roots: &[PathBuf]) -> bool {
+        roots.iter().any(|root| path.starts_with(root))
+    }
+}
+
+/// A control plane that answers nothing and records nothing, for a check that only parses markers.
+fn test_operations() -> &'static dyn crate::channels::Operations {
+    static OPERATIONS: RecordingOperations = RecordingOperations::SILENT;
+    &OPERATIONS
+}
+
+/// The staging rule as a check presents it.
+fn test_staging() -> &'static dyn Staging {
+    static STAGING: TestStaging = TestStaging;
+    &STAGING
+}
+
+/// `/board` and `/archive` ask the product for the text and send exactly what they are handed;
+/// `/clear` and `/update` ask the product and send nothing themselves.
+#[tokio::test]
+async fn control_commands_hand_every_decision_to_the_product() {
+    use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
+
+    let operations = Arc::new(RecordingOperations::answering("the product's answer"));
+    let outbound = Arc::new(RecordingOutbound::default());
+    let services = recording_services(operations.clone(), outbound.clone());
+
+    for (command, content, expected_call) in [
+        (BotCommand::Board, "/board", "board:alice"),
+        (
+            BotCommand::Archive,
+            "/archive",
+            "archive:alice:/archive:false",
+        ),
+    ] {
+        let msg = telegram_msg("alice", content);
+        handle_bot_command(&msg, command, &services).await;
+        assert_eq!(
+            operations.calls().last().map(String::as_str),
+            Some(expected_call),
+            "{command:?} must ask the product"
+        );
+        assert_eq!(
+            outbound.replies().last().cloned(),
+            Some(("telegram".to_string(), "the product's answer".to_string())),
+            "{command:?} must send the product's text"
+        );
+    }
+
+    for (command, expected_call) in [
+        (BotCommand::Clear, "clear:alice"),
+        (BotCommand::Update, "update:alice"),
+    ] {
+        let msg = telegram_msg("alice", "/command");
+        handle_bot_command(&msg, command, &services).await;
+        assert_eq!(
+            operations.calls().last().map(String::as_str),
+            Some(expected_call),
+            "{command:?} must ask the product"
+        );
+    }
+    // `/clear` and `/update` deliver their own answer through the product, so the channel sent
+    // nothing for them: only the two text commands above appear here.
+    assert_eq!(outbound.replies().len(), 2);
 }

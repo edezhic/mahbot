@@ -23,58 +23,16 @@ pub(crate) mod reply;
 pub mod telegram;
 pub use chat_history::run_cap_loop;
 pub use contract::{
-    BurstRecord, Button, Capabilities, Channel, ChannelMessage, ChannelServices, ChannelSettings,
-    CredentialOwner, GenerationKind, IntakeJournal, IntakeLedger, Keyboard, LocalRelay,
-    MEDIA_MARKER_RE, MediaMarkerKind, MessageOrigin, OutboundHttp, RefusedMarker, RelayMode,
-    ReplyReference, SendFailure, SendMessage, SendOutcome, Staging, has_media_marker,
-    parse_media_marker,
+    Accounts, BurstRecord, Button, Capabilities, Channel, ChannelCredential, ChannelMessage,
+    ChannelServices, CredentialOwner, GenerationKind, IntakeJournal, IntakeLedger, Keyboard,
+    LocalRelay, MEDIA_MARKER_RE, MediaMarkerKind, MenuCommand, MessageOrigin, Operations, Outbound,
+    OutboundHttp, RefusedMarker, RelayMode, ReplyReference, SendFailure, SendMessage, SendOutcome,
+    SenderIdentity, Staging, WindDown, has_media_marker, parse_media_marker,
 };
 pub(crate) use enrichment::marked_transcript;
 pub use enrichment::{LinkBudget, enrich_links, enrich_message};
 pub use registry::{CHANNEL_REGISTRY, ChannelRegistry, channel_registry};
 pub use reply::apply_reply_marker;
-
-use crate::ChatDirection;
-use crate::channels::chat_history::ChatHistoryInsert;
-use crate::db;
-use crate::util::UnwrapPoison;
-use async_trait::async_trait;
-use enrichment::has_inbound_temp_marker;
-use std::borrow::Cow;
-use std::sync::Arc;
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
-
-const CHANNEL_TYPING_REFRESH_INTERVAL_SECS: u64 = 4;
-/// How long the first readiness re-check waits: a relay that is about to register costs the notice
-/// no extra latency, and each following wait doubles towards [`USER_DELIVERY_WAIT_CAP`], so a slow
-/// one costs a handful of reads rather than a poll per tick.
-const USER_DELIVERY_WAIT_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
-/// What each following re-check's wait doubles towards.
-const USER_DELIVERY_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long a channel that *is* registered but reports itself not ready may hold a notice before it
-/// is sent anyway: a local relay that failed its start is retried for the life of the process, and a
-/// notice must not be held that long. A transport that has not registered yet is not bounded — that
-/// is a listener preparing what it needs, and the notice it protects is the one that says the
-/// product is back.
-const USER_DELIVERY_NOT_READY_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Take the urgent mark off the text a user typed: a leading `!`, after any spaces, tabs and
-/// blank lines, marks the message urgent and is consumed with that whitespace; every other
-/// message is returned exactly as written.
-///
-/// Read on the typed text and nothing else — a caption rather than the attachment markers the
-/// surface composes around it, never a transcript or a forward prefix — so no product-added text
-/// can make a message urgent or an urgent one ordinary. There is no escape: an ordinary message
-/// opening with the mark is urgent, and loses its `!`.
-#[must_use]
-pub(crate) fn take_urgent(typed: &str) -> (Cow<'_, str>, bool) {
-    let rest = typed.trim_start();
-    match rest.strip_prefix('!') {
-        Some(marked) => (Cow::Owned(marked.trim_start().to_string()), true),
-        None => (Cow::Borrowed(typed), false),
-    }
-}
 
 /// What one collected burst's parts are joined with: an explicit boundary, so the assistant can
 /// tell two messages apart even when the first ends mid-sentence.
@@ -93,6 +51,30 @@ pub fn compose_group_content(parts: Vec<ChannelMessage>) -> String {
             .join(GROUP_PART_SEPARATOR),
     }
 }
+
+use crate::ChatDirection;
+use crate::channels::chat_history::ChatHistoryInsert;
+use crate::db;
+use crate::util::UnwrapPoison;
+use async_trait::async_trait;
+use enrichment::has_inbound_temp_marker;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+const CHANNEL_TYPING_REFRESH_INTERVAL_SECS: u64 = 4;
+/// How long the first readiness re-check waits: a relay that is about to register costs the notice
+/// no extra latency, and each following wait doubles towards [`USER_DELIVERY_WAIT_CAP`], so a slow
+/// one costs a handful of reads rather than a poll per tick.
+const USER_DELIVERY_WAIT_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
+/// What each following re-check's wait doubles towards.
+const USER_DELIVERY_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a channel that *is* registered but reports itself not ready may hold a notice before it
+/// is sent anyway: a local relay that failed its start is retried for the life of the process, and a
+/// notice must not be held that long. A transport that has not registered yet is not bounded — that
+/// is a listener preparing what it needs, and the notice it protects is the one that says the
+/// product is back.
+const USER_DELIVERY_NOT_READY_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Deliver one message on one named channel, falling back to the most recent instance a hot reload
 /// moved past: a credential switch takes the live channel out of the registry for a moment, and
@@ -1159,30 +1141,5 @@ mod tests {
 
         registry.unregister_if(&registry.get(name).expect("registered above"));
         registry.undeclare(name);
-    }
-}
-
-#[cfg(test)]
-mod urgent_tests {
-    use super::take_urgent;
-
-    #[test]
-    fn take_urgent_reads_only_the_leading_mark() {
-        let bare_spaces = "   \t\n  !foo";
-        let multi_line = "\n\t  !foo";
-        for (typed, expected, urgent) in [
-            ("!foo", "foo", true),
-            (bare_spaces, "foo", true),
-            ("foo", "foo", false),
-            ("foo!bar", "foo!bar", false),
-            ("!foo !bar", "foo !bar", true),
-            ("!", "", true),
-            (multi_line, "foo", true),
-        ] {
-            let (text, got) = take_urgent(typed);
-            let text: &str = text.as_ref();
-            assert_eq!(text, expected, "typed {typed:?}");
-            assert_eq!(got, urgent, "typed {typed:?}");
-        }
     }
 }

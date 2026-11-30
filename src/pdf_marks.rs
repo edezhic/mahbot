@@ -20,7 +20,7 @@
 //!   pages is one mark while two dictionaries written into one array stay two.
 
 use crate::reader_output::{Unshown, UnshownKind};
-use crate::util::html::decode_html_entities;
+use crate::util::decode_html_entities;
 use crate::util::one_line;
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::dict::Dict;

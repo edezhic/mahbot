@@ -2,14 +2,16 @@
 //! with Telegram's HTML subset, media up/down), the burst collector and the rich-message
 //! flattening.
 //!
-//! The transport holds none of the product's channel services. Everything it needs from them — the
-//! intake record that stops an update being handled twice, the local relay's runtime state, staging,
-//! outbound http and the channel's own configuration — is handed over in one [`ChannelServices`]
-//! when the channel is built, so it imports no relay service, no staging, no http and no
-//! configuration. It still names the product directly for accounts, sessions, the board, log rows,
-//! the shutdown signal and the binding's own account-table SQL — dependencies no service in the
-//! interface carries yet. Which listener is built, when, and how the one it replaces is waited out
-//! belongs to the product that hosts it.
+//! Everything the transport needs from the product is handed over in one [`ChannelServices`] when
+//! the channel is built, so it reaches no product behaviour directly: the intake record that stops
+//! an update being handled twice, the local relay's runtime state, staging, outbound http, the
+//! channel's own configuration, who a sender is, the product's control-plane answers, delivery on
+//! the product's channels and the product's wind-down. What this module keeps is what is Telegram's
+//! own — the wire facts, the command spellings, the HTML subset, splitting a long message, the
+//! media-marker grammar — plus the copyable interface's pure text and path primitives and its
+//! shared marker-target semantics ([`crate::channels::contract`]), which carry no product decision.
+//! Which listener is built, when, and how the one it replaces is waited out belongs to the product
+//! that hosts it.
 //!
 //! The control plane — the bot commands, the action callbacks and the model pickers the bot answers
 //! to — is [`commands`].
@@ -20,24 +22,23 @@
 //! naming the update, its chat, its sender when the product knows them and why it ended — never the
 //! sender's own text, since warnings are never pruned.
 
-pub(crate) mod binding;
 pub mod commands;
 pub(crate) mod group;
 mod rich;
 use commands::is_control_message;
 
-use crate::channels::ReplyReference;
-use crate::channels::reply::normalize_reply_text;
-use crate::channels::telegram::commands::ACTION_PREFIX;
-use crate::channels::{
-    Capabilities, Channel, ChannelMessage, ChannelServices, GenerationKind, IntakeJournal,
-    Keyboard, MEDIA_MARKER_RE, MediaMarkerKind, MessageOrigin, OutboundHttp, RefusedMarker,
-    RelayMode, SendFailure, SendMessage, SendOutcome, Staging, parse_media_marker,
+use crate::channels::contract::media_target::{self, MarkerTarget, MediaTarget};
+use crate::channels::contract::{
+    Accounts, Button, Capabilities, Channel, ChannelMessage, ChannelServices, CredentialOwner,
+    DELIVERABLE_IMAGE_EXTENSIONS, GenerationKind, IntakeJournal, Keyboard, MEDIA_MARKER_RE,
+    MediaMarkerKind, MenuCommand, MessageOrigin, Operations, OutboundHttp, RECORDED_PATH_MAX_CHARS,
+    RefusedMarker, RelayMode, ReplyReference, SENDER_HANDLE_UNKNOWN, SendFailure, SendMessage,
+    SendOutcome, SenderIdentity, Staging, UnwrapPoison, canonical_or_self, decode_html_entities,
+    escape_html, has_extension, is_http_url, is_video_extension, name_stem, neutralized_name,
+    normalize_reply_text, parse_media_marker, push_escaped, strip_verbatim_prefix, take_urgent,
+    truncate, truncate_bytes, with_block_in_place,
 };
-use crate::pipeline::board::{Ticket, TicketPhase};
-use crate::util::html::{decode_html_entities, escape_html, push_escaped};
-use crate::util::media_target::{self, MarkerTarget, MediaTarget};
-use crate::util::{UnwrapPoison, is_http_url};
+use crate::channels::telegram::commands::ACTION_PREFIX;
 use anyhow::Context;
 use async_trait::async_trait;
 use reqwest::multipart::{Form, Part};
@@ -50,13 +51,6 @@ use strum::IntoEnumIterator;
 /// The name this channel is registered under and records its intake ledger under: one spelling for
 /// the ledger's channel argument, so the purge and the listener cannot disagree about it.
 pub const NAME: &str = "telegram";
-
-/// The identity one listening run claims its events under: a run only takes up events it is not
-/// itself already handling, so the identity has to be new per listener — and unique across
-/// processes, which is why it is random rather than a counter.
-fn listener_claim() -> String {
-    format!("run-{}", crate::generate_id())
-}
 
 const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
 /// Room for the continuation markers `send_text_chunks` adds: 29 chars worst case (a middle chunk),
@@ -193,7 +187,7 @@ fn extract_sender_user_name(message: &serde_json::Value) -> String {
         .get("from")
         .and_then(|from| from.get("username"))
         .and_then(serde_json::Value::as_str)
-        .unwrap_or(binding::UNKNOWN_SENTINEL)
+        .unwrap_or(SENDER_HANDLE_UNKNOWN)
         .to_string()
 }
 
@@ -203,8 +197,8 @@ struct TelegramSender {
 }
 
 /// The person a Telegram event came from, or `None` when the sender is not one: a `sender_chat`
-/// post, a bot, or a Telegram service identity — decided by the sender's identity, never by the
-/// spelling of a nickname.
+/// post or a bot — decided by the sender's identity, never by the spelling of a nickname. Which
+/// numeric ids and handles the product serves is its own decision, made when it resolves them.
 fn telegram_sender_person(source: &serde_json::Value) -> Option<TelegramSender> {
     if source.get("sender_chat").is_some() {
         return None;
@@ -217,17 +211,10 @@ fn telegram_sender_person(source: &serde_json::Value) -> Option<TelegramSender> 
         .get("id")
         .and_then(serde_json::Value::as_i64)
         .map(|id| id.to_string());
-    if let Some(id) = &numeric_id
-        && binding::is_service_id(id)
-    {
-        return None;
-    }
-    // The reserved sentinel means "no nickname": it is folded away here and skipped by the store's
-    // row scan, so either alone keeps a legacy row inert.
     let nickname = from
         .get("username")
         .and_then(serde_json::Value::as_str)
-        .filter(|nickname| *nickname != binding::UNKNOWN_SENTINEL)
+        .filter(|nickname| *nickname != SENDER_HANDLE_UNKNOWN)
         .map(String::from);
     Some(TelegramSender {
         numeric_id,
@@ -330,7 +317,7 @@ fn readable_content(message: &serde_json::Value) -> Option<Reading> {
                 text
             };
             // Read on the typed text, before the forward attribution is composed onto content.
-            let (text, urgent) = crate::channels::take_urgent(text);
+            let (text, urgent) = take_urgent(text);
             // A lone urgent mark is control input — it cuts the running turn and says nothing —
             // so it is delivered as one, never reported as unreadable content.
             if text.trim().is_empty() && !urgent {
@@ -418,7 +405,7 @@ impl Unreadable {
         Self::UnknownSender {
             reply_target: extract_chat_context(message).map(|(_, reply_target)| reply_target),
             // The reserved sentinel means Telegram gave no handle.
-            sender: (sender != binding::UNKNOWN_SENTINEL).then_some(sender),
+            sender: (sender != SENDER_HANDLE_UNKNOWN).then_some(sender),
         }
     }
 
@@ -719,13 +706,13 @@ impl TelegramAttachmentKind {
 }
 
 /// Whether a declared media type names one of the delivery picture formats. Derived from
-/// [`crate::util::DELIVERABLE_IMAGE_EXTENSIONS`] rather than restated: `image/jpg` is the legacy
+/// [`DELIVERABLE_IMAGE_EXTENSIONS`] rather than restated: `image/jpg` is the legacy
 /// spelling of `image/jpeg`, and both extensions are in the set. The subtype is matched as a
 /// prefix, as the removed list did, so a declared `image/jpeg2000` still routes here and is then
 /// refused by the decode gate rather than by a list.
 fn is_deliverable_picture_mime(mime: &str) -> bool {
     mime.strip_prefix("image/").is_some_and(|subtype| {
-        crate::util::DELIVERABLE_IMAGE_EXTENSIONS
+        DELIVERABLE_IMAGE_EXTENSIONS
             .iter()
             .any(|ext| subtype.starts_with(ext))
     })
@@ -750,7 +737,7 @@ fn sender_label_with_fallback(from: &serde_json::Value, fallback: &str) -> Strin
 /// `@username`, else `first_name`, else `"unknown"`.
 #[must_use]
 fn format_sender_label(from: &serde_json::Value) -> String {
-    sender_label_with_fallback(from, binding::UNKNOWN_SENTINEL)
+    sender_label_with_fallback(from, SENDER_HANDLE_UNKNOWN)
 }
 
 /// The label for a replied-to message's author: a `sender_chat` title, else the
@@ -840,11 +827,10 @@ fn format_attachment_content(
     mime_type: Option<&str>,
 ) -> String {
     // MIME fallback: the same delivery picture set, so a name and a declared type cannot disagree.
-    let is_image =
-        crate::util::has_extension(local_path, crate::util::DELIVERABLE_IMAGE_EXTENSIONS)
-            || mime_type.is_some_and(is_deliverable_picture_mime);
-    let is_video = crate::util::is_video_extension(local_path)
-        || mime_type.is_some_and(|m| m.starts_with("video/"));
+    let is_image = has_extension(local_path, DELIVERABLE_IMAGE_EXTENSIONS)
+        || mime_type.is_some_and(is_deliverable_picture_mime);
+    let is_video =
+        is_video_extension(local_path) || mime_type.is_some_and(|m| m.starts_with("video/"));
     match kind {
         IncomingAttachmentKind::Photo | IncomingAttachmentKind::Document if is_image => {
             format!("[IMAGE:{}]", local_path.display())
@@ -861,9 +847,8 @@ fn format_attachment_content(
             // Neither name nor MIME classified it, so the bytes decide — the same decodable- raster
             // gate enrichment uses. It reads and decodes, so it runs off this task.
             let target = local_path.to_string_lossy().to_string();
-            if crate::util::with_block_in_place(|| {
-                crate::util::media_target::classify_media_image_target(&target)
-            }) == MediaTarget::LocalImage
+            if with_block_in_place(|| media_target::classify_media_image_target(&target))
+                == MediaTarget::LocalImage
             {
                 format!("[IMAGE:{}]", local_path.display())
             } else {
@@ -882,7 +867,7 @@ fn normalize_video_filename(
 ) -> String {
     let is_video =
         kind == IncomingAttachmentKind::Video || mime_type.is_some_and(|m| m.starts_with("video/"));
-    if is_video && !crate::util::is_video_extension(std::path::Path::new(filename)) {
+    if is_video && !is_video_extension(std::path::Path::new(filename)) {
         // No stem (`.`, `..`, `""`): nothing to swap, and the sanitizer falls back.
         let Some(stem) = std::path::Path::new(filename)
             .file_stem()
@@ -913,7 +898,7 @@ fn sanitize_attachment_filename(name: &str, fallback: &str) -> String {
         .find_map(|name| {
             // `Path::file_name` yields only a normal component: `None` for `""`, `.`, `..`.
             let component = Path::new(name).file_name().and_then(|n| n.to_str())?;
-            Some(crate::util::neutralized_name(component))
+            Some(neutralized_name(component))
         })
         .unwrap_or_else(|| "file".to_string());
     // Prefix before truncating so the `_` counts toward the budget too.
@@ -922,16 +907,16 @@ fn sanitize_attachment_filename(name: &str, fallback: &str) -> String {
     }
     if cleaned.len() > MAX_ATTACHMENT_FILENAME_BYTES {
         // Split off the extension so truncating the stem never eats it.
-        let stem = crate::util::name_stem(&cleaned);
+        let stem = name_stem(&cleaned);
         let ext = &cleaned[stem.len()..];
         // A bare extension left by a truncated stem would be a dotfile: the whole name truncates
         // instead.
-        let truncated = crate::util::truncate_bytes(
+        let truncated = truncate_bytes(
             stem,
             MAX_ATTACHMENT_FILENAME_BYTES.saturating_sub(ext.len()),
         );
         cleaned = if truncated.is_empty() {
-            crate::util::truncate_bytes(cleaned.as_str(), MAX_ATTACHMENT_FILENAME_BYTES).to_string()
+            truncate_bytes(cleaned.as_str(), MAX_ATTACHMENT_FILENAME_BYTES).to_string()
         } else {
             format!("{truncated}{ext}")
         };
@@ -1085,74 +1070,42 @@ fn video_upload_name(url: &str, content_type: Option<&str>) -> String {
 /// The refusal only a `[FILE:...]` marker produces: the other kinds accept any location on disk.
 const OUTSIDE_WORKSPACE_REASON: &str = "it is outside your workspace.";
 
-/// The Issues-view record a refused local marker leaves: the path as written and why.
-const MARKER_REFUSED_MESSAGE: &str = "a media marker was refused";
-/// The Issues-view record a marker delivered through a directory repair leaves: the path as
-/// written and where it was delivered from.
-const MARKER_REPAIRED_MESSAGE: &str = "a media marker's directory was repaired";
-/// What the record's `target` column names — the surface that reported it.
-const MARKER_ISSUE_TARGET: &str = "media-marker";
-/// The longest path a marker record keeps: a marker may carry an arbitrary blob, and the row is a
-/// pointer to what was tried, not a copy of it.
-const MARKER_RECORD_PATH_MAX_CHARS: usize = 400;
-
 /// The path a refusal quotes and records, bounded: the target as written, minus what only an
 /// address carries. `None` for an inline payload, which names no path. A refusal computes it once,
 /// so the note to the conversation and the Issues-view row name the same path.
 fn recorded_path(target: &str) -> Option<String> {
-    media_target::recordable_target(target)
-        .map(|path| crate::util::truncate(&path, MARKER_RECORD_PATH_MAX_CHARS))
+    media_target::recordable_target(target).map(|path| truncate(&path, RECORDED_PATH_MAX_CHARS))
 }
 
 /// Record one local marker's refusal in the Issues view — the durable trace of a delivery that
 /// failed — with the path as written and the reason. `written` is the path the refusal quotes,
 /// computed once by the caller; `path` is the local target that failed, and `file_roots` the
 /// workspaces it may belong to.
-fn record_marker_refusal(written: Option<&str>, reason: &str, path: &Path, file_roots: &[PathBuf]) {
+fn record_marker_refusal(
+    operations: &dyn Operations,
+    written: Option<&str>,
+    reason: &str,
+    path: &Path,
+    file_roots: &[PathBuf],
+) {
     let Some(written) = written else {
         return;
     };
-    crate::logs::record_warn_row(
-        MARKER_ISSUE_TARGET,
-        MARKER_REFUSED_MESSAGE,
-        serde_json::json!({ "path": written, "reason": reason }),
-        &workspace_of(path, file_roots),
-    );
+    operations.record_refused_marker(written, reason, path, file_roots);
 }
 
 /// Record one repair in the Issues view: a delivery from a path the marker did not name is
 /// otherwise invisible, so this row is how a repair is counted and explained.
-fn record_marker_repair(target: &str, repaired: &Path, file_roots: &[PathBuf]) {
+fn record_marker_repair(
+    operations: &dyn Operations,
+    target: &str,
+    repaired: &Path,
+    file_roots: &[PathBuf],
+) {
     let Some(written) = recorded_path(target) else {
         return;
     };
-    crate::logs::record_warn_row(
-        MARKER_ISSUE_TARGET,
-        MARKER_REPAIRED_MESSAGE,
-        serde_json::json!({
-            "path": written,
-            "repaired_to": crate::util::truncate(
-                &repaired.to_string_lossy(),
-                MARKER_RECORD_PATH_MAX_CHARS,
-            ),
-        }),
-        &workspace_of(repaired, file_roots),
-    );
-}
-
-/// The workspace a marker belongs to: the root holding its target — a relative target resolves
-/// against the first root that has it, so a relayed marker belongs to the workspace it came from.
-/// Empty when no root holds it: a path outside every workspace is recorded with no workspace,
-/// never attributed to one that does not contain it. The path is lexically normalized first, so a
-/// `..` cannot smuggle an outside path into a workspace's count. [`crate::logs`] normalises a path
-/// to the workspace's name.
-fn workspace_of(path: &Path, file_roots: &[PathBuf]) -> String {
-    let normalized = crate::tools::path::normalize_path(path);
-    file_roots
-        .iter()
-        .find(|root| crate::util::is_within(&normalized, root))
-        .map(|root| root.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    operations.record_repaired_marker(&written, repaired, file_roots);
 }
 
 /// Resolve an outbound `[FILE:...]` target within the roots that authorize it. The target is
@@ -1203,7 +1156,7 @@ fn resolve_file_target(
     }
 
     // The plain spelling, not the platform's verbatim form: this becomes `target`.
-    Ok(crate::util::strip_verbatim_prefix(&canonical))
+    Ok(strip_verbatim_prefix(&canonical))
 }
 
 enum MarkerOutcome {
@@ -1241,6 +1194,7 @@ fn refused_marker(kind: MediaMarkerKind, written: Option<&str>, reason: &str) ->
 /// conversation that wrote it. Only a local target reaches here — an address or a payload is
 /// refused without a record.
 fn refused(
+    operations: &dyn Operations,
     target: &str,
     kind: MediaMarkerKind,
     reason: &str,
@@ -1250,13 +1204,14 @@ fn refused(
     // One bounded, credential-free path is shared by the record and the note, so the note names
     // exactly what was recorded.
     let written = recorded_path(target);
-    record_marker_refusal(written.as_deref(), reason, path, file_roots);
+    record_marker_refusal(operations, written.as_deref(), reason, path, file_roots);
     MarkerOutcome::Refuse(refused_marker(kind, written.as_deref(), reason))
 }
 
 /// Decide one marker: the target is placed, then the kind's own gate decides whether it can be
 /// delivered as what the marker claims.
 fn marker_outcome(
+    operations: &dyn Operations,
     staging: &dyn Staging,
     marker_kind: MediaMarkerKind,
     target: &str,
@@ -1306,7 +1261,14 @@ fn marker_outcome(
     if marker_kind == MediaMarkerKind::File {
         return match resolve_file_target(staging, delivered, file_roots, limits.upload) {
             Ok(canonical) => attach(canonical.to_string_lossy().into_owned()),
-            Err(reason) => refused(target, marker_kind, &reason, delivered, file_roots),
+            Err(reason) => refused(
+                operations,
+                target,
+                marker_kind,
+                &reason,
+                delivered,
+                file_roots,
+            ),
         };
     }
 
@@ -1314,7 +1276,14 @@ fn marker_outcome(
     // needs a raster signature). Nothing is decoded here — a local image goes out as a document, so
     // a large valid raster is delivered, not refused.
     if let Some(reason) = media_target::local_refusal(marker_kind, delivered) {
-        return refused(target, marker_kind, reason, delivered, file_roots);
+        return refused(
+            operations,
+            target,
+            marker_kind,
+            reason,
+            delivered,
+            file_roots,
+        );
     }
     attach(delivered.to_string_lossy().into_owned())
 }
@@ -1325,6 +1294,7 @@ fn marker_outcome(
 /// stays as prose. A file the message would deliver more than once — written twice, or once
 /// mistyped and once correctly — is delivered once, and leaves one repair record.
 fn parse_attachment_markers(
+    operations: &dyn Operations,
     staging: &dyn Staging,
     message: &str,
     file_roots: &[PathBuf],
@@ -1337,7 +1307,14 @@ fn parse_attachment_markers(
     let cleaned = MEDIA_MARKER_RE
         .replace_all(message, |caps: &regex::Captures| {
             let (marker_kind, path) = parse_media_marker(caps);
-            match marker_outcome(staging, marker_kind, path.trim(), file_roots, limits) {
+            match marker_outcome(
+                operations,
+                staging,
+                marker_kind,
+                path.trim(),
+                file_roots,
+                limits,
+            ) {
                 MarkerOutcome::Literal => caps.get_match().as_str().to_string(),
                 MarkerOutcome::Attach { target, repair } => {
                     repairs.extend(repair);
@@ -1362,12 +1339,12 @@ fn parse_attachment_markers(
     // marker is not what records a repair.
     let mut recorded: HashSet<PathBuf> = HashSet::new();
     for repair in repairs {
-        let key = crate::util::canonical_or_self(&repair.repaired);
+        let key = canonical_or_self(&repair.repaired);
         let delivered = attachments
             .iter()
-            .any(|attachment| crate::util::canonical_or_self(Path::new(&attachment.target)) == key);
+            .any(|attachment| canonical_or_self(Path::new(&attachment.target)) == key);
         if delivered && recorded.insert(key) {
-            record_marker_repair(&repair.written, &repair.repaired, file_roots);
+            record_marker_repair(operations, &repair.written, &repair.repaired, file_roots);
         }
     }
 
@@ -1378,10 +1355,10 @@ fn parse_attachment_markers(
 /// the text: `[FILE:...]` carries a canonical path while the media kinds carry the resolved one, so
 /// a correct marker and its repaired twin would otherwise read as two files.
 fn already_attached(attachments: &[TelegramAttachment], target: &str) -> bool {
-    let key = crate::util::canonical_or_self(Path::new(target));
+    let key = canonical_or_self(Path::new(target));
     attachments
         .iter()
-        .any(|attachment| crate::util::canonical_or_self(Path::new(&attachment.target)) == key)
+        .any(|attachment| canonical_or_self(Path::new(&attachment.target)) == key)
 }
 
 pub(crate) const CLOUD_API_BASE: &str = "https://api.telegram.org";
@@ -1508,8 +1485,8 @@ async fn describe_token(services: &ChannelServices, token: &str) -> anyhow::Resu
 /// Handed to the product at boot, not where the listener starts: a token has to be checkable before
 /// any listener exists, which is exactly when the first one is being saved.
 #[must_use]
-pub fn credential_claim(services: ChannelServices) -> crate::channels::CredentialOwner {
-    crate::channels::CredentialOwner::new(NAME, CREDENTIAL_KEYS, move |value| {
+pub fn credential_claim(services: ChannelServices) -> CredentialOwner {
+    CredentialOwner::new(NAME, CREDENTIAL_KEYS, move |value| {
         let services = services.clone();
         Box::pin(async move { describe_token(&services, &value).await })
     })
@@ -1534,7 +1511,7 @@ async fn bot_account(
 }
 
 /// Cloud download cap; this transport records it on each inbound message as the
-/// [`crate::channels::ChannelMessage::attachment_limit`] the enrichment gate reads.
+/// [`ChannelMessage::attachment_limit`] the enrichment gate reads.
 pub(crate) const TELEGRAM_MAX_FILE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
 const TELEGRAM_CLOUD_MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
@@ -1793,7 +1770,8 @@ pub struct TelegramChannel {
     /// a check is still a cloud channel.
     local: bool,
     /// Everything this channel needs from the product, handed over when it was built: the intake
-    /// record, the local relay's state, staging, outbound http and its own configuration.
+    /// record, the local relay's state, staging, outbound http, its own configuration, who a sender
+    /// is, the control-plane answers, delivery and the wind-down.
     services: ChannelServices,
     /// The claim this listener's rows are recorded under: minted per listener, so the one that
     /// replaces this takes over what it left held.
@@ -1855,14 +1833,15 @@ fn parse_recipient(recipient: &str) -> (&str, Option<&str>) {
 ///
 /// `sender_source` is where Telegram presents the sender — the message, or the `callback_query` for
 /// a press, so a keyboard on a chat-attributed message still authorizes the presser; `chat_source`
-/// supplies only the delivery address. `Ok(None)` for a sender that is not a person or matches no
-/// binding, else `(canonical_user, chat_id, reply_target)` — `"123456"` or `"123456:789"` for
-/// threads. `Err` is the bindings read failing, which is no decision and must not become a refusal:
-/// that would drop the event for good.
+/// supplies only the delivery address. `Ok(None)` for a sender that is not a person or that the
+/// product does not serve, else `(canonical_user, chat_id, reply_target)` — `"123456"` or
+/// `"123456:789"` for threads. `Err` is the account lookup failing, which is no decision and must
+/// not become a refusal: that would drop the event for good.
 ///
-/// The one side effect beyond recording the address: the owner's first message confirms the binding
-/// back to it (see the body). Nothing else is sent from here.
+/// Which account a sender is, and what that account is told, is [`Accounts`]'s;
+/// this only reports what Telegram gave it.
 async fn resolve_authorized_sender(
+    accounts: &dyn Accounts,
     sender_source: &serde_json::Value,
     chat_source: &serde_json::Value,
 ) -> anyhow::Result<Option<(String, String, String)>> {
@@ -1871,44 +1850,16 @@ async fn resolve_authorized_sender(
     let Some(sender) = telegram_sender_person(sender_source) else {
         return Ok(None);
     };
-    let Some(matched) =
-        binding::resolve_user(sender.numeric_id.as_deref(), sender.nickname.as_deref()).await?
-    else {
-        return Ok(None);
-    };
     let Some((chat_id, reply_target)) = extract_chat_context(chat_source) else {
         return Ok(None);
     };
-    // A nickname binding starts with no delivery address, so its first message is the moment that
-    // account proves it owns the binding — the one moment worth a confirmation, and only to the
-    // owner: a guest's first message confirms nothing. Read before the update below writes the
-    // address, and read per message: a binding that already had an address (every numeric id, and
-    // every account that has written before) never confirms. The address came with the match, so
-    // this asks the table nothing.
-    let first_contact =
-        crate::users::is_admin_name(&matched.user_name) && matched.reply_target.is_none();
-    // Update reply_target for future message delivery. The write is what makes the confirmation
-    // final: a failed one is logged and the confirmation withheld, so the owner is told the binding
-    // is confirmed only once the address that carries the reply is actually stored.
-    let recorded =
-        crate::users::update_channel_contact("telegram", &matched.identifier, &reply_target).await;
-    if let Err(e) = &recorded {
-        tracing::warn!(error = %e, "a Telegram address could not be recorded for delivery");
-    }
-    if first_contact && recorded.is_ok() {
-        // Best-effort: the owner's message is processed whatever the confirmation's own delivery
-        // does, so a failed send is only a log line here.
-        if let Err(e) = crate::channels::send_text(
-            "telegram",
-            &reply_target,
-            "Owner confirmed — this Telegram account now owns MahBot.",
-        )
-        .await
-        {
-            tracing::warn!(error = %e, "the first-contact confirmation could not be sent");
-        }
-    }
-    Ok(Some((matched.user_name, chat_id, reply_target)))
+    // Which account that is, whether the address is recorded and what the owner is told are the
+    // product's decisions; the channel only reports what Telegram gave it.
+    let identity = SenderIdentity::new(sender.numeric_id, sender.nickname);
+    let Some(user_name) = accounts.resolve_sender(&identity, &reply_target).await? else {
+        return Ok(None);
+    };
+    Ok(Some((user_name, chat_id, reply_target)))
 }
 
 /// Parse a Markdown link `[label](url)` at `i`, returning the label, the URL and the offset past
@@ -2163,8 +2114,8 @@ impl TelegramChannel {
             local_transfer_client: services.http.client(LOCAL_TRANSFER_BOUND),
             fetch_client: services.http.client_without_redirects(LOCAL_TRANSFER_BOUND),
             cancel: std::sync::Arc::new(tokio_util::sync::CancellationToken::new()),
+            intake_claim: std::sync::Arc::from(services.intake.new_claim()),
             services,
-            intake_claim: std::sync::Arc::from(listener_claim()),
             listener_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             listener_stopped: std::sync::Arc::new(tokio::sync::Notify::new()),
             preparations: std::sync::Arc::new(crate::channels::telegram::group::Preparations::new()),
@@ -2209,7 +2160,7 @@ impl TelegramChannel {
     /// then no listener may run at all. `None` too with no credential: there is nothing to serve.
     #[must_use]
     pub(crate) fn from_services(services: ChannelServices) -> Option<Self> {
-        let token = services.settings.credential()?;
+        let token = services.credential.value()?;
         let (base, local) = serving(&services)?;
         Some(Self::new_with(token, base, local, services))
     }
@@ -2270,7 +2221,7 @@ impl TelegramChannel {
     async fn intake_pause(&self, duration: Duration) {
         tokio::select! {
             () = self.cancel.cancelled() => {}
-            _ = crate::shutdown::sleep_or_shutdown_or_drain(duration) => {}
+            () = self.services.wind_down.pause(duration) => {}
         }
     }
 
@@ -2314,7 +2265,8 @@ impl TelegramChannel {
 
         // Auth is clicker-based (cq.from), never msg author; chat_id/message_id identify the
         // pressed keyboard's message so handlers can edit it in place.
-        let Some((user_name, chat_id, reply_target)) = resolve_authorized_sender(cq, msg).await?
+        let Some((user_name, chat_id, reply_target)) =
+            resolve_authorized_sender(self.services.accounts.as_ref(), cq, msg).await?
         else {
             tracing::debug!(
                 "Telegram: ignoring callback query from unknown user '{}'",
@@ -2360,7 +2312,7 @@ impl TelegramChannel {
         message: &serde_json::Value,
     ) -> anyhow::Result<Option<MessageContext>> {
         let Some((user_name, chat_id, reply_target)) =
-            resolve_authorized_sender(message, message).await?
+            resolve_authorized_sender(self.services.accounts.as_ref(), message, message).await?
         else {
             return Ok(None);
         };
@@ -2454,14 +2406,13 @@ impl TelegramChannel {
         let api_base = self.api_base.clone();
         let http_client = self.http_client.clone();
         let cache = std::sync::Arc::clone(&self.menu_cache);
+        let services = self.services.clone();
         let chat_id = chat_id.to_string();
         tokio::spawn(async move {
-            let Some(user_name) =
-                crate::users::resolve_user_by_reply_target("telegram", &chat_id).await
-            else {
+            let Some(user_name) = services.accounts.resolve_address(NAME, &chat_id).await else {
                 return;
             };
-            let entries = user_command_entries(&user_name).await;
+            let entries = user_command_entries(&services, &user_name).await;
             let payload = serde_json::json!({
                 "commands": entries
                     .iter()
@@ -2717,7 +2668,7 @@ impl TelegramChannel {
         // The caption is the text the user typed, so the urgent mark is read and consumed here.
         let (caption, urgent) = match message.get("caption").and_then(serde_json::Value::as_str) {
             Some(caption) => {
-                let (caption, urgent) = crate::channels::take_urgent(caption);
+                let (caption, urgent) = take_urgent(caption);
                 (Some(caption.into_owned()), urgent)
             }
             None => (None, false),
@@ -3492,7 +3443,7 @@ impl TelegramChannel {
     /// discarded, being unconfirmed on the platform's side.
     async fn open_intake(&self) -> Option<IntakeSlot> {
         loop {
-            if self.cancel.is_cancelled() || crate::shutdown::is_draining() {
+            if self.cancel.is_cancelled() || self.services.wind_down.is_draining() {
                 tracing::info!("Telegram intake stopping during its startup handshake");
                 return None;
             }
@@ -3827,8 +3778,8 @@ impl TelegramChannel {
 
     /// Tell a served sender their message could not be read, and queue what the owner and the
     /// conversation's next turn are owed: the fixed line in the chat now, and — for that turn to
-    /// write — the same line in the transcript and the fact alone for its message
-    /// ([`crate::session::unreadable`]).
+    /// write — the same line in the transcript and the fact alone for its message. The wording and
+    /// the session the fact belongs to are the product's; the channel only delivers the line.
     async fn tell_sender_unreadable(
         &self,
         reply_target: &str,
@@ -3837,15 +3788,20 @@ impl TelegramChannel {
     ) {
         let (chat_id, thread_id) = parse_recipient(reply_target);
         if let Err(err) = self
-            .send_text_chunks(crate::session::unreadable::NOTICE, chat_id, thread_id, None)
+            .send_text_chunks(
+                self.services.operations.unreadable_notice(),
+                chat_id,
+                thread_id,
+                None,
+            )
             .await
         {
             tracing::warn!(%err, "Telegram: could not report an unreadable message to its sender");
         }
-        let (role, workspace) = crate::users::resolve_session_target(user_name).await;
-        let agent_id =
-            crate::agent::message_router::user_message_agent_id(user_name, role, &workspace.name);
-        crate::session::unreadable::record(&agent_id, user_name, kind);
+        self.services
+            .operations
+            .note_unreadable(user_name, kind)
+            .await;
     }
 
     /// Tell the user a control input was not acted on, and settle it: input in a batch of unknown
@@ -4002,12 +3958,12 @@ impl TelegramChannel {
             return;
         }
 
-        let shutdown_token = crate::shutdown::shutdown_token();
+        let wind_down = self.services.wind_down.clone();
         let per_channel_cancel = self.cancel.clone();
 
         loop {
             tokio::select! {
-                () = shutdown_token.cancelled() => {
+                () = wind_down.stopped() => {
                     tracing::info!("Telegram channel shutting down (global shutdown)");
                     break;
                 }
@@ -4018,7 +3974,7 @@ impl TelegramChannel {
                 // The intake stops fetching before it stops handling: an event arriving during the
                 // wind-down is either left unconfirmed for the next start or already held durably.
                 // Outbound sending keeps working and the channel stays registered.
-                () = crate::shutdown::drain_wait() => {
+                () = wind_down.draining() => {
                     tracing::info!("Telegram channel stopping the intake (daemon draining)");
                     break;
                 }
@@ -4264,15 +4220,15 @@ impl Channel for TelegramChannel {
 
         // The marker gates stat and head-read local files, so this runs off the async worker. A
         // relative target resolves against `message.file_roots`.
-        let (text_without_markers, attachments, refusals) =
-            crate::util::with_block_in_place(|| {
-                parse_attachment_markers(
-                    self.services.staging.as_ref(),
-                    content,
-                    &message.file_roots,
-                    self.limits(),
-                )
-            });
+        let (text_without_markers, attachments, refusals) = with_block_in_place(|| {
+            parse_attachment_markers(
+                self.services.operations.as_ref(),
+                self.services.staging.as_ref(),
+                content,
+                &message.file_roots,
+                self.limits(),
+            )
+        });
 
         if attachments.is_empty() && refusals.is_empty() {
             return self
@@ -4353,7 +4309,7 @@ impl Channel for TelegramChannel {
         let frame = ListenerFrame::enter(&self.listener_running, &self.listener_stopped);
         // A listener starting inside a wind-down takes nothing on: an event fetched now would only
         // have to be held until the next start.
-        if crate::shutdown::is_draining() {
+        if self.services.wind_down.is_draining() {
             tracing::info!("Telegram channel not starting: the daemon is draining");
             return Ok(());
         }
@@ -4417,7 +4373,7 @@ impl Channel for TelegramChannel {
                 {
                     // A stop refuses new work as the poll loop does: the batch stays recorded, so
                     // the next listener finds it instead of it being half-handled here.
-                    if crate::shutdown::aborting() {
+                    if self.services.wind_down.is_aborting() {
                         tracing::info!(
                             "Telegram listener stopping: recorded batches left for the next run"
                         );
@@ -4572,85 +4528,33 @@ async fn post_set_my_commands(
     }
 }
 
-/// The phase glyph standing in for the phase word on one `/board` line. Keyed by the phase with no
-/// fallback arm, so a new phase is a compile error. All ten already default to emoji presentation,
-/// and this is deliberately not `TicketPhase::display_name()`: the desktop badge keeps the words.
-fn phase_emoji(phase: TicketPhase) -> &'static str {
-    match phase {
-        TicketPhase::Backlog => "📥",
-        TicketPhase::Analysis => "🔍",
-        TicketPhase::Planning => "🧭",
-        TicketPhase::Queued => "⏳",
-        TicketPhase::InDevelopment => "🔨",
-        TicketPhase::InSanitation => "🧹",
-        TicketPhase::Verification => "🎯",
-        TicketPhase::Done => "✅",
-        TicketPhase::Cancelled => "🚫",
-        TicketPhase::Failed => "❌",
-    }
-}
-
-/// One `/board` line: the phase emoji, monospace ticket id, title. No `•`/`*` bullet — a leading
-/// `*` would pair with one in a title and swallow the id into italics — and each line converts to
-/// HTML on its own, so a title cannot corrupt another line's formatting.
+/// `(command, description)` pairs for a user's menu, from the product's decision about what that
+/// account is offered: shared by the per-chat refresh and the `/start` welcome.
 #[must_use]
-pub fn format_board_line(phase: &TicketPhase, id: &str, title: &str) -> String {
-    format!("{} `{}` {}", phase_emoji(*phase), id, title)
-}
-
-/// The complete `/board` reply for `tickets`, already in display order: an all-workspaces header,
-/// then one [`format_board_line`] per ticket, whose id prefix is the workspace marker. An empty
-/// listing says so in the same all-workspaces voice.
-#[must_use]
-pub fn board_listing_text(tickets: &[&Ticket]) -> String {
-    if tickets.is_empty() {
-        return "All workspaces — no tickets".to_string();
-    }
-    let listing = tickets
-        .iter()
-        .map(|t| format_board_line(&t.phase, &t.id, &t.title))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let noun = if tickets.len() == 1 {
-        "ticket"
-    } else {
-        "tickets"
-    };
-    format!("All workspaces — {} {noun}\n{listing}", tickets.len())
-}
-
-/// `(command, description)` pairs for a user's menu, from their admin status: shared by the
-/// per-chat refresh and the `/start` welcome.
-#[must_use]
-pub async fn user_command_entries(user_name: &str) -> Vec<(String, String)> {
-    let mut entries: Vec<(String, String)> = Vec::new();
-
-    if crate::users::is_admin(user_name).await {
-        entries.push(("board".to_string(), BOARD_COMMAND_DESC.to_string()));
-        entries.push(("archive".to_string(), ARCHIVE_COMMAND_DESC.to_string()));
-
-        // `/update` is global (the single admin) and shown only when the shared availability cache
-        // confirms an update — always for a copy built from sources. The menu reflects the cache,
-        // never a network call per refresh.
-        if crate::self_update::should_show_update(crate::self_update::update_availability()) {
-            entries.push(("update".to_string(), UPDATE_COMMAND_DESC.to_string()));
-        }
-    }
-
-    // The media model commands are per-user, and every user has the Assistant role.
-    entries.push((
-        "image_models".to_string(),
-        IMAGE_MODELS_COMMAND_DESC.to_string(),
-    ));
-    entries.push((
-        "video_models".to_string(),
-        VIDEO_MODELS_COMMAND_DESC.to_string(),
-    ));
-
-    // `/clear` sits at the very bottom. The `/agents` role-switch entry is gone: the Assistant is
-    // every account's only role.
-    entries.push(("clear".to_string(), CLEAR_COMMAND_DESC.to_string()));
-    entries
+pub async fn user_command_entries(
+    services: &ChannelServices,
+    user_name: &str,
+) -> Vec<(String, String)> {
+    services
+        .accounts
+        .command_menu(user_name)
+        .await
+        .into_iter()
+        .map(|command| match command {
+            MenuCommand::Board => ("board".to_string(), BOARD_COMMAND_DESC.to_string()),
+            MenuCommand::Archive => ("archive".to_string(), ARCHIVE_COMMAND_DESC.to_string()),
+            MenuCommand::Update => ("update".to_string(), UPDATE_COMMAND_DESC.to_string()),
+            MenuCommand::ImageModels => (
+                "image_models".to_string(),
+                IMAGE_MODELS_COMMAND_DESC.to_string(),
+            ),
+            MenuCommand::VideoModels => (
+                "video_models".to_string(),
+                VIDEO_MODELS_COMMAND_DESC.to_string(),
+            ),
+            MenuCommand::Clear => ("clear".to_string(), CLEAR_COMMAND_DESC.to_string()),
+        })
+        .collect()
 }
 
 /// The image or video model picker's keyboard: one button per row, each model on its own, the
@@ -4658,21 +4562,17 @@ pub async fn user_command_entries(user_name: &str) -> Vec<(String, String)> {
 #[must_use]
 pub async fn build_models_keyboard(
     services: &ChannelServices,
-    is_image: bool,
+    kind: GenerationKind,
     user_name: &str,
 ) -> Keyboard {
-    let (mut models, active, action_prefix) = if is_image {
-        (
-            services.settings.media_models(GenerationKind::Image),
-            crate::users::resolve_image_gen_model(user_name).await,
-            "__act__set_image_model",
-        )
-    } else {
-        (
-            services.settings.media_models(GenerationKind::Video),
-            crate::users::resolve_video_model(user_name).await,
-            "__act__set_video_model",
-        )
+    let active = services
+        .operations
+        .active_media_model(user_name, kind)
+        .await;
+    let mut models = services.operations.media_models(kind);
+    let action_prefix = match kind {
+        GenerationKind::Image => "__act__set_image_model",
+        GenerationKind::Video => "__act__set_video_model",
     };
     // Merged in when the rendered list omits it, so the ✓ unambiguously shows the active model.
     if !models.iter().any(|m| m == &active) {
@@ -4686,10 +4586,7 @@ pub async fn build_models_keyboard(
             } else {
                 model.clone()
             };
-            vec![crate::channels::Button::action(
-                label,
-                format!("{action_prefix}|{model}"),
-            )]
+            vec![Button::action(label, format!("{action_prefix}|{model}"))]
         })
         .collect();
     Keyboard::new(rows)

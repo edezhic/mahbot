@@ -1,17 +1,20 @@
 //! The channel interface: the one vocabulary a transport and the product share.
 //!
-//! Refers only to its own types, `std`, `serde`, `serde_json`, `anyhow`, `async-trait`, `regex`,
-//! `strum`, `reqwest` and a `tokio` mpsc sender — no ticket, no store, no config, no pipeline. That
-//! is the property that lets this file become a package of its own without a rewrite, and it holds
-//! by review: nothing here names the product, and every type a caller constructs is constructed
-//! through a constructor, so a field added later reaches no call site. The package must not depend
-//! on the product, and the toolchain refuses the cycle the other way.
+//! Refers only to its own types and to general-purpose crates (`std`, `serde`, `serde_json`,
+//! `anyhow`, `async-trait`, `regex`, `strum`, `reqwest`, `tokio`, `image`, `base64`,
+//! `unicode-normalization`, `unicase`) — no ticket, no store, no config, no pipeline. That is the
+//! property that lets this file become a package of its own without a rewrite, and it holds by
+//! review: nothing here names the product. The package must not depend on the product, and the
+//! toolchain refuses the cycle the other way.
 //!
-//! Every struct is `#[non_exhaustive]` and built through a constructor (or `Default` where an empty
-//! value means something), so a field added later never breaks a transport written against today's
-//! shape. The three fieldless enums are closed sets on purpose — the two relay modes, the two
-//! generation kinds, and the marker kinds the grammar's pattern is generated from — so a new
-//! variant is a compile error at every match rather than a case a transport silently misses.
+//! Every struct is `#[non_exhaustive]`, so a field added later never breaks a transport written
+//! against today's shape: a type a transport *constructs* has a constructor (or `Default` where an
+//! empty value means something), and [`ChannelServices`] is only ever handed to it whole — the
+//! product builds the one instance and a transport reads it, so it needs no constructor until the
+//! package split makes the field-by-field literal impossible. The fieldless enums are closed sets on
+//! purpose — the relay modes, the generation kinds, the marker kinds the grammar's pattern is
+//! generated from, and the commands an account is offered — so a new variant is a compile error at
+//! every match rather than a case a transport silently misses.
 //!
 //! Telegram-shaped concepts are deliberately absent. A channel names *where* a message lives with
 //! [`MessageOrigin`] rather than a chat id and a message id; it stamps [`ChannelMessage::sent_at`]
@@ -22,10 +25,32 @@
 //! The services a channel is handed from the product are here too, and are handed over in one
 //! [`ChannelServices`] when the channel is built — never looked up by the channel itself: the
 //! intake record ([`IntakeLedger`]), the local relay's runtime state ([`LocalRelay`]), staging
-//! ([`Staging`]), outbound http ([`OutboundHttp`]) and the channel's own configuration
-//! ([`ChannelSettings`]). The credential claim ([`CredentialOwner`]) is installed by the product at
-//! boot, before any channel exists; the media-marker grammar ([`MediaMarkerKind`]) is code both
-//! sides share, so every channel delivers a produced file the same way.
+//! ([`Staging`]), outbound http ([`OutboundHttp`]), the channel's own credential
+//! ([`ChannelCredential`]), who a sender is ([`Accounts`]), the product's control-plane answers
+//! ([`Operations`]), delivery on the channels the product registered ([`Outbound`]) and the
+//! product's wind-down ([`WindDown`]). The credential claim ([`CredentialOwner`]) is installed by
+//! the product at boot, before any channel exists; the media-marker grammar
+//! ([`MediaMarkerKind`]) and its target semantics ([`media_target`]) are code both sides share, so
+//! every channel delivers a produced file the same way. The pure text, name and path vocabulary a
+//! channel and the product both speak — the urgent mark, HTML escaping, reply-snippet
+//! normalization, truncation, extension tables, path spelling — is here too (the `primitives`
+//! module, re-exported below), so neither side has to reach into the other for it.
+
+pub mod media_target;
+mod primitives;
+// The shared vocabulary: the pure text, name and path rules the interface's own marker grammar
+// uses (`media_target`) and a transport needs, plus the handful the product speaks too — it aliases
+// these from `util` rather than duplicating them, so there is one definition of each. `contract.rs`
+// holds the interface (types, ports, services, grammar); `primitives.rs` holds every self-contained
+// rule. This list is the seam: nothing crosses by glob.
+pub use primitives::{
+    DATA_URI_OMITTED_PREFIX, DELIVERABLE_IMAGE_EXTENSIONS, INBOUND_IMAGE_MAX_INPUT_BYTES,
+    UnwrapPoison, canonical_or_self, caseless_name_key, decode_html_entities, escape_html,
+    extension_of, file_name_or_path, has_extension, image_format_native_label, is_http_url,
+    is_line_break, is_video_extension, name_stem, neutralized_name, none_if_empty,
+    normalize_reply_text, push_escaped, strip_verbatim_prefix, take_urgent, truncate,
+    truncate_bytes, with_block_in_place,
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -213,6 +238,46 @@ impl ChannelMessage {
             ..Self::default()
         }
     }
+}
+
+/// A sender as the channel observed them: the channel's own facts, never a resolved account.
+///
+/// Which account these identify — and whether they identify one at all — is the product's answer
+/// ([`Accounts::resolve_sender`]); a channel never matches them against anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SenderIdentity {
+    /// The channel's own numeric id for the sender, when it has one.
+    pub numeric_id: Option<String>,
+    /// The sender's handle on the channel, when it has one.
+    pub nickname: Option<String>,
+}
+
+impl SenderIdentity {
+    #[must_use]
+    pub fn new(numeric_id: Option<String>, nickname: Option<String>) -> Self {
+        Self {
+            numeric_id,
+            nickname,
+        }
+    }
+}
+
+/// The reserved handle a sender with no `@username` carries, and the sentinel no account may bind:
+/// the transport substitutes it for an absent handle, and the product refuses it as a binding, so
+/// the two sides must spell it the same or a legacy row could match a sender it never identified.
+pub const SENDER_HANDLE_UNKNOWN: &str = "unknown";
+
+/// A command the product offers an account, named by what it does rather than by any channel's
+/// spelling: the channel knows its own command names and wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuCommand {
+    Board,
+    Archive,
+    Update,
+    ImageModels,
+    VideoModels,
+    Clear,
 }
 
 /// An outbound message to deliver on a channel.
@@ -461,6 +526,10 @@ pub trait IntakeLedger: Send + Sync {
 
     /// Drop every row older than the record's retention bound, and report how many went.
     async fn age_out(&self, channel: &'static str) -> anyhow::Result<u64>;
+
+    /// A fresh claim identity for one listening run: unique across processes, so a run never takes
+    /// up an event it is already handling.
+    fn new_claim(&self) -> String;
 }
 
 /// One run's handle onto the [`IntakeLedger`]: what it records, settles and takes up.
@@ -575,14 +644,141 @@ pub enum GenerationKind {
     Video,
 }
 
-/// The product's configuration, as the channel that owns a credential reads it.
-pub trait ChannelSettings: Send + Sync {
+/// The credential the channel that owns it reads, as the product stores it.
+pub trait ChannelCredential: Send + Sync {
     /// The channel's own credential — the value its [`CredentialOwner`] names — when one is
     /// stored.
-    fn credential(&self) -> Option<String>;
+    fn value(&self) -> Option<String>;
+}
+
+/// Who a sender is, and which commands an account is offered, as the product decides it.
+///
+/// The channel reports what arrived and carries the answer; it matches nothing itself.
+#[async_trait]
+pub trait Accounts: Send + Sync {
+    /// The account `sender` is, by the product's canonical name, or `None` when the product does
+    /// not serve them. `address` is where the message arrived, which the product records as the
+    /// account's delivery address — and confirms the binding back to — on first contact.
+    async fn resolve_sender(
+        &self,
+        sender: &SenderIdentity,
+        address: &str,
+    ) -> anyhow::Result<Option<String>>;
+
+    /// The account reachable at `address` on `channel`, when the product knows one.
+    async fn resolve_address(&self, channel: &str, address: &str) -> Option<String>;
+
+    /// Which of the channel's commands the product offers `user_name`, in menu order.
+    async fn command_menu(&self, user_name: &str) -> Vec<MenuCommand>;
+}
+
+/// The product's answers to the channel's control plane: the board and archive, a conversation's
+/// session, the update flow, the model pickers and the Issues view.
+///
+/// A method that answers a person returns the text already worded — the channel never decides what
+/// a person is told — while a method that acts returns nothing and does its own delivery.
+#[async_trait]
+pub trait Operations: Send + Sync {
+    /// The board listing for `user_name`, or the refusal when they may not see it. A long listing
+    /// goes out across several messages through the channel's own chunking.
+    async fn board_listing(&self, user_name: &str) -> String;
+
+    /// The reply to an archive request. `command` is the word as typed and `stray` whether more
+    /// text followed it; the product words the refusal with that spelling.
+    async fn archive(&self, user_name: &str, command: &str, stray: bool) -> String;
+
+    /// Clear the session `message` belongs to and deliver the reply.
+    async fn clear_session(&self, message: &ChannelMessage);
+
+    /// The line a served sender is owed when nothing in their message could be read.
+    fn unreadable_notice(&self) -> &'static str;
+
+    /// Record that `user_name`'s next turn is owed the unreadable line.
+    async fn note_unreadable(&self, user_name: &str, kind: &'static str);
+
+    /// The admin asked for an update: perform it and show what it produced.
+    async fn request_update(&self, message: &ChannelMessage);
 
     /// The models the product offers for one kind of produced media, in display order.
     fn media_models(&self, kind: GenerationKind) -> Vec<String>;
+
+    /// The model `user_name` has chosen for one kind of produced media.
+    async fn active_media_model(&self, user_name: &str, kind: GenerationKind) -> String;
+
+    /// Record `user_name`'s choice for one kind of produced media, returning the acknowledgement
+    /// to show or the refusal. The channel carries the choice; the product decides whether it is a
+    /// model it offers and what the person is told.
+    async fn set_media_model(
+        &self,
+        user_name: &str,
+        kind: GenerationKind,
+        model: &str,
+    ) -> Result<String, String>;
+
+    /// Record a refused media marker in the Issues view, attributed to the workspace `path`
+    /// belongs to among `roots`. `written` is the target as the refusal quotes it; `reason` is why
+    /// it failed.
+    fn record_refused_marker(&self, written: &str, reason: &str, path: &Path, roots: &[PathBuf]);
+
+    /// Record a marker delivered through a corrected directory, attributed to the workspace it was
+    /// delivered from. `written` is the target as the marker wrote it.
+    fn record_repaired_marker(&self, written: &str, repaired: &Path, roots: &[PathBuf]);
+}
+
+/// Delivering on a channel the product has registered: the helpers a control-plane handler uses
+/// instead of reaching for a transport itself.
+#[async_trait]
+pub trait Outbound: Send + Sync {
+    /// Deliver `message` on the channel named `channel`.
+    async fn send(&self, channel: &str, message: &SendMessage) -> anyhow::Result<()>;
+
+    /// Reply to the conversation `message` came from.
+    async fn reply(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()>;
+
+    /// Whether the channel named `channel` can replace a delivered message.
+    fn can_edit(&self, channel: &str) -> bool;
+
+    /// Replace a delivered message on `channel`.
+    async fn edit(
+        &self,
+        channel: &str,
+        origin: &MessageOrigin,
+        message: &SendMessage,
+    ) -> anyhow::Result<()>;
+
+    /// Whether the channel named `channel` can answer an interaction after the fact.
+    fn can_answer(&self, channel: &str) -> bool;
+
+    /// Answer the interaction `origin` carries on `channel`.
+    async fn answer(
+        &self,
+        channel: &str,
+        origin: &MessageOrigin,
+        text: Option<String>,
+    ) -> anyhow::Result<()>;
+}
+
+/// The product's wind-down, as a channel observes it.
+///
+/// The channel never decides when the product stops: it asks, and reacts to what it is told.
+#[async_trait]
+pub trait WindDown: Send + Sync {
+    /// Whether the product is draining: in-flight work finishes its round, new work is refused.
+    fn is_draining(&self) -> bool;
+
+    /// Whether the product is aborting — the process is stopping, or a drain has begun: no new
+    /// work may start.
+    fn is_aborting(&self) -> bool;
+
+    /// Completes when the product begins a drain.
+    async fn draining(&self);
+
+    /// Completes when the product stops the process.
+    async fn stopped(&self);
+
+    /// Sleep for `duration`, ending early when the product begins a drain or stops — the channel's
+    /// own pause, without re-deriving the wind-down states itself.
+    async fn pause(&self, duration: Duration);
 }
 
 /// A channel's claim on the config keys it owns: the key it owns, and the check a value for it has
@@ -625,6 +821,10 @@ impl CredentialOwner {
 /// What [`CredentialOwner::validate`] answers: the description of what the value identifies.
 pub type ValidateFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>;
+
+/// The longest path a media-marker refusal quotes and records: a marker may carry an arbitrary
+/// blob, and the note is a pointer to what was tried, not a copy of it.
+pub const RECORDED_PATH_MAX_CHARS: usize = 400;
 
 /// What one produced file is named as in the text a channel delivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
@@ -712,26 +912,16 @@ pub struct ChannelServices {
     pub relay: Arc<dyn LocalRelay>,
     pub staging: Arc<dyn Staging>,
     pub http: Arc<dyn OutboundHttp>,
-    pub settings: Arc<dyn ChannelSettings>,
-}
-
-impl ChannelServices {
-    #[must_use]
-    pub fn new(
-        intake: Arc<dyn IntakeLedger>,
-        relay: Arc<dyn LocalRelay>,
-        staging: Arc<dyn Staging>,
-        http: Arc<dyn OutboundHttp>,
-        settings: Arc<dyn ChannelSettings>,
-    ) -> Self {
-        Self {
-            intake,
-            relay,
-            staging,
-            http,
-            settings,
-        }
-    }
+    /// The credential the channel that owns it reads.
+    pub credential: Arc<dyn ChannelCredential>,
+    /// Who a sender is, as the product decides it.
+    pub accounts: Arc<dyn Accounts>,
+    /// The product's answers to the control plane.
+    pub operations: Arc<dyn Operations>,
+    /// Delivering on the channels the product has registered.
+    pub outbound: Arc<dyn Outbound>,
+    /// The product's wind-down.
+    pub wind_down: Arc<dyn WindDown>,
 }
 
 /// One transport: it delivers outbound messages, produces inbound ones, and reports what else it

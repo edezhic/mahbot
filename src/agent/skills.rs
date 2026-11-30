@@ -160,7 +160,7 @@ pub fn skills_to_prompt(skills: &[Skill], ws: &crate::Workspace) -> String {
 
 fn write_xml_text_element(w: &mut String, indent: usize, name: &str, value: &str) {
     let padding = " ".repeat(indent);
-    let escaped = crate::util::html::escape_html(value);
+    let escaped = crate::util::escape_html(value);
     let _ = writeln!(w, "{padding}<{name}>{escaped}</{name}>");
 }
 

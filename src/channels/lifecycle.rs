@@ -73,7 +73,7 @@ pub fn declare_configured() {
     let Some(services) = try_services() else {
         return;
     };
-    if services.settings.credential().is_some() {
+    if services.credential.value().is_some() {
         channel_registry().declare(NAME);
     }
 }
@@ -110,8 +110,8 @@ pub(crate) async fn start_telegram() -> anyhow::Result<()> {
         )
     })?;
     let token = services
-        .settings
-        .credential()
+        .credential
+        .value()
         .ok_or_else(|| anyhow::anyhow!("Telegram has no bot token configured"))?;
     // The switch's own first token-bearing request against the base it just moved the bot to, and
     // what logs it in there: a rejected token is reported before any listener is built.
@@ -187,8 +187,8 @@ pub(crate) fn restart_telegram() -> anyhow::Result<()> {
     })?;
 
     if services
-        .settings
-        .credential()
+        .credential
+        .value()
         .is_some_and(|token| !token.trim().is_empty())
     {
         // The pipeline is resolved before anything is touched — no platform call, no registry entry

@@ -1,6 +1,6 @@
 //! Settings Users section state — user list, delete confirmation, Telegram channel binding.
 
-use crate::channels::telegram::binding;
+use crate::users::telegram;
 use crate::users::{UserRecordEntry, UserStore};
 
 use iced::Task;
@@ -163,7 +163,7 @@ impl UsersState {
                 let input = self.bind_input.text().clone();
                 Task::perform(
                     async move {
-                        binding::bind(&user_clone, &input)
+                        telegram::bind(&user_clone, &input)
                             .await
                             .map(|_| ())
                             .map_err(|e| e.to_string())
@@ -176,7 +176,7 @@ impl UsersState {
                 let user_clone = user_name.clone();
                 Task::perform(
                     async move {
-                        binding::unbind(&user_clone)
+                        telegram::unbind(&user_clone)
                             .await
                             .map(|_| ())
                             .map_err(|e| e.to_string())

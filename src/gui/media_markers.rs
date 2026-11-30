@@ -54,9 +54,9 @@ use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 use super::{selectable, theme, widgets};
+use crate::channels::contract::media_target::{self, MarkerTarget};
 use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 use crate::gui::markdown_breaks;
-use crate::util::media_target::{self, MarkerTarget};
 use crate::util::{UnwrapPoison, file_name_or_path};
 
 /// The `image` crate, aliased because `image` here is iced's widget module.

@@ -351,7 +351,7 @@ pub fn user_message_agent_id(user_name: &str, role: Role, workspace_name: &str) 
 
 /// Route a user message to the agent for `role` in a workspace, resolving the agent ID
 /// exactly as [`user_message_agent_id`] does; broadcast, persistence and enrichment stay
-/// at the call sites. `urgent` (see `crate::channels::take_urgent`) cuts the running turn
+/// at the call sites. `urgent` (see `crate::util::take_urgent`) cuts the running turn
 /// and brings everything already waiting with it instead of queueing behind it.
 ///
 /// At-least-once: Manager-bound messages are persisted to `pending_jobs` BEFORE routing,

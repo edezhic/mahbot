@@ -2354,12 +2354,12 @@ async fn portal_response(
             // Two ceilings on the decode: the shared raster envelope, and what is left of this
             // call's allowance (`remaining` counts RGBA pixels, four bytes each). The refusal
             // states the one that was applied.
-            let mut limits = crate::util::media_target::raster_decode_limits();
-            let decode_cap = crate::util::media_target::RASTER_DECODE_MAX_ALLOC_BYTES
+            let mut limits = crate::channels::contract::media_target::raster_decode_limits();
+            let decode_cap = crate::channels::contract::media_target::RASTER_DECODE_MAX_ALLOC_BYTES
                 .min(budget.remaining().saturating_mul(4));
             limits.max_alloc = Some(decode_cap);
             let img = with_block_in_place(move || {
-                crate::util::media_target::decode_raster_image(&bytes, limits)
+                crate::channels::contract::media_target::decode_raster_image(&bytes, limits)
             })
             .map_err(|e| {
                 core::taxonomy_error(
@@ -2367,7 +2367,7 @@ async fn portal_response(
                     format!(
                         "portal screenshot undecodable: {e} (this tool decodes a portal image \
                              at most {} px on a side within {} MiB)",
-                        crate::util::media_target::RASTER_DECODE_MAX_DIMENSION_PX,
+                        crate::channels::contract::media_target::RASTER_DECODE_MAX_DIMENSION_PX,
                         decode_cap / (1024 * 1024),
                     ),
                 )

@@ -2,8 +2,8 @@
 //! consolidated domain database (`core.db`): `users` (canonical identity — `name`,
 //! `selected_workspace`, `granted_tools`) and `user_channels` (bindings mapping a
 //! channel+identifier to an account, with that channel's `reply_target` routing address).
-//! What an identifier may be is the channel's own policy — Telegram's is
-//! [`crate::channels::telegram::binding`].
+//! What an identifier may be is the product's policy, kept beside the account store — Telegram's
+//! is [`telegram`].
 //!
 //! Account identity is independent of any external channel: changing a Telegram
 //! `@username` changes nothing. Accounts come from Settings → Users or the assistant's
@@ -32,6 +32,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use tracing::{error, warn};
+
+/// The product's Telegram account-binding policy.
+pub(crate) mod telegram;
 
 /// The app's own admin account — the single owner identity the desktop GUI always acts as. Seeded
 /// idempotently by [`UserStore::ensure_admin_user`].
@@ -299,7 +302,7 @@ impl UserStore {
     /// `(channel, identifier)` with that channel's own spelling of the identifier. INSERT OR
     /// REPLACE, so a pair already bound to another user is silently reassigned; a channel whose
     /// values carry a policy of their own validates first and then reaches this (Telegram's is
-    /// [`crate::channels::telegram::binding`]).
+    /// [`crate::users::telegram`]).
     pub async fn bind_channel(
         &self,
         user_name: &str,

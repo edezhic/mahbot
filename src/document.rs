@@ -37,8 +37,10 @@
 //!   written. No artifact name carries a path a file supplies: a package's media
 //!   entry contributes its base name, a legacy picture is named from its slot.
 
+use crate::channels::contract::media_target::{
+    RASTER_DECODE_MAX_ALLOC_BYTES, RASTER_DECODE_MAX_DIMENSION_PX,
+};
 use crate::reader_output::{Unshown, UnshownKind};
-use crate::util::media_target::{RASTER_DECODE_MAX_ALLOC_BYTES, RASTER_DECODE_MAX_DIMENSION_PX};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::content::TypedIter;
 use hayro::hayro_syntax::content::ops::TypedInstruction;

@@ -17,15 +17,15 @@
 //!
 //! `bind_telegram` and `unbind_telegram` are named after the channel they configure, because that is
 //! how the owner asks for them; the policy behind them — what a Telegram identifier may be, which
-//! identities can never belong to a person, that an account holds at most one — lives in the channel
-//! module ([`crate::channels::telegram::binding`]), never here.
-use crate::channels::telegram::binding;
+//! identities can never belong to a person, that an account holds at most one — lives in the account
+//! module's Telegram policy ([`crate::users::telegram`]), never here.
 use crate::config::{
     CONFIG_KEY_DEEPSEEK_KEY, CONFIG_KEY_EXA_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
     CONFIG_KEY_WEB_SEARCH_PROVIDER,
 };
 use crate::custom_role::CustomRoleBehavior;
 use crate::tools::ToolAnswer;
+use crate::users::telegram;
 use crate::users::{ADMIN_USER_NAME, AddUserOutcome, GrantChange, format_grants};
 use crate::{Tool, Workspace};
 use anyhow::anyhow;
@@ -373,7 +373,7 @@ impl MahbotConfigTool {
         if !store.user_exists(user).await? {
             return Err(err(format!("not-found: no user '{user}'")));
         }
-        Ok(if binding::unbind(user).await? {
+        Ok(if telegram::unbind(user).await? {
             format!(
                 "Unbound {user}'s Telegram account — messages from it no longer reach the service."
             )
@@ -415,8 +415,8 @@ impl MahbotConfigTool {
         Ok(users
             .iter()
             .map(|entry| {
-                let telegram = match binding::of(&entry.record.channels) {
-                    Some(bound) => binding::describe(&bound.identifier),
+                let binding = match telegram::of(&entry.record.channels) {
+                    Some(bound) => telegram::describe(&bound.identifier),
                     None => "no Telegram binding — no way in yet".to_string(),
                 };
                 let role = if entry.record.name == ADMIN_USER_NAME {
@@ -424,7 +424,7 @@ impl MahbotConfigTool {
                 } else {
                     "guest"
                 };
-                format!("{} ({role}): {telegram}", entry.record.name)
+                format!("{} ({role}): {binding}", entry.record.name)
             })
             .collect::<Vec<String>>()
             .join("\n"))
@@ -456,12 +456,12 @@ impl MahbotConfigTool {
             return Err(err(format!("not-found: no user '{user}'")));
         }
 
-        let identifier = binding::bind(user, &value).await?;
+        let identifier = telegram::bind(user, &value).await?;
 
         Ok(format!(
             "Bound Telegram {} to '{user}'. Messages sent to the bot from that account will now \
              be routed there{}.",
-            binding::describe(&identifier),
+            telegram::describe(&identifier),
             if user == ADMIN_USER_NAME {
                 ""
             } else {
@@ -488,11 +488,11 @@ impl MahbotConfigTool {
         let exists = store.user_exists(name).await?;
         // A name that already exists and already holds a Telegram binding is a duplicate account
         // the retry cannot complete: say what is there, and how to free it.
-        if exists && let Some(existing) = binding::binding(name).await? {
+        if exists && let Some(existing) = telegram::binding(name).await? {
             return Err(err(format!(
                 "A user named '{name}' already exists, with the Telegram binding {} — remove \
                  that binding with `unbind_telegram` first, then attach the new one",
-                binding::describe(&existing)
+                telegram::describe(&existing)
             )));
         }
 
@@ -520,12 +520,12 @@ impl MahbotConfigTool {
         // Guard the reserved sentinel, the service identities, an existing binding of this
         // account, and a value owned by another account. `exists` then only decides what is
         // reported, since a row holding no binding is a half-finished earlier run.
-        let identifier = binding::validate(name, &value).await?;
+        let identifier = telegram::validate(name, &value).await?;
 
         let outcome = store.add_user(name).await?;
-        binding::attach(name, &identifier).await?;
+        telegram::attach(name, &identifier).await?;
 
-        let bound = binding::describe(&identifier);
+        let bound = telegram::describe(&identifier);
         let account = if exists {
             format!("Bound {bound} to the existing user '{name}'.")
         } else {
@@ -1121,7 +1121,7 @@ mod tests {
         let store = crate::users::store();
         assert!(store.user_exists(name).await.unwrap());
         assert_eq!(
-            binding::binding(name).await.unwrap(),
+            telegram::binding(name).await.unwrap(),
             None,
             "an account created without a binding holds none"
         );
@@ -1144,7 +1144,7 @@ mod tests {
             .unwrap();
         assert!(bound.contains(name) && bound.contains(handle), "{bound}");
         assert_eq!(
-            binding::binding(name).await.unwrap().as_deref(),
+            telegram::binding(name).await.unwrap().as_deref(),
             Some(handle)
         );
 
@@ -1167,7 +1167,7 @@ mod tests {
             .await
             .unwrap();
         assert!(unbound.contains("no longer reach"), "{unbound}");
-        assert_eq!(binding::binding(name).await.unwrap(), None);
+        assert_eq!(telegram::binding(name).await.unwrap(), None);
 
         let deleted = tool
             .execute(&ws, json!({ "action": "delete_user", "user": name }))

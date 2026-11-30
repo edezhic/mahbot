@@ -122,8 +122,9 @@ async fn bootstrap_mahbot(
     // Before the config is read: the first credential an installation saves has to be checkable
     // before any listener exists to ask, and the store may already hold one. The services are the
     // product's answer to the channel interface — the intake record, the local relay, staging,
-    // outbound http and the channel's own configuration — handed to the one place that builds a
-    // channel, and to the credential claim the write path asks.
+    // outbound http, the channel's own configuration, who a sender is, the control-plane answers,
+    // delivery and the wind-down — handed to the one place that builds a channel, and to the
+    // credential claim the write path asks.
     let services = mahbot::channels::product::services(
         mahbot::channels::telegram::NAME,
         mahbot::telegram_bot_api::relay(),
@@ -1387,7 +1388,7 @@ async fn process_channel_message(msg: ChannelMessage) {
     let channel = msg.channel.clone();
     let reply_target = msg.reply_target.clone();
     // The urgency the surface decided when it took the mark off the typed text; the envelope
-    // carries it for a lone message, an album and a burst alike (`channels::take_urgent`).
+    // carries it for a lone message, an album and a burst alike (`util::take_urgent`).
     let urgent = msg.urgent;
     let mut parts = if msg.parts.is_empty() {
         vec![msg]

@@ -1929,3 +1929,124 @@ impl BoardStore {
         Ok(tickets)
     }
 }
+
+/// The phase glyph standing in for the phase word on one `/board` line. Keyed by the phase with no
+/// fallback arm, so a new phase is a compile error. All ten already default to emoji presentation,
+/// and this is deliberately not [`TicketPhase::display_name`]: the desktop badge keeps the words.
+#[must_use]
+fn phase_emoji(phase: TicketPhase) -> &'static str {
+    match phase {
+        TicketPhase::Backlog => "📥",
+        TicketPhase::Analysis => "🔍",
+        TicketPhase::Planning => "🧭",
+        TicketPhase::Queued => "⏳",
+        TicketPhase::InDevelopment => "🔨",
+        TicketPhase::InSanitation => "🧹",
+        TicketPhase::Verification => "🎯",
+        TicketPhase::Done => "✅",
+        TicketPhase::Cancelled => "🚫",
+        TicketPhase::Failed => "❌",
+    }
+}
+
+/// One `/board` line: the phase emoji, monospace ticket id, title. No `•`/`*` bullet — a leading
+/// `*` would pair with one in a title and swallow the id into italics — and each line converts to
+/// HTML on its own, so a title cannot corrupt another line's formatting.
+#[must_use]
+pub(crate) fn format_board_line(phase: TicketPhase, id: &str, title: &str) -> String {
+    format!("{} `{}` {}", phase_emoji(phase), id, title)
+}
+
+/// The complete `/board` reply for `tickets`, already in display order: an all-workspaces header,
+/// then one [`format_board_line`] per ticket, whose id prefix is the workspace marker. An empty
+/// listing says so in the same all-workspaces voice.
+#[must_use]
+pub(crate) fn board_listing_text(tickets: &[&Ticket]) -> String {
+    if tickets.is_empty() {
+        return "All workspaces — no tickets".to_string();
+    }
+    let listing = tickets
+        .iter()
+        .map(|t| format_board_line(t.phase, &t.id, &t.title))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let noun = if tickets.len() == 1 {
+        "ticket"
+    } else {
+        "tickets"
+    };
+    format!("All workspaces — {} {noun}\n{listing}", tickets.len())
+}
+
+/// The refusal of `/archive` written with extra text: the command has no target. `command` is the
+/// word as typed, so a mixed-case invocation is echoed exactly.
+#[must_use]
+pub(crate) fn archive_stray_refusal(command: &str) -> String {
+    format!(
+        "`{command}` takes no other text. \
+         It has no target — it archives done and cancelled tickets across all workspaces."
+    )
+}
+
+/// The reply to `/archive`: how many tickets were archived, or why it failed.
+#[must_use]
+pub(crate) fn archive_reply(result: Result<u64>) -> String {
+    match result {
+        Ok(n) => format!(
+            "Archived {n} ticket{} across all workspaces.",
+            if n == 1 { "" } else { "s" }
+        ),
+        Err(e) => format!("Failed to archive tickets: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `/board` line format is pinned: the channel's HTML conversion relies on it, and a drift
+    /// here would silently change the listing the owner reads.
+    #[test]
+    fn board_line_is_pinned() {
+        assert_eq!(
+            format_board_line(TicketPhase::InDevelopment, "mahbot-123", "Title"),
+            "🔨 `mahbot-123` Title"
+        );
+    }
+
+    #[test]
+    fn board_listing_names_an_empty_board() {
+        assert_eq!(board_listing_text(&[]), "All workspaces — no tickets");
+    }
+
+    #[test]
+    fn archive_reply_counts_and_singularizes() {
+        assert_eq!(
+            archive_reply(Ok(0)),
+            "Archived 0 tickets across all workspaces."
+        );
+        assert_eq!(
+            archive_reply(Ok(1)),
+            "Archived 1 ticket across all workspaces."
+        );
+        assert_eq!(
+            archive_reply(Ok(3)),
+            "Archived 3 tickets across all workspaces."
+        );
+        assert_eq!(
+            archive_reply(Err(anyhow::anyhow!("boom"))),
+            "Failed to archive tickets: boom"
+        );
+    }
+
+    /// The refusal echoes the command exactly as typed, so a mixed-case invocation reads back the
+    /// way it was written.
+    #[test]
+    fn archive_stray_refusal_echoes_the_command_as_typed() {
+        assert_eq!(
+            archive_stray_refusal("/Archive"),
+            "`/Archive` takes no other text. It has no target — it archives done and cancelled \
+             tickets across all workspaces."
+        );
+    }
+}

@@ -16,10 +16,8 @@
 //! Every release — a lone message's included — is recorded durably (see
 //! [`BurstRecord`]).
 
-use crate::channels::ChannelMessage;
+use crate::channels::contract::{BurstRecord, ChannelMessage, IntakeJournal, UnwrapPoison};
 use crate::channels::telegram::{ListenerFrame, is_control_message};
-use crate::channels::{BurstRecord, IntakeJournal};
-use crate::util::UnwrapPoison;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::time::Instant;

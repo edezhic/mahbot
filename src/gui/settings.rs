@@ -6,7 +6,6 @@
 
 use crate::Role;
 use crate::Workspace;
-use crate::channels::telegram::binding;
 use crate::config::CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL;
 use crate::config::CONFIG_KEY_VOICE_ENABLED;
 use crate::config::{
@@ -20,6 +19,7 @@ use crate::settings::routing_slots;
 use crate::telegram_bot_api::{self, Health, Mode};
 use crate::tools::custom::ToolListing;
 use crate::tools::media_catalog::image::validate_image_model;
+use crate::users::telegram;
 use crate::util::model_state::ModelState;
 use crate::workspace::MAX_WORKSPACE_NOTES_CHARS;
 use strum::{EnumCount, IntoEnumIterator};
@@ -1992,7 +1992,7 @@ impl SettingsState {
                 let user = &entry.record;
                 let is_admin = crate::users::is_admin_name(&user.name);
 
-                let telegram_binding = binding::of(&user.channels);
+                let telegram_binding = telegram::of(&user.channels);
                 let telegram_elem: Element<'_, SettingsMessage> =
                     if let Some(err) = &entry.channels_error {
                         // The channel read failed — surface it instead of "Bind Telegram".
@@ -2048,7 +2048,7 @@ impl SettingsState {
                             .into()
                     } else if let Some(bound) = telegram_binding {
                         // Bound — a passive label: muted send icon, the identifier as stored.
-                        let display = binding::label(&bound.identifier);
+                        let display = telegram::label(&bound.identifier);
                         row![
                             lucide::send::<iced::Theme, iced::Renderer>()
                                 .size(theme::TEXT_11)
