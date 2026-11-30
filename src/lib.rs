@@ -323,15 +323,18 @@ pub struct Workspace {
     /// where [`Self::paused`] is cooperative. Persisted with a `DEFAULT 0` schema default.
     pub maintenance_enabled: bool,
     /// A strict freeze: no pipeline stage advances — including the dispatcher finalizers — and
-    /// every writer to the folder stops at its next LLM round boundary until manual resume (no
-    /// cancel token is fired, so a round in flight finishes its turn first). Set automatically on
-    /// technical failures, and by a `mahbot paused` launch, so queued tickets aren't claimed and
-    /// don't cascade; lifted by the normal unpause path. Reading is outside it: a discovery pass
-    /// and a separately launched analysis neither hold the folder nor stop on a freeze, so the
-    /// workspace's `status` — not this flag — is what holds the ticket pipeline out while the first
-    /// discovery has not run. The Manager's own triage is exempt, so the notice that explains the
-    /// pause stays deliverable. The pipeline, a launch, an agent's own run start, the verification's
-    /// project commands and the maintainer all ask this one flag, so a freeze reaches every writer.
+    /// every round the workspace holds on a ticket stops at its next LLM round boundary until manual
+    /// resume (no cancel token is fired, so a round in flight finishes its turn first). Set
+    /// automatically on technical failures, and by a `mahbot paused` launch, so queued tickets
+    /// aren't claimed and don't cascade; lifted by the normal unpause path. It is wider than the
+    /// folder's single-writer hold: the reading analysis and verification stages stop too, where a
+    /// launch, a chain step and the maintainer stop as well. Reading outside a ticket is outside it:
+    /// a discovery pass, the `analyze` tool's rounds and a research run's analysts neither hold the
+    /// folder nor stop on a freeze, so the workspace's `status` — not this flag — is what holds the
+    /// ticket pipeline out while the first discovery has not run. The Manager's own triage is
+    /// exempt, so the notice that explains the pause stays deliverable. The pipeline, a launch, an
+    /// agent's own run start, the verification's project commands and the maintainer all ask this
+    /// one flag.
     pub paused: bool,
     /// RFC 3339 timestamp of the last completed maintainer run; `None` means never.
     pub maintainer_last_run_at: Option<String>,

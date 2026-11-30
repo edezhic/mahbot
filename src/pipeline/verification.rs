@@ -936,6 +936,9 @@ pub(crate) async fn compute_reviewer_count(ticket: &Ticket, repo_path: &Path) ->
 /// round's skip check reads HEAD and the *index* tree, so the index has to end a recorded round
 /// holding the working tree. It runs under the round's own gate, so a round that never moves on
 /// leaves the index and the working tree as it found them.
+///
+/// Nothing holds the folder for this: a verification round reads, so an agent that edits the tree may
+/// be working in it while the round runs, and what is staged is the tree as it then stands.
 async fn record_reviewed_base(
     ws: &Workspace,
     ticket_id: &str,

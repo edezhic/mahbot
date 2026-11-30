@@ -438,6 +438,29 @@ async fn add_workspace(args: &serde_json::Value) -> anyhow::Result<ToolAnswer> {
     }
 }
 
+/// The `- pipeline:` line of [`show_workspace`]: paused, then the one reason nothing advances —
+/// [`crate::workspace::status_reason`]'s, the same sentence the listing line carries — then a
+/// workspace that claims nothing by its status, then running. A folder an agent edits is a reason
+/// of that first kind: it holds back the `Queued -> InDevelopment` claim and the writing stages'
+/// dispatch, and nothing else — analysis and verification read, so they run beside it.
+fn pipeline_line(ws: &crate::Workspace, read: &workspace_profile::ProfileRead) -> String {
+    if ws.paused {
+        return "paused".to_string();
+    }
+    if let Some(reason) = crate::workspace::status_reason(ws, read) {
+        return reason;
+    }
+    if matches!(
+        ws.status,
+        WorkspaceStatus::Pending | WorkspaceStatus::Failed
+    ) {
+        return format!("nothing to claim while the workspace is {}", ws.status);
+    }
+    // Ready, or re-analysing: a pass over the folder is reading, so it never holds the pipeline
+    // out.
+    "running".to_string()
+}
+
 /// One workspace in full: what `list` shows, plus the rules and the diagnostics commands, so
 /// the admin can see what an agent there is told and what verification will run.
 ///
@@ -455,27 +478,11 @@ async fn show_workspace(name: &str) -> anyhow::Result<String> {
     let mut out = format!("Workspace '{}':\n", ws.name);
     let _ = writeln!(out, "- path: {}", ws.path);
     let _ = writeln!(out, "- status: {}", ws.status);
-    // One line, not two: a workspace that claims nothing is not "running" beside a wait — the
-    // pipeline line carries the reason it is not, or says it starts nothing yet.
-    let waiting = crate::workspace::status_reason(&ws, &read);
-    let _ = writeln!(
-        out,
-        "- pipeline: {}",
-        if ws.paused {
-            "paused".to_string()
-        } else if let Some(waiting) = waiting {
-            waiting
-        } else if matches!(
-            ws.status,
-            WorkspaceStatus::Pending | WorkspaceStatus::Failed
-        ) {
-            format!("nothing to claim while the workspace is {}", ws.status)
-        } else {
-            // Ready, or re-analysing: a pass over the folder is reading, so it never holds the
-            // pipeline out.
-            "running".to_string()
-        }
-    );
+    // One line, not two: what the pipeline is doing, and the one thing it is waiting for inside
+    // itself. A folder's hold does not stop the pipeline — a reader neither waits for a writer nor
+    // keeps one out — so a hold names what development and sanitation wait for, not a stopped
+    // pipeline.
+    let _ = writeln!(out, "- pipeline: {}", pipeline_line(&ws, &read));
     // The parse error stays out of the listing line and is spelled here, where the owner asked.
     if let workspace_profile::ProfileState::Invalid(error) = &read.state {
         let _ = writeln!(out, "  (what cannot be read: {error})");
@@ -1627,6 +1634,48 @@ mod tests {
             .await
             .expect("reference");
         assert_eq!(reply, crate::settings::reference());
+    }
+
+    /// The `- pipeline:` line says what the pipeline is doing: a folder an agent edits holds back
+    /// development and sanitation only, so the line names it as what they wait for rather than as a
+    /// stopped pipeline — and says it in the listing line's own words. A workspace that claims
+    /// nothing by its status still says so once the folder is free.
+    #[tokio::test]
+    async fn the_pipeline_line_names_an_editor_as_what_development_waits_for() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+        let ws = crate::Workspace {
+            profile_confirmed: true,
+            status: WorkspaceStatus::Ready,
+            ..crate::workspace::test_ws_named("/tmp/ws_pipeline_line", "ws_pipeline_line")
+        };
+        let read = crate::workspace_profile::read(&ws);
+        assert_eq!(super::pipeline_line(&ws, &read), "running");
+
+        let worker = format!("worker_{}", crate::generate_suffix());
+        let generation = crate::agent::registry::AGENT_REGISTRY.register(
+            worker.clone(),
+            crate::Role::Worker.as_str().to_string(),
+            None,
+            &ws,
+            std::sync::Arc::new(crate::stop::Stop::default()),
+            None,
+            None,
+        );
+        assert_eq!(
+            super::pipeline_line(&ws, &read),
+            "a worker is editing the folder, so development and sanitation wait"
+        );
+        crate::agent::registry::AGENT_REGISTRY.deregister(&worker, generation);
+
+        let pending = crate::Workspace {
+            status: WorkspaceStatus::Pending,
+            ..ws
+        };
+        assert_eq!(
+            super::pipeline_line(&pending, &read),
+            "nothing to claim while the workspace is pending"
+        );
     }
 
     /// `show` is the one read that carries a workspace's own settings: its address and state,

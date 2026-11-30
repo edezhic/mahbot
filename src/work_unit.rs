@@ -139,19 +139,20 @@ impl WorkUnit {
     }
 }
 
-/// Whether a run writes the workspace folder — the one line between reading and writing that the
-/// folder's single-writer hold and the workspace freeze both draw. A ticket stage, a launch and a
-/// chain step write. A separately launched analysis ([`WorkUnit::AnalyzeRound`]) and a discovery
-/// pass ([`WorkUnit::Turn`] as the Discovery role) read the folder whatever roles they run, and so
-/// do a research run's analysts and its synthesis worker, so none of them holds the folder or stops
-/// on a freeze. The line is the work, not the role: the pipeline's analysis stage runs an analyst
-/// under a ticket and does write, and a research run's cleanup step deletes the run's folder, so
-/// that one writes too. The Manager's own triage writes nothing either, and is exempt so the notice
-/// explaining the pause stays deliverable. An unknown role string writes wherever the role is
-/// consulted; a launched analysis never consults it, because the round is a reading round whatever
-/// its members do.
+/// Whether a workspace pause stops this run — the freeze's own line, and deliberately not the
+/// folder's: a paused workspace stops every round it holds on a ticket, whether that round edits
+/// the tree or only reads it, and the maintainer's pass with them. Any ticket stage
+/// ([`WorkUnit::Ticket`]), a launch and a chain step stop. A separately launched analysis
+/// ([`WorkUnit::AnalyzeRound`]), a research run's analysts and synthesis worker
+/// ([`WorkUnit::Research`]) and a discovery pass ([`WorkUnit::Turn`] as the Discovery role) run on
+/// in a paused workspace. The line is the work, not the role: the pipeline's analysis stage runs an
+/// analyst under a ticket and stops, while the same role in a separately launched round does not, and
+/// a research run's cleanup step deletes the run's folder, so that one stops too. The Manager's own
+/// triage writes nothing and is exempt, so the notice explaining the pause stays deliverable. An
+/// unknown role string stops wherever the role is consulted; a launched analysis never consults it,
+/// because the round is a reading round whatever its members do.
 #[must_use]
-pub(crate) fn writes_folder(parent: Option<&ParentKey>, role: &str) -> bool {
+pub(crate) fn stops_on_pause(parent: Option<&ParentKey>, role: &str) -> bool {
     if role == crate::Role::Manager.as_str() {
         return false;
     }
@@ -170,6 +171,35 @@ pub(crate) fn writes_folder(parent: Option<&ParentKey>, role: &str) -> bool {
         Some(_) => true,
         None => !reads(&[crate::Role::Discovery]),
     }
+}
+
+/// Whether a run takes the workspace folder's single-writer hold — the rule a launch, the
+/// pipeline's development claim and the owner-facing status all consult: two agents that edit the
+/// tree cannot work in one folder at once, because each overwrites the other's edits. The hold is
+/// [`stops_on_pause`]'s line narrowed to the roles that edit ([`edits_tree`]): a reader holds
+/// nothing, waits for nothing and is waited for by nothing, so an analysis or a verification round
+/// works beside a writer and never keeps one out.
+#[must_use]
+pub(crate) fn holds_folder(parent: Option<&ParentKey>, role: &str) -> bool {
+    stops_on_pause(parent, role) && edits_tree(role)
+}
+
+/// Whether a role edits the tree. An engineer (development), a sanitation step, a worker, a custom
+/// role and the admin Assistant do; an analyst (the pipeline's analysis stage), a reviewer and the
+/// functional tester (its verification stage — they may run the product, but not edit it),
+/// discovery, the maintainer and the Manager's triage read. Drawn by what an agent does to the tree,
+/// not by the tools it holds — the tester keeps a full shell and still reads. An unknown role string
+/// edits: the rule fails closed.
+fn edits_tree(role: &str) -> bool {
+    !matches!(
+        role.parse::<crate::Role>(),
+        Ok(crate::Role::Analyst
+            | crate::Role::Reviewer
+            | crate::Role::Qa
+            | crate::Role::Discovery
+            | crate::Role::Maintainer
+            | crate::Role::Manager)
+    )
 }
 
 #[cfg(test)]
@@ -268,32 +298,52 @@ mod tests {
         assert!(turn.ticket_id().is_none());
     }
 
-    /// The line between reading and writing is the work, not the role: the pipeline's analysis
-    /// stage runs an analyst under a ticket and writes, while the same role in a separately
-    /// launched round reads. A discovery pass and the Manager's triage write nothing; the
-    /// maintainer writes.
+    /// The pause's line and the folder's line are different, and both are drawn by the work rather
+    /// than the role: a ticket stage stops on a pause whatever it does, while only the stages that
+    /// edit the tree hold the folder — the pipeline's analysis and verification stages read the
+    /// tree beside a writer. The maintainer reads, a research run's cleanup writes, and an unknown
+    /// role string fails closed on both lines.
     #[test]
-    fn the_writer_line_is_drawn_by_the_work_not_the_role() {
+    fn a_pause_stops_every_ticket_round_and_only_editors_hold_the_folder() {
+        use crate::Role;
         let ticket = Some(ParentKey::Ticket("t1".to_string()));
         let round = Some(ParentKey::AnalyzeRound("r1".to_string()));
         let run = Some(ParentKey::Research("run1".to_string()));
-        assert!(writes_folder(
-            ticket.as_ref(),
-            crate::Role::Analyst.as_str()
-        ));
-        assert!(!writes_folder(
-            round.as_ref(),
-            crate::Role::Analyst.as_str()
-        ));
-        assert!(!writes_folder(run.as_ref(), crate::Role::Worker.as_str()));
+
+        for reading in [Role::Analyst, Role::Reviewer, Role::Qa] {
+            assert!(
+                stops_on_pause(ticket.as_ref(), reading.as_str()),
+                "the {reading} stage stops on a pause"
+            );
+            assert!(
+                !holds_folder(ticket.as_ref(), reading.as_str()),
+                "the {reading} stage reads: it holds nothing"
+            );
+        }
+        for editing in [Role::Engineer, Role::Sanitation, Role::Worker] {
+            assert!(holds_folder(ticket.as_ref(), editing.as_str()));
+        }
+        assert!(!stops_on_pause(round.as_ref(), Role::Analyst.as_str()));
+        assert!(!holds_folder(round.as_ref(), Role::Analyst.as_str()));
+        assert!(!stops_on_pause(run.as_ref(), Role::Worker.as_str()));
+        assert!(!holds_folder(run.as_ref(), Role::Worker.as_str()));
         assert!(
-            writes_folder(run.as_ref(), crate::Role::Sanitation.as_str()),
-            "a research run's cleanup deletes the run's folder: it writes"
+            holds_folder(run.as_ref(), Role::Sanitation.as_str()),
+            "a research run's cleanup deletes the run's folder: it holds"
         );
-        assert!(!writes_folder(None, crate::Role::Discovery.as_str()));
-        assert!(writes_folder(None, crate::Role::Maintainer.as_str()));
-        assert!(!writes_folder(None, crate::Role::Manager.as_str()));
-        assert!(writes_folder(None, "no-such-role"), "the rule fails closed");
+        assert!(!holds_folder(None, Role::Discovery.as_str()));
+        assert!(stops_on_pause(None, Role::Maintainer.as_str()));
+        assert!(
+            !holds_folder(None, Role::Maintainer.as_str()),
+            "the maintainer reads the tree and files tickets: it holds nothing"
+        );
+        assert!(!holds_folder(None, Role::Manager.as_str()));
+        assert!(holds_folder(None, Role::Worker.as_str()));
+        assert!(
+            stops_on_pause(None, "no-such-role"),
+            "the rule fails closed"
+        );
+        assert!(holds_folder(None, "no-such-role"), "the rule fails closed");
     }
 
     /// A caller that carried no label leaves none: an empty string would win the Running Agents

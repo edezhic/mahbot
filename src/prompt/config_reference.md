@@ -125,11 +125,13 @@ Bracketed fields are the ones the action reads.
   with it, only the one named. Use it for any question about current state — the
   `<managed-workspaces>` block is a session-start snapshot and carries neither state.
 - `show` (`workspace`) — one workspace: path, status, pipeline, maintenance, active, rules,
-  commands. The `- pipeline:` line is `running`, `paused`, the reason it is claiming nothing — its
-  profile unconfirmed, another writer holding the folder, or a confirmed profile this build cannot
-  read (that one never stops the workspace: it runs on the default, and the line under it and
-  `profile` name what is wrong) — or `nothing to claim` while its first discovery has not run or
-  has failed. A workspace being re-analysed is `running`: reading never holds the pipeline out.
+  commands. The `- pipeline:` line is `running`, `paused`, `waiting for its profile to be confirmed`,
+  `nothing to claim` while its first discovery has not run or has failed, or `<agent> is editing the
+  folder, so development and sanitation wait` while another agent holds it — that hold waits for the
+  development claim and the writing stages only, because analysis and verification read the folder.
+  A confirmed profile this build cannot read never stops the workspace: the line says it runs on the
+  default, and the line under it names what cannot be read. A workspace being re-analysed is
+  `running`: reading never holds the pipeline out.
 - `add` (`name`, `path`) — add a project directory and make it active; it starts pending, and its
   pipeline does not run until its profile is confirmed. Its first discovery pass begins by itself
   once the model provider is configured. Managed workspaces are for software projects only —
@@ -139,23 +141,24 @@ Bracketed fields are the ones the action reads.
 - `delete` (`workspace`) — remove a workspace, its jobs and its research runs; the folder and the
   tickets stay on disk.
 - `pause` / `resume` (`workspace`) — freeze or unfreeze a pipeline: no stage advances, and every
-  writer stops at its next round boundary; a resume lets work in flight continue from where it
+  round on a ticket stops at its next round boundary — the analysis and verification stages
+  included, whether or not it edits the tree; a resume lets work in flight continue from where it
   stopped, answers the messages the freeze kept, and re-drives the rounds a freeze actually
-  stopped — one still running is left to finish. Reading is outside the freeze: a discovery pass
-  and a separately launched analysis neither hold the folder nor stop, so a pause never refuses a
-  re-analysis. A pause is written for any status — a workspace whose first discovery has not run is
-  held out of the pipeline by its `pending` status until it has. With no `workspace`, all of them,
-  and the answer reports workspace by workspace: paused, resumed, or already in that state. That is
-  a fleet-wide write — use it only when the owner asked for all of them, and then pass nothing
-  else.
+  stopped — one still running is left to finish. Reading outside a ticket is outside the freeze: a
+  discovery pass, the `analyze` tool's rounds and a research run's analysts run on, so a pause never
+  refuses a re-analysis. A pause is written for any status — a workspace whose first discovery has
+  not run is held out of the pipeline by its `pending` status until it has. With no `workspace`, all
+  of them, and the answer reports workspace by workspace: paused, resumed, or already in that state.
+  That is a fleet-wide write — use it only when the owner asked for all of them, and then pass
+  nothing else.
 - `maintenance` (`workspace`, `maintenance`) — turn the background maintainer on or off.
 - `rediscover` (`workspace`) — re-analyse a project: its per-role contexts are cleared and discovery
   starts again; the answer says so. Nothing refuses it: reading is outside both the freeze and the
-  folder's single-writer hold, so a paused workspace and one another writer is working in are both
+  folder's single-writer hold, so a paused workspace and one another agent is editing are both
   re-analysed, and a re-analysis never lifts a pause.
 - `rediscover_diagnostics` (`workspace`) — re-detect only the project's commands: the stored ones
   are cleared while they are; status, pause and per-role contexts are untouched. Nothing refuses it
-  either, for the same reason: it reads the folder, so neither a pause nor another writer stops it.
+  either, for the same reason: it reads the folder, so neither a pause nor another editor stops it.
 - `set_diagnostics` (`workspace`, `format`, `format_check`, `lint`, `lint_fix`, `type_check`,
   `build`, `unit_test`) — write the project's commands by hand: omit a field to keep it, pass an
   empty string to clear it, and name at least one.

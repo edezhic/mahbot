@@ -821,8 +821,8 @@ impl Dashboard {
         !matches!(page, Page::Editor | Page::Shell) || self.resolved_workspace().is_some()
     }
 
-    /// Whether the selected workspace's pipeline is paused (a strict freeze: every writer stops
-    /// and no stage advances until resume; reading runs on).
+    /// Whether the selected workspace's pipeline is paused (a strict freeze: every round on a
+    /// ticket stops and no stage advances until resume; reading outside a ticket runs on).
     fn paused(&self) -> bool {
         self.selected_workspace_info().is_some_and(|w| w.paused)
     }

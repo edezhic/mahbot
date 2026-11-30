@@ -790,15 +790,15 @@ impl Agent {
     }
 
     async fn run_turn(&mut self, messages: &[&str], resume: bool) -> anyhow::Result<String> {
-        // The freeze, read live at the one point every writer passes: a pause that landed after
-        // this run was decided — the registry's sweep cannot have reached it, and the agent being
-        // registered is no guarantee either — stops it here, before it writes anything. Reading and
-        // the Manager's triage are not writers, so a discovery pass or a separately launched
-        // analysis runs on, and the notice that explains the pause stays deliverable. A pause that
-        // cannot be read is no pause at all: nothing would lift it, so it is the fault it is.
-        let writes =
-            crate::work_unit::writes_folder(self.work.parent().as_ref(), self.role.as_str());
-        if writes {
+        // The freeze, read live at the one point every run it stops passes: a pause that landed
+        // after this run was decided — the registry's sweep cannot have reached it, and the agent
+        // being registered is no guarantee either — stops it here, before the work starts. The pause
+        // is wider than the folder's hold: it stops every round on a ticket, the reading analysis and
+        // verification stages included, while a discovery pass, the `analyze` tool's rounds and a
+        // research run's analysts run on, and the Manager's triage stays deliverable so the notice
+        // explaining the pause can be written. A pause that cannot be read is no pause at all:
+        // nothing would lift it, so it is the fault it is.
+        if crate::work_unit::stops_on_pause(self.work.parent().as_ref(), self.role.as_str()) {
             match crate::workspace::paused_now(&self.workspace.name).await {
                 Ok(false) => {}
                 Ok(true) => {

@@ -105,6 +105,12 @@ const PIPELINE_OCCUPIED_PHASES: &[TicketPhase] = &[
     TicketPhase::InSanitation,
 ];
 
+/// The working phases whose stage edits the tree: development and sanitation write, analysis and
+/// verification read. A writing stage is not dispatched while another editor holds the folder; a
+/// reading one is dispatched whatever the hold. The per-agent rule is
+/// [`crate::work_unit::holds_folder`]'s; this is the stage-level statement of the same line.
+const WRITING_PHASES: &[TicketPhase] = &[TicketPhase::InDevelopment, TicketPhase::InSanitation];
+
 /// The four phases the poll loop drives with phase jobs, in dispatch order.
 pub(crate) const WORKING_PHASES: &[TicketPhase] = &[
     TicketPhase::Analysis,
@@ -524,6 +530,14 @@ impl TicketPhase {
     #[must_use]
     pub fn is_pipeline_occupied(&self) -> bool {
         PIPELINE_OCCUPIED_PHASES.contains(self)
+    }
+
+    /// Whether the phase's stage edits the tree — the phases the workspace folder's single-writer
+    /// hold applies to. Development and sanitation write; analysis and verification only read, so
+    /// their rounds work beside an editor and never keep one out.
+    #[must_use]
+    pub fn edits_tree(&self) -> bool {
+        WRITING_PHASES.contains(self)
     }
 
     /// Human-readable label with spaces instead of underscores (e.g. `"in development"`).
@@ -2003,6 +2017,25 @@ pub(crate) fn archive_reply(result: Result<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folder's hold, at the stage level: development and sanitation edit the tree, analysis and
+    /// verification only read it. A stage's dispatch consults this, so a misclassification here
+    /// would either serialize two readers or let two editors into one folder.
+    #[test]
+    fn only_the_writing_stages_edit_the_tree() {
+        for phase in [TicketPhase::InDevelopment, TicketPhase::InSanitation] {
+            assert!(phase.edits_tree(), "{phase} writes the tree");
+        }
+        for phase in [
+            TicketPhase::Analysis,
+            TicketPhase::Verification,
+            TicketPhase::Planning,
+            TicketPhase::Queued,
+            TicketPhase::Backlog,
+        ] {
+            assert!(!phase.edits_tree(), "{phase} reads the tree");
+        }
+    }
 
     /// The `/board` line format is pinned: the channel's HTML conversion relies on it, and a drift
     /// here would silently change the listing the owner reads.

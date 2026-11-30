@@ -486,9 +486,9 @@ pub(crate) async fn dispatch(
     let folder = place.as_ref().unwrap_or(origin);
     let dispatched = match step.addressee {
         Addressee::Worker => {
-            // A single worker run in an occupied folder fails the chain: one writer holds a folder
-            // at a time — every role but the Manager, not just another chain — and a step only
-            // waits its turn in its own chain's folder.
+            // A single worker run in an occupied folder fails the chain: one agent that edits the
+            // tree holds a folder at a time — not just another chain — and a step only waits its
+            // turn in its own chain's folder.
             match BusyFolder::Chain(chain).check(folder, None).await {
                 Ok(()) => {
                     crate::tools::implement::hand_over_chain_round(

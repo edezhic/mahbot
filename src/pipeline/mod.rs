@@ -17,12 +17,14 @@
 //! dispatch latch — the only in-memory state is the running-body registry
 //! ([`PHASE_BODIES_RUNNING`]), a runtime-transport guard that stops a second
 //! phase body from being spawned on the same job during the pre-roster window.
-//! The poll step's job/claim gate ([`process_single_workspace`]) runs the ticket
-//! pipeline only for a workspace that is unpaused, past its first discovery, has a confirmed
-//! profile and whose folder no other writer holds: a freeze, a workspace whose discovery has not
-//! run or has failed, a profile the owner has not confirmed and a folder another writer is working
-//! in all hold every claim and job creation. A workspace being re-analysed is NOT held out: reading
-//! takes no hold, so a pass over the folder and the pipeline run side by side. The discovery itself
+//! The poll step's gate ([`process_single_workspace`]) runs the ticket
+//! pipeline only for a workspace that is unpaused, past its first discovery and staffed with a
+//! confirmed profile: a freeze, a workspace whose discovery has not run or has failed and a profile
+//! the owner has not confirmed all hold every claim and job creation. The folder's single-writer
+//! hold is narrower and is asked only where an editor would start — the `Queued -> InDevelopment`
+//! claim and a writing stage's dispatch — so a ticket being analysed or verified neither keeps a
+//! writer out nor waits for one. A workspace being re-analysed is NOT held out: reading takes no
+//! hold, so a pass over the folder and the pipeline run side by side. The discovery itself
 //! and the manager/maintainer/auxiliary agents are not gated by it. A workspace holding a failed
 //! ticket awaiting Manager triage skips the `Queued -> InDevelopment` claim (enforced inside the
 //! claim predicate, not here); every other puller step still runs.
@@ -217,12 +219,12 @@ async fn process_single_workspace(ws: Workspace) {
         return;
     }
 
-    // The gate: an unconfirmed profile, or a folder another writer holds, means no claim and no
-    // phase job this round — the work waits and the workspace's state says so. A hold is bounded by
-    // its holder's own run and by `FOLDER_HOLD_CEILING`, so a leaked registration cannot block a
-    // workspace for the life of the process.
+    // The pipeline's own gate: an unconfirmed profile means no claim and no phase job this round —
+    // the work waits and the workspace's state says so. The folder's single-writer hold is not a
+    // gate on the workspace: a reading stage neither waits for a writer nor keeps one out, so only
+    // the two decisions that start an editor consult it (below).
     let read = crate::workspace_profile::read(&ws);
-    if let Some(reason) = crate::workspace::pipeline_gate(&ws, &read) {
+    if let Some(reason) = crate::workspace::pipeline_gate(&read) {
         tracing::debug!(
             workspace = %ws.name,
             reason = %reason,
@@ -230,12 +232,20 @@ async fn process_single_workspace(ws: Workspace) {
         );
         return;
     }
+    // The folder's hold, read once for the round: only an agent that edits the tree holds it, so a
+    // ticket being analysed or verified is never a holder. Bounded by its holder's own run and by
+    // `FOLDER_HOLD_CEILING`, so a leaked registration cannot block a workspace for the life of the
+    // process.
+    let folder_free = crate::agent::registry::AGENT_REGISTRY
+        .folder_holder(ws.as_path(), &[])
+        .is_none();
+
     // 1. Pipeline claims — atomic source→target transitions.
-    run_claim_pipeline(&ws).await;
+    run_claim_pipeline(&ws, folder_free).await;
 
     // 2. Puller job-creation — every ticket in a working phase gets a phase
     // job (created once, unique indexed); the phase body runs the stage.
-    dispatch_working_phases(&ws).await;
+    dispatch_working_phases(&ws, folder_free).await;
 }
 
 /// Claim a pending workspace into its first discovery, returning the fresh
@@ -269,8 +279,8 @@ async fn pickup_pending_workspace(ws: &Workspace) -> Option<Workspace> {
 /// agents. Returns `Some((discovery_generation, discover_diagnostics))` when
 /// the workspace was atomically claimed, `None` when it must stay pending.
 ///
-/// Nothing about a writer holds a first discovery back: it is reading, so neither a pause nor
-/// another writer in the folder refuses it. The born-paused latch the old build left on non-ready
+/// Nothing about an editor holds a first discovery back: it is reading, so neither a pause nor an
+/// editor in the folder refuses it. The born-paused latch the old build left on non-ready
 /// rows is retired by the migration that introduced the profile, so a pause seen here is the
 /// owner's and holds the ticket pipeline once the discovery is done.
 async fn pickup_claim(ws: &Workspace) -> Option<(i64, bool)> {
@@ -315,6 +325,30 @@ async fn pickup_claim(ws: &Workspace) -> Option<(i64, bool)> {
     Some((generation, discover_diagnostics))
 }
 
+/// The stages whose phase jobs this round may create or re-drive. A writing stage (development,
+/// sanitation) waits while another editor holds the folder — two agents that edit the tree cannot
+/// work in one folder at once — and a reading stage (analysis, verification) is dispatched beside
+/// one: its agents edit nothing, so they work beside a writer.
+fn dispatchable_stages(
+    tickets: Vec<(TicketPhase, Ticket)>,
+    folder_free: bool,
+) -> Vec<(TicketPhase, Ticket)> {
+    tickets
+        .into_iter()
+        .filter(|(phase, ticket)| {
+            if folder_free || !phase.edits_tree() {
+                return true;
+            }
+            debug!(
+                ticket = %ticket.id,
+                phase = %phase,
+                "Workspace folder held by another editor — this writing stage waits"
+            );
+            false
+        })
+        .collect()
+}
+
 /// Create a phase job (and spawn its body) for every ticket in a working phase
 /// that has no launched phase job. The unique `(kind, ticket_id)` index makes
 /// the create-once claim atomic.
@@ -322,7 +356,7 @@ async fn pickup_claim(ws: &Workspace) -> Option<(i64, bool)> {
 /// Uses a single snapshot of the working-phase tickets
 /// ([`board::list_working_tickets`]) per poll tick, then iterates them in
 /// phase-major dispatch order.
-async fn dispatch_working_phases(ws: &Workspace) {
+async fn dispatch_working_phases(ws: &Workspace, folder_free: bool) {
     let conn = &crate::session::store().conn;
     let tickets = match board().list_working_tickets(&ws.name).await {
         Ok(t) => t,
@@ -331,7 +365,7 @@ async fn dispatch_working_phases(ws: &Workspace) {
             return;
         }
     };
-    for (phase, ticket) in tickets {
+    for (phase, ticket) in dispatchable_stages(tickets, folder_free) {
         match crate::jobs::find_phase_job(conn, &ticket.id, phase).await {
             Ok(Some(job)) => {
                 // Re-drive a phase job whose body is NOT running: a crash
@@ -490,6 +524,11 @@ fn spawn_phase_body(phase: TicketPhase, ticket: Arc<Ticket>, ws: Workspace, job_
 /// The single prompt-driven claim pipeline: Backlog→Analysis (5s grace) and
 /// Queued→InDevelopment (pipeline-occupancy and failed-sibling gates enforced).
 ///
+/// `folder_free` says no other agent edits the workspace folder. The Backlog→Analysis claim is
+/// reading, so a writer never holds it back — a ticket is analysed beside one. The
+/// Queued→InDevelopment claim starts an editor, so it waits for the folder to be free: that, and
+/// the single-occupancy rule the claim itself enforces, are what keep two editors out of one folder.
+///
 /// Each claim is gated on a read-only existence probe over the SAME predicate
 /// as the claim (shared `claim_candidate_where` builder, shared
 /// now/cutoff — no one-tick false negative). The probe is a best-effort cost
@@ -498,7 +537,7 @@ fn spawn_phase_body(phase: TicketPhase, ticket: Arc<Ticket>, ws: Workspace, job_
 /// claim waits at most one 100ms tick. Probe errors MUST fail open
 /// (`unwrap_or(true)`), because a false negative would skip a real claim and
 /// stall the pipeline.
-async fn run_claim_pipeline(ws: &Workspace) {
+async fn run_claim_pipeline(ws: &Workspace, folder_free: bool) {
     // Compute the claim-time clock once per round and share it with the probes
     // AND the claims, so a probe and its claim can never evaluate eligibility
     // against a different instant.
@@ -515,10 +554,11 @@ async fn run_claim_pipeline(ws: &Workspace) {
     {
         info!(ticket = %ticket.id, workspace = %ws.name, "Claimed Backlog → Analysis");
     }
-    if board()
-        .queued_claim_candidate_exists(&ws.name)
-        .await
-        .unwrap_or(true)
+    if folder_free
+        && board()
+            .queued_claim_candidate_exists(&ws.name)
+            .await
+            .unwrap_or(true)
         && let Ok(Some(ticket)) = board().claim_queued_for_development(&ws.name, now).await
     {
         info!(ticket = %ticket.id, workspace = %ws.name, "Claimed Queued → InDevelopment");
@@ -818,7 +858,7 @@ async fn pause_freezing(ticket: &Ticket, job_id: &str) {
 }
 
 fn paused_workspace_sentence() -> &'static str {
-    "every writer stops and no pipeline stage advances until the workspace is resumed"
+    "every round on a ticket stops and no pipeline stage advances until the workspace is resumed"
 }
 
 /// The `{{workspace_status}}` fragment of the failed-ticket notice: whether the workspace is

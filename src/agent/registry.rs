@@ -349,21 +349,24 @@ impl AgentRegistry {
         self.cancel_matching(|entry| entry.handle.ticket_id.as_deref() == Some(ticket_id));
     }
 
-    /// Cancel every agent writing to a `workspace_name` as a workspace-pause (strict freeze):
+    /// Cancel every agent a pause stops in a `workspace_name` as a workspace-pause (strict freeze):
     /// sets the pause-stop flag on each WITHOUT firing its cancel token, so its current round
     /// finishes and it stops cooperatively at the next LLM round boundary. The flag lets the
     /// failure classifier treat a frozen run as a FREEZE (leave the ticket for unpause), not a
     /// failure or a cancellation.
     ///
-    /// Every writer is reached — a stage round, a branch launch, the maintainer, whether or not it
-    /// holds a ticket — and nothing else is: reading never stops on a freeze, and the Manager's
-    /// triage is exempt, because the notice that explains the pause has to be deliverable.
+    /// Every round on a ticket is reached — the reading analysis and verification stages included —
+    /// as is a branch launch, a chain step and the maintainer, whether or not any of them holds the
+    /// folder; the hold is narrower, and a pause is not. Reading outside a ticket never stops on a
+    /// freeze: a discovery pass, the `analyze` tool's rounds and a research run's analysts run on,
+    /// and the Manager's triage is exempt, because the notice that explains the pause has to be
+    /// deliverable.
     pub fn cancel_by_workspace_pause(&self, workspace_name: &str) {
         let mut changed = false;
         {
             let map = self.inner.lock().unwrap_poison();
             for entry in map.values() {
-                if entry.handle.workspace_name == workspace_name && holds_folder(&entry.handle) {
+                if entry.handle.workspace_name == workspace_name && stops_on_pause(&entry.handle) {
                     changed |= entry.stop.fire(crate::stop::StopReason::Paused);
                 }
             }
@@ -427,8 +430,9 @@ impl AgentRegistry {
     }
 
     /// The agent holding `folder` for a group other than `excluded_groups` — the single-writer
-    /// rule every launch and the pipeline's claim consult. Path equality is component-based, so
-    /// a stored trailing separator is not a different folder.
+    /// rule every launch, the pipeline's development claim and the owner-facing status consult.
+    /// Only an agent that edits the tree holds; a reading run is never found here. Path equality is
+    /// component-based, so a stored trailing separator is not a different folder.
     #[must_use]
     pub fn folder_holder(&self, folder: &Path, excluded_groups: &[&str]) -> Option<AgentHandle> {
         Self::holder_among(self.list(), folder, excluded_groups)
@@ -503,9 +507,11 @@ impl Drop for ActivityGuard {
 
 /// The group key of one run, from its parent invocation: the one identity folder occupancy and
 /// group cancellation share. A run with no parent invocation — a direct chat, a discovery or
-/// maintenance pass, a command-line dispatch — is its own group, and a parentless run counts as a
-/// holder (a writer) unless it is the discovery pass or the Manager's own triage; the maintainer is
-/// a writer. A synchronous round inside a stage round inherits its caller's key through
+/// maintenance pass, a command-line dispatch — is its own group. Whether that group holds the
+/// workspace folder is not decided here: [`crate::work_unit::holds_folder`] asks it of the run's
+/// work and role, so a parentless reader — the discovery pass, the maintainer, the Manager's own
+/// triage — holds nothing, and so does a reading round under a ticket. A synchronous round inside a
+/// stage round inherits its caller's key through
 /// [`CURRENT_TOOL_PARENT_KEY`](crate::agent::CURRENT_TOOL_PARENT_KEY), so it is part of that work
 /// rather than a second writer; a *launched* worker or custom branch registers as
 /// [`ParentKey::Launch`] and is therefore its own group — the second writer the launch rule refuses.
@@ -513,11 +519,18 @@ pub(crate) fn group_key(parent: Option<&ParentKey>, agent_id: &str) -> String {
     parent.map_or_else(|| format!("agent:{agent_id}"), ParentKey::group)
 }
 
-/// Whether a role takes the workspace folder's single-writer hold and is stopped by a workspace
-/// freeze — [`crate::work_unit::writes_folder`] asked of a registry entry, which is where the same
-/// rule is applied to live runs. Reading and the Manager's triage are not writers.
+/// Whether a role takes the workspace folder's single-writer hold —
+/// [`crate::work_unit::holds_folder`] asked of a registry entry, which is where the same rule is
+/// applied to live runs. Only a run that edits the tree holds; a reader holds nothing.
 fn holds_folder(agent: &AgentHandle) -> bool {
-    crate::work_unit::writes_folder(agent.parent_key.as_ref(), &agent.role)
+    crate::work_unit::holds_folder(agent.parent_key.as_ref(), &agent.role)
+}
+
+/// Whether a workspace freeze stops this run — [`crate::work_unit::stops_on_pause`] asked of a
+/// registry entry. A pause stops every round on a ticket, the reading analysis and verification
+/// stages included, which is where it is wider than the folder's hold.
+fn stops_on_pause(agent: &AgentHandle) -> bool {
+    crate::work_unit::stops_on_pause(agent.parent_key.as_ref(), &agent.role)
 }
 
 pub static AGENT_REGISTRY: LazyLock<AgentRegistry> = LazyLock::new(AgentRegistry::default);
@@ -1010,11 +1023,12 @@ mod tests {
         );
     }
 
-    /// A freeze reaches every writer, including a branch started without a ticket; the Manager's
-    /// triage is the one exemption, because the notice that explains the pause must be delivered.
-    /// Reading is not a writer at all: a discovery pass and a separately launched analysis run on.
+    /// A freeze reaches every round a ticket holds, the reading analysis and verification stages
+    /// included, and a branch started without a ticket; the Manager's triage is the one exemption,
+    /// because the notice that explains the pause must be delivered. Reading outside a ticket is not
+    /// stopped at all: a discovery pass and a separately launched analysis run on.
     #[test]
-    fn a_pause_reaches_every_writer_and_no_reader() {
+    fn a_pause_reaches_every_ticket_round_and_no_free_reader() {
         let suffix = crate::generate_suffix();
         let folder = format!("/tmp/freeze_{suffix}");
         let ws_name = format!("freeze_ws_{suffix}");
@@ -1022,6 +1036,9 @@ mod tests {
         let manager = format!("manager_{suffix}");
         let discovery = format!("discovery_{suffix}");
         let analyst = format!("analyst_{suffix}");
+        let maintainer = format!("maintainer_{suffix}");
+        let stage_analyst = format!("stage_analyst_{suffix}");
+        let reviewer = format!("reviewer_{suffix}");
         let branch_gen = register_role(
             &branch,
             "custom",
@@ -1032,6 +1049,8 @@ mod tests {
         );
         let manager_gen = register_role(&manager, "manager", &ws_name, &folder, None, None);
         let discovery_gen = register_role(&discovery, "discovery", &ws_name, &folder, None, None);
+        let maintainer_gen =
+            register_role(&maintainer, "maintainer", &ws_name, &folder, None, None);
         let analyst_gen = register_role(
             &analyst,
             "analyst",
@@ -1039,6 +1058,22 @@ mod tests {
             &folder,
             None,
             Some(ParentKey::AnalyzeRound("freeze_round".to_string())),
+        );
+        let stage_analyst_gen = register_role(
+            &stage_analyst,
+            "analyst",
+            &ws_name,
+            &folder,
+            None,
+            Some(ParentKey::Ticket("freeze_ticket".to_string())),
+        );
+        let reviewer_gen = register_role(
+            &reviewer,
+            "reviewer",
+            &ws_name,
+            &folder,
+            None,
+            Some(ParentKey::Ticket("freeze_ticket".to_string())),
         );
 
         AGENT_REGISTRY.cancel_by_workspace_pause(&ws_name);
@@ -1054,6 +1089,11 @@ mod tests {
             paused(&branch),
             "a ticket-less branch is a writer and freezes"
         );
+        assert!(
+            paused(&stage_analyst) && paused(&reviewer),
+            "the reading stages of a ticket stop on a pause even though they hold no folder"
+        );
+        assert!(paused(&maintainer), "the maintainer's pass stops");
         assert!(!paused(&manager), "the Manager's triage stays exempt");
         assert!(
             !paused(&discovery),
@@ -1068,7 +1108,10 @@ mod tests {
             (&branch, branch_gen),
             (&manager, manager_gen),
             (&discovery, discovery_gen),
+            (&maintainer, maintainer_gen),
             (&analyst, analyst_gen),
+            (&stage_analyst, stage_analyst_gen),
+            (&reviewer, reviewer_gen),
         ] {
             AGENT_REGISTRY.deregister(agent_id, generation);
         }

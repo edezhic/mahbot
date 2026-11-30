@@ -573,7 +573,7 @@ async fn run_claim_pipeline_claims_new_work() {
     let backlog_id = make_ticket(store, &ws, "Backlog", TicketPhase::Backlog).await;
     let queued_id = make_ticket(store, &ws, "Queued", TicketPhase::Queued).await;
 
-    super::run_claim_pipeline(&ws).await;
+    super::run_claim_pipeline(&ws, true).await;
 
     assert_eq!(
         crate::util::test::expect_ticket_phase(store, &backlog_id).await,
@@ -1455,7 +1455,7 @@ async fn full_pipeline_lifecycle_backlog_to_done_with_skip_review_and_dirty_comm
         &crate::address::AgentAddress::manager(&ws.name).id(),
     );
 
-    super::run_claim_pipeline(&ws).await;
+    super::run_claim_pipeline(&ws, true).await;
     assert_eq!(
         expect_ticket_phase(store, &id).await,
         TicketPhase::Analysis,
@@ -1503,7 +1503,7 @@ async fn full_pipeline_lifecycle_backlog_to_done_with_skip_review_and_dirty_comm
         )
         .await
         .unwrap();
-    super::run_claim_pipeline(&ws).await;
+    super::run_claim_pipeline(&ws, true).await;
     assert_eq!(
         expect_ticket_phase(store, &id).await,
         TicketPhase::InDevelopment,
@@ -2770,7 +2770,7 @@ async fn reset_round_cleanup_puller_recreates_job_and_engineer_session_stable() 
     {
         let fake = fake_clean_participants(3);
         let _seam = crate::util::test::install_retry_seam(fake);
-        super::dispatch_working_phases(&ws).await;
+        super::dispatch_working_phases(&ws, true).await;
         assert!(
             expect_phase_job(store, &aid, TicketPhase::Analysis)
                 .await
@@ -2859,7 +2859,7 @@ async fn reset_round_cleanup_puller_recreates_job_and_engineer_session_stable() 
             .ok("implemented")
             .ok(r#"{"items":["done"],"summary":"ok"}"#);
         let _seam = crate::util::test::install_retry_seam(fake);
-        super::dispatch_working_phases(&ws).await;
+        super::dispatch_working_phases(&ws, true).await;
         assert!(
             expect_phase_job(store, &eid, TicketPhase::InDevelopment)
                 .await
@@ -3969,10 +3969,12 @@ async fn an_unconfirmed_profile_waits_before_claiming() {
     );
 }
 
-/// The folder's single-writer hold reaches the pipeline: a folder another group holds is not
-/// claimed, the ticket stays where it is, and the state says the workspace is waiting.
+/// The folder's single-writer hold reaches the pipeline where it must, and only there: a folder
+/// another editor holds is not taken into development and its writing stages are not dispatched,
+/// while the reading claim (Backlog → Analysis) goes through beside it and the state says the
+/// workspace is waiting.
 #[tokio::test]
-async fn a_folder_held_by_another_writer_waits_before_claiming() {
+async fn a_folder_held_by_another_writer_waits_before_claiming_development() {
     let _guard = STORE_LOCK.lock().await;
     init_management_test_stores().await;
     let store = crate::pipeline::board::store();
@@ -3981,8 +3983,30 @@ async fn a_folder_held_by_another_writer_waits_before_claiming() {
         .set_status(&ws.name, &WorkspaceStatus::Ready)
         .await
         .unwrap();
-    let id = make_ticket(store, &ws, "Held work", TicketPhase::Backlog).await;
-    age_ticket_past_grace(store, &id).await;
+    let queued = make_ticket(store, &ws, "Held work", TicketPhase::Queued).await;
+    let backlog = make_ticket(store, &ws, "Read beside it", TicketPhase::Backlog).await;
+    age_ticket_past_grace(store, &backlog).await;
+    // The analysis round the claim creates is reading, and this test is not about it: a job with a
+    // launched roster row keeps the dispatch arm from spawning a real body.
+    let analysis_job = crate::generate_id();
+    spawn_phase_job(
+        &analysis_job,
+        &ws,
+        &backlog,
+        TicketPhase::Analysis,
+        crate::Role::Analyst,
+        "analysis",
+    )
+    .await;
+    crate::jobs::upsert_job_agent(
+        &crate::session::store().conn,
+        &analysis_job,
+        "held_folder_ws_analyst_roster",
+        crate::jobs::AgentKind::Analyst,
+        crate::outcome::Outcome::Running,
+    )
+    .await
+    .unwrap();
 
     let branch = format!("branch_{}", crate::generate_suffix());
     let generation = crate::agent::registry::AGENT_REGISTRY.register(
@@ -3996,9 +4020,14 @@ async fn a_folder_held_by_another_writer_waits_before_claiming() {
     );
     poll_once(&ws.name).await;
     assert_eq!(
-        expect_ticket_phase(store, &id).await,
-        TicketPhase::Backlog,
-        "a held folder must not claim"
+        expect_ticket_phase(store, &queued).await,
+        TicketPhase::Queued,
+        "a held folder must not claim a development round"
+    );
+    assert_eq!(
+        expect_ticket_phase(store, &backlog).await,
+        TicketPhase::Analysis,
+        "and the reading claim goes through beside the holder"
     );
     let live = crate::workspace::store()
         .get_by_name(&ws.name)
@@ -4006,18 +4035,48 @@ async fn a_folder_held_by_another_writer_waits_before_claiming() {
         .unwrap()
         .unwrap();
     assert!(
-        crate::workspace::status_reason(&live, &crate::workspace_profile::read(&live))
-            .is_some_and(|reason| reason.contains("waiting for a custom role to finish")),
-        "the workspace says it is waiting for the other writer"
+        crate::workspace::status_reason(&live, &crate::workspace_profile::read(&live)).is_some_and(
+            |reason| reason.contains(
+                "a custom role is editing the folder, so development and sanitation wait"
+            )
+        ),
+        "the workspace says what the other writer holds back"
     );
 
-    // Free again: the claim goes through.
+    // Free again: the claim goes through. Claimed directly, so the round's dispatch arm does not
+    // spawn a real development body.
     crate::agent::registry::AGENT_REGISTRY.deregister(&branch, generation);
-    let job_id = crate::generate_id();
+    super::run_claim_pipeline(&ws, true).await;
+    assert_eq!(
+        expect_ticket_phase(store, &queued).await,
+        TicketPhase::InDevelopment,
+        "a free folder claims again"
+    );
+}
+
+/// The symmetric rule's first half: a reader holds nothing, so a ticket being analysed does not keep
+/// the queue where it is — a queued ticket is taken into development beside it, while the analysis
+/// round runs on.
+#[tokio::test]
+async fn a_ticket_being_analysed_does_not_hold_the_queue_back() {
+    let _guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    let store = crate::pipeline::board::store();
+    let ws = create_test_workspace("/tmp/analysing_ws", "analysing_ws").await;
+    crate::workspace::store()
+        .set_status(&ws.name, &WorkspaceStatus::Ready)
+        .await
+        .unwrap();
+    let queued = make_ticket(store, &ws, "Queued beside analysis", TicketPhase::Queued).await;
+    let analysing = make_ticket(store, &ws, "Being analysed", TicketPhase::Analysis).await;
+
+    // The round in analysis: a live job with a launched roster row, so neither the re-drive nor the
+    // dispatch arm spawns a real body.
+    let analysis_job = crate::generate_id();
     spawn_phase_job(
-        &job_id,
+        &analysis_job,
         &ws,
-        &id,
+        &analysing,
         TicketPhase::Analysis,
         crate::Role::Analyst,
         "analysis",
@@ -4025,24 +4084,160 @@ async fn a_folder_held_by_another_writer_waits_before_claiming() {
     .await;
     crate::jobs::upsert_job_agent(
         &crate::session::store().conn,
-        &job_id,
-        "held_folder_ws_analyst_roster",
+        &analysis_job,
+        "analysing_ws_analyst_roster",
         crate::jobs::AgentKind::Analyst,
         crate::outcome::Outcome::Running,
     )
     .await
     .unwrap();
+    // The same for the development round the claim creates, which this test is not about.
+    let development_job = crate::generate_id();
+    spawn_phase_job(
+        &development_job,
+        &ws,
+        &queued,
+        TicketPhase::InDevelopment,
+        crate::Role::Engineer,
+        "implement",
+    )
+    .await;
+    crate::jobs::upsert_job_agent(
+        &crate::session::store().conn,
+        &development_job,
+        "analysing_ws_engineer_roster",
+        crate::jobs::AgentKind::Engineer,
+        crate::outcome::Outcome::Running,
+    )
+    .await
+    .unwrap();
+
+    // The analysis stage's own agent, registered as the pipeline registers it.
+    let analyst = format!("analyst_{}", crate::generate_suffix());
+    let generation = crate::agent::registry::AGENT_REGISTRY.register(
+        analyst.clone(),
+        crate::Role::Analyst.as_str().to_string(),
+        None,
+        &ws,
+        std::sync::Arc::new(crate::stop::Stop::default()),
+        Some(crate::agent::registry::ParentKey::Ticket(analysing.clone())),
+        None,
+    );
+    assert!(
+        crate::agent::registry::AGENT_REGISTRY
+            .folder_holder(ws.as_path(), &[])
+            .is_none(),
+        "an analysis round reads the folder: it holds nothing"
+    );
+
     poll_once(&ws.name).await;
     assert_eq!(
-        expect_ticket_phase(store, &id).await,
+        expect_ticket_phase(store, &queued).await,
+        TicketPhase::InDevelopment,
+        "a ticket being analysed must not hold the queue back"
+    );
+    assert_eq!(
+        expect_ticket_phase(store, &analysing).await,
         TicketPhase::Analysis,
-        "a free folder claims again"
+        "and the analysis round runs on beside it"
+    );
+    let live = crate::workspace::store()
+        .get_by_name(&ws.name)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::workspace::status_reason(&live, &crate::workspace_profile::read(&live)).is_none(),
+        "a reader is not another writer for the listing"
+    );
+
+    crate::agent::registry::AGENT_REGISTRY.deregister(&analyst, generation);
+}
+
+/// The symmetric rule's second half, from the pipeline's side: a writing stage is not dispatched
+/// while another editor holds the folder — two editors in one folder overwrite each other's edits.
+/// A reading stage is dispatched regardless; its side of the gate is
+/// [`a_reading_stage_is_dispatched_beside_a_held_folder`]'s, because dispatching one here would run
+/// a real round.
+#[tokio::test]
+async fn a_writing_stage_is_not_dispatched_onto_a_held_folder() {
+    let _guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    let store = crate::pipeline::board::store();
+    let ws = create_test_workspace("/tmp/held_dispatch_ws", "held_dispatch_ws").await;
+    crate::workspace::store()
+        .set_status(&ws.name, &WorkspaceStatus::Ready)
+        .await
+        .unwrap();
+    let id = make_ticket(store, &ws, "Held dispatch", TicketPhase::InDevelopment).await;
+
+    let branch = format!("branch_{}", crate::generate_suffix());
+    let generation = crate::agent::registry::AGENT_REGISTRY.register(
+        branch.clone(),
+        crate::Role::Custom.as_str().to_string(),
+        None,
+        &ws,
+        std::sync::Arc::new(crate::stop::Stop::default()),
+        Some(crate::agent::registry::ParentKey::Launch(branch.clone())),
+        None,
+    );
+    poll_once(&ws.name).await;
+    assert!(
+        expect_phase_job(store, &id, TicketPhase::InDevelopment)
+            .await
+            .is_none(),
+        "a writing stage waits for the folder to be free"
+    );
+
+    crate::agent::registry::AGENT_REGISTRY.deregister(&branch, generation);
+}
+
+/// The reading half of the dispatch gate: while an editor holds the folder, a reading stage's phase
+/// job is still created — analysis and verification work beside the holder — and only a writing
+/// stage waits for the folder to be free.
+#[test]
+fn a_reading_stage_is_dispatched_beside_a_held_folder() {
+    let dispatched = |folder_free: bool| -> Vec<TicketPhase> {
+        super::dispatchable_stages(
+            [
+                TicketPhase::Analysis,
+                TicketPhase::Verification,
+                TicketPhase::InDevelopment,
+                TicketPhase::InSanitation,
+            ]
+            .into_iter()
+            .map(|phase| {
+                (
+                    phase,
+                    crate::util::test::TicketFixture::new("dispatch_gate", phase).build(),
+                )
+            })
+            .collect(),
+            folder_free,
+        )
+        .into_iter()
+        .map(|(phase, _)| phase)
+        .collect()
+    };
+    assert_eq!(
+        dispatched(false),
+        vec![TicketPhase::Analysis, TicketPhase::Verification],
+        "a reader is dispatched beside an editor; a writing stage waits for the folder"
+    );
+    assert_eq!(
+        dispatched(true),
+        vec![
+            TicketPhase::Analysis,
+            TicketPhase::Verification,
+            TicketPhase::InDevelopment,
+            TicketPhase::InSanitation,
+        ],
+        "a free folder dispatches every stage"
     );
 }
 
 /// The workspace's own stage work holds the folder without making the workspace look idle: the
-/// owner-facing answer stays silent (the workspace is working), while the pipeline's own gate
-/// still refuses to start anything else.
+/// owner-facing answer stays silent, because that work is the workspace working.
 #[tokio::test]
 async fn the_workspaces_own_stage_work_is_not_reported_as_waiting() {
     let _guard = STORE_LOCK.lock().await;
@@ -4070,10 +4265,6 @@ async fn the_workspaces_own_stage_work_is_not_reported_as_waiting() {
         crate::workspace::status_reason(&live, &crate::workspace_profile::read(&live)).is_none(),
         "the workspace's own stage work is the workspace working, not waiting: {:?}",
         crate::workspace::status_reason(&live, &crate::workspace_profile::read(&live))
-    );
-    assert!(
-        crate::workspace::pipeline_gate(&live, &crate::workspace_profile::read(&live)).is_some(),
-        "the pipeline starts nothing else while its own stage holds the folder"
     );
 
     crate::agent::registry::AGENT_REGISTRY.deregister(&branch, generation);

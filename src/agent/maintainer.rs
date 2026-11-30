@@ -41,10 +41,10 @@ struct StoredMaintainerRecommendations {
     generated_at: String,
 }
 
-/// Whether a workspace gets a maintainer run this cycle. The maintainer writes the code, so a
-/// freeze reaches it, and the folder's single-writer hold makes a run wait for the writer already
-/// there and retry on a later cycle. A pass over the folder does not hold it, so a workspace being
-/// re-analysed is maintained; one whose first discovery has not run, or has failed, has nothing to
+/// Whether a workspace gets a maintainer run this cycle. The maintainer reads the tree and files
+/// tickets, so it holds nothing and waits for nothing: a run beside an editor is safe, and a pass
+/// over the folder does not hold it either, so a workspace being re-analysed is maintained. A
+/// freeze still stops it, and one whose first discovery has not run, or has failed, has nothing to
 /// maintain yet.
 fn should_run_maintainer(ws: &Workspace) -> bool {
     if !ws.maintenance_enabled {
@@ -59,13 +59,6 @@ fn should_run_maintainer(ws: &Workspace) -> bool {
     }
     if ws.paused {
         debug!(workspace = %ws.name, "Maintainer: skipping — workspace paused");
-        return false;
-    }
-    if crate::agent::registry::AGENT_REGISTRY
-        .folder_holder(ws.as_path(), &[])
-        .is_some()
-    {
-        debug!(workspace = %ws.name, "Maintainer: skipping — folder held by another writer");
         return false;
     }
     true

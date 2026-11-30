@@ -19,9 +19,10 @@
 //! same holders may ask for the answer as JSON with `extract`, which replaces it
 //! ([`crate::extract`]). No other holder declares either argument.
 //!
-//! Every call that would start a worker or a custom role first refuses a folder any other writer
-//! already holds: every role but the Manager counts, the admin Assistant included, and the refusal
-//! names which (see [`crate::launch::FolderHeld`]).
+//! Every call that would start a worker or a custom role first refuses a folder another agent that
+//! edits the tree already holds — the engineer, the sanitation step, the admin Assistant, another
+//! worker or a custom role; a reading run holds nothing, so a ticket being analysed or verified
+//! never refuses one — and the refusal names which (see [`crate::launch::FolderHeld`]).
 
 use crate::prompt::load_prompt;
 use crate::tools::Tool;

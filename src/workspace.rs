@@ -850,19 +850,53 @@ fn workspace_from_row(row: &db::Row) -> anyhow::Result<Workspace> {
     })
 }
 
+/// The one sentence an unconfirmed profile says, in both voices — the owner-facing listing line and
+/// the pipeline's gate.
+const UNCONFIRMED_PROFILE_WAIT: &str = "waiting for its profile to be confirmed";
+
 /// The workspace's status as the owner is shown it in one listing line: an unconfirmed profile, a
-/// confirmed profile this build cannot read, or another writer holding the folder. A workspace
-/// whose own stage or maintainer holds the folder is working, not waiting, so that hold is not
-/// reported — a second writer beside it still is. Reading never holds anything, so a pass over the
-/// folder is never a wait. The invalid-profile report is a report, not a wait: it never stops the
-/// pipeline, which is why the name says status rather than why.
+/// confirmed profile this build cannot read, or another agent that edits the tree holding the
+/// folder. A workspace whose own stage work holds the folder is working, not waiting, so that hold
+/// is not reported — a second writer beside it still is. Reading never holds anything, so a pass
+/// over the folder, an analysis and a verification round are never a wait. The invalid-profile
+/// report is a report, not a wait: it never stops the pipeline, which is why the name says status
+/// rather than why. A held folder names what it holds back — development and sanitation — because
+/// the listing would otherwise read idle while analysis and verification still run; `show`'s
+/// pipeline line carries the same sentence.
 #[must_use]
 pub(crate) fn status_reason(ws: &Workspace, read: &ProfileRead) -> Option<String> {
-    wait_reason(ws, read, false)
+    match read.state {
+        // One short phrase, because a listing line carries it — the fuller status, including how to
+        // confirm, is what `workspace profile` prints.
+        ProfileState::Unconfirmed => return Some(UNCONFIRMED_PROFILE_WAIT.to_string()),
+        // A report, not a wait: the workspace runs on the default, which the owner has to be told —
+        // the parse error stays in `show` and `workspace profile`, a listing line only says what
+        // state it is, and nothing is logged from a read.
+        ProfileState::Invalid(_) => {
+            return Some("its confirmed profile is invalid — running on the default".to_string());
+        }
+        ProfileState::Confirmed => {}
+    }
+    editing_holder(ws)
+        .map(|holder| format!("{holder} is editing the folder, so development and sanitation wait"))
 }
 
-/// Whether the workspace is paused as it stands now — the live read every writer takes at the
-/// moment it starts, so a pause landing between a decision and the work stops it. `false` for a
+/// How the agent editing `ws`'s folder for a group other than the workspace's own work reads in a
+/// sentence ([`holder_name`]) — `None` when no editor is inside, or the workspace's own stage is the
+/// only one. A reading run never appears: it holds nothing. This is the owner-facing fact only;
+/// nothing about it gates work.
+#[must_use]
+pub(crate) fn editing_holder(ws: &Workspace) -> Option<String> {
+    let agents = crate::agent::registry::AGENT_REGISTRY.list();
+    let own_work = own_work_groups(&agents, ws);
+    let excluded: Vec<&str> = own_work.iter().map(String::as_str).collect();
+    let holder =
+        crate::agent::registry::AgentRegistry::holder_among(agents, ws.as_path(), &excluded)?;
+    Some(holder_name(&holder.role))
+}
+
+/// Whether the workspace is paused as it stands now — the live read every run a pause stops takes at
+/// the moment it starts, so a pause landing between a decision and the work stops it. `false` for a
 /// name with no managed row: a personal workspace cannot be paused. The read is retried once; a
 /// pause that still cannot be read is an `Err`, which is neither a pause — nothing would ever lift
 /// that — nor permission to write.
@@ -897,103 +931,59 @@ pub(crate) async fn paused_now(name: &str) -> anyhow::Result<bool> {
     }
 }
 
-/// The pipeline's own gate: the same wait conditions, with the folder's hold counted even when the
-/// holder is this workspace's own work — which is exactly when no further work may start — and
-/// with an invalid profile reported nowhere, because it never stops the workspace.
+/// Why the pipeline starts nothing at all in this workspace, whatever the ticket: only an
+/// unconfirmed profile — an invalid one is reported to the owner and the workspace runs on the
+/// default. The folder's hold is deliberately not here: a reader neither waits for a writer nor
+/// keeps one out, so the two decisions that do need the hold — the Queued claim and a writing
+/// stage's dispatch — ask [`crate::agent::registry::AgentRegistry::folder_holder`] themselves.
 #[must_use]
-pub(crate) fn pipeline_gate(ws: &Workspace, read: &ProfileRead) -> Option<String> {
-    wait_reason(ws, read, true)
-}
-
-/// Why the pipeline would not claim this workspace now, in report order: the profile first, then
-/// the folder's hold. `gate` is the pipeline's own view, and it differs in exactly two arms — the
-/// workspace's own stage and its maintainer count as writers there, because that is when no
-/// further work may start, where the owner-facing listing calls that work IS the workspace working;
-/// and an invalid profile is reported only to the owner, because it never stops the workspace.
-fn wait_reason(ws: &Workspace, read: &ProfileRead, gate: bool) -> Option<String> {
+pub(crate) fn pipeline_gate(read: &ProfileRead) -> Option<&'static str> {
     match read.state {
-        // One short phrase, because a listing line carries it — the fuller status, including how to
-        // confirm, is what `workspace profile` prints.
-        ProfileState::Unconfirmed => {
-            return Some("waiting for its profile to be confirmed".to_string());
-        }
-        // A report, not a wait: the workspace runs on the default, which the owner has to be told —
-        // the parse error stays in `show` and `workspace profile`, a listing line only says what
-        // state it is, and nothing is logged from a read.
-        ProfileState::Invalid(_) if !gate => {
-            return Some("its confirmed profile is invalid — running on the default".to_string());
-        }
-        ProfileState::Invalid(_) | ProfileState::Confirmed => {}
+        ProfileState::Unconfirmed => Some(UNCONFIRMED_PROFILE_WAIT),
+        ProfileState::Invalid(_) | ProfileState::Confirmed => None,
     }
-    let agents = crate::agent::registry::AGENT_REGISTRY.list();
-    let own_work = if gate {
-        Vec::new()
-    } else {
-        own_work_groups(&agents, ws)
-    };
-    let excluded: Vec<&str> = own_work.iter().map(String::as_str).collect();
-    let holder =
-        crate::agent::registry::AgentRegistry::holder_among(agents, ws.as_path(), &excluded)?;
-    Some(format!(
-        "waiting for {} to finish",
-        holder_name(&holder.role)
-    ))
 }
 
 /// The workspace's own work holds its folder under its own group keys — excluded by GROUP, not by
 /// holder: the workspace's own work is a group, whichever agent of it happens to hold the folder —
 /// so the remaining holder is any writer outside those groups, not merely the first one that is
-/// not.
+/// not. Only a ticket's phase round is the workspace's own work: a parentless run that holds the
+/// folder (a router-dispatched worker round is the common case), a launch and a chain are separate
+/// writers, and the caller has already restricted the holder to this workspace.
 fn own_work_groups(agents: &[crate::agent::registry::AgentHandle], ws: &Workspace) -> Vec<String> {
     agents
         .iter()
         .filter(|agent| Path::new(&agent.workspace_path) == ws.as_path())
-        .filter(|agent| is_own_work(agent))
+        .filter(|agent| {
+            matches!(
+                agent.parent_key.as_ref(),
+                Some(crate::agent::registry::ParentKey::Ticket(_))
+            )
+        })
         .map(crate::agent::registry::AgentHandle::group)
         .collect()
 }
 
-/// Whether a run belongs to the workspace's own work: a ticket's phase round, or the workspace's
-/// own maintainer, which registers as a workspace singleton ([`crate::work_unit::WorkUnit::Turn`],
-/// no parent). A parentless run of any other role is another writer that happens to carry no parent
-/// key — a router-dispatched worker round is the common case — so it is a holder and must be named.
-/// A launch and a chain are separate writers too. The caller has already restricted the holder to
-/// this workspace.
-fn is_own_work(agent: &crate::agent::registry::AgentHandle) -> bool {
-    match agent.parent_key.as_ref() {
-        None => matches!(agent.role.parse::<Role>(), Ok(Role::Maintainer)),
-        Some(crate::agent::registry::ParentKey::Ticket(_)) => true,
-        Some(_) => false,
-    }
-}
-
-/// What a paused workspace does to a writer: one clause, so the pipeline's gate, a launch and an
-/// agent's own run — before it starts and when the freeze stops it — say the same thing. Reading
-/// (a discovery pass, a separately launched analysis) is outside it: it runs in a paused workspace.
+/// What a paused workspace does to the work in it: one clause, so a launch, a chain step and a run
+/// the freeze stopped all say the same thing. Reading outside a ticket (a discovery pass, the
+/// `analyze` tool's rounds, a research run's analysts) is outside it: it runs in a paused workspace.
 /// The caller names the workspace, so this must not name it again.
-pub(crate) const PAUSED_REFUSAL: &str = "is paused — no writer starts here until it is resumed";
+pub(crate) const PAUSED_REFUSAL: &str =
+    "is paused — ticket rounds, launches and chain steps wait here until it is resumed";
 
 /// How a folder's holder reads in a sentence, by the role it runs as. The one mapping both voices
-/// use — a launch refusal and a workspace's wait name the same writer the same way.
+/// use — a launch refusal and a workspace's status name the same writer the same way.
 #[must_use]
 pub(crate) fn holder_name(role: &str) -> String {
     match role.parse::<Role>() {
         Ok(Role::Worker) => "a worker".to_string(),
         Ok(Role::Custom) => "a custom role".to_string(),
-        Ok(Role::Qa) => "the functional tester".to_string(),
-        // Only a pipeline stage's analyst holds the folder — a separately launched analysis reads —
-        // so the holder is named by the work, as the `send` reference names it.
-        Ok(Role::Analyst) => "the pipeline's analysis stage".to_string(),
-        Ok(Role::Reviewer) => "a code reviewer".to_string(),
-        Ok(Role::Discovery) => "discovery".to_string(),
-        Ok(Role::Maintainer) => "the maintainer".to_string(),
-        Ok(Role::Engineer) => "the engineer".to_string(),
         Ok(Role::Sanitation) => "the sanitation step".to_string(),
-        Ok(Role::Assistant) => "the assistant".to_string(),
-        Ok(Role::Manager) => "the manager".to_string(),
-        // A role string comes from `Role::to_string()`, so this is unreachable — but a holder is
-        // never misnamed as nothing.
-        Err(_) => format!("the {role}"),
+        // Only an agent that edits the tree holds the folder, so the reading roles — an analyst, a
+        // reviewer, the tester, discovery, the maintainer, the Manager — never reach here. A role
+        // string comes from `Role::to_string()` either way, and a holder is never misnamed as
+        // nothing.
+        Ok(_) | Err(_) => format!("the {role}"),
     }
 }
 
@@ -3261,13 +3251,13 @@ mod tests {
             "got: {reported}"
         );
         assert!(
-            pipeline_gate(&ws, &crate::workspace_profile::read(&ws)).is_none(),
+            pipeline_gate(&crate::workspace_profile::read(&ws)).is_none(),
             "an invalid profile never stops the workspace"
         );
     }
 
     /// A writer beside the workspace's own stage work is still another writer: the own work is what
-    /// the workspace is doing, and the listing must not read idle while the gate is blocking.
+    /// the workspace is doing, and the listing must not read idle while a second editor is inside.
     #[tokio::test]
     async fn a_second_writer_beside_the_workspaces_own_stage_work_is_still_reported() {
         use crate::agent::registry::{AGENT_REGISTRY, ParentKey};
@@ -3299,12 +3289,8 @@ mod tests {
         let reported = status_reason(&ws, &crate::workspace_profile::read(&ws))
             .expect("the other writer is reported");
         assert!(
-            reported.contains("waiting for a worker to finish"),
+            reported.contains("a worker is editing the folder, so development and sanitation wait"),
             "the holder reads as a person, not as its role token: {reported}"
-        );
-        assert!(
-            pipeline_gate(&ws, &crate::workspace_profile::read(&ws)).is_some(),
-            "the gate blocks either way"
         );
 
         AGENT_REGISTRY.deregister(&other, other_generation);
@@ -3313,7 +3299,7 @@ mod tests {
 
     /// A parentless writer that is not the workspace's own background pass is still another
     /// writer: a router-dispatched worker round carries no parent key, and the listing must name it
-    /// rather than report the workspace idle while the pipeline's gate blocks on it.
+    /// rather than report the workspace idle.
     #[tokio::test]
     async fn a_parentless_writer_beside_the_workspaces_own_work_is_reported() {
         use crate::agent::registry::AGENT_REGISTRY;
@@ -3335,29 +3321,32 @@ mod tests {
         let reported = status_reason(&ws, &crate::workspace_profile::read(&ws))
             .expect("a parentless worker round is a writer, not the workspace working");
         assert!(
-            reported.contains("waiting for a worker to finish"),
+            reported.contains("a worker is editing the folder, so development and sanitation wait"),
             "the holder reads as a person, not as its role token: {reported}"
         );
 
         AGENT_REGISTRY.deregister(&round, generation);
     }
 
-    /// Reading takes no hold and is not a writer, in either voice: a discovery pass, a separately
-    /// launched analysis and a research run leave the folder free — neither the owner-facing
-    /// listing nor the pipeline's gate sees a writer beside them — while a ticket's phase round and
-    /// a research run's cleanup step hold it. The line is the work, not the role: the pipeline's
-    /// analysis stage runs an analyst under a ticket and does hold.
+    /// The folder's hold is drawn by what an agent does to the tree: a discovery pass, a separately
+    /// launched analysis, a research run and the maintainer leave the folder free — neither the
+    /// owner-facing listing nor the registry sees a holder — and so does a ticket's analysis and
+    /// verification round, which only read. A ticket's development round, a launch and a research
+    /// run's cleanup step hold it. A pause is wider than the hold and is not this rule: it stops
+    /// every round on a ticket, the reading stages included (`work_unit`'s test pins that).
     #[test]
-    fn a_reading_pass_holds_nothing_for_either_voice() {
+    fn only_an_editor_holds_the_folder() {
         use crate::agent::registry::{AGENT_REGISTRY, ParentKey};
         let ws = Workspace {
             profile_confirmed: true,
-            ..test_ws_named("/tmp/ws_reading_holds_nothing", "ws_reading_holds_nothing")
+            ..test_ws_named("/tmp/ws_readers_hold_nothing", "ws_readers_hold_nothing")
         };
         let read = crate::workspace_profile::read(&ws);
+        let analysing = Some(ParentKey::Ticket("reading_holds_ticket".to_string()));
         let mut registered = Vec::new();
         for (role, parent) in [
             (Role::Discovery, None),
+            (Role::Maintainer, None),
             (
                 Role::Analyst,
                 Some(ParentKey::AnalyzeRound("reading_round".to_string())),
@@ -3366,6 +3355,9 @@ mod tests {
                 Role::Worker,
                 Some(ParentKey::Research("reading_run".to_string())),
             ),
+            (Role::Analyst, analysing.clone()),
+            (Role::Reviewer, analysing.clone()),
+            (Role::Qa, analysing.clone()),
         ] {
             let agent_id = format!("{}_{}", role.as_str(), crate::generate_suffix());
             let generation = AGENT_REGISTRY.register(
@@ -3385,10 +3377,6 @@ mod tests {
             assert!(
                 status_reason(&ws, &read).is_none(),
                 "{role} is not another writer for the listing",
-            );
-            assert!(
-                pipeline_gate(&ws, &read).is_none(),
-                "and the gate starts work beside it",
             );
         }
         for (agent_id, generation) in registered {
@@ -3416,23 +3404,26 @@ mod tests {
         AGENT_REGISTRY.deregister(&cleanup, cleanup_generation);
 
         let stage = format!("ticket_{}", crate::generate_suffix());
-        let stage_key = ParentKey::Ticket("reading_holds_ticket".to_string());
         let stage_generation = AGENT_REGISTRY.register(
             stage.clone(),
-            Role::Analyst.as_str().to_string(),
+            Role::Engineer.as_str().to_string(),
             None,
             &ws,
             std::sync::Arc::new(crate::stop::Stop::default()),
-            Some(stage_key.clone()),
+            analysing,
             None,
         );
         let holder = AGENT_REGISTRY
             .folder_holder(ws.as_path(), &[])
-            .expect("a ticket stage writes the folder");
-        assert_eq!(holder.agent_id, stage, "the stage is the writer");
+            .expect("a development round edits the folder");
+        assert_eq!(holder.agent_id, stage, "the round is the holder");
+        assert!(
+            status_reason(&ws, &read).is_none(),
+            "and the listing still calls the workspace's own stage its own work",
+        );
         assert!(
             !own_work_groups(&AGENT_REGISTRY.list(), &ws).is_empty(),
-            "and the listing still calls the workspace's own stage its own work",
+            "the ticket round is the workspace's own work",
         );
 
         AGENT_REGISTRY.deregister(&stage, stage_generation);
