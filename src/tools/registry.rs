@@ -29,7 +29,7 @@ use super::{
     HyperframesTool, ImageGenTool, ListAutomationsTool, MahbotConfigTool, MahbotDebugTool,
     PhotocraftTool, RasterizeTool, ReadTool, RemoveAutomationTool, ReportGapTool, SayTool,
     SearchArchivedTicketsTool, SearchTool, SendTool, ShellTool, ShowTabTool, SleepTool,
-    VideoGenTool, WorkspaceTool,
+    StrayProcessesTool, VideoGenTool, WorkspaceTool,
 };
 
 /// One tool the product can offer: the name the model calls and the factory that builds it.
@@ -108,6 +108,7 @@ pub fn init_global() {
         add("read", build_read);
         add("edit", build_edit);
         add("search", |_| Box::new(SearchTool));
+        add("stray_processes", |_| Box::new(StrayProcessesTool));
         add("sleep", |_| Box::new(SleepTool));
         add("image_gen", |_| Box::new(ImageGenTool));
         add("video_gen", |_| Box::new(VideoGenTool));

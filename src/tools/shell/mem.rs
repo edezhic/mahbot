@@ -305,59 +305,22 @@ fn children_map() -> HashMap<u32, Vec<u32>> {
         else {
             continue;
         };
-        if let Some(parent) = parent_of(pid) {
-            children.entry(parent).or_default().push(pid);
+        if let Some(stat) = crate::util::proc_table::stat_fields(pid) {
+            children.entry(stat.ppid).or_default().push(pid);
         }
     }
     children
-}
-
-/// The pid that spawned `pid`, from `/proc/<pid>/stat`. Its `ppid` is the second field after the
-/// command name, and that name may hold spaces or parentheses — hence the parse starts at the
-/// last `)`.
-#[cfg(target_os = "linux")]
-fn parent_of(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 1..)?;
-    let mut fields = rest.split_whitespace();
-    fields.next()?; // `state` — `ppid` is next
-    fields.next()?.parse().ok()
 }
 
 /// Every live process mapped to its parent's, from one Toolhelp snapshot. `None` when the
 /// snapshot itself fails (fail open).
 #[cfg(windows)]
 fn children_map() -> Option<HashMap<u32, Vec<u32>>> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
-
-    // SAFETY: a whole-system process snapshot. The handle is a real one or the
-    // invalid value checked below, and it is closed before this returns.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    // SAFETY: all-zero is a valid starting value except `dwSize`, which the
-    // call requires to be the struct's own size.
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize =
-        u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).expect("process entry fits in u32");
+    let entries = crate::util::proc_table::process_table()?;
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    // SAFETY: `snapshot` is live and the entry is sized as the call requires.
-    let mut more = unsafe { Process32FirstW(snapshot, std::ptr::addr_of_mut!(entry)) };
-    while more != 0 {
-        children
-            .entry(entry.th32ParentProcessID)
-            .or_default()
-            .push(entry.th32ProcessID);
-        // SAFETY: as above.
-        more = unsafe { Process32NextW(snapshot, std::ptr::addr_of_mut!(entry)) };
+    for (pid, parent) in entries {
+        children.entry(parent).or_default().push(pid);
     }
-    // SAFETY: `snapshot` came from the call above and is not used again.
-    unsafe { CloseHandle(snapshot) };
     Some(children)
 }
 

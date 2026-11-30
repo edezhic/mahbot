@@ -3,6 +3,7 @@ Summarize the conversation so far into concise context for the SANITATION role.
 PRESERVE exactly:
 - List of untracked/new files inspected
 - Every path removed (the cleanup report), verbatim
+- Every process stopped (its number, what it ran, how long it had been running), verbatim
 - File contents and patterns examined
 - Garbage indicators detected (compiled binaries, temp files, build artifacts, etc.)
 - Legitimate file indicators (referenced in manifests, build configs, etc.)

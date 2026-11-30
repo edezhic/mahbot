@@ -490,9 +490,11 @@ async fn create_cleanup_job_row(job_id: &str, ws: &Workspace) -> Result<Option<S
 /// terminalizes again while its cleanup row survives).
 ///
 /// Delete capability: Role::Sanitation's standard toolset (Read / Shell
-/// ReadOnly) already permits rm/mv/cp under the allowed temp roots —
+/// ReadOnly / stray_processes) already permits rm/mv/cp under the allowed temp roots —
 /// the readonly guard's TEMP_MUTATORS gate on the path, not the role. The
-/// cleanup agent therefore needs NO custom toolset.
+/// cleanup agent therefore needs NO custom toolset. The `stray_processes` tool is
+/// present but unused here: this task authorizes removing files only, and
+/// `research/cleanup.md` says so plainly.
 pub(crate) async fn dispatch_research_cleanup(
     job_id: &str,
     question: &str,

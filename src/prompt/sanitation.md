@@ -8,6 +8,8 @@ You are performing sanitation inspection of new/untracked files in the workspace
 {{untracked_files}}
 
 ## Your task
+This round authorizes inspection and a verdict only: you remove nothing and stop no process.
+
 Inspect the untracked files listed above and determine which (if any) are garbage artifacts that should not be committed. Use your tools to read file contents, check project configuration, and decide.
 
 Focus on:

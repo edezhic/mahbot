@@ -484,10 +484,13 @@ impl Role {
             Role::Sanitation => {
                 // Sanitation deliberately has NO search tools: it inspects and cleans specific
                 // filesystem artifacts, and a `search` over the temp tree would index junk and
-                // start watchers.
+                // start watchers. `stray_processes` is the one way it can end the processes that belong
+                // to the garbage it removes; the read-only shell refuses process-ending commands,
+                // and every other read-only-shell role keeps that refusal.
                 vec![
                     Self::from_registry("read", ToolGrant::PathAllowlisted),
                     Self::from_registry("shell", ToolGrant::ShellReadOnly),
+                    Self::from_registry("stray_processes", ToolGrant::Default),
                 ]
             }
             Role::Maintainer => {
@@ -949,8 +952,29 @@ mod tests {
     }
 
     #[test]
+    fn stray_processes_is_held_by_sanitation_alone() {
+        let ws = crate::workspace::test_ws("test");
+        for role in Role::iter().filter(|role| !matches!(role, Role::Sanitation | Role::Custom)) {
+            let names: Vec<&str> = role
+                .tools(&ws, true, test_sessions())
+                .iter()
+                .map(|tool| tool.name())
+                .collect();
+            assert!(
+                !names.contains(&"stray_processes"),
+                "{} must not hold `stray_processes`, got: {names:?}",
+                role.as_str()
+            );
+        }
+        assert!(
+            !Role::custom_role_tool_catalog().contains(&"stray_processes"),
+            "a custom role must not be offered `stray_processes`"
+        );
+    }
+
+    #[test]
     #[serial_test::serial(config_persist)] // swaps the process-global CONFIG
-    fn sanitation_toolset_is_read_shell_and_reference() {
+    fn sanitation_toolset_is_read_shell_stray_processes_and_reference() {
         // Acceptance pin: the Sanitation role advertises NO search tools — even with web search
         // configured.
         let snapshot = crate::config::CONFIG.snapshot();
@@ -965,9 +989,9 @@ mod tests {
         crate::config::CONFIG.swap(snapshot);
         assert_eq!(
             names,
-            ["read", "shell", "reference"],
-            "Sanitation toolset must be exactly read + read-only shell + the shared reference, \
-             got: {names:?}"
+            ["read", "shell", "stray_processes", "reference"],
+            "Sanitation toolset must be exactly read + read-only shell + stray_processes + the shared \
+             reference, got: {names:?}"
         );
     }
 

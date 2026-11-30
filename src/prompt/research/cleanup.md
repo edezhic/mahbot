@@ -30,6 +30,10 @@ size limit the oldest entries are dropped.
 3. **Report what you removed and what you left**, with paths. If nothing was
    attributable, say so explicitly.
 
+Your task authorizes removing files only. It does not authorize stopping any
+process: do not use `stray_processes` on this run, and leave every running process
+alone.
+
 ## Boundaries — never cross
 - **Never touch another run's folder** under the research base (any sibling of
   `{{run_folder}}` — those belong to other runs, active or finished).

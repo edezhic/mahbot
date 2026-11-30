@@ -696,7 +696,7 @@ mod tests {
     /// Every function that starts a process, named once. The sweep finds the sites
     /// and fails on one this list does not name; its length is the count of sites
     /// the tree must hold.
-    const INVENTORIED_SITES: [&str; 19] = [
+    const INVENTORIED_SITES: [&str; 21] = [
         "reported_version_at",
         "spawn",
         "spawn_cli",
@@ -713,6 +713,8 @@ mod tests {
         "run_cli",
         "spawn_chrome_detached",
         "tasklist_has",
+        "command_lines",
+        "signal",
         "probe_engine",
         "program_command",
         "program_command_with",

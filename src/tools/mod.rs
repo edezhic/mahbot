@@ -24,6 +24,7 @@ pub(crate) mod hyperframes;
 pub(crate) mod image_gen;
 pub(crate) mod implement;
 pub(crate) mod listing;
+// The processes belonging to one garbage artifact, for the Sanitation role.
 pub(crate) mod mahbot_config;
 pub(crate) mod mahbot_debug;
 pub mod media_catalog;
@@ -33,6 +34,7 @@ pub(crate) mod rasterize;
 pub(crate) mod rasterize_html;
 pub(crate) mod read;
 pub(crate) mod read_document;
+pub(crate) mod stray_processes;
 // The name-keyed table of every tool a grant can build.
 pub mod registry;
 // A guest assistant's report of a capability its user needed and the toolset lacks.
@@ -218,6 +220,7 @@ pub(crate) use send::{Addressee, SendTool};
 pub(crate) use shell::{ShellMode, ShellTool};
 pub(crate) use show_tab::ShowTabTool;
 pub(crate) use sleep::SleepTool;
+pub(crate) use stray_processes::StrayProcessesTool;
 pub(crate) use ticket::{
     AddCommentTool, CreateTicketTool, GetTicketTool, ListTicketsTool, UpdateTicketTool,
 };

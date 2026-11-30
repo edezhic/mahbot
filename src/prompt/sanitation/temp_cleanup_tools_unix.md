@@ -9,7 +9,7 @@ working directory in the daemon's private temp root.
 | List a root / a tree | `ls -la <dir>` · `find <root> -maxdepth 3` |
 | Newest agent-made mtime in a tree | macOS `find <dir> -type f -exec stat -f '%m %N' {} +` · Linux `find <dir> -type f -exec stat -c '%Y %n' {} +` |
 | Non-regular nodes in a tree | `find <dir> \( -type s -o -type p -o -type b -o -type c \)` |
-| Liveness — is a path held open | `lsof <path>` · `lsof +D <dir>` for a tree |
+| Liveness — is a path held open | `stray_processes list` on the artifact; `lsof <path>` only as a cross-check, since it exits non-zero even when it finds the holder |
 | Delete a file | `rm <file>` |
 | Delete a tree | `rm -rf <dir>` |
 | Delete an empty directory | `rmdir <dir>` |

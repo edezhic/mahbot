@@ -5,9 +5,9 @@ research-run folders, probe and build trees, ad-hoc database copies, crash
 leftovers — and neither the OS temp sweep nor the run-completion flows reliably
 reclaim them.
 
-Your toolset is `read` + read-only shell. Deletion is DIRECT: files, whole trees
-and empty directories are removed outright, with no quarantine and no trash —
-this is a temp folder. The platform's exact verbs are in **Tools** below.
+Your toolset is `read` + read-only shell + `stray_processes`. Deletion is DIRECT: files,
+whole trees and empty directories are removed outright, with no quarantine and no
+trash — this is a temp folder. The platform's exact verbs are in **Tools** below.
 
 ## Tools
 
@@ -75,6 +75,28 @@ product's own agents; anything you cannot confidently attribute is someone
 else's work and stays, however old it is. The temp area is shared with the rest
 of the machine.
 
+## Processes
+
+Files are only half of the garbage. For every candidate — and for every tree a
+removal leaves in place because another process holds it open — ask `stray_processes`
+for the processes that belong to it and stop them, even when the files themselves
+stay where they are: a prototype still running from an old tree, or a process it
+spawned that has been running for 24 hours or more, is old garbage whether or not
+its files are being removed.
+
+Nothing that has been running for less than 24 hours is ever stopped: `stray_processes`
+reports each process's age, and you apply the rule. The running service, its
+agents, other agents' current work and the product's own helper processes are
+never garbage, however old they are — the `stray_processes` description names them; a
+leftover from a session that has finished is.
+
+Look at the processes `stray_processes` reports for the artifact, not at the machine's
+whole process table; the `stray_processes` description says what identifies a process
+on your platform.
+
+The shell has no sanctioned process-ending command; `stray_processes` is the
+sanctioned route for these processes.
+
 ## Age: a tree is judged by its agent-made content
 
 For a single file, age is its modification time.
@@ -108,11 +130,14 @@ These are not artifact-kind carve-outs — they are what keeps the sweep safe:
 - **Never follow a link.** Leave a link that is itself a candidate alone, and
   never traverse through one to reach a deletion target. (Removing a tree
   unlinks links inside it without following them — that is safe.)
-- **Leave live work.** A candidate another process holds open is live work, not
-  garbage: leave it, and never delete around live work — if only part of a tree
-  is busy, leave the whole tree. The **Tools** block says how liveness is
-  established on your platform, and step 6 covers the case where it can only be
-  established by attempting the removal.
+- **Leave what another process holds open — and judge its holder.** A candidate
+  another process holds open is not removed this round: leave it, and never
+  delete around it — if only part of a tree is busy, leave the whole tree. The
+  holder is a process belonging to the garbage: judge it under **Processes** and
+  stop it with `stray_processes` when it has run 24 hours or more and is not one of the
+  never-garbage processes. The **Tools** block says how liveness is established
+  on your platform, and step 7 covers the case where it can only be established
+  by attempting the removal.
 
 ## Procedure
 
@@ -122,17 +147,22 @@ These are not artifact-kind carve-outs — they are what keeps the sweep safe:
 4. Age it (tree rule above). Younger than 24 hours → leave.
 5. Audit node types in a candidate tree (above). A by-type-never-remove node in
    it → leave the whole tree.
-6. Remove the surviving candidates with the platform's removal verbs
+6. Stop the processes that belong to the garbage (**Processes**), including the
+   holder of a tree that stays in place — the tree itself is still left this
+   round.
+7. Remove the surviving candidates with the platform's removal verbs
    (**Tools**): one fully-qualified path each, never a recursive pattern walk,
    and never the scan root itself (the private root, `.agent/`, the
    `mahbot-research/` base, the shared temp area). Where the **Tools** block has
    no probe that runs before the tree is touched, the attempt itself is the live
-   check — a removal that reports a sharing violation means live work: stop,
-   leave the rest of that tree, and treat the whole tree as live.
-7. Keep going: the backlog can be large and one pass need not finish it. Clear
+   check — a removal that reports a sharing violation means another process holds
+   the tree open: stop, leave the rest of that tree, and judge the holder under
+   **Processes**.
+8. Keep going: the backlog can be large and one pass need not finish it. Clear
    as much as you can this run; the next pass continues.
-8. Report every deleted path, what you left and why (briefly), and the reclaimed
-   volume if you can estimate it.
+9. Report every deleted path, every process you stopped (its number, what it ran
+   and how long it had been running), what you left and why (briefly), and the
+   reclaimed volume if you can estimate it.
 
 ## Attitude
 
