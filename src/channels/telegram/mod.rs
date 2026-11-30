@@ -1,9 +1,15 @@
 //! Telegram, in one place: the Bot API transport (long polling, update decoding, send and edit
 //! with Telegram's HTML subset, media up/down), the burst collector and the rich-message
-//! flattening. What the intake records durably — the forward-only ledger that stops an update being
-//! handled twice — is product storage ([`crate::intake_ledger`]), not part of this transport. The
-//! self-hosted Bot API server this channel can be served from is a product service of its own
-//! ([`crate::telegram_bot_api`]), not part of the transport.
+//! flattening.
+//!
+//! The transport holds none of the product's channel services. Everything it needs from them — the
+//! intake record that stops an update being handled twice, the local relay's runtime state, staging,
+//! outbound http and the channel's own configuration — is handed over in one [`ChannelServices`]
+//! when the channel is built, so it imports no relay service, no staging, no http and no
+//! configuration. It still names the product directly for accounts, sessions, the board, log rows,
+//! the shutdown signal and the binding's own account-table SQL — dependencies no service in the
+//! interface carries yet. Which listener is built, when, and how the one it replaces is waited out
+//! belongs to the product that hosts it.
 //!
 //! The control plane — the bot commands, the action callbacks and the model pickers the bot answers
 //! to — is [`commands`].
@@ -24,16 +30,14 @@ use crate::channels::ReplyReference;
 use crate::channels::reply::normalize_reply_text;
 use crate::channels::telegram::commands::ACTION_PREFIX;
 use crate::channels::{
-    Capabilities, Channel, ChannelMessage, ChannelRegistry, Keyboard, MessageOrigin, RefusedMarker,
-    SendFailure, SendMessage, SendOutcome, channel_registry,
+    Capabilities, Channel, ChannelMessage, ChannelServices, GenerationKind, IntakeJournal,
+    Keyboard, MEDIA_MARKER_RE, MediaMarkerKind, MessageOrigin, OutboundHttp, RefusedMarker,
+    RelayMode, SendFailure, SendMessage, SendOutcome, Staging, parse_media_marker,
 };
-use crate::intake_ledger::{Intake, IntakeLedgerStore, listener_claim};
 use crate::pipeline::board::{Ticket, TicketPhase};
 use crate::util::html::{decode_html_entities, escape_html, push_escaped};
 use crate::util::media_target::{self, MarkerTarget, MediaTarget};
-use crate::util::{
-    MEDIA_MARKER_RE, MediaMarkerKind, UnwrapPoison, is_http_url, parse_media_marker,
-};
+use crate::util::{UnwrapPoison, is_http_url};
 use anyhow::Context;
 use async_trait::async_trait;
 use reqwest::multipart::{Form, Part};
@@ -45,7 +49,14 @@ use strum::IntoEnumIterator;
 
 /// The name this channel is registered under and records its intake ledger under: one spelling for
 /// the ledger's channel argument, so the purge and the listener cannot disagree about it.
-pub(crate) const NAME: &str = "telegram";
+pub const NAME: &str = "telegram";
+
+/// The identity one listening run claims its events under: a run only takes up events it is not
+/// itself already handling, so the identity has to be new per listener — and unique across
+/// processes, which is why it is random rather than a counter.
+fn listener_claim() -> String {
+    format!("run-{}", crate::generate_id())
+}
 
 const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
 /// Room for the continuation markers `send_text_chunks` adds: 29 chars worst case (a middle chunk),
@@ -941,8 +952,8 @@ fn sanitize_remote_extension(remote_ext: &str) -> Option<String> {
 /// The extension a declared audio type names — the container a sound file really is.
 ///
 /// It is what makes a recording saved from a generated name playable, and readable by the
-/// recogniser: every name here is in [`crate::util::AUDIO_EXTENSIONS`], and the bytes then decide
-/// the codec (`crate::speech::decode`).
+/// recogniser: every name here is one of the product's audio extensions, and the bytes then decide
+/// the codec.
 fn audio_extension(mime_type: Option<&str>) -> Option<&'static str> {
     match mime_type? {
         "audio/mpeg" | "audio/mp3" => Some("mp3"),
@@ -1149,6 +1160,7 @@ fn workspace_of(path: &Path, file_roots: &[PathBuf]) -> String {
 /// existence, directory and size checks, so a refusal discloses none of them. `Err` is why the
 /// target was refused.
 fn resolve_file_target(
+    staging: &dyn Staging,
     path: &Path,
     file_roots: &[PathBuf],
     upload_max: u64,
@@ -1172,7 +1184,7 @@ fn resolve_file_target(
     let Ok(canonical) = std::fs::canonicalize(path) else {
         return refuse(media_target::FILE_NOT_FOUND_REASON);
     };
-    if !crate::tools::path::is_path_under_roots(&canonical, &roots) {
+    if !staging.contains(&canonical, &roots) {
         return refuse(OUTSIDE_WORKSPACE_REASON);
     }
 
@@ -1245,6 +1257,7 @@ fn refused(
 /// Decide one marker: the target is placed, then the kind's own gate decides whether it can be
 /// delivered as what the marker claims.
 fn marker_outcome(
+    staging: &dyn Staging,
     marker_kind: MediaMarkerKind,
     target: &str,
     file_roots: &[PathBuf],
@@ -1291,7 +1304,7 @@ fn marker_outcome(
     };
 
     if marker_kind == MediaMarkerKind::File {
-        return match resolve_file_target(delivered, file_roots, limits.upload) {
+        return match resolve_file_target(staging, delivered, file_roots, limits.upload) {
             Ok(canonical) => attach(canonical.to_string_lossy().into_owned()),
             Err(reason) => refused(target, marker_kind, &reason, delivered, file_roots),
         };
@@ -1312,6 +1325,7 @@ fn marker_outcome(
 /// stays as prose. A file the message would deliver more than once — written twice, or once
 /// mistyped and once correctly — is delivered once, and leaves one repair record.
 fn parse_attachment_markers(
+    staging: &dyn Staging,
     message: &str,
     file_roots: &[PathBuf],
     limits: TransferLimits,
@@ -1323,7 +1337,7 @@ fn parse_attachment_markers(
     let cleaned = MEDIA_MARKER_RE
         .replace_all(message, |caps: &regex::Captures| {
             let (marker_kind, path) = parse_media_marker(caps);
-            match marker_outcome(marker_kind, path.trim(), file_roots, limits) {
+            match marker_outcome(staging, marker_kind, path.trim(), file_roots, limits) {
                 MarkerOutcome::Literal => caps.get_match().as_str().to_string(),
                 MarkerOutcome::Attach { target, repair } => {
                     repairs.extend(repair);
@@ -1372,12 +1386,13 @@ fn already_attached(attachments: &[TelegramAttachment], target: &str) -> bool {
 
 pub(crate) const CLOUD_API_BASE: &str = "https://api.telegram.org";
 
-/// The base in force: the cloud, or the local server's endpoint. `None` while the local mode has
-/// none — no listener may run, the only other base being the cloud.
-fn active_base() -> Option<String> {
-    match crate::telegram_bot_api::serving_mode() {
-        crate::telegram_bot_api::Mode::Cloud => Some(CLOUD_API_BASE.to_string()),
-        crate::telegram_bot_api::Mode::Local => crate::telegram_bot_api::local_endpoint(),
+/// The base in force and whether it is the local relay's — its limits, hand-over and unbounded
+/// transfers differ. `None` while the local mode has no endpoint: no listener may run, the only
+/// other base being the cloud.
+fn serving(services: &ChannelServices) -> Option<(String, bool)> {
+    match services.relay.mode() {
+        RelayMode::Platform => Some((CLOUD_API_BASE.to_string(), false)),
+        RelayMode::Local => services.relay.address().map(|base| (base, true)),
     }
 }
 
@@ -1414,19 +1429,6 @@ impl TransferLimits {
     fn request_bound(self) -> Duration {
         self.request.unwrap_or(LOCAL_TRANSFER_BOUND)
     }
-}
-
-/// The client the local server's transfers run on, built once.
-fn local_transfer_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| crate::util::http::build_http_client(LOCAL_TRANSFER_BOUND))
-}
-
-/// The client a fetched address runs on: no redirect of its own (the shared SSRF guard screens each
-/// hop) and a day-long bound that ends a hung socket.
-fn fetch_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| crate::util::http::build_no_redirect_http_client(LOCAL_TRANSFER_BOUND))
 }
 
 fn bot_api_url(api_base: &str, token: &str, method: &str) -> String {
@@ -1488,36 +1490,39 @@ pub(crate) fn describe_identity(bot: &BotIdentity) -> String {
 }
 
 /// The config keys this channel owns: the bot token, the one credential a save checks and a change
-/// restarts the listener for.
-const CREDENTIAL_KEYS: &[&str] = &[crate::config::CONFIG_KEY_TELEGRAM_BOT_TOKEN];
+/// restarts the listener for. Spelled here, as the channel's own, rather than read from the
+/// product's configuration module.
+const CREDENTIAL_KEYS: &[&str] = &["telegram_bot_token"];
 
 /// Check a bot token and name the bot it belongs to, an empty description when the mode serves no
 /// endpoint yet — a save stays possible, the token field may be what fixes the bot.
-async fn describe_token(token: &str) -> anyhow::Result<String> {
-    Ok(TelegramChannel::validate_token(token)
+async fn describe_token(services: &ChannelServices, token: &str) -> anyhow::Result<String> {
+    Ok(TelegramChannel::validate_token(services, token)
         .await?
         .map(|bot| describe_identity(&bot))
         .unwrap_or_default())
 }
 
-/// Install this channel's claim on the bot token with the neutral credential registry, so a save
-/// can check the token through the channel that owns it without naming this module.
+/// This channel's claim on the bot token: the key it owns and the check a saved value has to pass.
 ///
-/// Called at boot, not where the listener starts: a
-/// token has to be checkable before any listener exists, which is exactly when the first one is
-/// being saved.
-pub fn install_credential_owner() {
-    crate::channels::install_credential_owner(crate::channels::CredentialOwner {
-        channel: "telegram",
-        keys: CREDENTIAL_KEYS,
-        validate: |value| Box::pin(async move { describe_token(&value).await }),
-    });
+/// Handed to the product at boot, not where the listener starts: a token has to be checkable before
+/// any listener exists, which is exactly when the first one is being saved.
+#[must_use]
+pub fn credential_claim(services: ChannelServices) -> crate::channels::CredentialOwner {
+    crate::channels::CredentialOwner::new(NAME, CREDENTIAL_KEYS, move |value| {
+        let services = services.clone();
+        Box::pin(async move { describe_token(&services, &value).await })
+    })
 }
 
 /// The bot a token belongs to at `api_base`: its id and the username the platform shows, if it has
 /// one. One `getMe`, the one place its shape is read.
-async fn bot_account(api_base: &str, token: &str) -> anyhow::Result<BotIdentity> {
-    let client = crate::util::http::build_http_client(std::time::Duration::from_secs(10));
+async fn bot_account(
+    http: &dyn OutboundHttp,
+    api_base: &str,
+    token: &str,
+) -> anyhow::Result<BotIdentity> {
+    let client = http.client(std::time::Duration::from_secs(10));
     let data = get_me(&client, api_base, token).await?;
     let id = data["result"]["id"]
         .as_i64()
@@ -1529,7 +1534,7 @@ async fn bot_account(api_base: &str, token: &str) -> anyhow::Result<BotIdentity>
 }
 
 /// Cloud download cap; this transport records it on each inbound message as the
-/// [`crate::channels::contract::ChannelMessage::attachment_limit`] the enrichment gate reads.
+/// [`crate::channels::ChannelMessage::attachment_limit`] the enrichment gate reads.
 pub(crate) const TELEGRAM_MAX_FILE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
 const TELEGRAM_CLOUD_MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
@@ -1768,18 +1773,28 @@ pub struct TelegramChannel {
     bot_token: String,
     /// Shared HTTP client, reusing connections across API calls.
     http_client: reqwest::Client,
+    /// The client a local server's transfers run on: the day-long bound, so no real file fails on
+    /// it while a hung socket still ends.
+    local_transfer_client: reqwest::Client,
+    /// The client a fetched address runs on: no redirect of its own (the shared SSRF guard screens
+    /// each hop) and the same day-long bound.
+    fetch_client: reqwest::Client,
 
     /// Cancelling this stops only this channel's listener, not the whole application.
     cancel: std::sync::Arc<tokio_util::sync::CancellationToken>,
 
-    /// The Bot API base this listener calls: the cloud, or the local server's endpoint.
+    /// The Bot API base this listener calls: the cloud, or the local relay's endpoint. Captured
+    /// when the listener is built, because that is what [`Channel::endpoint`] answers with — a relay
+    /// that comes back on a fresh address is followed by the supervisor rebuilding the listener, not
+    /// by this field moving under a running poll loop.
     api_base: String,
     /// Whether that base is the local server's — its limits, hand-over and unbounded transfers
     /// differ. Not `api_base != CLOUD_API_BASE`, so a channel pointed at an endpoint of its own in
     /// a check is still a cloud channel.
     local: bool,
-    /// The intake ledger, resolved on the first listener run.
-    intake_store: std::sync::OnceLock<IntakeLedgerStore>,
+    /// Everything this channel needs from the product, handed over when it was built: the intake
+    /// record, the local relay's state, staging, outbound http and its own configuration.
+    services: ChannelServices,
     /// The claim this listener's rows are recorded under: minted per listener, so the one that
     /// replaces this takes over what it left held.
     intake_claim: std::sync::Arc<str>,
@@ -2131,21 +2146,24 @@ const LEGACY_FORWARD_FIELDS: [(&str, ForwardLabel); 3] = [
 ];
 
 impl TelegramChannel {
-    /// Internal constructor every other constructor builds on.
-    ///
-    /// # Panics
-    ///
-    /// When `reqwest::Client::build()` fails — with no rustls provider installed;
-    /// `util::http::install_ring_provider` installs ring (TLS is rustls/ring).
+    /// Internal constructor every other constructor builds on: the mode's base, the token, and the
+    /// services the channel works through.
     #[must_use]
-    fn new_with(bot_token: String, api_base: String, local: bool) -> Self {
+    fn new_with(
+        bot_token: String,
+        api_base: String,
+        local: bool,
+        services: ChannelServices,
+    ) -> Self {
         Self {
             bot_token,
             api_base,
             local,
-            http_client: crate::util::http::build_http_client(Duration::from_mins(1)),
+            http_client: services.http.client(Duration::from_mins(1)),
+            local_transfer_client: services.http.client(LOCAL_TRANSFER_BOUND),
+            fetch_client: services.http.client_without_redirects(LOCAL_TRANSFER_BOUND),
             cancel: std::sync::Arc::new(tokio_util::sync::CancellationToken::new()),
-            intake_store: std::sync::OnceLock::new(),
+            services,
             intake_claim: std::sync::Arc::from(listener_claim()),
             listener_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             listener_stopped: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -2160,22 +2178,13 @@ impl TelegramChannel {
         }
     }
 
-    fn intake_store(&self) -> IntakeLedgerStore {
-        self.intake_store
-            .get_or_init(|| crate::intake_ledger::store().clone())
-            .clone()
-    }
-
-    /// A channel pointed at an endpoint of its own and recording into `store` instead of the
-    /// process's database, so the intake's checks drive a listener without the running service. Its
-    /// claim is minted as for a product listener.
+    /// A channel pointed at an endpoint of its own and recording through `services`' own intake
+    /// record instead of the process's database, so the intake's checks drive a listener without
+    /// the running service. Its claim is minted as for a product listener.
     #[cfg(test)]
     #[must_use]
-    fn for_test(bot_token: String, api_base: String, store: IntakeLedgerStore) -> Self {
-        Self {
-            intake_store: std::sync::OnceLock::from(store),
-            ..Self::new_with(bot_token, api_base, false)
-        }
+    fn for_test(bot_token: String, api_base: String, services: ChannelServices) -> Self {
+        Self::new_with(bot_token, api_base, false, services)
     }
 
     /// Shorten this listener's burst windows: a check is about what a window holds together, not
@@ -2197,17 +2206,18 @@ impl TelegramChannel {
     }
 
     /// The channel the configured mode serves, or `None` while the local mode has no endpoint —
-    /// then no listener may run at all.
+    /// then no listener may run at all. `None` too with no credential: there is nothing to serve.
     #[must_use]
-    fn from_config(bot_token: String) -> Option<Self> {
-        let local = crate::telegram_bot_api::serving_mode() == crate::telegram_bot_api::Mode::Local;
-        Some(Self::new_with(bot_token, active_base()?, local))
+    pub(crate) fn from_services(services: ChannelServices) -> Option<Self> {
+        let token = services.settings.credential()?;
+        let (base, local) = serving(&services)?;
+        Some(Self::new_with(token, base, local, services))
     }
 
     /// The client one transfer runs on: the shared one, or the local mode's.
     fn transfer_client(&self) -> &reqwest::Client {
         if self.local {
-            local_transfer_client()
+            &self.local_transfer_client
         } else {
             &self.http_client
         }
@@ -2230,15 +2240,15 @@ impl TelegramChannel {
         }
     }
 
-    fn running(&self) -> bool {
+    pub(crate) fn running(&self) -> bool {
         self.listener_running
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Wait, briefly, for this channel's listener frame to end — what a replacement asks before it
-    /// takes over what the frame left behind ([`stop_listeners`]). Bounded, so a frame that will
-    /// not end cannot hold it up for good: past the bound the replacement may take over events the
-    /// open frame is about to hand on, and see them twice.
+    /// takes over what the frame left behind (the product stops and retires listeners).
+    /// Bounded, so a frame that will not end cannot hold it up for good: past the bound the
+    /// replacement may take over events the open frame is about to hand on, and see them twice.
     async fn wait_stopped(&self) {
         // Enrolled before the check: `notify_waiters` wakes only registered waiters, so a stop
         // landing in between would be missed and the wait would sit out the whole bound.
@@ -2380,6 +2390,7 @@ impl TelegramChannel {
             "message_id": message_id,
             "reaction": [{"type": "emoji", "emoji": "👀"}]
         });
+        let http = std::sync::Arc::clone(&self.services.http);
 
         tokio::spawn(async move {
             let response = match client.post(&url).json(&body).send().await {
@@ -2394,8 +2405,7 @@ impl TelegramChannel {
 
             if !response.status().is_success() {
                 let status = response.status();
-                let err_body =
-                    crate::util::http::read_error_body(response, "ACK reaction error").await;
+                let err_body = http.error_body(response, "ACK reaction error").await;
                 tracing::warn!(
                     "Telegram: add ACK reaction failed for chat_id={chat_id}, message_id={message_id}: status={status}, body={err_body}"
                 );
@@ -2509,29 +2519,40 @@ impl TelegramChannel {
     /// back in there and splits its updates. With no published endpoint nothing is checked — a save
     /// must stay possible, the token field may be what fixes the bot — so `None` means "asked
     /// nothing", never "refused".
-    pub(crate) async fn validate_token(token: &str) -> anyhow::Result<Option<BotIdentity>> {
+    pub(crate) async fn validate_token(
+        services: &ChannelServices,
+        token: &str,
+    ) -> anyhow::Result<Option<BotIdentity>> {
         if token.trim().is_empty() {
             anyhow::bail!("Telegram bot token is empty");
         }
-        let Some(base) = active_base() else {
+        let Some((base, _)) = serving(services) else {
             tracing::info!(
                 "Telegram: the local server has no endpoint yet, so the token is kept unchecked"
             );
             return Ok(None);
         };
-        bot_account(&base, token).await.map(Some)
+        bot_account(&*services.http, &base, token).await.map(Some)
     }
 
     /// The bot's own account id at `api_base` — the same call as validation, read for its answer.
-    pub(crate) async fn probe_bot(api_base: &str, token: &str) -> anyhow::Result<i64> {
-        bot_account(api_base, token).await.map(|bot| bot.id)
+    pub(crate) async fn probe_bot(
+        http: &dyn OutboundHttp,
+        api_base: &str,
+        token: &str,
+    ) -> anyhow::Result<i64> {
+        bot_account(http, api_base, token).await.map(|bot| bot.id)
     }
 
     /// Take the bot out of a Bot API server (`logOut`), which lets another serve it. A server that
     /// already considers it logged out is the state asked for, not a failure: the switch is
     /// resumable.
-    pub(crate) async fn log_out(api_base: &str, token: &str) -> anyhow::Result<()> {
-        let client = crate::util::http::build_http_client(std::time::Duration::from_secs(30));
+    pub(crate) async fn log_out(
+        http: &dyn OutboundHttp,
+        api_base: &str,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        let client = http.client(std::time::Duration::from_secs(30));
         let response = client
             .post(bot_api_url(api_base, token, "logOut"))
             .send()
@@ -2594,7 +2615,7 @@ impl TelegramChannel {
         if self.local {
             // A local server has no `/file/…` route: it hands over a path. Anything else is a
             // server failure, reported as that and not as a size refusal.
-            let Some(root) = crate::telegram_bot_api::incoming_files_dir() else {
+            let Some(root) = self.services.relay.incoming_dir() else {
                 return Err(LocalHandOver::Missing.into());
             };
             let source = Path::new(file_path);
@@ -2608,7 +2629,7 @@ impl TelegramChannel {
             if let Ok(canonical) = tokio::fs::canonicalize(&root).await {
                 roots.push(canonical);
             }
-            if !crate::tools::path::is_path_under_roots(source, &roots) {
+            if !self.services.staging.contains(source, &roots) {
                 return Err(LocalHandOver::Outside.into());
             }
             wait_for_hand_over(source, expected).await?;
@@ -2616,7 +2637,7 @@ impl TelegramChannel {
             let source = tokio::fs::canonicalize(source)
                 .await
                 .map_err(|_| anyhow::Error::from(LocalHandOver::Missing))?;
-            if !crate::tools::path::is_path_under_roots(&source, &roots) {
+            if !self.services.staging.contains(&source, &roots) {
                 return Err(LocalHandOver::Outside.into());
             }
             let copied = tokio::fs::copy(&source, dest).await?;
@@ -2778,8 +2799,8 @@ impl TelegramChannel {
 
         // Created up front because the transfer streams into it; a refused transfer takes it with
         // it.
-        let staging_dir = crate::staging::dir_name(&ctx.chat_id, ctx.message_id);
-        let save_dir = crate::staging::root().join(&staging_dir);
+        let staging_dir = self.services.staging.dir_name(&ctx.chat_id, ctx.message_id);
+        let save_dir = self.services.staging.root().join(&staging_dir);
         if let Err(e) = tokio::fs::create_dir_all(&save_dir).await {
             tracing::warn!("Failed to create telegram attachment directory: {e}");
             return Ok(Some(
@@ -2946,7 +2967,7 @@ impl TelegramChannel {
         if status.is_success() {
             Ok(resp)
         } else {
-            let err_body = crate::util::http::read_error_body(resp, err_label).await;
+            let err_body = self.services.http.error_body(resp, err_label).await;
             Err((status, err_body))
         }
     }
@@ -3279,7 +3300,11 @@ impl TelegramChannel {
         let bound = self.limits().request_bound();
         tokio::time::timeout(bound, async {
             let max = self.limits().upload;
-            let response = crate::util::http::get_guarded(fetch_client(), url).await?;
+            let response = self
+                .services
+                .http
+                .get_guarded(&self.fetch_client, url)
+                .await?;
             if !response.status().is_success() {
                 anyhow::bail!("the address answered {}", response.status());
             }
@@ -3554,7 +3579,7 @@ impl TelegramChannel {
     /// the parts of it that could be recorded.
     async fn hold_up(
         &self,
-        intake: &Intake,
+        intake: &std::sync::Arc<dyn IntakeJournal>,
         offset: i64,
         updates: Vec<serde_json::Value>,
         origin: BatchOrigin,
@@ -3652,7 +3677,7 @@ impl TelegramChannel {
     async fn process_updates(
         &self,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
-        intake: &Intake,
+        intake: &std::sync::Arc<dyn IntakeJournal>,
         fresh: &mut HashSet<i64>,
         origin: BatchOrigin,
         updates: Vec<serde_json::Value>,
@@ -3746,7 +3771,7 @@ impl TelegramChannel {
     /// context.
     async fn take_event(
         &self,
-        intake: &Intake,
+        intake: &std::sync::Arc<dyn IntakeJournal>,
         origin: BatchOrigin,
         update_id: i64,
         update: &serde_json::Value,
@@ -3773,7 +3798,12 @@ impl TelegramChannel {
     /// deliberately leaves alone. The record comes first: a settle that did not land leaves the
     /// event held for a later run, and a line sent now would be sent a second time then. Everything
     /// after the settle is best-effort, so a failed send never holds the update for another try.
-    async fn close_unreadable(&self, intake: &Intake, update_id: i64, unreadable: &Unreadable) {
+    async fn close_unreadable(
+        &self,
+        intake: &std::sync::Arc<dyn IntakeJournal>,
+        update_id: i64,
+        unreadable: &Unreadable,
+    ) {
         let settled = match unreadable {
             // The body is the only record of what arrived, so it outlives the decision.
             Unreadable::NothingReadable { .. } => intake.settle_keeping_payload(&[update_id]).await,
@@ -3821,7 +3851,11 @@ impl TelegramChannel {
     /// Tell the user a control input was not acted on, and settle it: input in a batch of unknown
     /// age is not executed out of context, and its press-time answer expired just as long ago. An
     /// event whose notice could not be sent stays held, so a later run tries again.
-    async fn refuse_unacted_control(&self, intake: &Intake, msg: &ChannelMessage) {
+    async fn refuse_unacted_control(
+        &self,
+        intake: &std::sync::Arc<dyn IntakeJournal>,
+        msg: &ChannelMessage,
+    ) {
         let (chat_id, thread_id) = parse_recipient(&msg.reply_target);
         if let Err(err) = self
             .send_text_chunks(UNACTED_CONTROL_NOTICE, chat_id, thread_id, None)
@@ -3839,7 +3873,7 @@ impl TelegramChannel {
     async fn handle_callback_press(
         &self,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
-        intake: &Intake,
+        intake: &std::sync::Arc<dyn IntakeJournal>,
         origin: BatchOrigin,
         update_id: i64,
         update: &serde_json::Value,
@@ -3881,7 +3915,7 @@ impl TelegramChannel {
     /// collector as a fresh one. `false` when the pipeline is gone.
     async fn recover(
         &self,
-        intake: &Intake,
+        intake: &std::sync::Arc<dyn IntakeJournal>,
         parts_tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
     ) -> bool {
         // A failed take-over leaves every row it would have claimed held until a whole listener
@@ -3909,7 +3943,7 @@ impl TelegramChannel {
             return true;
         }
         tracing::info!(
-            account_id = %intake.account_id,
+            account_id = %intake.account_id(),
             held = updates.len(),
             "Telegram intake: taking up events the record holds"
         );
@@ -3933,7 +3967,7 @@ impl TelegramChannel {
 
     /// Age the ledger out: the intake's own retention job.
     async fn age_out_record(&self) {
-        if let Err(err) = self.intake_store().age_out(NAME).await {
+        if let Err(err) = self.services.intake.age_out(NAME).await {
             tracing::warn!(%err, "Telegram intake: could not age the record");
         }
     }
@@ -3947,7 +3981,7 @@ impl TelegramChannel {
     async fn intake_loop(
         &self,
         batch_tx: &tokio::sync::mpsc::Sender<HeldBatch>,
-        intake: &Intake,
+        intake: &std::sync::Arc<dyn IntakeJournal>,
         handshake: Vec<serde_json::Value>,
     ) {
         // The sweep runs before anything is taken up: a row that outlived the retention bound must
@@ -4232,7 +4266,12 @@ impl Channel for TelegramChannel {
         // relative target resolves against `message.file_roots`.
         let (text_without_markers, attachments, refusals) =
             crate::util::with_block_in_place(|| {
-                parse_attachment_markers(content, &message.file_roots, self.limits())
+                parse_attachment_markers(
+                    self.services.staging.as_ref(),
+                    content,
+                    &message.file_roots,
+                    self.limits(),
+                )
             });
 
         if attachments.is_empty() && refusals.is_empty() {
@@ -4329,12 +4368,10 @@ impl Channel for TelegramChannel {
 
         tracing::debug!("Startup handshake succeeded; entering main long-poll loop.");
 
-        let intake = Intake::new(
-            self.intake_store(),
-            NAME,
-            self.intake_claim.clone(),
-            &slot.account_id,
-        );
+        let intake = self
+            .services
+            .intake
+            .claim(NAME, self.intake_claim.clone(), &slot.account_id);
 
         // Collected bursts are assembled off the poll loop, so getUpdates keeps being issued while
         // a group waits; the queue's bound and drop behaviour are `telegram_group`'s. The collector
@@ -4445,22 +4482,12 @@ impl Channel for TelegramChannel {
         Some(reply_target.to_string())
     }
 
-    /// Not ready while the self-hosted Bot API server this mode serves is not serving: a notice
-    /// handed over then could only reach the GUI, so it waits instead of being lost. A server that
-    /// failed its start is retried by its supervisor, so `Down` is not ready either — the wait is
-    /// bounded, and the send that follows reports what it could not reach.
+    /// Not ready while the local relay this mode is served from is not serving: a notice handed
+    /// over then could only reach the GUI, so it waits instead of being lost. A relay that failed
+    /// its start is retried by its supervisor, so a relay that is down is not ready either — the
+    /// wait is bounded, and the send that follows reports what it could not reach.
     fn is_ready(&self) -> bool {
-        matches!(
-            crate::telegram_bot_api::status().health,
-            crate::telegram_bot_api::Health::Cloud | crate::telegram_bot_api::Health::Running
-        )
-    }
-
-    /// Re-read the stored token: a token saved while the listener runs restarts it, and a token
-    /// cleared stops it — the same hand-over a settings save performs, now reached through the
-    /// channel instead of by name.
-    async fn restart(&self) -> anyhow::Result<()> {
-        restart_telegram_listener(crate::config::CONFIG.telegram_bot_token().as_deref())
+        self.services.relay.ready()
     }
 
     async fn stop(&self) -> anyhow::Result<bool> {
@@ -4513,238 +4540,6 @@ impl Channel for TelegramChannel {
         set_thread_id_on_json(&mut body, thread_id);
         self.http_client().post(&url).json(&body).send().await?;
         Ok(())
-    }
-}
-
-/// The Bot API base the registered listener was built for: the supervisor compares it with the
-/// endpoint serving, so a server restarted on a fresh port is followed.
-pub(crate) fn listener_base() -> Option<String> {
-    channel_registry().get("telegram")?.endpoint()
-}
-
-/// Start the listener the current mode serves. When the mode is the local server this is the step
-/// that makes a switch real: a token-bearing request is what logs the bot into that server. `Err`
-/// therefore means the bot is not being served at all.
-pub(crate) async fn start_telegram_listener() -> anyhow::Result<()> {
-    let token = crate::config::CONFIG
-        .telegram_bot_token()
-        .ok_or_else(|| anyhow::anyhow!("Telegram has no bot token configured"))?;
-    // The switch's own first token-bearing request against the base it just moved the bot to, and
-    // what logs it in there: a rejected token is reported before any listener is built.
-    TelegramChannel::validate_token(&token).await?;
-    restart_telegram_listener(Some(&token))
-}
-
-/// Stop the listener and wait until the frame holding its events has ended: everything it held is
-/// then handed on or left held, which is the state a switch needs before it takes the bot out of
-/// one server. The retirement itself is [`retire_channel`]'s.
-pub(crate) async fn stop_telegram_listener() -> anyhow::Result<()> {
-    let registry = channel_registry();
-    let frames = registry.replaced("telegram");
-    match registry.get("telegram") {
-        Some(current) => {
-            retire_channel(registry, std::sync::Arc::clone(&current)).await;
-        }
-        // Nothing is registered, but a frame an earlier attempt left is still polling the side we
-        // leave.
-        None => stop_listeners(&frames, None).await,
-    }
-    // The wait is bounded, so the caller has to know about a listener still finishing: logging the
-    // bot out of the cloud meanwhile would leave two pollers on one token.
-    let mut still_running = false;
-    for frame in frames.snapshot() {
-        if !frame.stop().await.unwrap_or(false) {
-            still_running = true;
-        }
-    }
-    if still_running {
-        return Err(anyhow::anyhow!(
-            "the Telegram listener is still finishing the batch it held"
-        ));
-    }
-    Ok(())
-}
-
-/// Declare the transport the configured mode will serve, before its listener is spawned.
-///
-/// The live channel appears only once the Bot API endpoint is settled, and the boot's own notices go
-/// out in that window: a binding for `telegram` has to read as "coming up" rather than "retired"
-/// while the listener prepares. With no token there is nothing to declare — a binding left behind
-/// then belongs to a retired transport.
-pub fn declare_configured() {
-    if crate::config::CONFIG.telegram_bot_token().is_some() {
-        channel_registry().declare("telegram");
-    }
-}
-
-/// Run the Telegram channel the configured mode serves, for the life of the process. The boot-time
-/// preparation is here because the base URL is only known once the server runs, and a switch
-/// interrupted by the last shutdown has to finish first.
-pub async fn run_configured_channel(tx: tokio::sync::mpsc::Sender<ChannelMessage>) {
-    use crate::telegram_bot_api::Boot;
-
-    let Some(token) = crate::config::CONFIG.telegram_bot_token() else {
-        tracing::info!("No Telegram bot token configured — running in dashboard-only mode");
-        return;
-    };
-
-    match crate::telegram_bot_api::prepare_for_boot().await {
-        Boot::Start => {}
-        Boot::Running => {
-            tracing::info!("Telegram channel already started by the resumed switch");
-            return;
-        }
-        Boot::Waiting => {
-            tracing::warn!(
-                "Telegram: the local Bot API server is not ready — the bot connects once it is"
-            );
-            return;
-        }
-    }
-
-    let Some(channel) = TelegramChannel::from_config(token) else {
-        tracing::warn!("Telegram: the configured mode has no Bot API endpoint yet");
-        return;
-    };
-    let channel = std::sync::Arc::new(channel);
-    // Register commands with the Bot API (fire-and-forget, non-blocking).
-    tokio::spawn({
-        let tc = std::sync::Arc::clone(&channel);
-        async move {
-            tc.set_my_commands().await;
-        }
-    });
-    let channel: std::sync::Arc<dyn Channel> = channel;
-    channel_registry().register(std::sync::Arc::clone(&channel));
-    if let Err(e) = channel.listen(tx).await {
-        tracing::error!(error = %e, "Telegram listener error");
-    }
-}
-
-/// Stop and wait out every listener of the intake's own that may still hold events: the channels a
-/// replace moved past ([`crate::channels::registry::ReplacedChannels`]). `starting` is never
-/// stopped ([`hand_over_listener`]) and is left in the list, so a later hand-over still finds it.
-/// The list is taken from the name's own record so every hand-over waits for the same frames — a
-/// chain the channels carried would be consumed by whichever walked it first. A frame still open
-/// past the wait bound is left there, so the next hand-over waits it again.
-async fn stop_listeners(
-    frames: &crate::channels::registry::ReplacedChannels,
-    starting: Option<&std::sync::Arc<dyn Channel>>,
-) {
-    for frame in frames.snapshot() {
-        if starting.is_some_and(|starting| std::sync::Arc::ptr_eq(starting, &frame)) {
-            continue;
-        }
-        // A frame that finished is dropped; one still winding down stays, so the next hand-over
-        // waits it again rather than starting a second poller beside it.
-        if frame.stop().await.unwrap_or(false) {
-            frames.retire(&frame);
-        }
-    }
-}
-
-/// Hot-reload the bot listener with a new token, no application restart needed.
-///
-/// The hand-over runs in a task of its own, so the caller's answer comes as soon as the registry
-/// holds the new channel. With `Some(token)` the pipeline is resolved (no listener without it) and
-/// the token is used as given — the paths that must prove a listener starts validate it first — and
-/// the hand-over then cancels and waits out every listener the replace moved past. With `None` the
-/// old listener is cancelled and the channel unregistered once its frame has ended, unless a token
-/// saved meanwhile took its place; it keeps serving outbound sends while it winds down.
-pub fn restart_telegram_listener(new_token: Option<&str>) -> anyhow::Result<()> {
-    let registry = channel_registry();
-
-    if let Some(token) = new_token.filter(|t| !t.trim().is_empty()) {
-        // The pipeline is resolved before anything is touched — no platform call, no registry entry
-        // — so a missing one is reported rather than leaving a token the product never applied
-        // looking saved.
-        let Some(tx) = crate::MESSAGE_TX.get().cloned() else {
-            anyhow::bail!(
-                "the message pipeline is not running — the Telegram listener cannot start"
-            );
-        };
-
-        // Validating here would be a second token-bearing request for one save: the proving paths
-        // do that, and a rebuild reuses a token that has already served.
-        let telegram_arc = std::sync::Arc::new(
-            TelegramChannel::from_config(token.to_string()).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "the local Telegram Bot API server has no endpoint yet — the listener cannot start"
-                )
-            })?,
-        );
-
-        // Register commands with Telegram API (fire-and-forget, non-blocking).
-        tokio::spawn({
-            let tc = std::sync::Arc::clone(&telegram_arc);
-            async move {
-                tc.set_my_commands().await;
-            }
-        });
-
-        let new_channel: std::sync::Arc<dyn Channel> = telegram_arc;
-
-        // Atomically replace in the registry — no gap where "telegram" returns None.
-        let frames = registry.replaced("telegram");
-        registry.declare("telegram");
-        registry.replace(std::sync::Arc::clone(&new_channel));
-
-        tokio::spawn(hand_over_listener(frames, new_channel, tx));
-        tracing::info!("Telegram bot listener restarting with new token");
-    } else {
-        // Token cleared — stop the old listener and unregister it once it has ended.
-        let old_channel = registry.get("telegram");
-        tokio::spawn(async move { retire_listener(registry, old_channel).await });
-    }
-
-    Ok(())
-}
-
-/// Stop the listener `channel` runs and take it out of the registry once its frame has ended,
-/// reporting whether the registry still held it. The channel is recorded among the frames a
-/// hand-over waits out, so a save landing meanwhile waits for it before starting its own.
-async fn retire_channel(registry: &ChannelRegistry, channel: std::sync::Arc<dyn Channel>) -> bool {
-    let frames = registry.replaced("telegram");
-    frames.record(std::sync::Arc::clone(&channel));
-    stop_listeners(&frames, None).await;
-    registry.unregister_if(&channel)
-}
-
-/// Stop `old` and, once its frame has ended, take it out of the registry — unless the registry
-/// holds a channel registered since, which is the live one by then. The two log lines are the whole
-/// of it; stopping and unregistering are [`retire_channel`]'s.
-async fn retire_listener(registry: &ChannelRegistry, old: Option<std::sync::Arc<dyn Channel>>) {
-    let Some(old) = old else {
-        // The token is gone and nothing is registered, so nothing will register this transport
-        // again: a binding left behind is a retired channel rather than one still coming up, and a
-        // notice must not wait for it.
-        registry.undeclare_if_unregistered("telegram");
-        return;
-    };
-    if retire_channel(registry, old).await {
-        // The transport is gone and nothing re-registered it while it wound down, so a binding left
-        // behind belongs to a retired transport. Asked after the removal, so a token saved meanwhile
-        // — which declares and registers its own listener — keeps its declaration.
-        registry.undeclare_if_unregistered("telegram");
-        tracing::info!("Telegram bot token cleared — listener stopped");
-    } else {
-        tracing::info!("Telegram bot token cleared — a channel registered since is live");
-    }
-}
-
-/// The hand-over half of [`restart_telegram_listener`], in a task of its own so a caller that goes
-/// away cannot desynchronise the registry from the listener.
-///
-/// `new` is the channel about to start and is never stopped here: a stop fires its cancel token, so
-/// the listener started right after would return at once.
-async fn hand_over_listener(
-    frames: std::sync::Arc<crate::channels::registry::ReplacedChannels>,
-    new: std::sync::Arc<dyn Channel>,
-    tx: tokio::sync::mpsc::Sender<ChannelMessage>,
-) {
-    stop_listeners(&frames, Some(&new)).await;
-    if let Err(e) = new.listen(tx).await {
-        tracing::error!(error = %e, "Telegram listener error after hot-reload");
     }
 }
 
@@ -4861,16 +4656,20 @@ pub async fn user_command_entries(user_name: &str) -> Vec<(String, String)> {
 /// The image or video model picker's keyboard: one button per row, each model on its own, the
 /// account's active model marked with ✓.
 #[must_use]
-pub async fn build_models_keyboard(is_image: bool, user_name: &str) -> Keyboard {
+pub async fn build_models_keyboard(
+    services: &ChannelServices,
+    is_image: bool,
+    user_name: &str,
+) -> Keyboard {
     let (mut models, active, action_prefix) = if is_image {
         (
-            crate::config::CONFIG.image_gen_models(),
+            services.settings.media_models(GenerationKind::Image),
             crate::users::resolve_image_gen_model(user_name).await,
             "__act__set_image_model",
         )
     } else {
         (
-            crate::config::CONFIG.video_models(),
+            services.settings.media_models(GenerationKind::Video),
             crate::users::resolve_video_model(user_name).await,
             "__act__set_video_model",
         )
@@ -4919,4 +4718,4 @@ fn reply_markup_of(keyboard: Option<&Keyboard>) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 #[path = "tests.rs"]
-mod tests;
+pub(crate) mod tests;

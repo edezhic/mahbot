@@ -15,6 +15,7 @@ use iced::{Alignment, ContentFit, Element, Length};
 
 use super::media_markers::{BoundedLruCache, CachedImage, cached_image};
 use super::theme;
+use crate::channels::MediaMarkerKind;
 
 const CHIP_THUMB: f32 = 28.0;
 
@@ -61,11 +62,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn marker(self) -> crate::util::MediaMarkerKind {
+    fn marker(self) -> MediaMarkerKind {
         match self {
-            Self::Image => crate::util::MediaMarkerKind::Image,
-            Self::Video => crate::util::MediaMarkerKind::Video,
-            Self::File => crate::util::MediaMarkerKind::File,
+            Self::Image => MediaMarkerKind::Image,
+            Self::Video => MediaMarkerKind::Video,
+            Self::File => MediaMarkerKind::File,
         }
     }
 }

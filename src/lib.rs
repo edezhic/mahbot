@@ -94,8 +94,10 @@ pub mod providers;
 // The single retry authority for LLM calls: attempt schedules and backoff.
 pub(crate) mod retry;
 
-// The message plane: the neutral channel interface, the transports that implement it, and the
-// middle that carries a message between a transport, the stores and the GUI.
+// The message plane: the copyable channel interface (the `Channel` trait and the services a
+// channel is handed), the product's answers to it and the one place a channel is built, the
+// transports that implement it, and the middle that carries a message between a transport, the
+// stores and the GUI.
 pub mod channels;
 // The intake ledger: the product's durable record of what a channel's inbound stream handed over,
 // addressed by channel name so a second channel calls the same operations.
@@ -1110,7 +1112,7 @@ pub trait Tool: Send + Sync {
     }
 
     /// Format the media output marker `[TYPE:path]` for a generated file. Single source
-    /// of the marker shape parsed by [`crate::util::MEDIA_MARKER_RE`].
+    /// of the marker shape parsed by [`crate::channels::MEDIA_MARKER_RE`].
     fn format_media_result(&self, output_path: &Path) -> String {
         let marker_prefix = self
             .media_marker()

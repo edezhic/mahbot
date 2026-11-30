@@ -11,6 +11,7 @@ use std::time::Instant;
 use anyhow::Context;
 use tracing::Instrument;
 
+use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker, parse_media_marker};
 use crate::providers::reasoning::assistant_replay_payload;
 use crate::session::Session;
 use crate::stop::StopReason;
@@ -18,7 +19,7 @@ use crate::tools::{
     ImagePayload, ToolExecutionOutcome, find_tool, format_tool_failure_feedback,
     normalize_tool_call,
 };
-use crate::util::{MEDIA_MARKER_RE, MediaMarkerKind, UnwrapPoison, parse_media_marker};
+use crate::util::UnwrapPoison;
 use crate::{Agent, ChatMessage, ChatRequest, ChatResponse, Tool, ToolCall};
 
 pub(crate) mod extraction;
@@ -275,7 +276,7 @@ fn session_image_marker_count(history: &[ChatMessage]) -> usize {
 /// the classifier would add a redundant decode and no encoding value.
 async fn derive_image_payload_from_marker(output: &str) -> Option<ImagePayload> {
     // Cheap guard: skip the regex scan for outputs carrying no image marker.
-    if !crate::util::has_media_marker(output, MediaMarkerKind::Image) {
+    if !has_media_marker(output, MediaMarkerKind::Image) {
         return None;
     }
     for caps in MEDIA_MARKER_RE.captures_iter(output) {

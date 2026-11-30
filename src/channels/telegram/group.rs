@@ -14,18 +14,18 @@
 //! bound the group's size whatever is being prepared for it.
 //!
 //! Every release — a lone message's included — is recorded durably (see
-//! [`crate::intake_ledger::BurstRecord`]).
+//! [`BurstRecord`]).
 
 use crate::channels::ChannelMessage;
 use crate::channels::telegram::{ListenerFrame, is_control_message};
-use crate::intake_ledger::{BurstRecord, Intake};
+use crate::channels::{BurstRecord, IntakeJournal};
 use crate::util::UnwrapPoison;
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 /// Quiet window after a lone plain part — imperceptible against an assistant turn.
-pub(super) const QUIET_WINDOW: Duration = Duration::from_secs(1);
+pub(crate) const QUIET_WINDOW: Duration = Duration::from_secs(1);
 /// Quiet window once the group already holds a second part or forwarded content.
 const EXTENDED_WINDOW: Duration = Duration::from_secs(3);
 /// Hard ceiling from the group's first part, so a long stream still moves.
@@ -303,7 +303,7 @@ impl Released {
         }
     }
 
-    /// The durable record of this release (see [`Intake::record_burst`]).
+    /// The durable record of this release (see [`IntakeJournal::record_burst`]).
     fn record(&self, released_at: SystemTime) -> BurstRecord {
         // A released group always holds at least one part (see `OpenGroup`).
         let newest = self
@@ -325,14 +325,14 @@ impl Released {
                 })
             })
             .collect();
-        BurstRecord {
-            user_name: newest.message.user_name.clone(),
-            reply_target: newest.message.reply_target.clone(),
-            parts: self.parts.len(),
-            released_by: self.release.as_str(),
-            released_at: chrono::DateTime::<chrono::Utc>::from(released_at).to_rfc3339(),
-            part_times: serde_json::Value::Array(part_times).to_string(),
-        }
+        BurstRecord::new(
+            newest.message.user_name.clone(),
+            newest.message.reply_target.clone(),
+            self.parts.len(),
+            self.release.as_str(),
+            chrono::DateTime::<chrono::Utc>::from(released_at).to_rfc3339(),
+            serde_json::Value::Array(part_times).to_string(),
+        )
     }
 }
 
@@ -465,7 +465,7 @@ fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
 pub(crate) fn spawn_collector(
     input: mpsc::Receiver<ChannelMessage>,
     output: mpsc::Sender<ChannelMessage>,
-    intake: Intake,
+    intake: std::sync::Arc<dyn IntakeJournal>,
     preparations: std::sync::Arc<Preparations>,
     frame: ListenerFrame,
     windows: Windows,
@@ -483,7 +483,7 @@ pub(crate) fn spawn_collector(
 async fn run_collector(
     mut input: mpsc::Receiver<ChannelMessage>,
     output: mpsc::Sender<ChannelMessage>,
-    intake: Intake,
+    intake: std::sync::Arc<dyn IntakeJournal>,
     preparations: std::sync::Arc<Preparations>,
     _frame: ListenerFrame,
     windows: Windows,
@@ -538,7 +538,7 @@ async fn run_collector(
 async fn absorb(
     collector: &mut Collector,
     output: &mpsc::Sender<ChannelMessage>,
-    intake: &Intake,
+    intake: &std::sync::Arc<dyn IntakeJournal>,
     msg: ChannelMessage,
 ) -> bool {
     if is_control_message(&msg) {
@@ -587,7 +587,7 @@ async fn wait_until(deadline: Option<Instant>) {
 /// pipeline is gone.
 async fn hand_over_all(
     output: &mpsc::Sender<ChannelMessage>,
-    intake: &Intake,
+    intake: &std::sync::Arc<dyn IntakeJournal>,
     groups: Vec<Released>,
 ) -> bool {
     for group in groups {
@@ -603,7 +603,7 @@ async fn hand_over_all(
 /// pipeline is gone.
 async fn hand_over(
     output: &mpsc::Sender<ChannelMessage>,
-    intake: &Intake,
+    intake: &std::sync::Arc<dyn IntakeJournal>,
     released: Released,
 ) -> bool {
     let record = released.record(SystemTime::now());
@@ -627,7 +627,7 @@ async fn hand_over(
 /// a group not handed over is not recorded either (its events stay held in the intake).
 async fn send_to_pipeline(
     output: &mpsc::Sender<ChannelMessage>,
-    intake: &Intake,
+    intake: &std::sync::Arc<dyn IntakeJournal>,
     mut msg: ChannelMessage,
 ) -> bool {
     let settled = std::mem::take(&mut msg.intake);
@@ -644,6 +644,7 @@ async fn send_to_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels::telegram::NAME;
     use crate::intake_ledger::IntakeLedgerStore;
 
     /// Minimal burst part: only the fields the collector keys and merges on.
@@ -797,14 +798,13 @@ mod tests {
     /// An intake of its own, recording into a store no other test touches, plus
     /// that store and its backing directory — the directory must stay bound, or
     /// the store writes to an unlinked file.
-    async fn test_intake() -> (Intake, IntakeLedgerStore, tempfile::TempDir) {
+    async fn test_intake() -> (
+        std::sync::Arc<dyn IntakeJournal>,
+        IntakeLedgerStore,
+        tempfile::TempDir,
+    ) {
         let (store, dir) = crate::open_test_store!(IntakeLedgerStore, "intake_ledger");
-        let intake = Intake::new(
-            store.clone(),
-            crate::channels::telegram::NAME,
-            std::sync::Arc::from("run-test"),
-            "42",
-        );
+        let intake = crate::channels::product::ledger(&store).claim(NAME, "run-test".into(), "42");
         (intake, store, dir)
     }
 
@@ -946,16 +946,12 @@ mod tests {
         // resolved in the record, so a later run has nothing to take up.
         assert!(output_rx.recv().await.is_none());
         assert!(
-            Intake::new(
-                store.clone(),
-                crate::channels::telegram::NAME,
-                std::sync::Arc::from("later-run"),
-                "42",
-            )
-            .take_over()
-            .await
-            .expect("take over")
-            .is_empty(),
+            crate::channels::product::ledger(&store)
+                .claim(NAME, "later-run".into(), "42")
+                .take_over()
+                .await
+                .expect("take over")
+                .is_empty(),
             "the hand-over must settle the events so no later run takes them up"
         );
     }

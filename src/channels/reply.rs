@@ -3,8 +3,8 @@
 
 use crate::Role;
 use crate::channels::ReplyReference;
+use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 use crate::util::html::decode_html_entities;
-use crate::util::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 use regex::Captures;
 
 /// Maximum length (in Unicode chars) of a normalized reply snippet.

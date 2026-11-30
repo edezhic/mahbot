@@ -27,7 +27,8 @@
 //! payload validated by its own [`is_native_data_uri`] gate, which only the provider uses
 //! directly.
 
-use crate::util::{MediaMarkerKind, UnwrapPoison};
+use crate::channels::MediaMarkerKind;
+use crate::util::UnwrapPoison;
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},

@@ -403,8 +403,7 @@ fn restore_cloud_listener() {
     if channel_registry().get("telegram").is_some() {
         return;
     }
-    let token = crate::config::CONFIG.telegram_bot_token();
-    if let Err(e) = crate::channels::telegram::restart_telegram_listener(token.as_deref()) {
+    if let Err(e) = crate::channels::lifecycle::restart_telegram() {
         tracing::warn!(error = %e, "Telegram: the cloud listener could not be restored");
     }
 }
@@ -427,11 +426,18 @@ async fn leave_cloud(journal: &mut Journal) -> Result<(), Step> {
 /// The steps of [`leave_cloud`], with the bot still on the cloud when they fail.
 async fn release_cloud(journal: &mut Journal) -> Result<(), Step> {
     // The cloud listener goes first: it is what holds the bot's cloud slot.
-    crate::channels::telegram::stop_telegram_listener()
+    crate::channels::lifecycle::stop_telegram()
         .await
         .map_err(|e| Step::Draining(e.to_string()))?;
     let Some(token) = crate::config::CONFIG.telegram_bot_token() else {
         return Err(Step::Blocked("Telegram has no bot token configured".into()));
+    };
+    // Resolved before the request is recorded: a journal entry is a claim that the `logOut` may
+    // have reached the cloud, so nothing that can still refuse it may come after the write.
+    let Some(services) = crate::channels::lifecycle::try_services() else {
+        return Err(Step::Blocked(
+            "the channel services are not installed — the bot cannot leave the cloud".into(),
+        ));
     };
     // The request is recorded before it is issued: a process killed between the answer and the
     // journal write would otherwise re-issue a `logOut` the cloud already carried out.
@@ -441,6 +447,7 @@ async fn release_cloud(journal: &mut Journal) -> Result<(), Step> {
         .await
         .map_err(|e| Step::Retry(e.to_string()))?;
     match crate::channels::telegram::TelegramChannel::log_out(
+        services.http.as_ref(),
         crate::channels::telegram::CLOUD_API_BASE,
         &token,
     )
@@ -500,7 +507,7 @@ async fn to_local(journal: &mut Journal) -> Result<(), Step> {
 
     set_status(|status| status.health = Health::Starting);
 
-    if let Err(e) = crate::channels::telegram::start_telegram_listener().await {
+    if let Err(e) = crate::channels::lifecycle::start_telegram().await {
         let reason = e.to_string();
         if super::credentials_rejected(&reason) {
             // Nothing local is serving the bot until the pair is corrected, so the cause is named
@@ -545,7 +552,7 @@ async fn to_local(journal: &mut Journal) -> Result<(), Step> {
 /// The local server's `logOut` is best-effort: a server that cannot reach Telegram or holds
 /// the wrong token must not keep the owner from the one mode that works.
 async fn to_cloud(journal: &mut Journal) -> Result<(), Step> {
-    crate::channels::telegram::stop_telegram_listener()
+    crate::channels::lifecycle::stop_telegram()
         .await
         .map_err(|e| Step::Draining(e.to_string()))?;
 
@@ -553,11 +560,17 @@ async fn to_cloud(journal: &mut Journal) -> Result<(), Step> {
         // Only a bot the local server actually served can be left there: a switch that failed
         // before the cutover published no endpoint. The side the journey started from is that fact.
         if journal.origin_mode() == Some(Mode::Local)
-            && let (Some(base), Some(token)) = (
+            && let (Some(base), Some(token), Some(services)) = (
                 super::local_endpoint(),
                 crate::config::CONFIG.telegram_bot_token(),
+                crate::channels::lifecycle::try_services(),
             )
-            && let Err(e) = crate::channels::telegram::TelegramChannel::log_out(&base, &token).await
+            && let Err(e) = crate::channels::telegram::TelegramChannel::log_out(
+                services.http.as_ref(),
+                &base,
+                &token,
+            )
+            .await
         {
             tracing::warn!(error = %e, "Telegram: the local server did not release the bot");
         }
@@ -593,7 +606,7 @@ async fn to_cloud(journal: &mut Journal) -> Result<(), Step> {
     set_status(|status| status.health = Health::Starting);
     // The cloud may refuse the bot for several minutes after it left: the supervisor repeats the
     // attempt, and the journal keeps the switch pending meanwhile.
-    crate::channels::telegram::start_telegram_listener()
+    crate::channels::lifecycle::start_telegram()
         .await
         .map_err(|e| {
             Step::Retry(format!(

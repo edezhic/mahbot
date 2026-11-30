@@ -17,7 +17,7 @@
 //! costs no decode: a malformed `data:image/` payload may count and be replaced by the note, which
 //! over-counts only and so never lets a request past the cap.
 
-use crate::util::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
+use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker, parse_media_marker};
 use crate::{ChatMessage, ChatRole};
 use std::collections::HashSet;
 
@@ -33,8 +33,7 @@ pub(crate) fn user_image_values(messages: &[ChatMessage]) -> impl Iterator<Item 
     messages
         .iter()
         .filter(|msg| {
-            msg.role == ChatRole::User
-                && crate::util::has_media_marker(&msg.content, MediaMarkerKind::Image)
+            msg.role == ChatRole::User && has_media_marker(&msg.content, MediaMarkerKind::Image)
         })
         .flat_map(|msg| {
             MEDIA_MARKER_RE
@@ -98,7 +97,7 @@ pub(crate) fn apply(messages: &mut [ChatMessage], known: Option<usize>) {
             break;
         }
         if message.role != ChatRole::User
-            || !crate::util::has_media_marker(&message.content, MediaMarkerKind::Image)
+            || !has_media_marker(&message.content, MediaMarkerKind::Image)
         {
             continue;
         }

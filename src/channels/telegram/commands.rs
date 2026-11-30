@@ -107,14 +107,18 @@ pub fn is_control_message(msg: &ChannelMessage) -> bool {
 }
 
 /// Handle a bot command on Telegram, already classified and parsed by [`control_input`].
-pub async fn handle_bot_command(msg: &ChannelMessage, cmd: BotCommand) {
+pub async fn handle_bot_command(
+    msg: &ChannelMessage,
+    cmd: BotCommand,
+    services: &crate::channels::ChannelServices,
+) {
     match cmd {
         BotCommand::Start => handle_start_command(msg).await,
         BotCommand::Clear => handle_clear_session(msg).await,
         // Media model selection is available to every user (models are stored per-user, and every
         // user has the Assistant role).
         BotCommand::ImageModels | BotCommand::VideoModels => {
-            handle_models_command(msg, cmd == BotCommand::ImageModels).await;
+            handle_models_command(msg, cmd == BotCommand::ImageModels, services).await;
         }
         // `/agents` replies that there is nothing to switch (the Assistant is every account's only
         // role).
@@ -217,8 +221,12 @@ async fn deliver_clear_reply(
 }
 
 /// Show the image or video model selection keyboard.
-async fn handle_models_command(msg: &ChannelMessage, is_image: bool) {
-    let keyboard = super::build_models_keyboard(is_image, &msg.user_name).await;
+async fn handle_models_command(
+    msg: &ChannelMessage,
+    is_image: bool,
+    services: &crate::channels::ChannelServices,
+) {
+    let keyboard = super::build_models_keyboard(services, is_image, &msg.user_name).await;
     let content = if is_image {
         "Select an image model:"
     } else {
@@ -292,15 +300,19 @@ async fn handle_archive_command(msg: &ChannelMessage) {
 /// Handle an action callback (`__act__` prefix).
 ///
 /// Actions are processed inline without involving the Manager agent queue.
-pub async fn handle_action_callback(msg: ChannelMessage, decoded: (String, String)) {
+pub async fn handle_action_callback(
+    msg: ChannelMessage,
+    decoded: (String, String),
+    services: crate::channels::ChannelServices,
+) {
     let (action, payload) = decoded;
 
     match action.as_str() {
         "set_image_model" => {
-            handle_set_model_action(&msg, &payload, "Image generation", true).await;
+            handle_set_model_action(&msg, &payload, "Image generation", true, &services).await;
         }
         "set_video_model" => {
-            handle_set_model_action(&msg, &payload, "Video", false).await;
+            handle_set_model_action(&msg, &payload, "Video", false, &services).await;
         }
         _ => {
             // Dismisses the loading spinner and surfaces a toast for unknown actions, so a stale
@@ -330,6 +342,7 @@ async fn handle_set_model_action(
     payload: &str,
     display_name: &str,
     validate_image: bool,
+    services: &crate::channels::ChannelServices,
 ) {
     // Serialized with every other picker tap (see `PICKER_WRITE_LOCK`).
     let toast = {
@@ -339,7 +352,7 @@ async fn handle_set_model_action(
             .await;
         match set_user_model(&msg.user_name, payload, display_name, validate_image).await {
             Ok(toast) => {
-                refresh_pressed_models_keyboard(msg, validate_image).await;
+                refresh_pressed_models_keyboard(msg, validate_image, services).await;
                 Some(toast)
             }
             Err(toast) => Some(toast),
@@ -351,14 +364,18 @@ async fn handle_set_model_action(
 /// Rebuild the keyboard and replace the one the callback's own message carries. Every failure (no
 /// addressable source message, a deleted message, an identical keyboard, a transport error) is
 /// cosmetic — the pick is applied — so it is logged at debug and skipped.
-async fn refresh_pressed_models_keyboard(msg: &ChannelMessage, is_image: bool) {
+async fn refresh_pressed_models_keyboard(
+    msg: &ChannelMessage,
+    is_image: bool,
+    services: &crate::channels::ChannelServices,
+) {
     let Some(origin) = msg.origin.as_ref() else {
         return;
     };
     if origin.message.is_none() {
         return;
     }
-    let keyboard = super::build_models_keyboard(is_image, &msg.user_name).await;
+    let keyboard = super::build_models_keyboard(services, is_image, &msg.user_name).await;
     let Some(channel) = crate::channels::channel_registry().get_or_last(&msg.channel) else {
         return;
     };

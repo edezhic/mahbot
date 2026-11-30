@@ -34,11 +34,12 @@ use directories::UserDirs;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use strum::IntoEnumIterator;
 
 use anyhow::{Context as _, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tracing::error;
+
+use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 
 /// Extension trait to unwrap poisoned lock results, replacing the long form with
 /// `.unwrap_poison()`.
@@ -54,76 +55,6 @@ impl<T> UnwrapPoison for Result<T, std::sync::PoisonError<T>> {
     fn unwrap_poison(self) -> T {
         self.unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
-pub(crate) enum MediaMarkerKind {
-    Image,
-    Audio,
-    Video,
-    File,
-}
-
-impl MediaMarkerKind {
-    pub(crate) const fn token(self) -> &'static str {
-        match self {
-            Self::Image => "IMAGE",
-            Self::Audio => "AUDIO",
-            Self::Video => "VIDEO",
-            Self::File => "FILE",
-        }
-    }
-
-    pub(crate) fn noun(self) -> String {
-        self.token().to_ascii_lowercase()
-    }
-}
-
-/// Matches `[IMAGE:path]`, `[AUDIO:path]`, `[VIDEO:path]`, or `[FILE:path]` markers in message
-/// content, in any casing. The kind list is generated from [`MediaMarkerKind`], so every pipeline
-/// matches exactly the kinds the system knows; casing is insensitive because no prompt tells the
-/// model it matters. **Invariant:** `enrich_message` strips only the kinds it consumes (AUDIO,
-/// VIDEO) and passes every other kind through untouched; IMAGE markers are preserved for native
-/// image-part integration via `to_message_content()`, FILE markers because they carry a workspace
-/// file handle the routed role uses.
-pub(crate) static MEDIA_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    let kinds = MediaMarkerKind::iter()
-        .map(MediaMarkerKind::token)
-        .collect::<Vec<_>>()
-        .join("|");
-    Regex::new(&format!(r"(?i)\[(?P<kind>{kinds}):(?P<path>[^\]\r\n]+)\]"))
-        .expect("MEDIA_MARKER_RE must compile")
-});
-
-#[must_use]
-pub(crate) fn has_media_marker(text: &str, kind: MediaMarkerKind) -> bool {
-    let prefix = format!("[{}:", kind.token());
-    text.as_bytes()
-        .windows(prefix.len())
-        .any(|window| window.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
-/// Extract the kind and `path` named groups from a [`MEDIA_MARKER_RE`] capture: the
-/// [`MediaMarkerKind`] and the path slice borrowed from the original haystack.
-///
-/// # Panics
-///
-/// If the `kind` or `path` group is missing, or the token names no kind — impossible, since the
-/// pattern is generated from [`MediaMarkerKind`] and the two cannot drift.
-#[must_use]
-pub(crate) fn parse_media_marker<'h>(caps: &regex::Captures<'h>) -> (MediaMarkerKind, &'h str) {
-    let token = caps
-        .name("kind")
-        .expect("parse_media_marker: expected 'kind' group")
-        .as_str();
-    let kind = MediaMarkerKind::iter()
-        .find(|kind| kind.token().eq_ignore_ascii_case(token))
-        .expect("the pattern is generated from these kinds, so one of them matched");
-    let path = caps
-        .name("path")
-        .expect("parse_media_marker: expected 'path' group")
-        .as_str();
-    (kind, path)
 }
 
 /// Placeholder that replaces an inline image data URI wherever bounded, displayable text is

@@ -26,12 +26,11 @@
 //! place every kept copy lives, aged out by `research_cleanup::sweep_media`'s mention rule.
 
 use crate::channels::ChannelMessage;
+use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 use crate::document::{DocOutcome, INLINE_TEXT_MAX_CHARS, convert_document_file};
 use crate::tools::chrome::ChromeTool;
 use crate::util::media_target::{self, MediaTarget};
-use crate::util::{
-    MEDIA_MARKER_RE, MediaMarkerKind, file_name_or_path, is_http_url, parse_media_marker,
-};
+use crate::util::{file_name_or_path, is_http_url};
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -1500,7 +1499,7 @@ mod tests {
         );
         assert!(!msg.content.contains("[VIDEO:"));
         assert!(
-            !crate::util::MEDIA_MARKER_RE.is_match(&msg.content),
+            !MEDIA_MARKER_RE.is_match(&msg.content),
             "the product's own note must not read as a media marker: {}",
             msg.content
         );

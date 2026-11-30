@@ -2644,7 +2644,7 @@ mod tests {
             );
             let full_marker = format!("{marker}/some/path]");
             assert!(
-                crate::util::MEDIA_MARKER_RE.is_match(&full_marker),
+                crate::channels::MEDIA_MARKER_RE.is_match(&full_marker),
                 "{name} marker + path should match MEDIA_MARKER_RE, got: {full_marker:?}"
             );
         }

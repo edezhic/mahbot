@@ -1,7 +1,8 @@
-//! The channel host: which transports are registered, what a hot reload moved past, and the one
+//! The channel registry: which transports are registered, what a hot reload moved past, and the one
 //! global handle the rest of the product reaches them through.
 //!
-//! Not part of the interface ([`super::contract`]) — this is the product's side of it.
+//! Not part of the interface ([`super::contract`]) — this is the product's side of it. Building,
+//! registering and retiring a channel is [`super::lifecycle`]'s.
 
 use crate::channels::Channel;
 use crate::util::UnwrapPoison;

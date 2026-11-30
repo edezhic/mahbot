@@ -1198,7 +1198,7 @@ async fn write_channel_credential(key: &str, value: Option<&str>) -> Result<Opti
         _ => None,
     };
     write_kv_and_update_config(key, value.unwrap_or_default()).await?;
-    if !unchanged && let Err(e) = crate::channels::restart_owner_of(key).await {
+    if !unchanged && let Err(e) = crate::channels::restart_owner_of(key) {
         // The value is written and takes effect at the next start; only the hot-reload failed, so
         // the save stands. No warning: that slot belongs to the endpoint arm.
         tracing::warn!(

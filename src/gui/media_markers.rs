@@ -32,9 +32,9 @@
 //!
 //! # Canonical marker pattern
 //!
-//! `[KIND:path]` is defined by the `MediaMarkerKind` enum in `src/util/mod.rs`, from which
-//! [`MEDIA_MARKER_RE`] is generated — **the single source of truth** for every marker kind, in
-//! any casing. This module uses the shared regex and [`parse_media_marker`] so a new kind
+//! `[KIND:path]` is defined by the [`MediaMarkerKind`] enum in `src/channels/contract.rs`, from
+//! which [`MEDIA_MARKER_RE`] is generated — **the single source of truth** for every marker kind,
+//! in any casing. This module uses the shared regex and [`parse_media_marker`] so a new kind
 //! propagates here and to `enrichment.rs`, `agent.rs` and `compatible.rs` without per-kind regexes.
 //!
 //! # Clickable file markers
@@ -54,11 +54,10 @@ use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 use super::{selectable, theme, widgets};
+use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 use crate::gui::markdown_breaks;
 use crate::util::media_target::{self, MarkerTarget};
-use crate::util::{
-    MEDIA_MARKER_RE, MediaMarkerKind, UnwrapPoison, file_name_or_path, parse_media_marker,
-};
+use crate::util::{UnwrapPoison, file_name_or_path};
 
 /// The `image` crate, aliased because `image` here is iced's widget module.
 use ::image as image_crate;

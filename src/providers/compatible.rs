@@ -398,7 +398,7 @@ impl ChatCompletionRequest {
 /// Parse `[IMAGE:…]` markers from content, returning cleaned text and extracted
 /// native image payloads.
 ///
-/// Uses the shared [`MEDIA_MARKER_RE`](crate::util::MEDIA_MARKER_RE) to find markers.
+/// Uses the shared [`MEDIA_MARKER_RE`](crate::channels::MEDIA_MARKER_RE) to find markers.
 /// Only data-URI payloads that decode to a jpeg/png/webp raster are extracted
 /// (and stripped from the cleaned text) — those become [`MessagePart::ImageUrl`].
 /// The decode-validated
@@ -418,12 +418,12 @@ impl ChatCompletionRequest {
 fn parse_image_markers(content: &str) -> (String, Vec<String>) {
     let mut refs: Vec<String> = Vec::new();
 
-    let cleaned = crate::util::MEDIA_MARKER_RE
+    let cleaned = crate::channels::MEDIA_MARKER_RE
         .replace_all(content, |caps: &regex::Captures| {
-            let (kind, path) = crate::util::parse_media_marker(caps);
+            let (kind, path) = crate::channels::parse_media_marker(caps);
             let path = path.trim();
 
-            if kind == crate::util::MediaMarkerKind::Image
+            if kind == crate::channels::MediaMarkerKind::Image
                 && crate::util::media_target::is_native_data_uri(path)
             {
                 refs.push(path.to_string());
@@ -476,7 +476,7 @@ fn to_message_content(role: ChatRole, content: &str) -> MessageContent {
     }
 
     // Fast path: avoid regex work when there is no IMAGE marker at all.
-    if !crate::util::has_media_marker(content, crate::util::MediaMarkerKind::Image) {
+    if !crate::channels::has_media_marker(content, crate::channels::MediaMarkerKind::Image) {
         return MessageContent::Text(content.to_string());
     }
 

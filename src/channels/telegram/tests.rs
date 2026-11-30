@@ -2,15 +2,16 @@
 //! intake claims and Bot API HTML rendering.
 
 use super::*;
+use crate::channels::LocalRelay;
 use crate::channels::telegram::commands::{control_input, is_control_message};
-use crate::intake_ledger::{Intake, IntakeLedgerStore, RETENTION_HOURS};
+use crate::intake_ledger::{IntakeLedgerStore, RETENTION_HOURS};
 use crate::util::test::canonical_without_verbatim_prefix;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-fn test_update(overrides: &[(&str, serde_json::Value)]) -> serde_json::Value {
+pub(crate) fn test_update(overrides: &[(&str, serde_json::Value)]) -> serde_json::Value {
     let mut update = serde_json::json!({
         "update_id": 1,
         "message": {
@@ -37,7 +38,10 @@ fn refusal_lines(refused: &[crate::channels::RefusedMarker]) -> Vec<String> {
 
 async fn test_channel() -> TelegramChannel {
     crate::users::test_util::init_test_store().await;
-    TelegramChannel::new_with("token".into(), CLOUD_API_BASE.to_string(), false)
+    // A channel that only decodes never reaches the intake record, so the product's own bundle —
+    // staging, outbound http, configuration — is what these checks run on.
+    let services = crate::channels::product::services(NAME, cloud_relay());
+    TelegramChannel::new_with("token".into(), CLOUD_API_BASE.to_string(), false, services)
 }
 
 #[test]
@@ -293,6 +297,7 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     let roots = vec![dir.path().to_path_buf()];
 
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         "use `[IMAGE:path]` or `[VIDEO:...]`",
         &roots,
         TransferLimits::CLOUD,
@@ -302,6 +307,7 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     assert!(refusals.is_empty());
 
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!(
             "Here are files [IMAGE:{}] and [AUDIO:{}]",
             png.display(),
@@ -319,6 +325,7 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     assert_eq!(att[1].target, ogg.to_string_lossy());
 
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         "See [VIDEO:https://example.com/vid.mp4] and [IMAGE:https://example.com/a.png]",
         &roots,
         TransferLimits::CLOUD,
@@ -332,6 +339,7 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     assert_eq!(att[1].target, "https://example.com/a.png");
 
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         "[IMAGE:https://example.com:bad/x.png]",
         &roots,
         TransferLimits::CLOUD,
@@ -343,13 +351,18 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
         vec!["[IMAGE:https://example.com:bad/x.png]: it is not a valid address."]
     );
 
-    let (cleaned, att, refusals) =
-        parse_attachment_markers("Report [UNKNOWN:/tmp/a.bin]", &roots, TransferLimits::CLOUD);
+    let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
+        "Report [UNKNOWN:/tmp/a.bin]",
+        &roots,
+        TransferLimits::CLOUD,
+    );
     assert_eq!(cleaned, "Report [UNKNOWN:/tmp/a.bin]");
     assert!(att.is_empty());
     assert!(refusals.is_empty());
 
     let (cleaned, att, _) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[image:{}]", png.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -364,6 +377,7 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     let nonimg = dir.path().join("note.txt");
     std::fs::write(&nonimg, b"not an image").unwrap();
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[image:{}]", nonimg.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -393,6 +407,7 @@ fn a_relative_media_marker_resolves_against_the_messages_workspace() {
     let roots = vec![dir.path().to_path_buf()];
 
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         "[IMAGE:generated/a.png] [AUDIO:voice.ogg] [VIDEO:clip.mp4]",
         &roots,
         TransferLimits::CLOUD,
@@ -412,6 +427,7 @@ fn a_relative_media_marker_resolves_against_the_messages_workspace() {
     let relayed = other.path().join("relayed.png");
     write_test_png(&relayed);
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         "[IMAGE:relayed.png]",
         &[dir.path().to_path_buf(), other.path().to_path_buf()],
         TransferLimits::CLOUD,
@@ -440,6 +456,7 @@ fn a_mistyped_directory_is_delivered_and_a_mistyped_name_is_refused() {
         .join("shot.png");
 
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("Look [IMAGE:{}]", typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -452,6 +469,7 @@ fn a_mistyped_directory_is_delivered_and_a_mistyped_name_is_refused() {
     // `[FILE:]` is workspace-confined: the repair is judged by the roots like any other path, so
     // it never makes an outside file deliverable.
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[FILE:{}]", typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -464,6 +482,7 @@ fn a_mistyped_directory_is_delivered_and_a_mistyped_name_is_refused() {
     );
     let elsewhere = tempfile::tempdir().unwrap();
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[FILE:{}]", typo.display()),
         &[elsewhere.path().to_path_buf()],
         TransferLimits::CLOUD,
@@ -479,6 +498,7 @@ fn a_mistyped_directory_is_delivered_and_a_mistyped_name_is_refused() {
 
     // The repaired marker and the correct one name one file, whichever kind each is written as.
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!(
             "[IMAGE:{}] [FILE:{}] [IMAGE:{}]",
             typo.display(),
@@ -495,6 +515,7 @@ fn a_mistyped_directory_is_delivered_and_a_mistyped_name_is_refused() {
     // guessed and the refusal stands.
     let name_typo = generated.join("shot.pgn");
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[IMAGE:{}]", name_typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -534,6 +555,7 @@ async fn a_delivered_file_leaves_one_repair_record() {
 
     // Two kinds, two spellings, one file: one attachment and one repair record.
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!(
             "[IMAGE:{}] [FILE:{}] [IMAGE:{}]",
             typo.display(),
@@ -556,6 +578,7 @@ async fn a_delivered_file_leaves_one_repair_record() {
 
     // A correct marker first and a repaired twin after still names one delivered file: one row.
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[IMAGE:{}] [IMAGE:{}]", png.display(), other_typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -578,6 +601,7 @@ async fn a_delivered_file_leaves_one_repair_record() {
         .join("generated")
         .join("clip.mp4");
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[IMAGE:{}]", clip_typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -606,6 +630,7 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
 
     let missing = outside.path().join("gone.png");
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[IMAGE:{}]", missing.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -618,6 +643,7 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
     write_test_png(&pictures.join("shot.png"));
     let typo = outside.path().join("picturrs").join("shot.png");
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[IMAGE:{}]", typo.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -644,6 +670,7 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
         .join(outside.path().file_name().unwrap())
         .join("gone.png");
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[IMAGE:{}]", escaped.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -698,6 +725,7 @@ fn one_refused_marker_does_not_cost_the_others() {
     std::fs::write(&vid, b"fake-mp4").unwrap();
 
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!(
             "Two of three [IMAGE:generated/a.png] ok [IMAGE:missing/a.png] [VIDEO:{}]",
             vid.display()
@@ -717,6 +745,7 @@ fn one_refused_marker_does_not_cost_the_others() {
 
 /// `[FILE:...]` is local-only: it resolves against the authorizing workspace roots, carries the
 /// CANONICAL path, and reports every refusal with the marker as written.
+#[expect(clippy::too_many_lines)] // one cohesive table of what a marker resolves to or is refused for
 #[test]
 fn parse_file_markers_resolve_within_workspace_roots() {
     let dir = tempfile::tempdir().unwrap();
@@ -729,6 +758,7 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     std::fs::write(&pdf, b"fake-pdf").unwrap();
     let canonical = canonical_without_verbatim_prefix(&pdf);
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("Here: [FILE:{}]", pdf.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -739,8 +769,12 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     assert_eq!(att[0].kind, TelegramAttachmentKind::Document);
     assert_eq!(att[0].target, canonical.to_string_lossy());
 
-    let (cleaned, att, refusals) =
-        parse_attachment_markers("[FILE:specs.pdf]", &roots, TransferLimits::CLOUD);
+    let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
+        "[FILE:specs.pdf]",
+        &roots,
+        TransferLimits::CLOUD,
+    );
     assert_eq!(cleaned, "");
     assert!(refusals.is_empty());
     assert_eq!(att.len(), 1);
@@ -752,6 +786,7 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     let relayed = other.path().join("relayed.pdf");
     std::fs::write(&relayed, b"fake-pdf").unwrap();
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         "[FILE:relayed.pdf]",
         &[dir.path().to_path_buf(), other.path().to_path_buf()],
         TransferLimits::CLOUD,
@@ -765,6 +800,7 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     );
 
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[FILE:{}]", escape.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -774,8 +810,12 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     let outside_marker = format!("[FILE:{}]: it is outside your workspace.", escape.display());
     assert_eq!(refusal_lines(&refusals), vec![outside_marker]);
 
-    let (cleaned, att, refusals) =
-        parse_attachment_markers("[FILE:missing.pdf]", &roots, TransferLimits::CLOUD);
+    let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
+        "[FILE:missing.pdf]",
+        &roots,
+        TransferLimits::CLOUD,
+    );
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     assert_eq!(
@@ -786,6 +826,7 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     let sub = dir.path().join("reports");
     std::fs::create_dir(&sub).unwrap();
     let (_, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[FILE:{}]", sub.display()),
         &roots,
         TransferLimits::CLOUD,
@@ -796,8 +837,12 @@ fn parse_file_markers_resolve_within_workspace_roots() {
         vec![format!("[FILE:{}]: it is a directory.", sub.display())]
     );
 
-    let (cleaned, att, refusals) =
-        parse_attachment_markers("[FILE:http://x/y.pdf]", &roots, TransferLimits::CLOUD);
+    let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
+        "[FILE:http://x/y.pdf]",
+        &roots,
+        TransferLimits::CLOUD,
+    );
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     assert_eq!(
@@ -807,6 +852,7 @@ fn parse_file_markers_resolve_within_workspace_roots() {
 
     // No roots → no workspace to authorize a local file (the plain-text/mirror sends).
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[FILE:{}]", pdf.display()),
         &[],
         TransferLimits::CLOUD,
@@ -821,7 +867,12 @@ fn parse_file_markers_resolve_within_workspace_roots() {
 
     // An inline payload is not a file to hand over, and the marker never echoes it back.
     let blob = format!("[FILE:data:application/pdf;base64,{}]", "A".repeat(500));
-    let (cleaned, att, refusals) = parse_attachment_markers(&blob, &roots, TransferLimits::CLOUD);
+    let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
+        &blob,
+        &roots,
+        TransferLimits::CLOUD,
+    );
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     assert_eq!(
@@ -843,6 +894,7 @@ fn parse_file_markers_refuse_symlink_out_of_workspace() {
     std::os::unix::fs::symlink(&escape, &link).unwrap();
 
     let (cleaned, att, refusals) = parse_attachment_markers(
+        crate::channels::product::staging(),
         &format!("[FILE:{}]", link.display()),
         &[dir.path().to_path_buf()],
         TransferLimits::CLOUD,
@@ -948,7 +1000,7 @@ fn assert_document_upload(fake: &FakeTelegram, name: &str, bytes: &str) {
 async fn a_video_reaches_the_chat_as_one_document_upload() {
     crate::users::test_util::init_test_store().await;
     let fake = FakeTelegram::start(&[("token-a", 700)]);
-    let telegram = TelegramChannel::new_with("token-a".into(), fake.base.clone(), false);
+    let telegram = fake_channel(&fake);
     let dir = tempfile::tempdir().unwrap();
     let clip = dir.path().join("clip.mov");
     std::fs::write(&clip, b"fake-mov-bytes").unwrap();
@@ -965,7 +1017,7 @@ async fn a_video_reaches_the_chat_as_one_document_upload() {
 
     let fake = FakeTelegram::start(&[("token-a", 700)]);
     fake.push_file("clip", b"remote-video-bytes", Duration::ZERO);
-    let telegram = TelegramChannel::new_with("token-a".into(), fake.base.clone(), false);
+    let telegram = fake_channel(&fake);
     let url = format!("{}/file/bottoken-a/{}", fake.base, file_path_of("clip"));
 
     telegram
@@ -985,7 +1037,7 @@ async fn a_video_reaches_the_chat_as_one_document_upload() {
 async fn an_image_by_address_keeps_the_photo_method() {
     crate::users::test_util::init_test_store().await;
     let fake = FakeTelegram::start(&[("token-a", 700)]);
-    let telegram = TelegramChannel::new_with("token-a".into(), fake.base.clone(), false);
+    let telegram = fake_channel(&fake);
     let url = "https://example.com/pictures/sunset.png".to_string();
 
     telegram
@@ -1009,7 +1061,7 @@ async fn an_image_by_address_keeps_the_photo_method() {
 async fn a_fetched_copy_is_removed_with_its_delivery() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
     fake.push_file("clip", b"remote-video-bytes", Duration::ZERO);
-    let telegram = TelegramChannel::new_with("token-a".into(), fake.base.clone(), false);
+    let telegram = fake_channel(&fake);
 
     let url = format!("{}/file/bottoken-a/{}", fake.base, file_path_of("clip"));
     let fetched = telegram.fetch_remote_upload(&url).await.expect("fetch");
@@ -1028,7 +1080,7 @@ async fn a_fetched_copy_is_removed_with_its_delivery() {
 async fn an_address_is_screened_on_every_hop() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
     fake.push_file("clip.mov", b"remote-video-bytes", Duration::ZERO);
-    let telegram = TelegramChannel::new_with("token-a".into(), fake.base.clone(), false);
+    let telegram = fake_channel(&fake);
     let file = format!("{}/file/bottoken-a/{}", fake.base, file_path_of("clip.mov"));
 
     let direct = telegram
@@ -1064,7 +1116,7 @@ async fn an_address_is_screened_on_every_hop() {
 async fn a_declared_length_over_the_ceiling_is_refused_before_writing() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
     fake.push_file("clip", b"twelve bytes", Duration::ZERO);
-    let telegram = TelegramChannel::new_with("token-a".into(), fake.base.clone(), false);
+    let telegram = fake_channel(&fake);
     let url = format!("{}/file/bottoken-a/{}", fake.base, file_path_of("clip"));
     let dir = tempfile::tempdir().unwrap();
     let over_limit = |size: u64, max: u64| anyhow::anyhow!("{size} over {max}");
@@ -1091,7 +1143,7 @@ async fn a_declared_length_over_the_ceiling_is_refused_before_writing() {
 async fn an_unfetchable_video_address_is_reported_not_pasted_as_a_link() {
     crate::users::test_util::init_test_store().await;
     let fake = FakeTelegram::start(&[("token-a", 700)]);
-    let telegram = TelegramChannel::new_with("token-a".into(), fake.base.clone(), false);
+    let telegram = fake_channel(&fake);
     let address = "http://127.0.0.1:1/clip.mp4".to_string();
 
     telegram
@@ -1117,7 +1169,7 @@ async fn an_unfetchable_video_address_is_reported_not_pasted_as_a_link() {
 async fn a_refused_marker_leaves_no_notice_in_the_delivered_message() {
     crate::users::test_util::init_test_store().await;
     let fake = FakeTelegram::start(&[("token-a", 700)]);
-    let telegram = TelegramChannel::new_with("token-a".into(), fake.base.clone(), false);
+    let telegram = fake_channel(&fake);
     let dir = tempfile::tempdir().unwrap();
     let roots = vec![dir.path().to_path_buf()];
 
@@ -1159,7 +1211,7 @@ async fn a_refused_marker_leaves_no_notice_in_the_delivered_message() {
 async fn a_failed_attachment_still_carries_the_refused_marker_report() {
     crate::users::test_util::init_test_store().await;
     let fake = FakeTelegram::start(&[("token-a", 700)]);
-    let telegram = TelegramChannel::new_with("token-a".into(), fake.base.clone(), false);
+    let telegram = fake_channel(&fake);
     let dir = tempfile::tempdir().unwrap();
     let roots = vec![dir.path().to_path_buf()];
 
@@ -1194,14 +1246,10 @@ async fn a_failed_attachment_still_carries_the_refused_marker_report() {
 #[tokio::test]
 async fn a_local_server_hands_a_file_over_as_a_path() {
     let root = tempfile::tempdir().unwrap();
-    let _files = crate::util::test::set_env_var(
-        "MAHBOT_TGAPI_FILES_DIR",
-        Some(root.path().to_str().unwrap()),
-    );
     let source = root.path().join("clip.bin");
     std::fs::write(&source, vec![7u8; 4096]).unwrap();
     let dest = root.path().join("staged.bin");
-    let channel = TelegramChannel::new_with("token".into(), "http://127.0.0.1:9".into(), true);
+    let channel = local_channel(root.path().to_path_buf());
 
     channel
         .download_file(&source.to_string_lossy(), &dest, Some(4096))
@@ -1220,15 +1268,11 @@ async fn a_local_server_hands_a_file_over_as_a_path() {
 #[tokio::test]
 async fn a_local_hand_over_outside_the_servers_directory_is_refused() {
     let root = tempfile::tempdir().unwrap();
-    let _files = crate::util::test::set_env_var(
-        "MAHBOT_TGAPI_FILES_DIR",
-        Some(root.path().to_str().unwrap()),
-    );
     let elsewhere = tempfile::tempdir().unwrap();
     let source = elsewhere.path().join("owner.txt");
     std::fs::write(&source, b"owner data").unwrap();
     let dest = root.path().join("staged.txt");
-    let channel = TelegramChannel::new_with("token".into(), "http://127.0.0.1:9".into(), true);
+    let channel = local_channel(root.path().to_path_buf());
 
     let started = std::time::Instant::now();
     let err = channel
@@ -1357,7 +1401,7 @@ fn attachment_rejection_content_shapes() {
         attachment_rejection_content(None, NOT_RECEIVED, &reason, None),
     ] {
         assert!(
-            !crate::util::MEDIA_MARKER_RE.is_match(&note),
+            !crate::channels::MEDIA_MARKER_RE.is_match(&note),
             "a rejection note must not read as a media marker: {note}"
         );
     }
@@ -2922,14 +2966,14 @@ fn album_members_merge_into_one_message() {
     let mut first = test_msg("alice", "", "telegram", "chat");
     first.origin = Some(MessageOrigin::conversation(first_chat).message(41));
     first.content = "a".into();
-    first.attachment_dirs = vec![crate::staging::dir_name(first_chat, 41)];
+    first.attachment_dirs = vec![crate::channels::product::staging().dir_name(first_chat, 41)];
     first.intake = vec![7];
     let mut second = test_msg("bob", "", "telegram", "other");
     second.origin = Some(MessageOrigin::conversation(second_chat).message(42));
     second.content = "b".into();
     second.attachment_dirs = vec![
-        crate::staging::dir_name(second_chat, 42),
-        crate::staging::dir_name(second_chat, 43),
+        crate::channels::product::staging().dir_name(second_chat, 42),
+        crate::channels::product::staging().dir_name(second_chat, 43),
     ];
     second.intake = vec![8];
     second.forwarded = true;
@@ -2951,9 +2995,9 @@ fn album_members_merge_into_one_message() {
     assert_eq!(
         album.attachment_dirs,
         vec![
-            crate::staging::dir_name(first_chat, 41),
-            crate::staging::dir_name(second_chat, 42),
-            crate::staging::dir_name(second_chat, 43),
+            crate::channels::product::staging().dir_name(first_chat, 41),
+            crate::channels::product::staging().dir_name(second_chat, 42),
+            crate::channels::product::staging().dir_name(second_chat, 43),
         ]
     );
     // Every member's record entry comes along: an album is one incoming event whose parts are each
@@ -3935,7 +3979,12 @@ async fn the_model_pickers_carry_model_buttons_only() {
             "__act__set_video_model|",
         ),
     ] {
-        let keyboard = build_models_keyboard(is_image, user).await;
+        let keyboard = build_models_keyboard(
+            &crate::channels::product::services(NAME, cloud_relay()),
+            is_image,
+            user,
+        )
+        .await;
 
         let mut marked: Vec<String> = Vec::new();
         for row in &keyboard.rows {
@@ -3974,7 +4023,7 @@ async fn the_model_pickers_carry_model_buttons_only() {
 /// How long a check waits for state it can observe before failing. Generous on purpose: everything
 /// waited for is durable — a record row, a logged request, a held message — so a longer bound only
 /// delays failure reporting, while a short one fails a stalled machine.
-const OBSERVABLE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const OBSERVABLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a check waits for a poll that only arrives after the intake's own pause on an
 /// unrecordable batch. Deliberately loose: that pause is seconds long by design and its length is
@@ -3987,7 +4036,7 @@ const FETCH_DELAY: Duration = Duration::from_secs(2);
 
 const AT_MOST_ONE_TURN: Duration = Duration::from_secs(20);
 
-struct FakeTelegram {
+pub(crate) struct FakeTelegram {
     base: String,
     state: Arc<FakeState>,
     stop: Arc<AtomicBool>,
@@ -4030,7 +4079,7 @@ struct FakeHead {
 }
 
 impl FakeTelegram {
-    fn start(accounts: &[(&str, i64)]) -> Self {
+    pub(crate) fn start(accounts: &[(&str, i64)]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the fake Bot API");
         listener
             .set_nonblocking(true)
@@ -4084,7 +4133,7 @@ impl FakeTelegram {
         }
     }
 
-    fn push_batch(&self, token: &str, updates: Vec<serde_json::Value>) {
+    pub(crate) fn push_batch(&self, token: &str, updates: Vec<serde_json::Value>) {
         self.state
             .batches
             .lock()
@@ -4473,7 +4522,7 @@ fn respond(stream: &mut TcpStream, body: &serde_json::Value) {
 
 /// Poll `probe` until it holds, or fail naming `what`: a fixed sleep long enough for the slowest
 /// machine is a slow check, and a short one is a flaky check.
-async fn until<F, Fut>(what: &str, probe: F)
+pub(crate) async fn until<F, Fut>(what: &str, probe: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -4504,7 +4553,7 @@ where
 
 /// The next message the pipeline receives, or a panic naming `what`: a released burst crosses the
 /// collector's own window first, so its message is never immediate.
-async fn next_message(
+pub(crate) async fn next_message(
     rx: &mut tokio::sync::mpsc::Receiver<ChannelMessage>,
     what: &str,
 ) -> ChannelMessage {
@@ -4560,7 +4609,7 @@ async fn an_article_reaches_the_pipeline_through_the_listener() {
     listener.abort();
 }
 
-fn test_text_update(update_id: i64, text: &str) -> serde_json::Value {
+pub(crate) fn test_text_update(update_id: i64, text: &str) -> serde_json::Value {
     test_update(&[
         ("update_id", serde_json::json!(update_id)),
         (
@@ -4645,7 +4694,7 @@ fn forwarded_photo_update(
 
 /// A store of this check's own plus the `TempDir` holding its rows, one per check. The store comes
 /// back because a restarting check builds a second record over the same durable rows.
-async fn test_store() -> (IntakeLedgerStore, tempfile::TempDir) {
+pub(crate) async fn test_store() -> (IntakeLedgerStore, tempfile::TempDir) {
     // Alice must be bound to Telegram for a parsed update to authorize her.
     crate::users::test_util::init_test_store().await;
     crate::open_test_store!(IntakeLedgerStore, "intake_ledger")
@@ -4653,8 +4702,143 @@ async fn test_store() -> (IntakeLedgerStore, tempfile::TempDir) {
 
 /// A run's own handle onto `store` — a listener's, or a check's own probe. `claim_label` names the
 /// run it stands for: a restart, or a row a previous run left, must claim under another id.
-fn run(store: &IntakeLedgerStore, claim_label: &str, account: &str) -> Intake {
-    Intake::new(store.clone(), NAME, Arc::from(claim_label), account)
+fn run(store: &IntakeLedgerStore, claim_label: &str, account: &str) -> Arc<dyn IntakeJournal> {
+    crate::channels::product::ledger(store).claim(NAME, claim_label.into(), account)
+}
+
+/// The relay a check presents when its state is not what the check is about: the cloud, no
+/// incoming folder.
+fn cloud_relay() -> Arc<FakeRelay> {
+    Arc::new(FakeRelay {
+        mode: RelayMode::Platform,
+        base: Some(CLOUD_API_BASE.to_string()),
+        incoming: None,
+    })
+}
+
+/// The local relay as a check presents it: the side serving, an address when one is given, the
+/// folder a local hand-over may come from, and up.
+struct FakeRelay {
+    mode: RelayMode,
+    base: Option<String>,
+    incoming: Option<std::path::PathBuf>,
+}
+
+impl LocalRelay for FakeRelay {
+    fn mode(&self) -> RelayMode {
+        self.mode
+    }
+
+    fn address(&self) -> Option<String> {
+        self.base.clone()
+    }
+
+    fn incoming_dir(&self) -> Option<std::path::PathBuf> {
+        self.incoming.clone()
+    }
+
+    fn ready(&self) -> bool {
+        true
+    }
+}
+
+/// The product's settings with a fixture token: these checks store no configuration. Everything
+/// else, the model catalogue included, is the product's own.
+struct TokenSettings(crate::channels::product::Settings);
+
+impl crate::channels::ChannelSettings for TokenSettings {
+    fn credential(&self) -> Option<String> {
+        Some("token".to_string())
+    }
+
+    fn media_models(&self, kind: crate::channels::GenerationKind) -> Vec<String> {
+        self.0.media_models(kind)
+    }
+}
+
+/// The services a check's channel is built with: the check's own intake store, the relay it
+/// presents, and the product's staging, outbound http and configuration.
+fn test_services(
+    store: &IntakeLedgerStore,
+    base: &str,
+    incoming: Option<std::path::PathBuf>,
+) -> ChannelServices {
+    crate::channels::product::services_over(
+        NAME,
+        crate::channels::product::ledger(store),
+        Arc::new(FakeRelay {
+            mode: RelayMode::Platform,
+            base: Some(base.to_string()),
+            incoming,
+        }),
+    )
+}
+
+/// A channel pointed at a check's fake Bot API, on the product's own services: these checks drive
+/// sends and transfers, never the intake record.
+fn fake_channel(fake: &FakeTelegram) -> TelegramChannel {
+    let relay = Arc::new(FakeRelay {
+        mode: RelayMode::Platform,
+        base: Some(fake.base.clone()),
+        incoming: None,
+    });
+    TelegramChannel::new_with(
+        "token-a".into(),
+        fake.base.clone(),
+        false,
+        crate::channels::product::services(NAME, relay),
+    )
+}
+
+/// The channel the configured mode serves is built from the relay alone: the cloud base when the
+/// platform serves, the relay's own address — and its own limits — when it does, and nothing at all
+/// while a local mode has no address yet.
+#[test]
+fn a_channel_is_built_from_the_relay_state() {
+    let with = |mode: RelayMode, base: Option<&str>| {
+        let mut services = crate::channels::product::services(
+            NAME,
+            Arc::new(FakeRelay {
+                mode,
+                base: base.map(str::to_string),
+                incoming: None,
+            }),
+        );
+        // The product's settings read the live configuration, which this check does not set.
+        services.settings = Arc::new(TokenSettings(crate::channels::product::Settings::new(NAME)));
+        services
+    };
+
+    let cloud = TelegramChannel::from_services(with(RelayMode::Platform, None))
+        .expect("the cloud always has a base");
+    assert_eq!(cloud.endpoint().as_deref(), Some(CLOUD_API_BASE));
+    assert!(!cloud.local, "the cloud is not the relay's");
+
+    let local = TelegramChannel::from_services(with(RelayMode::Local, Some("http://127.0.0.1:9")))
+        .expect("a published relay address is a base");
+    assert_eq!(local.endpoint().as_deref(), Some("http://127.0.0.1:9"));
+    assert!(local.local, "the relay's own limits apply");
+
+    assert!(
+        TelegramChannel::from_services(with(RelayMode::Local, None)).is_none(),
+        "no listener may run against the cloud while the bot is local"
+    );
+}
+
+/// A channel served from a local Bot API server that lands its files in `incoming` — the one place
+/// a local hand-over may come from.
+fn local_channel(incoming: std::path::PathBuf) -> TelegramChannel {
+    let relay = Arc::new(FakeRelay {
+        mode: RelayMode::Local,
+        base: Some("http://127.0.0.1:9".to_string()),
+        incoming: Some(incoming),
+    });
+    TelegramChannel::new_with(
+        "token".into(),
+        "http://127.0.0.1:9".into(),
+        true,
+        crate::channels::product::services(NAME, relay),
+    )
 }
 
 /// The burst windows a check's listener runs with: all three shortened, keeping the order
@@ -4678,9 +4862,17 @@ const CHECK_RECORD_FAILURE_BACKOFF: Duration = Duration::from_millis(400);
 /// A listener pointed at `fake`, recording and claiming through `store`. Its claim is its own, as
 /// for a product listener, so a second listener over one store is a restart's other run. It
 /// collects a burst with [`check_windows`].
-fn channel(token: &str, fake: &FakeTelegram, store: &IntakeLedgerStore) -> TelegramChannel {
-    TelegramChannel::for_test(token.into(), fake.base.clone(), store.clone())
-        .with_windows(check_windows())
+pub(crate) fn channel(
+    token: &str,
+    fake: &FakeTelegram,
+    store: &IntakeLedgerStore,
+) -> TelegramChannel {
+    TelegramChannel::for_test(
+        token.into(),
+        fake.base.clone(),
+        test_services(store, &fake.base, None),
+    )
+    .with_windows(check_windows())
 }
 
 /// An event recorded but not handed on when the process died is taken up by the next run; otherwise
@@ -4853,354 +5045,6 @@ async fn a_token_change_to_another_account_takes_its_own_backlog() {
         "the previous account's held event must be left alone"
     );
     listener.abort();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(drain)] // serializes the process-global drain flag
-async fn a_token_change_hands_over_what_the_replaced_listener_held_once() {
-    // Two tokens the platform maps to one account: a rotation, not a new bot.
-    let fake = FakeTelegram::start(&[("token-a", 700), ("token-b", 700)]);
-    fake.push_batch("token-a", vec![test_update(&[])]);
-    let (store, _dir) = test_store().await;
-
-    // The listener being replaced cannot hand its burst on — its sink is gone — which is what
-    // leaves the event held for the replacement to take up.
-    let old: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-a", &fake, &store));
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
-    let listener = tokio::spawn({
-        let old = std::sync::Arc::clone(&old);
-        async move {
-            let _ = old.listen(tx).await;
-        }
-    });
-    drop(rx);
-    until("the record holds the event", || async {
-        !store.held_ids("700").await.is_empty()
-    })
-    .await;
-
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let new: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-b", &fake, &store));
-    let registry = crate::channels::ChannelRegistry::default();
-    registry.register(std::sync::Arc::clone(&old));
-    let frames = registry.replaced("telegram");
-    registry.replace(std::sync::Arc::clone(&new));
-    let hand_over = tokio::spawn(hand_over_listener(frames, new, tx));
-
-    let msg = next_message(&mut rx, "the event the replaced listener held").await;
-    assert_eq!(msg.content, "hello");
-    until("the hand-over settles the recovered event", || async {
-        store.held_ids("700").await.is_empty()
-    })
-    .await;
-    assert!(
-        tokio::time::timeout(
-            crate::channels::telegram::group::QUIET_WINDOW * 2,
-            rx.recv()
-        )
-        .await
-        .is_err(),
-        "a recovered event must be handed on exactly once"
-    );
-    listener.abort();
-    hand_over.abort();
-}
-
-/// A token cleared and then set again must not cost the channel live by then: sends and a later
-/// restart reach the listener through the registry, so a teardown removing its channel by name
-/// would stop every Telegram send after a quick clear-then-set. Both the teardown and the save's
-/// hand-over wait on the one frame the cleared listener runs.
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(drain)] // serializes the process-global drain flag
-async fn a_clear_then_set_releases_both_waiters_and_keeps_its_channel() {
-    let fake = FakeTelegram::start(&[("token-a", 700), ("token-b", 700)]);
-    fake.push_batch("token-a", vec![test_update(&[])]);
-    let (store, _dir) = test_store().await;
-
-    let registry = crate::channels::ChannelRegistry::default();
-
-    // The cleared listener holds a burst it cannot hand on: no pipeline room, so its frame is open.
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    tx.send(ChannelMessage::default())
-        .await
-        .expect("the pipeline accepts the message that fills it");
-    let old: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-a", &fake, &store));
-    registry.register(std::sync::Arc::clone(&old));
-    let listener = tokio::spawn({
-        let old = std::sync::Arc::clone(&old);
-        async move {
-            let _ = old.listen(tx).await;
-        }
-    });
-    until("the intake takes the event on", || async {
-        !store.held_ids("700").await.is_empty()
-    })
-    .await;
-
-    let frames = registry.replaced("telegram");
-    let teardown = retire_listener(&registry, Some(std::sync::Arc::clone(&old)));
-    tokio::pin!(teardown);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), &mut teardown)
-            .await
-            .is_err(),
-        "the clear's teardown must wait for the replaced listener's frame"
-    );
-
-    let new: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-b", &fake, &store));
-    registry.replace(std::sync::Arc::clone(&new));
-    let mut hand_over = tokio::spawn({
-        let frames = std::sync::Arc::clone(&frames);
-        let new = std::sync::Arc::clone(&new);
-        async move { stop_listeners(&frames, Some(&new)).await }
-    });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), &mut hand_over)
-            .await
-            .is_err(),
-        "the hand-over's wait must park on the replaced listener's frame"
-    );
-
-    rx.recv()
-        .await
-        .expect("the message that filled the pipeline");
-    let msg = next_message(&mut rx, "the burst the cleared listener held").await;
-    assert_eq!(msg.content, "hello");
-    tokio::time::timeout(OBSERVABLE_TIMEOUT, teardown)
-        .await
-        .expect("the clear's teardown must finish once the frame has ended");
-    tokio::time::timeout(OBSERVABLE_TIMEOUT, hand_over)
-        .await
-        .expect("the hand-over waiting on the frame must finish with it")
-        .expect("the hand-over task must not panic");
-
-    assert!(
-        registry
-            .get("telegram")
-            .is_some_and(|live| std::sync::Arc::ptr_eq(&live, &new)),
-        "the channel that is live after a quick clear-then-set must stay registered"
-    );
-    listener.abort();
-}
-
-/// A hand-over never stops the channel it is about to start, even when that channel is in the
-/// frames list under the name — the state a superseded save leaves, its replace having moved past
-/// the channel the earlier save built whose hand-over has not run yet. A stop would fire its cancel
-/// token, so the listener started right after would return at once.
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(drain)] // serializes the process-global drain flag
-async fn a_hand_over_never_stops_the_channel_it_is_about_to_start() {
-    let fake = FakeTelegram::start(&[("token-a", 700)]);
-    fake.push_batch("token-a", vec![test_text_update(1, "own")]);
-    let (store, _dir) = test_store().await;
-
-    let registry = crate::channels::ChannelRegistry::default();
-    let frames = registry.replaced("telegram");
-    let new: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-a", &fake, &store));
-    // Two saves in a row, each replacing what the one before built: the second replaces `new`.
-    registry.replace(std::sync::Arc::clone(&new));
-    registry.replace(std::sync::Arc::new(channel("token-a", &fake, &store)));
-
-    stop_listeners(&frames, Some(&new)).await;
-
-    assert!(
-        frames
-            .snapshot()
-            .iter()
-            .any(|held| std::sync::Arc::ptr_eq(held, &new)),
-        "a hand-over retired the channel it is about to start"
-    );
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let listener = tokio::spawn({
-        let new = std::sync::Arc::clone(&new);
-        async move {
-            let _ = new.listen(tx).await;
-        }
-    });
-    let msg = next_message(&mut rx, "the batch of the channel a hand-over left alone").await;
-    assert_eq!(msg.content, "own");
-    listener.abort();
-}
-
-/// The other half of a clear: when nothing took the cleared channel's place while its teardown
-/// waited, it must not stay registered — sends would reach a listener no longer running.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cleared_token_takes_its_channel_out_of_the_registry() {
-    let fake = FakeTelegram::start(&[("token-a", 700)]);
-    let (store, _dir) = test_store().await;
-
-    let registry = crate::channels::ChannelRegistry::default();
-    let old: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-a", &fake, &store));
-    registry.register(std::sync::Arc::clone(&old));
-
-    retire_listener(&registry, Some(old)).await;
-    assert!(
-        registry.get("telegram").is_none(),
-        "a cleared token must leave no channel behind"
-    );
-}
-
-/// Saves landing on each other's heels: each is answered with the channel the previous one built,
-/// whose listener has not begun, while the frame that really holds events is still open. The wait
-/// cannot live on the channels — whichever hand-over walks such a chain first consumes it, and the
-/// next save would start a listener over a frame still holding undelivered events, reaching the
-/// pipeline twice with the same content. It lives under the channel's name.
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(drain)] // serializes the process-global drain flag
-async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
-    let fake = FakeTelegram::start(&[
-        ("token-a", 700),
-        ("token-b", 700),
-        ("token-c", 700),
-        ("token-d", 700),
-    ]);
-    fake.push_batch("token-a", vec![test_update(&[])]);
-    fake.push_batch("token-b", vec![test_text_update(2, "from-b")]);
-    fake.push_batch("token-c", vec![test_text_update(3, "from-c")]);
-    fake.push_batch("token-d", vec![test_text_update(4, "from-d")]);
-    let (store, _dir) = test_store().await;
-
-    let registry = crate::channels::ChannelRegistry::default();
-
-    // The listener every save replaces holds a burst it cannot hand on (no pipeline room).
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    tx.send(ChannelMessage::default())
-        .await
-        .expect("the pipeline accepts the message that fills it");
-    let old: std::sync::Arc<dyn Channel> = std::sync::Arc::new(channel("token-a", &fake, &store));
-    registry.register(std::sync::Arc::clone(&old));
-    let listener = tokio::spawn({
-        let old = std::sync::Arc::clone(&old);
-        async move {
-            let _ = old.listen(tx).await;
-        }
-    });
-    until("the intake takes the event on", || async {
-        !store.held_ids("700").await.is_empty()
-    })
-    .await;
-
-    let first_channel = std::sync::Arc::new(channel("token-b", &fake, &store));
-    let second_channel = std::sync::Arc::new(channel("token-c", &fake, &store));
-    let third_channel = std::sync::Arc::new(channel("token-d", &fake, &store));
-    // The registry takes each as the interface; the checks below also hold the concrete channel,
-    // because only it can say whether its own listener began.
-    let first = std::sync::Arc::clone(&first_channel) as std::sync::Arc<dyn Channel>;
-    let second = std::sync::Arc::clone(&second_channel) as std::sync::Arc<dyn Channel>;
-    let third = std::sync::Arc::clone(&third_channel) as std::sync::Arc<dyn Channel>;
-    let frames = registry.replaced("telegram");
-
-    let (tx_first, mut rx_first) = tokio::sync::mpsc::channel(8);
-    let (tx_second, mut rx_second) = tokio::sync::mpsc::channel(8);
-    let (tx_third, mut rx_third) = tokio::sync::mpsc::channel(8);
-    registry.replace(std::sync::Arc::clone(&first));
-    let hand_over_first = tokio::spawn(hand_over_listener(
-        std::sync::Arc::clone(&frames),
-        std::sync::Arc::clone(&first),
-        tx_first,
-    ));
-    registry.replace(std::sync::Arc::clone(&second));
-    let hand_over_second = tokio::spawn(hand_over_listener(
-        std::sync::Arc::clone(&frames),
-        std::sync::Arc::clone(&second),
-        tx_second,
-    ));
-    registry.replace(std::sync::Arc::clone(&third));
-    let hand_over_third = tokio::spawn(hand_over_listener(
-        std::sync::Arc::clone(&frames),
-        std::sync::Arc::clone(&third),
-        tx_third,
-    ));
-
-    // While the frame holding the event stays open, no later save's listener may begin, on pain of
-    // taking that event over as it is handed on. The check holds the frame open while it looks, and
-    // the negative wait is the shape the property takes: `probe` must not come true.
-    let save_listeners = [&first_channel, &second_channel, &third_channel];
-    assert!(
-        tokio::time::timeout(crate::channels::telegram::group::QUIET_WINDOW * 2, async {
-            while !save_listeners.iter().any(|listener| listener.running()) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .is_err(),
-        "a save's listener began before the frame that holds events ended"
-    );
-
-    // Make room: the replaced frame ends, handing its burst on and settling it, and only then can
-    // the hand-overs' listeners begin. Each was parked on that frame, so its end releases all.
-    rx.recv()
-        .await
-        .expect("the message that filled the pipeline");
-    let msg = next_message(&mut rx, "the event the replaced listener held").await;
-    assert_eq!(msg.content, "hello");
-    until("the replaced frame settles the event", || async {
-        store.held_ids("700").await.is_empty()
-    })
-    .await;
-    tokio::time::timeout(OBSERVABLE_TIMEOUT, hand_over_first)
-        .await
-        .expect("a hand-over waiting on the frame must finish with it")
-        .expect("the hand-over task must not panic");
-    tokio::time::timeout(OBSERVABLE_TIMEOUT, hand_over_second)
-        .await
-        .expect("a hand-over waiting on the frame must finish with it")
-        .expect("the hand-over task must not panic");
-
-    // Only the last save's listener began: the event is not handed on again, it serves its batch.
-    let msg = next_message(
-        &mut rx_third,
-        "the last save's listener takes up its own poll",
-    )
-    .await;
-    let carried: Vec<&str> = std::iter::once(msg.content.as_str())
-        .chain(msg.parts.iter().map(|part| part.content.as_str()))
-        .collect();
-    assert!(
-        carried.contains(&"from-d"),
-        "the listener that came last must take up its own batch: {carried:?}"
-    );
-    assert!(
-        !carried.contains(&"hello"),
-        "the event the replaced frame handed on must not reach the listener that came last: {carried:?}"
-    );
-    let handed_on_twice = tokio::time::timeout(
-        crate::channels::telegram::group::QUIET_WINDOW * 2,
-        rx_third.recv(),
-    )
-    .await;
-    assert!(
-        handed_on_twice.is_err(),
-        "the event the replaced frame handed on was handled a second time"
-    );
-    // And the channels the earlier saves built serve their own batches at most, never the event.
-    for (rx, what) in [
-        (&mut rx_first, "the first save's channel"),
-        (&mut rx_second, "the second save's channel"),
-    ] {
-        while let Ok(Some(msg)) = tokio::time::timeout(
-            crate::channels::telegram::group::QUIET_WINDOW * 2,
-            rx.recv(),
-        )
-        .await
-        {
-            let carried: Vec<&str> = std::iter::once(msg.content.as_str())
-                .chain(msg.parts.iter().map(|part| part.content.as_str()))
-                .collect();
-            assert!(
-                !carried.contains(&"hello"),
-                "{what} handed on the event the replaced frame held: {carried:?}"
-            );
-        }
-    }
-    assert!(
-        registry
-            .get("telegram")
-            .is_some_and(|live| std::sync::Arc::ptr_eq(&live, &third)),
-        "the listener that came last is the one the registry holds"
-    );
-    listener.abort();
-    hand_over_third.abort();
 }
 
 /// A row past the retention bound is swept before the first batch is matched: the platform re-uses

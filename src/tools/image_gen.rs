@@ -6,6 +6,7 @@
 //! bounded by its slowest picture — and each stands on its own: a generation that produced
 //! nothing costs its siblings nothing.
 
+use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker};
 use crate::retry::RETRY_AFTER_MAX_MS;
 use crate::tools::media_catalog::image::{ImageModelInfo, resolve_image_model};
 use crate::util::error::retry_after_header;
@@ -472,10 +473,10 @@ fn line_bytes(lines: usize, fixed: usize, cap: usize) -> usize {
 /// provider wrote must not become a file this tool never produced, because a reply that copies it
 /// would deliver that file.
 fn provider_words(text: &str) -> String {
-    if !crate::util::has_media_marker(text, crate::util::MediaMarkerKind::Image) {
+    if !has_media_marker(text, MediaMarkerKind::Image) {
         return text.to_string();
     }
-    crate::util::MEDIA_MARKER_RE
+    MEDIA_MARKER_RE
         .replace_all(text, |caps: &regex::Captures<'_>| {
             format!("[{}]", &caps["kind"])
         })

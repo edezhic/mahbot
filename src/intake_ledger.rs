@@ -11,12 +11,12 @@
 //! handle it records through carries it, and the ledger-wide operations (the purge, the retention
 //! sweep) take it as a parameter — so a second channel calls the same operations, without knowing
 //! anything about Telegram. What the ledger holds is Telegram-shaped — the platform's own update
-//! ids and payloads, its retention windows, its listener claim — because Telegram is the only
-//! producer; a second channel brings its own adaptation, and with it whatever the record then needs
-//! (a channel column, and the scoping that would make the purge and the sweep per channel). The
-//! tables keep their `telegram_` names (and so does the debug selector that addresses them):
-//! renaming them would rewrite every install's store for no behaviour, so the stage that brings a
-//! second channel decides.
+//! ids and payloads, and its retention windows — because Telegram is the only producer; a second
+//! channel brings its own adaptation, and with it whatever the record then needs (a channel column,
+//! and the scoping that would make the purge and the sweep per channel). The tables keep their
+//! `telegram_` names (and so does the debug selector that addresses them): renaming them would
+//! rewrite every install's store for no behaviour, so the stage that brings a second channel
+//! decides.
 //!
 //! A row holds the incoming update itself — its identity and content, never an
 //! attachment's bytes, which are fetched again from the platform while it still has them —
@@ -46,6 +46,7 @@ use anyhow::Result;
 use serde_json::Value;
 use std::sync::Arc;
 
+use crate::channels::BurstRecord;
 use crate::db;
 
 crate::define_store! {
@@ -75,28 +76,6 @@ const IN_PROGRESS: &str = "in_progress";
 const DONE: &str = "done";
 
 const BURST_RETENTION_DAYS: i64 = 30;
-
-/// One released burst as the durable record keeps it: who sent it, where, how
-/// many parts it held, which rule released it, and when each part was taken in.
-///
-/// This is the evidence a complaint about a split burst is read from — the log
-/// line a multi-part release writes survives for hours, this for days. A released
-/// group is always exactly one request — the parts travel in the one envelope the
-/// collector hands over — so the record carries the parts and not a turn count.
-pub(crate) struct BurstRecord {
-    pub(crate) user_name: String,
-    pub(crate) reply_target: String,
-    pub(crate) parts: usize,
-    /// [`crate::channels::telegram::group`]'s `Release::as_str`: the window that
-    /// applied, or the cap/control/stop that cut the group short of one.
-    pub(crate) released_by: &'static str,
-    pub(crate) released_at: String,
-    /// One entry per part, oldest first: the platform's own time for the update
-    /// (`sent_at`, null when the update carried none) and the moment the
-    /// collector took the part in (`taken_at`), both RFC 3339 — the two facts
-    /// that decide whether a burst split, and where.
-    pub(crate) part_times: String,
-}
 
 impl IntakeLedgerStore {
     /// Drop every recorded event and burst.
@@ -391,12 +370,6 @@ impl Intake {
         events.sort_by_key(|update: &Value| update["update_id"].as_i64());
         Ok(events)
     }
-}
-
-/// The identity one listening run claims its events under: a run only takes up events it is not
-/// itself already handling, so the identity has to be new per listener.
-pub(crate) fn listener_claim() -> String {
-    format!("run-{}", crate::generate_id())
 }
 
 /// One released burst as a check reads it back.

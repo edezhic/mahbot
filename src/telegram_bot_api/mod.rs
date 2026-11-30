@@ -299,7 +299,7 @@ pub(crate) fn parse_api_hash(api_hash: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) enum Boot {
+pub enum Boot {
     Start,
     Running,
     Waiting,
@@ -339,7 +339,7 @@ static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
 ///
 /// Called before the Telegram channel is built, so a bot whose mode is local is
 /// only ever started against a server that exists.
-pub(crate) async fn prepare_for_boot() -> Boot {
+pub async fn prepare_for_boot() -> Boot {
     server::adopt_or_reap().await;
     if let Some(instance) = server::read_record()
         && server::alive(&instance).await
@@ -570,7 +570,7 @@ pub async fn run_supervisor() {
                 // listener are stated separately.
                 if up
                     && local_endpoint().is_some()
-                    && crate::channels::telegram::listener_base() != local_endpoint()
+                    && crate::channels::lifecycle::listener_base() != local_endpoint()
                 {
                     start_listener_after_recovery();
                 }
@@ -604,9 +604,7 @@ pub async fn run_supervisor() {
 /// supervisor must not wait for a listen loop that never returns.
 fn start_listener_after_recovery() {
     tokio::spawn(async move {
-        if let Err(e) = crate::channels::telegram::restart_telegram_listener(
-            CONFIG.telegram_bot_token().as_deref(),
-        ) {
+        if let Err(e) = crate::channels::lifecycle::restart_telegram() {
             report_failure(&format!("the bot could not be reconnected: {e}"));
         }
     });
@@ -647,8 +645,13 @@ async fn check_reachability() {
     }
     // Whether the server knows the token is a fact it can answer, and a refusal is
     // a failure like any other: the reason the owner needs is the server's own.
-    if let (Some(base), Some(token)) = (local_endpoint(), CONFIG.telegram_bot_token())
-        && let Err(e) = crate::channels::telegram::TelegramChannel::probe_bot(&base, &token).await
+    if let (Some(base), Some(token), Some(services)) = (
+        local_endpoint(),
+        CONFIG.telegram_bot_token(),
+        crate::channels::lifecycle::try_services(),
+    ) && let Err(e) =
+        crate::channels::telegram::TelegramChannel::probe_bot(services.http.as_ref(), &base, &token)
+            .await
     {
         let failure = e.to_string();
         let reason = api_cause(&failure);
@@ -736,6 +739,37 @@ pub async fn stop_for_exit() {
     if configured_mode() == Mode::Local || server::read_record().is_some() {
         server::stop().await;
     }
+}
+
+/// The relay's state as the channel interface asks for it: live, read on every question, because a
+/// relay that restarted on a new port or failed is what a channel must see when it asks.
+struct RelayState;
+
+impl crate::channels::LocalRelay for RelayState {
+    fn mode(&self) -> crate::channels::RelayMode {
+        match serving_mode() {
+            Mode::Cloud => crate::channels::RelayMode::Platform,
+            Mode::Local => crate::channels::RelayMode::Local,
+        }
+    }
+
+    fn address(&self) -> Option<String> {
+        local_endpoint()
+    }
+
+    fn incoming_dir(&self) -> Option<std::path::PathBuf> {
+        incoming_files_dir()
+    }
+
+    fn ready(&self) -> bool {
+        matches!(status().health, Health::Cloud | Health::Running)
+    }
+}
+
+/// The relay as a channel asks about it.
+#[must_use]
+pub fn relay() -> std::sync::Arc<dyn crate::channels::LocalRelay> {
+    std::sync::Arc::new(RelayState)
 }
 
 #[cfg(test)]

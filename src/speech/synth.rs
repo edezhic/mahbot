@@ -33,6 +33,7 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 use crate::audio::output;
+use crate::channels::MEDIA_MARKER_RE;
 use crate::speech::load::Lazy;
 use crate::speech::models::{self, Purpose};
 use crate::util::model_state::ModelState;
@@ -301,7 +302,7 @@ fn preprocess_text(text: &str) -> String {
 
     // Media markers are display/plumbing artifacts, never speech — neither a path nor a
     // base64 data URI is spoken.
-    let text = crate::util::MEDIA_MARKER_RE.replace_all(text, " ");
+    let text = MEDIA_MARKER_RE.replace_all(text, " ");
     let mut s: String = text.as_ref().nfkd().collect();
     s = strip_markdown(&s);
     s = remove_emojis(&s);

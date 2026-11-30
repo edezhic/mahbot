@@ -1,9 +1,10 @@
 //! The shared middle of every conversation: the helpers that move a message between a
 //! transport, the persistence layer and the GUI, plus the pieces every transport shares.
 //!
-//! [`contract`] is the interface itself — neutral types and the [`Channel`] trait, referring to
-//! nothing in this product — and [`registry`] is the product's side of it: which transports are
-//! live and what a hot reload moved past. Everything else here is the middle: broadcast-and-persist
+//! [`contract`] is the interface itself — neutral types, the [`Channel`] trait and the services a
+//! channel is handed, referring to nothing in this product. [`product`] is the product's answer to
+//! it and [`lifecycle`] is the one place the configured transport is built, registered and retired;
+//! [`registry`] holds what is live. Everything else here is the middle: broadcast-and-persist
 //! fan-out, link enrichment, reply references, GUI chat history and drafts. Not the message routing
 //! into an agent (`crate::agent::message_router`).
 //!
@@ -15,13 +16,18 @@ pub(crate) mod chat_draft;
 pub(crate) mod chat_history;
 pub mod contract;
 mod enrichment;
+pub mod lifecycle;
+pub mod product;
 pub mod registry;
 pub(crate) mod reply;
 pub mod telegram;
 pub use chat_history::run_cap_loop;
 pub use contract::{
-    Button, Capabilities, Channel, ChannelMessage, Keyboard, MessageOrigin, RefusedMarker,
-    ReplyReference, SendFailure, SendMessage, SendOutcome,
+    BurstRecord, Button, Capabilities, Channel, ChannelMessage, ChannelServices, ChannelSettings,
+    CredentialOwner, GenerationKind, IntakeJournal, IntakeLedger, Keyboard, LocalRelay,
+    MEDIA_MARKER_RE, MediaMarkerKind, MessageOrigin, OutboundHttp, RefusedMarker, RelayMode,
+    ReplyReference, SendFailure, SendMessage, SendOutcome, Staging, has_media_marker,
+    parse_media_marker,
 };
 pub(crate) use enrichment::marked_transcript;
 pub use enrichment::{LinkBudget, enrich_links, enrich_message};
@@ -395,32 +401,9 @@ async fn delivery_blocker(user_name: &str) -> anyhow::Result<Blocker> {
     Ok(blocker)
 }
 
-/// A channel's claim on the config keys it owns, installed once at boot by the transport itself:
-/// a credential has to be checkable before any listener exists, which is exactly when the first
-/// one is being saved.
-///
-/// This is the one mechanism that answers "which channel owns this key": a live channel is not
-/// asked, because the claim is installed before any of them exists and outlives every reload.
-///
-/// Copy because every field is: the write path takes the claim out of the installed list before it
-/// awaits, so no lock is held across a network check.
-#[derive(Clone, Copy)]
-pub struct CredentialOwner {
-    /// The channel that owns `keys`, as [`Channel::name`] spells it.
-    pub channel: &'static str,
-    /// The config keys this channel owns.
-    pub keys: &'static [&'static str],
-    /// The check a value for one of `keys` has to pass before it is stored, and what that value
-    /// identifies when it passes — the bot's own name, an account handle.
-    pub validate: fn(String) -> ValidateFuture,
-}
-
-/// What [`CredentialOwner::validate`] answers: the description of what the value identifies.
-pub type ValidateFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>;
-
-/// The claims installed at boot, one per channel. A list rather than a map because there are a
-/// handful of them and a key is looked up by scanning the handful's keys.
+/// The claims installed at boot, one per channel ([`contract::CredentialOwner`]): the one mechanism
+/// that answers "which channel owns this key". Installed before any listener exists — a credential
+/// has to be checkable exactly when the first one is being saved — and it outlives every reload.
 static CREDENTIAL_OWNERS: std::sync::Mutex<Vec<CredentialOwner>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -434,14 +417,14 @@ pub fn install_credential_owner(owner: CredentialOwner) {
     }
 }
 
-/// The installed claim naming `key`, copied out so the caller can await without the lock.
+/// The installed claim naming `key`, cloned out so the caller can await without the lock.
 fn installed_owner_of(key: &str) -> Option<CredentialOwner> {
     CREDENTIAL_OWNERS
         .lock()
         .unwrap_poison()
         .iter()
         .find(|owner| owner.keys.contains(&key))
-        .copied()
+        .cloned()
 }
 
 /// Whether a channel owns `key` — the one question a config write asks before it treats a value as
@@ -463,21 +446,25 @@ pub async fn validate_credential(key: &str, value: &str) -> anyhow::Result<Optio
     (owner.validate)(value.to_string()).await.map(Some)
 }
 
-/// Tell the channel that owns a key that its stored value changed, so it restarts itself on the
-/// new value. `Ok(false)` when nothing owns it, or when the owner has no live channel yet — the
-/// first save of all, which has nothing to restart.
-pub async fn restart_owner_of(key: &str) -> anyhow::Result<bool> {
+/// Tell the channel that owns a key that its stored value changed, so it is rebuilt on the new
+/// value. `Ok(false)` when nothing owns it, or when the owner has no live channel yet — the first
+/// save of all, which has nothing to restart.
+///
+/// The rebuild is the composition root's (`lifecycle::restart`): a listener cannot replace
+/// itself, because a fresh intake claim is what makes the replacement take over what the run it
+/// replaced left held.
+pub fn restart_owner_of(key: &str) -> anyhow::Result<bool> {
     let Some(owner) = installed_owner_of(key) else {
         return Ok(false);
     };
-    let Some(channel) = CHANNEL_REGISTRY
+    if CHANNEL_REGISTRY
         .get()
         .and_then(|registry| registry.get_or_last(owner.channel))
-    else {
+        .is_none()
+    {
         return Ok(false);
-    };
-    channel.restart().await?;
-    Ok(true)
+    }
+    lifecycle::restart(owner.channel)
 }
 
 /// Mirror a message a user typed on a local surface — the GUI, the voice pipeline, the command
@@ -517,10 +504,7 @@ pub async fn mirror_to_user_channels(message: &ChannelMessage) {
         }
     };
 
-    let content = crate::util::MEDIA_MARKER_RE
-        .replace_all(trimmed, "")
-        .trim()
-        .to_string();
+    let content = MEDIA_MARKER_RE.replace_all(trimmed, "").trim().to_string();
     let quoted = match &message.reply_reference {
         Some(reply) => {
             let header = format!("↩ {}: {}", reply.author, reply.snippet);
@@ -889,11 +873,11 @@ mod tests {
     /// Install a claim under a key nothing else claims, so a check is exercised without touching
     /// the transport's own.
     fn install_test_claim() {
-        install_credential_owner(CredentialOwner {
-            channel: "test-claim",
-            keys: &[TEST_CLAIM_KEY],
-            validate: |value| Box::pin(async move { Ok(format!("claim for {value}")) }),
-        });
+        install_credential_owner(CredentialOwner::new(
+            "test-claim",
+            &[TEST_CLAIM_KEY],
+            |value| Box::pin(async move { Ok(format!("claim for {value}")) }),
+        ));
     }
 
     /// An account with no binding has nowhere to deliver to, and that is a supported configuration
@@ -1071,6 +1055,24 @@ mod tests {
         assert!(error.to_string().contains("no-such-channel"), "{error}");
     }
 
+    /// The transport spells the key it owns itself — it imports no configuration — so this is what
+    /// keeps its claim and the key the product writes from drifting apart.
+    #[test]
+    fn the_transport_claims_the_key_the_product_writes() {
+        let claim =
+            crate::channels::telegram::credential_claim(crate::channels::product::services(
+                crate::channels::telegram::NAME,
+                crate::telegram_bot_api::relay(),
+            ));
+        assert_eq!(claim.channel, crate::channels::telegram::NAME);
+        assert!(
+            claim
+                .keys
+                .contains(&crate::config::CONFIG_KEY_TELEGRAM_BOT_TOKEN),
+            "the claim must name the key the product's write path checks"
+        );
+    }
+
     /// A key nothing claims is not checked at all; a claimed one is checked through its claim,
     /// which exists before any listener does.
     #[tokio::test]
@@ -1091,12 +1093,12 @@ mod tests {
 
     /// A key nothing owns restarts nothing, and neither does a claimed key whose channel has no
     /// live instance yet — the first save of all.
-    #[tokio::test]
+    #[test]
     #[serial_test::serial(credential_owners)]
-    async fn restart_owner_of_answers_false_when_there_is_nothing_to_restart() {
+    fn restart_owner_of_answers_false_when_there_is_nothing_to_restart() {
         install_test_claim();
-        assert!(!restart_owner_of("no_channel_owns_this_key").await.unwrap());
-        assert!(!restart_owner_of(TEST_CLAIM_KEY).await.unwrap());
+        assert!(!restart_owner_of("no_channel_owns_this_key").unwrap());
+        assert!(!restart_owner_of(TEST_CLAIM_KEY).unwrap());
     }
 
     /// A channel that has not come up yet is reported once at the shipped filter, and anything that

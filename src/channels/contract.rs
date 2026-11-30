@@ -1,25 +1,37 @@
 //! The channel interface: the one vocabulary a transport and the product share.
 //!
-//! Refers only to its own types, `std`, `serde`, `anyhow`, `async-trait` and a `tokio` mpsc
-//! sender — no ticket, no store, no config, no pipeline. That is the property that lets this file
-//! become a package of its own without a rewrite, and it holds by review: nothing here names the
-//! product, and every type a caller constructs is constructed through a constructor, so a field
-//! added later reaches no call site. The package must not depend on the product, and the toolchain
-//! refuses the cycle the other way.
+//! Refers only to its own types, `std`, `serde`, `serde_json`, `anyhow`, `async-trait`, `regex`,
+//! `strum`, `reqwest` and a `tokio` mpsc sender — no ticket, no store, no config, no pipeline. That
+//! is the property that lets this file become a package of its own without a rewrite, and it holds
+//! by review: nothing here names the product, and every type a caller constructs is constructed
+//! through a constructor, so a field added later reaches no call site. The package must not depend
+//! on the product, and the toolchain refuses the cycle the other way.
 //!
-//! Every type is `#[non_exhaustive]`, and each is built through a constructor (or `Default` where
-//! an empty value means something), so a field added later never breaks a transport written against
-//! today's shape.
+//! Every struct is `#[non_exhaustive]` and built through a constructor (or `Default` where an empty
+//! value means something), so a field added later never breaks a transport written against today's
+//! shape. The three fieldless enums are closed sets on purpose — the two relay modes, the two
+//! generation kinds, and the marker kinds the grammar's pattern is generated from — so a new
+//! variant is a compile error at every match rather than a case a transport silently misses.
 //!
 //! Telegram-shaped concepts are deliberately absent. A channel names *where* a message lives with
 //! [`MessageOrigin`] rather than a chat id and a message id; it stamps [`ChannelMessage::sent_at`]
 //! rather than carrying the Bot API's `update_date`; it answers an interaction through
 //! [`Channel::answer`] rather than publishing a callback query id; and it attaches a
 //! [`Keyboard`] of buttons rather than raw inline-keyboard JSON.
+//!
+//! The services a channel is handed from the product are here too, and are handed over in one
+//! [`ChannelServices`] when the channel is built — never looked up by the channel itself: the
+//! intake record ([`IntakeLedger`]), the local relay's runtime state ([`LocalRelay`]), staging
+//! ([`Staging`]), outbound http ([`OutboundHttp`]) and the channel's own configuration
+//! ([`ChannelSettings`]). The credential claim ([`CredentialOwner`]) is installed by the product at
+//! boot, before any channel exists; the media-marker grammar ([`MediaMarkerKind`]) is code both
+//! sides share, so every channel delivers a produced file the same way.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 /// What a channel can do beyond carrying text.
 ///
@@ -387,6 +399,341 @@ impl std::error::Error for SendFailure {
     }
 }
 
+/// One released burst as the durable record keeps it: who sent it, where, how many parts it held,
+/// which rule released it, and when each part was taken in.
+///
+/// This is the evidence a complaint about a split burst is read from. A released group is always
+/// exactly one request — the parts travel in the one envelope the collector hands over — so the
+/// record carries the parts and not a turn count.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct BurstRecord {
+    pub user_name: String,
+    pub reply_target: String,
+    pub parts: usize,
+    /// The window that applied, or the cap, control or stop that cut the group short of one.
+    pub released_by: &'static str,
+    pub released_at: String,
+    /// One entry per part, oldest first: the platform's own time for the update and the moment the
+    /// collector took the part in, both RFC 3339 — the two facts that decide whether a burst split,
+    /// and where.
+    pub part_times: String,
+}
+
+impl BurstRecord {
+    #[must_use]
+    pub fn new(
+        user_name: impl Into<String>,
+        reply_target: impl Into<String>,
+        parts: usize,
+        released_by: &'static str,
+        released_at: impl Into<String>,
+        part_times: impl Into<String>,
+    ) -> Self {
+        Self {
+            user_name: user_name.into(),
+            reply_target: reply_target.into(),
+            parts,
+            released_by,
+            released_at: released_at.into(),
+            part_times: part_times.into(),
+        }
+    }
+}
+
+/// The durable record of a channel's inbound stream, as the product keeps it.
+///
+/// A channel's intake guarantee is that an event the platform hands it is not lost: the event is
+/// recorded here before the intake acknowledges it or lets it go, and only an event this record
+/// holds is handed on. The record, not a stream position, is what keeps an event from being taken
+/// up twice — so a listener rebuilt inside one process takes over what the listener it replaced
+/// left held.
+#[async_trait]
+pub trait IntakeLedger: Send + Sync {
+    /// One run's handle onto the record: the channel whose events it takes, the identity it claims
+    /// them under, and the platform account they belong to.
+    fn claim(
+        &self,
+        channel: &'static str,
+        claim: Arc<str>,
+        account_id: &str,
+    ) -> Arc<dyn IntakeJournal>;
+
+    /// Drop every row older than the record's retention bound, and report how many went.
+    async fn age_out(&self, channel: &'static str) -> anyhow::Result<u64>;
+}
+
+/// One run's handle onto the [`IntakeLedger`]: what it records, settles and takes up.
+#[async_trait]
+pub trait IntakeJournal: Send + Sync {
+    /// The platform account this run's events belong to.
+    fn account_id(&self) -> &str;
+
+    /// Take the durable hold on one unit of a polled batch — everything that must not be recorded
+    /// in parts — claiming it for this run, and report the events this call recorded. An event the
+    /// record already holds is left out of the answer rather than reported as a failure: the
+    /// platform re-offers a batch until the position moves past it.
+    async fn hold(&self, updates: &[&serde_json::Value]) -> anyhow::Result<Vec<i64>>;
+
+    /// Settle these events — handed on, or deliberately not answered — and report whether the
+    /// record took the decision, so a caller that would act on the event again can stay silent when
+    /// it did not.
+    async fn settle(&self, ids: &[i64]) -> bool;
+
+    /// Settle these events but keep the event body: an event closed because nothing in it could be
+    /// read is the one case where the body is the record of what arrived.
+    async fn settle_keeping_payload(&self, ids: &[i64]) -> bool;
+
+    /// Take up the events this account holds and this run is not already handling: what a previous
+    /// run left behind.
+    async fn take_over(&self) -> anyhow::Result<Vec<serde_json::Value>>;
+
+    /// Write the durable record of a released burst. Fail-open: nothing downstream reads it, so a
+    /// failure must not cost the message its hand-over.
+    async fn record_burst(&self, record: &BurstRecord);
+}
+
+/// Which side serves a channel: the platform's own service, or the product's local relay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RelayMode {
+    #[default]
+    Platform,
+    Local,
+}
+
+/// The product's local relay — the self-hosted service a channel can be served from instead of the
+/// platform's own — as a channel asks about it.
+///
+/// Its whole lifecycle — install, start, migration, switch, stop — is the product's and is never
+/// the channel's business. Read live: a relay that restarted on a new address, or failed, is what a
+/// channel must see when it asks, not what was true when it was built.
+pub trait LocalRelay: Send + Sync {
+    /// The mode in force, never the mode a switch is heading to.
+    fn mode(&self) -> RelayMode;
+
+    /// The relay's address, when it is serving.
+    fn address(&self) -> Option<String>;
+
+    /// The folder the relay lands incoming files in: the only place a local hand-over may come
+    /// from.
+    fn incoming_dir(&self) -> Option<PathBuf>;
+
+    /// Whether the relay is up: `false` while it is starting or has failed.
+    fn ready(&self) -> bool;
+}
+
+/// The product's promise about where an inbound message's files live, and the one containment rule
+/// every channel applies.
+///
+/// A channel that receives attachments writes them under [`Self::root`]/[`Self::dir_name`] and
+/// records that directory name in [`ChannelMessage::attachment_dirs`]; everything that later
+/// touches those files refuses any path outside the directory it was told about, so one message's
+/// media is never another's to read.
+pub trait Staging: Send + Sync {
+    /// The staging root: where a surface puts the files one inbound message owns.
+    fn root(&self) -> PathBuf;
+
+    /// The directory one inbound message's files go into, below [`Self::root`], named from the
+    /// conversation it arrived in and the message.
+    fn dir_name(&self, scope: &str, id: i64) -> String;
+
+    /// Whether `path` lies inside one of `roots` — the relay's incoming folder, the workspace roots
+    /// a delivery may come from. Judged as written, so a path that does not exist yet is still
+    /// judged.
+    fn contains(&self, path: &Path, roots: &[PathBuf]) -> bool;
+}
+
+/// The product's outbound http.
+///
+/// Every request a channel makes goes through these, so the product's rules — denied networks,
+/// identity headers, the TLS provider, address validation — apply to an integration exactly as
+/// they apply to the core, instead of a second client growing beside them.
+#[async_trait]
+pub trait OutboundHttp: Send + Sync {
+    /// A client bounded by `bound` per request.
+    fn client(&self, bound: Duration) -> reqwest::Client;
+
+    /// The same client, following no redirect of its own: [`Self::get_guarded`] screens each hop.
+    fn client_without_redirects(&self, bound: Duration) -> reqwest::Client;
+
+    /// `GET url` through the address screen, following a redirect only where the screen allows the
+    /// hop.
+    async fn get_guarded(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+    ) -> anyhow::Result<reqwest::Response>;
+
+    /// The body of a failed response, bounded, for an error message.
+    async fn error_body(&self, response: reqwest::Response, context: &str) -> String;
+}
+
+/// Which kind of produced media a picker offers models for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationKind {
+    Image,
+    Video,
+}
+
+/// The product's configuration, as the channel that owns a credential reads it.
+pub trait ChannelSettings: Send + Sync {
+    /// The channel's own credential — the value its [`CredentialOwner`] names — when one is
+    /// stored.
+    fn credential(&self) -> Option<String>;
+
+    /// The models the product offers for one kind of produced media, in display order.
+    fn media_models(&self, kind: GenerationKind) -> Vec<String>;
+}
+
+/// A channel's claim on the config keys it owns: the key it owns, and the check a value for it has
+/// to pass before it is stored.
+///
+/// This is the one mechanism that answers "which channel owns this key": a live channel is not
+/// asked, because the claim is installed at boot, before any listener exists — which is exactly
+/// when the first credential is being saved — and it outlives every reload. The product writes the
+/// value and restarts the channel that owns it; nothing here writes.
+///
+/// Clone because it is: the write path takes the claim out of the installed list before it awaits,
+/// so no lock is held across a network check.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct CredentialOwner {
+    /// The channel that owns `keys`, as [`Channel::name`] spells it.
+    pub channel: &'static str,
+    /// The config keys this channel owns.
+    pub keys: &'static [&'static str],
+    /// The check a value for one of `keys` has to pass before it is stored, and what that value
+    /// identifies when it passes — the bot's own name, an account handle.
+    pub validate: Arc<dyn Fn(String) -> ValidateFuture + Send + Sync>,
+}
+
+impl CredentialOwner {
+    #[must_use]
+    pub fn new(
+        channel: &'static str,
+        keys: &'static [&'static str],
+        validate: impl Fn(String) -> ValidateFuture + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            channel,
+            keys,
+            validate: Arc::new(validate),
+        }
+    }
+}
+
+/// What [`CredentialOwner::validate`] answers: the description of what the value identifies.
+pub type ValidateFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>;
+
+/// What one produced file is named as in the text a channel delivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
+pub enum MediaMarkerKind {
+    Image,
+    Audio,
+    Video,
+    File,
+}
+
+impl MediaMarkerKind {
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Image => "IMAGE",
+            Self::Audio => "AUDIO",
+            Self::Video => "VIDEO",
+            Self::File => "FILE",
+        }
+    }
+
+    #[must_use]
+    pub fn noun(self) -> String {
+        self.token().to_ascii_lowercase()
+    }
+}
+
+/// Matches `[IMAGE:path]`, `[AUDIO:path]`, `[VIDEO:path]` or `[FILE:path]` markers in message
+/// content, in any casing. The kind list is generated from [`MediaMarkerKind`], so every pipeline
+/// matches exactly the kinds the system knows; casing is insensitive because no prompt tells the
+/// model it matters. **Invariant:** enrichment strips only the kinds it consumes (AUDIO, VIDEO) and
+/// passes every other kind through untouched; IMAGE markers are preserved for native image-part
+/// integration, FILE markers because they carry a workspace file handle the routed role uses.
+pub static MEDIA_MARKER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    use strum::IntoEnumIterator as _;
+    let kinds = MediaMarkerKind::iter()
+        .map(MediaMarkerKind::token)
+        .collect::<Vec<_>>()
+        .join("|");
+    regex::Regex::new(&format!(r"(?i)\[(?P<kind>{kinds}):(?P<path>[^\]\r\n]+)\]"))
+        .expect("MEDIA_MARKER_RE must compile")
+});
+
+/// Whether `text` carries a marker of `kind`, in any casing.
+#[must_use]
+pub fn has_media_marker(text: &str, kind: MediaMarkerKind) -> bool {
+    let prefix = format!("[{}:", kind.token());
+    text.as_bytes()
+        .windows(prefix.len())
+        .any(|window| window.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Extract the kind and `path` named groups from a [`MEDIA_MARKER_RE`] capture: the
+/// [`MediaMarkerKind`] and the path slice borrowed from the original haystack.
+///
+/// # Panics
+///
+/// If the `kind` or `path` group is missing, or the token names no kind — impossible, since the
+/// pattern is generated from [`MediaMarkerKind`] and the two cannot drift.
+#[must_use]
+pub fn parse_media_marker<'h>(caps: &regex::Captures<'h>) -> (MediaMarkerKind, &'h str) {
+    use strum::IntoEnumIterator as _;
+    let token = caps
+        .name("kind")
+        .expect("parse_media_marker: expected 'kind' group")
+        .as_str();
+    let kind = MediaMarkerKind::iter()
+        .find(|kind| kind.token().eq_ignore_ascii_case(token))
+        .expect("the pattern is generated from these kinds, so one of them matched");
+    let path = caps
+        .name("path")
+        .expect("parse_media_marker: expected 'path' group")
+        .as_str();
+    (kind, path)
+}
+
+/// Everything the product gives a channel, handed over in one value when the channel is built.
+///
+/// A channel receives this at construction and never looks anything up itself: that is what lets it
+/// move into a package of its own while the product keeps a pinned dependency on that package.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ChannelServices {
+    pub intake: Arc<dyn IntakeLedger>,
+    pub relay: Arc<dyn LocalRelay>,
+    pub staging: Arc<dyn Staging>,
+    pub http: Arc<dyn OutboundHttp>,
+    pub settings: Arc<dyn ChannelSettings>,
+}
+
+impl ChannelServices {
+    #[must_use]
+    pub fn new(
+        intake: Arc<dyn IntakeLedger>,
+        relay: Arc<dyn LocalRelay>,
+        staging: Arc<dyn Staging>,
+        http: Arc<dyn OutboundHttp>,
+        settings: Arc<dyn ChannelSettings>,
+    ) -> Self {
+        Self {
+            intake,
+            relay,
+            staging,
+            http,
+            settings,
+        }
+    }
+}
+
 /// One transport: it delivers outbound messages, produces inbound ones, and reports what else it
 /// can do.
 ///
@@ -414,12 +761,6 @@ pub trait Channel: Send + Sync {
     /// then waits it out again rather than assuming it gone.
     async fn stop(&self) -> anyhow::Result<bool> {
         Ok(true)
-    }
-
-    /// Re-read the stored configuration and keep serving, without a process restart. A channel
-    /// that reads its configuration once at construction does its swap here.
-    async fn restart(&self) -> anyhow::Result<()> {
-        Ok(())
     }
 
     /// Whether the channel can deliver right now. `false` while a local relay it depends on is
