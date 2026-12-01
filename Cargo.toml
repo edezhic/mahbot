@@ -10,7 +10,7 @@ homepage = "https://github.com/edezhic/mahbot"
 readme = "README.md"
 keywords = ["ai", "agent"]
 categories = ["development-tools"]
-rust-version = "1.96"
+rust-version = "1.99.1"
 resolver = "2"
 # `scripts/` is a dev-only asset, `rust-toolchain.toml` names this repository's own compiler, and
 # `vendor/` is the audio shim a repository build patches in: none belongs to the package the

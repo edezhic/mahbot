@@ -4,7 +4,8 @@
 # `turso_core` 0.8.3 stops compiling on 1.100.0 — the stabilised allocator API
 # gives `Vec` an inherent `new_in` that shadows the extension trait its
 # full-text-search feature calls through — and no stable `turso` newer than 0.8.3
-# exists. Never below `rust-version`.
+# exists. The package declares this same version as its `rust-version`: the
+# minimum it promises and the compiler it is built with are one number.
 #
 # The pin lifts with a final engine release that compiles on 1.100.0, not with
 # any build that compiles: a pre-release already qualifies and the owner declined
@@ -17,15 +18,14 @@
 # per release line is all that was checked. Dropping the `fts` feature cannot
 # sidestep the call: the ticket-title index needs it.
 #
-# The move: the toolchain version is stated in three declarations that must
-# agree — the `channel` below and the two `dtolnay/rust-toolchain` install steps
-# in the release workflow, which a test forces to match (the manifest's
-# `rust-version` floor is a separate, lower bound). An engine from the 0.9
-# generation, the only line known to qualify, moves as a lockstep set of three
-# crates — `turso` and `turso_sdk_kit` exact-pinned equal in Cargo.toml, plus
-# `turso_sqlite`, where the SQL dialect type now lives — and its one code change
-# is the single call site naming the dialect (`src/db/debug.rs`,
-# `turso::core::SqliteDialect`).
+# The move: the toolchain version is stated in four declarations that must
+# agree — the `channel` below, the two `dtolnay/rust-toolchain` install steps
+# in the release workflow, and the manifest's `rust-version` — and a test forces
+# them to. An engine from the 0.9 generation, the only line known to qualify,
+# moves as a lockstep set of three crates — `turso` and `turso_sdk_kit`
+# exact-pinned equal in Cargo.toml, plus `turso_sqlite`, where the SQL dialect
+# type now lives — and its one code change is the single call site naming the
+# dialect (`src/db/debug.rs`, `turso::core::SqliteDialect`).
 #
 # A compiler cache is no reason to move the pin: it accepts this compiler, keys
 # entries on the compiler build so trees on different compilers never share them,

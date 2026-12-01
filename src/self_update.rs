@@ -2946,7 +2946,8 @@ mod tests {
     /// reads — drift would otherwise be invisible. Pinned: the repository, the two URL
     /// shapes, the asset name [`asset_name`] builds against the workflow's own list of six
     /// files, the install location all three share, the version file's location, and the
-    /// compiler both release jobs install against the version `rust-toolchain.toml` names.
+    /// compiler both release jobs install against the version `rust-toolchain.toml` names,
+    /// which the manifest declares as the package's own minimum.
     #[test]
     fn test_the_release_contract_is_spelled_the_same_everywhere() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -3036,18 +3037,14 @@ mod tests {
             );
         }
 
-        // The compiler is one fact in three places: the workflow's installation points
-        // and the toolchain file every local build and diagnostic run resolves. The file
-        // is not part of the published package, so only a run from a packaged crate —
+        // The compiler is one fact in four places: the workflow's installation points, the
+        // toolchain file every local build and diagnostic run resolves, and the manifest's
+        // declared minimum, which is the same version rather than a lower one. The toolchain
+        // file is not part of the published package, so only a run from a packaged crate —
         // what `Cargo.toml.orig` alone marks — may lack it.
         match std::fs::read_to_string(root.join("rust-toolchain.toml")) {
             Ok(toolchain) => {
-                let channel = toolchain
-                    .lines()
-                    .filter_map(|line| line.split_once('='))
-                    .find(|(key, _)| key.trim() == "channel")
-                    .and_then(|(_, value)| value.trim().strip_prefix('"')?.strip_suffix('"'))
-                    .expect("rust-toolchain.toml names a channel");
+                let channel = toml_string_value(&toolchain, "channel");
                 let installs: Vec<&str> = workflow
                     .lines()
                     .filter_map(|line| line.trim().strip_prefix("uses: dtolnay/rust-toolchain@"))
@@ -3062,6 +3059,11 @@ mod tests {
                         "the release legs must build with the pinned compiler"
                     );
                 }
+                assert_eq!(
+                    toml_string_value(&read("Cargo.toml"), "rust-version"),
+                    channel,
+                    "the package's minimum must be the pinned compiler"
+                );
             }
             Err(error) => assert!(
                 root.join("Cargo.toml.orig").exists(),
@@ -3229,6 +3231,16 @@ mod tests {
         for (subjects, expected) in cases {
             assert_eq!(run(subjects), expected, "subjects {subjects:?}");
         }
+    }
+
+    /// The quoted value a line-oriented TOML file gives `key` — the shape both `Cargo.toml`
+    /// and `rust-toolchain.toml` spell — read by hand so the check adds no dependency.
+    fn toml_string_value<'a>(file: &'a str, key: &str) -> &'a str {
+        file.lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.trim() == key)
+            .and_then(|(_, value)| value.trim().strip_prefix('"')?.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("the file names no {key}"))
     }
 
     /// The floors are one fact told by machinery that must agree: the install command, the
