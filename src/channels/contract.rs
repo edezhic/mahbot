@@ -16,11 +16,14 @@
 //! generated from, and the commands an account is offered — so a new variant is a compile error at
 //! every match rather than a case a transport silently misses.
 //!
-//! Telegram-shaped concepts are deliberately absent. A channel names *where* a message lives with
+//! No transport's wire shape appears here. A channel names *where* a message lives with
 //! [`MessageOrigin`] rather than a chat id and a message id; it stamps [`ChannelMessage::sent_at`]
 //! rather than carrying the Bot API's `update_date`; it answers an interaction through
 //! [`Channel::answer`] rather than publishing a callback query id; and it attaches a
-//! [`Keyboard`] of buttons rather than raw inline-keyboard JSON.
+//! [`Keyboard`] of buttons rather than raw inline-keyboard JSON. The same holds for the control
+//! plane: a channel answers its own commands and button payloads through
+//! [`Channel::handle_control`], so what a command *is* stays the transport's and what it *means*
+//! stays the product's ([`Operations`]).
 //!
 //! The services a channel is handed from the product are here too, and are handed over in one
 //! [`ChannelServices`] when the channel is built — never looked up by the channel itself: the
@@ -657,10 +660,12 @@ pub trait ChannelCredential: Send + Sync {
 #[async_trait]
 pub trait Accounts: Send + Sync {
     /// The account `sender` is, by the product's canonical name, or `None` when the product does
-    /// not serve them. `address` is where the message arrived, which the product records as the
-    /// account's delivery address — and confirms the binding back to — on first contact.
+    /// not serve them. `channel` is where the message arrived and `address` where on it: the
+    /// product records that as the account's delivery address under that channel — and confirms
+    /// the binding back on it — on first contact.
     async fn resolve_sender(
         &self,
+        channel: &str,
         sender: &SenderIdentity,
         address: &str,
     ) -> anyhow::Result<Option<String>>;
@@ -945,6 +950,18 @@ pub trait Channel: Send + Sync {
     async fn send(&self, message: &SendMessage) -> Result<SendOutcome, SendFailure>;
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()>;
+
+    /// Answer `message` here when it is this channel's own control input — a command, a button
+    /// action, a model picker — instead of the agent turn ordinary content gets.
+    ///
+    /// `true` when it was that input and has been dealt with, `false` for content the agent must
+    /// see: the default, so a channel declares a control plane only by answering one. The channel
+    /// decides whether the answer is awaited in place (a command, which is ordered against what
+    /// follows) or runs in a task of its own (an action that waits on a network call and must not
+    /// hold the caller). Whoever dispatches inbound messages asks it.
+    async fn handle_control(&self, _message: &ChannelMessage) -> bool {
+        false
+    }
 
     /// Stop taking new work and wait for what is in flight to finish, up to the channel's own
     /// bound. `Ok(true)` when it finished, `Ok(false)` when it is still winding down — the caller

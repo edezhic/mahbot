@@ -37,8 +37,7 @@ pub mod pipeline;
 pub(crate) mod git;
 // Conversation persistence: the in-memory session, its store, the transcript snapshots.
 pub mod session;
-// The account row, its channel bindings and the per-channel policy for what a binding may be
-// (Telegram's is `users::telegram`).
+// The account row, its channel bindings and the per-channel policy for what a binding may be.
 pub mod users;
 // Workspace records, discovery and analysis, and the editor's open tabs.
 pub mod workspace;
@@ -96,15 +95,15 @@ pub mod providers;
 pub(crate) mod retry;
 
 // The message plane: the copyable channel interface (the `Channel` trait and the services a
-// channel is handed), the product's answers to it and the one place a channel is built, the
-// transports that implement it, and the middle that carries a message between a transport, the
-// stores and the GUI.
+// channel is handed), the product's answers to it, the generic lifecycle that serves a transport by
+// name and the one composition root that names one, the transports that implement it, and the
+// middle that carries a message between a transport, the stores and the GUI.
 pub mod channels;
 // The intake ledger: the product's durable record of what a channel's inbound stream handed over,
 // addressed by channel name so a second channel calls the same operations.
 pub(crate) mod intake_ledger;
-// The self-hosted Telegram Bot API server: a product service the Telegram channel serves from,
-// with its own release stream, supervisor and migration journal. Not part of the channel.
+// The self-hosted Telegram Bot API server: a product service a transport is served from, with its
+// own release stream, supervisor and migration journal. Not part of the channel.
 pub mod telegram_bot_api;
 
 // The `config_kv` and model-routing rows in the domain store.
@@ -697,7 +696,7 @@ pub struct Agent {
     /// Whether the triggering account is the admin — gates the Assistant's widened toolset and role
     /// prompt.
     pub(crate) is_admin: bool,
-    /// The channel origin (gui, telegram, voice, cli) of the triggering message.
+    /// The channel origin (gui, voice, cli, or a transport's name) of the triggering message.
     pub(crate) channel: String,
     /// The provider this run's model calls are pinned to; see [`crate::providers::selection`] for
     /// when it moves. `Default` (no provider) until the turn starts.

@@ -19,7 +19,7 @@
 //!
 //! One rule decides it, in every message and for every kind: a marker becomes an attachment if
 //! and only if its target is a reference — a path, an address or an inline payload, as
-//! [`media_target::resolve_marker_target`] (the authority Telegram delivery uses too) classifies
+//! [`media_target::resolve_marker_target`] (the authority a transport's delivery uses too) classifies
 //! it. An address counts in any scheme casing: [`referenced_target`] canonicalises it first,
 //! because the resolver reads a scheme as written. Prose that merely mentions the syntax — a bare
 //! word, `<path in your workspace>` — stays text, and so do a malformed address and one of a

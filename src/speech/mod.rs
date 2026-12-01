@@ -13,8 +13,8 @@
 //! (the pair and the wake word's window listener) and the full engine a transcription needs.
 //! With the wake word enabled only the listening tier is kept; with it disabled nothing is.
 //!
-//! Recognition is lazy on every platform: the surfaces are the composer's microphone, a
-//! Telegram voice note or audio attachment, the audio recorded after the wake word,
+//! Recognition is lazy on every platform: the surfaces are the composer's microphone, a voice
+//! note or audio attachment a chat delivered, the audio recorded after the wake word,
 //! `mahbot audio transcribe`, and a media read — a video's or a recording's sound track, which is
 //! transcribed in pieces with timestamps and sound labels. A recording whose codec this process has
 //! no decoder for is converted by the product's own copy of ffmpeg first, and only where that copy

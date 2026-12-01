@@ -5,7 +5,7 @@
 //!
 //! The closing path is the library's `gui::Dashboard::save_and_exit` (draft flush, window
 //! state, the token fired before the iced runtime drops) plus the binary's `shutdown_service`
-//! (browser release, background-task join, store checkpoint, the stop of the supervised Telegram
+//! (browser release, background-task join, store checkpoint, the stop of the supervised local
 //! Bot API server child). These exits run none of it, listed here once so the rest of the tree
 //! points at this list:
 //!
@@ -28,7 +28,7 @@
 //! - the exit bound `macos_quit` arms for a taken-over quit: a hard `_exit` when the closing
 //!   path overruns it — the same class as a force quit.
 //!
-//! Since none of them runs the closing path, the Telegram Bot API server child is left
+//! Since none of them runs the closing path, the local Bot API server child is left
 //! running; the next start adopts or reaps it by verifying the recorded process, never by
 //! signalling a pid it cannot verify.
 //!
@@ -389,7 +389,7 @@ pub async fn wait_for_shutdown_signal() -> anyhow::Result<Option<&'static str>> 
 ///
 /// The disposition is a *caught* handler that does nothing, not `SIG_IGN`: an ignored signal
 /// stays ignored across `exec`, a caught one is reset — so the agent shells, the browser, the
-/// Telegram helper and the CLI subcommands keep their behaviour. This covers the window before
+/// local Bot API server and the CLI subcommands keep their behaviour. This covers the window before
 /// [`wait_for_shutdown_signal`] exists, where a hangup used to end the daemon. `SIGINT`/
 /// `SIGTERM` stay default here: a plain kill still stops the service.
 ///

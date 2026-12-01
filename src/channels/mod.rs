@@ -3,24 +3,29 @@
 //!
 //! [`contract`] is the interface itself — neutral types, the [`Channel`] trait and the services a
 //! channel is handed, referring to nothing in this product. [`product`] is the product's answer to
-//! it and [`lifecycle`] is the one place the configured transport is built, registered and retired;
-//! [`registry`] holds what is live. Everything else here is the middle: broadcast-and-persist
-//! fan-out, link enrichment, reply references, GUI chat history and drafts. Not the message routing
-//! into an agent (`crate::agent::message_router`).
+//! it, [`lifecycle`] is the generic machinery that builds, registers and retires whatever transport
+//! is configured, and [`composition`] is the one place a transport is named: it installs that
+//! transport's services, its credential claim and its factory, and serves it. [`registry`] holds
+//! what is live. Everything else here is the middle: broadcast-and-persist fan-out, link enrichment,
+//! reply references, GUI chat history and drafts, and the dispatch of a channel's own control input
+//! ([`dispatch_control_input`]). Not the message routing into an agent
+//! (`crate::agent::message_router`).
 //!
-//! Every Telegram-specific file is under [`telegram`]; the Bot API server it can be served from is
-//! a product service ([`crate::telegram_bot_api`]), because it has its own release stream and its
-//! own journal and outlives every listener.
+//! A transport's own code lives in its submodule under this one, and [`composition`] names the one
+//! this product serves. The Bot API server a transport can be served from is a product service
+//! ([`crate::telegram_bot_api`]), because it has its own release stream and its own journal and
+//! outlives every listener.
 
 pub(crate) mod chat_draft;
 pub(crate) mod chat_history;
+pub mod composition;
 pub mod contract;
 mod enrichment;
 pub mod lifecycle;
 pub mod product;
 pub mod registry;
 pub(crate) mod reply;
-pub mod telegram;
+pub(crate) mod telegram;
 pub use chat_history::run_cap_loop;
 pub use contract::{
     Accounts, BurstRecord, Button, Capabilities, Channel, ChannelCredential, ChannelMessage,
@@ -105,6 +110,22 @@ pub async fn send_text(
 /// Deliver a plain text reply to the address a message carries, on the channel it came from.
 pub async fn reply_to(message: &ChannelMessage, content: impl Into<String>) -> anyhow::Result<()> {
     send_text(&message.channel, &message.reply_target, content).await
+}
+
+/// Give `message` to the channel it arrived on when that channel answers control input of its own —
+/// a bot command, an action payload, a model picker — and report whether it did.
+///
+/// Only that one channel is asked, never a scan of the registry for a taker: a board command typed
+/// into the GUI must never be read as another transport's. The most recent instance a hot reload
+/// moved past answers too ([`ChannelRegistry::get_or_last`]), so a control input arriving while a
+/// credential is being replaced is handled rather than dropped. `false` — ordinary content, a
+/// button press of no known kind, or a channel fully retired with nothing left to answer with — is
+/// the agent's.
+pub async fn dispatch_control_input(message: &ChannelMessage) -> bool {
+    match channel_registry().get_or_last(&message.channel) {
+        Some(channel) => channel.handle_control(message).await,
+        None => false,
+    }
 }
 
 /// What one fan-out delivery did.
@@ -409,6 +430,60 @@ fn installed_owner_of(key: &str) -> Option<CredentialOwner> {
         .cloned()
 }
 
+/// The first stored value among the keys a claim owns, read from `config`. The claim names the
+/// keys, so nothing here knows a transport.
+fn claim_value(config: &crate::config::ConfigData, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| crate::config::trimmed_or_none(config.get_string_field(key)?))
+}
+
+/// The claim installed under `name`, cloned out so a caller can await without the lock.
+fn installed_claim(owners: &[CredentialOwner], name: &str) -> Option<CredentialOwner> {
+    owners.iter().find(|owner| owner.channel == name).cloned()
+}
+
+/// The claim `name` installed, and the credential it has stored — the first value among the keys
+/// that claim owns. `None` when nothing claims `name`, or when the claim's keys hold nothing.
+fn stored_claim(
+    owners: &[CredentialOwner],
+    config: &crate::config::ConfigData,
+    name: &str,
+) -> Option<(CredentialOwner, String)> {
+    let owner = installed_claim(owners, name)?;
+    let value = claim_value(config, owner.keys)?;
+    Some((owner, value))
+}
+
+/// The credential the channel `name` has stored, for a channel that asks what it was configured
+/// with. `None` before the composition root has installed the claim — a channel is never built
+/// that early in production, and a harness that builds one has to install it first.
+#[must_use]
+pub(crate) fn stored_credential(name: &str) -> Option<String> {
+    let owners = CREDENTIAL_OWNERS.lock().unwrap_poison();
+    stored_claim(&owners, &crate::config::CONFIG.snapshot(), name).map(|(_, value)| value)
+}
+
+/// Check the credential the channel `name` has stored through its own claim — the check a save
+/// passes, asked before a listener is rebuilt on that value.
+pub(crate) async fn validate_stored_credential(name: &str) -> anyhow::Result<()> {
+    let (owner, value) = {
+        let owners = CREDENTIAL_OWNERS.lock().unwrap_poison();
+        let owner = installed_claim(&owners, name)
+            .ok_or_else(|| anyhow::anyhow!("the {name} channel has no credential configured"))?;
+        // The keys are the claim's, so the refusal can name what is missing without this module
+        // knowing a transport.
+        let value =
+            claim_value(&crate::config::CONFIG.snapshot(), owner.keys).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the {name} channel has no credential configured — nothing is stored for `{}`",
+                    owner.keys.join("`, `")
+                )
+            })?;
+        (owner, value)
+    };
+    (owner.validate)(value).await.map(|_| ())
+}
+
 /// Whether a channel owns `key` — the one question a config write asks before it treats a value as
 /// a credential rather than a plain setting.
 #[must_use]
@@ -460,7 +535,7 @@ pub fn restart_owner_of(key: &str) -> anyhow::Result<bool> {
 /// Media markers are stripped so no raw marker syntax reaches the quote, and a message that is
 /// nothing but media is skipped — unless it carries a [`ReplyReference`], which leads as a `↩
 /// {author}: {snippet}` line even then. `<blockquote>` is the quote form the product's own surfaces
-/// render, so the same string reads as a quote in the GUI and on Telegram.
+/// render, so the same string reads as a quote in the GUI and in a chat.
 pub async fn mirror_to_user_channels(message: &ChannelMessage) {
     if !matches!(message.channel.as_str(), "gui" | "voice")
         && message.channel != crate::cli::CHANNEL
@@ -721,7 +796,7 @@ pub async fn stop_typing(handle: tokio::task::JoinHandle<()>) {
 
 /// The GUI channel — always registered, even in dashboard-only mode.
 ///
-/// Unlike Telegram's async listener loop, this uses an internal mpsc pair: the Iced UI pushes
+/// Unlike a transport's async listener loop, this uses an internal mpsc pair: the Iced UI pushes
 /// `ChannelMessage` values into `GUI_MESSAGE_TX`, and `listen()` reads them from the paired
 /// receiver, forwarding each into the shared pipeline `tx`. `send()` is pure transport (a no-op):
 /// outgoing responses are broadcast and persisted centrally by
@@ -838,9 +913,16 @@ mod tests {
     /// The transport the [`ReadyChannel`] stub stands in for.
     const COMING_UP_CHANNEL: &str = "coming-up";
 
-    /// The key the test-only claim below owns — never a key the product owns, so the telegram
-    /// claim stays untouched.
+    /// The key the test-only claim below owns — never a key the product owns, so the transport's
+    /// claim stays untouched. The checks that install it never read the configuration.
     const TEST_CLAIM_KEY: &str = "test_claim_key";
+
+    /// Two real configuration fields, in priority order, for a claim that is read through the
+    /// configuration: a claim's keys are configuration keys, so a fixture cannot invent one.
+    const TEST_CLAIM_CONFIG_KEYS: [&str; 2] = [
+        crate::config::CONFIG_KEY_PROVIDER_KEY,
+        crate::config::CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
+    ];
 
     #[test]
     fn test_voice_channel_registration() {
@@ -860,6 +942,157 @@ mod tests {
             &[TEST_CLAIM_KEY],
             |value| Box::pin(async move { Ok(format!("claim for {value}")) }),
         ));
+    }
+
+    /// The transport a check's own control plane stands in for.
+    const CONTROL_CHANNEL: &str = "control-plane";
+
+    /// A transport of its own for the retirement case, so the frames one test leaves under a name
+    /// never reach another.
+    const RETIRED_CHANNEL: &str = "retired-plane";
+
+    /// A channel that answers any message as its own control input and records what it was asked —
+    /// the stand-in for a transport with a control plane. `finishes` is what its listener reports
+    /// once stopped: a real one still finishes the batch it held.
+    struct ControlChannel {
+        name: &'static str,
+        handled: Arc<std::sync::Mutex<Vec<String>>>,
+        finishes: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ControlChannel {
+        fn new(name: &'static str, handled: &Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+            Self {
+                name,
+                handled: Arc::clone(handled),
+                finishes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Channel for ControlChannel {
+        async fn send(&self, _message: &SendMessage) -> Result<SendOutcome, SendFailure> {
+            Ok(SendOutcome::default())
+        }
+        async fn listen(&self, _tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        async fn handle_control(&self, message: &ChannelMessage) -> bool {
+            self.handled
+                .lock()
+                .unwrap_poison()
+                .push(message.content.clone());
+            true
+        }
+        async fn stop(&self) -> anyhow::Result<bool> {
+            Ok(self.finishes.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    /// Control input is routed by the channel a message arrived on and by nothing else: the channel
+    /// that carries a control plane answers its own command, and no other surface's content is ever
+    /// read as one — the registry is never scanned for a taker.
+    #[tokio::test]
+    #[serial_test::serial(channel_registry)]
+    async fn control_input_is_only_asked_of_the_channel_the_message_arrived_on() {
+        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
+        let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = channel_registry();
+        registry.register(Arc::new(ControlChannel::new(CONTROL_CHANNEL, &handled)));
+
+        assert!(
+            dispatch_control_input(&ChannelMessage::new("alice", CONTROL_CHANNEL, "/board")).await,
+            "the channel that carries a control plane answers its own command"
+        );
+        assert!(
+            !dispatch_control_input(&ChannelMessage::new("alice", "no-such-surface", "/board"))
+                .await,
+            "a name nothing is registered under is asked of nothing"
+        );
+        assert_eq!(
+            handled.lock().unwrap_poison().as_slice(),
+            ["/board".to_string()],
+            "only the channel the message arrived on is asked"
+        );
+        registry.unregister_if(&registry.get(CONTROL_CHANNEL).expect("just registered"));
+    }
+
+    /// The two surfaces the product serves that carry no control plane of their own answer nothing
+    /// themselves, whatever their content opens with.
+    #[tokio::test]
+    #[serial_test::serial(channel_registry)]
+    async fn a_channel_without_a_control_plane_answers_nothing() {
+        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
+        let (gui, _gui_tx) = GuiChannel::new();
+        assert!(
+            !gui.handle_control(&ChannelMessage::new("alice", "gui", "/board"))
+                .await
+        );
+        register_global();
+        assert!(
+            !channel_registry()
+                .get("voice")
+                .expect("the voice channel is registered")
+                .handle_control(&ChannelMessage::new("alice", "voice", "/board"))
+                .await
+        );
+    }
+
+    /// A control input that arrives while a listener is being retired is answered by the instance
+    /// that was serving, not dropped on the floor: a frame that missed its stop bound stays under
+    /// the name, and that is what the registry's fallback answers with.
+    #[tokio::test]
+    #[serial_test::serial(channel_registry)]
+    async fn control_input_reaches_the_instance_a_teardown_moved_past() {
+        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
+        let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = channel_registry();
+        let old: Arc<dyn Channel> = Arc::new(ControlChannel::new(CONTROL_CHANNEL, &handled));
+        registry.register(Arc::clone(&old));
+
+        // The teardown a cleared credential runs: the channel is taken out of the registry while
+        // its frame — still winding down — stays under the name.
+        crate::channels::lifecycle::retire_channel(registry, CONTROL_CHANNEL, Arc::clone(&old))
+            .await;
+        assert!(registry.get(CONTROL_CHANNEL).is_none());
+
+        assert!(
+            dispatch_control_input(&ChannelMessage::new("alice", CONTROL_CHANNEL, "/board")).await,
+            "a control input during a teardown must still be answered"
+        );
+        assert_eq!(
+            handled.lock().unwrap_poison().as_slice(),
+            ["/board".to_string()]
+        );
+    }
+
+    /// Once the frame has ended there is no control plane left and no reply that could go anywhere,
+    /// so a control input still queued is ordinary content — the agent's.
+    #[tokio::test]
+    #[serial_test::serial(channel_registry)]
+    async fn control_input_after_a_full_retirement_is_the_agents() {
+        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
+        let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = channel_registry();
+        let old = ControlChannel::new(RETIRED_CHANNEL, &handled);
+        let finishes = Arc::clone(&old.finishes);
+        let old: Arc<dyn Channel> = Arc::new(old);
+        registry.register(Arc::clone(&old));
+
+        crate::channels::lifecycle::retire_channel(registry, RETIRED_CHANNEL, Arc::clone(&old))
+            .await;
+        finishes.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::channels::lifecycle::stop_listeners(&registry.replaced(RETIRED_CHANNEL), None).await;
+
+        assert!(
+            !dispatch_control_input(&ChannelMessage::new("alice", RETIRED_CHANNEL, "/board")).await,
+            "a fully retired transport answers nothing"
+        );
+        assert!(handled.lock().unwrap_poison().is_empty());
     }
 
     /// An account with no binding has nowhere to deliver to, and that is a supported configuration
@@ -971,8 +1204,8 @@ mod tests {
     /// The distinction the back-online notice needs: a transport that is configured but has not
     /// registered yet is waited for — it is coming up — while one that is neither live nor
     /// configured is not, because it has been retired and waiting cannot help. A binding left
-    /// behind by a cleared token must not hold the notice up, and a Telegram-only install must not
-    /// lose it because its listener was still preparing the endpoint.
+    /// behind by a cleared credential must not hold the notice up, and an install served by one
+    /// transport must not lose it because that listener was still preparing the endpoint.
     #[tokio::test]
     #[serial_test::serial(channel_registry)]
     async fn a_declared_channel_is_waited_for_and_a_retired_one_is_not() {
@@ -1037,22 +1270,83 @@ mod tests {
         assert!(error.to_string().contains("no-such-channel"), "{error}");
     }
 
-    /// The transport spells the key it owns itself — it imports no configuration — so this is what
-    /// keeps its claim and the key the product writes from drifting apart.
+    /// A claim's credential is the first value among the keys it owns, read through the
+    /// configuration: the earlier key wins when both hold one, and a whitespace-only value is
+    /// skipped rather than taken as a credential.
     #[test]
-    fn the_transport_claims_the_key_the_product_writes() {
-        let claim =
-            crate::channels::telegram::credential_claim(crate::channels::product::services(
-                crate::channels::telegram::NAME,
-                crate::telegram_bot_api::relay(),
-            ));
-        assert_eq!(claim.channel, crate::channels::telegram::NAME);
-        assert!(
-            claim
-                .keys
-                .contains(&crate::config::CONFIG_KEY_TELEGRAM_BOT_TOKEN),
-            "the claim must name the key the product's write path checks"
+    fn a_claims_credential_is_the_first_value_among_its_keys() {
+        let mut config = crate::config::ConfigData::STRUCT_FIELDS_DEFAULT;
+        let keys = TEST_CLAIM_CONFIG_KEYS;
+        assert_eq!(claim_value(&config, &keys), None);
+        assert!(config.set_string_field(keys[1], "second-secret"));
+        assert_eq!(
+            claim_value(&config, &keys),
+            Some("second-secret".to_string()),
+            "the later key answers while the earlier holds nothing"
         );
+        assert!(config.set_string_field(keys[0], "first-secret"));
+        assert_eq!(
+            claim_value(&config, &keys),
+            Some("first-secret".to_string()),
+            "the earlier key wins when both hold a value"
+        );
+        assert!(config.set_string_field(keys[0], "   "));
+        assert_eq!(
+            claim_value(&config, &keys),
+            Some("second-secret".to_string()),
+            "a blank value is skipped, not taken as a credential"
+        );
+    }
+
+    /// The credential a channel reads is the one its own claim names, read by that claim's keys: a
+    /// name nothing claims reads nothing, and a claimed one reads its first stored key and is
+    /// checked on it.
+    #[tokio::test]
+    async fn a_channels_credential_comes_through_its_own_claim() {
+        let claim = CredentialOwner::new("test-claim", &TEST_CLAIM_CONFIG_KEYS, |value| {
+            Box::pin(async move { Ok(format!("claim for {value}")) })
+        });
+        let owners = [claim];
+        let mut config = crate::config::ConfigData::STRUCT_FIELDS_DEFAULT;
+        assert!(
+            stored_claim(&owners, &config, "test-claim").is_none(),
+            "a claim whose keys hold nothing reads nothing"
+        );
+
+        assert!(config.set_string_field(TEST_CLAIM_CONFIG_KEYS[1], "secret"));
+        let (owner, value) = stored_claim(&owners, &config, "test-claim")
+            .expect("the claim owns the key the configuration holds");
+        assert_eq!(value, "secret");
+        assert_eq!((owner.validate)(value).await.unwrap(), "claim for secret");
+        assert!(
+            stored_claim(&owners, &config, "no-such-channel").is_none(),
+            "a name nothing claims reads nothing"
+        );
+    }
+
+    /// The check a rebuild passes is the claim's own, and a name with nothing stored is refused
+    /// naming it and the key it was to hold — what the local/cloud switch reports when it cannot
+    /// take the bot back.
+    #[tokio::test]
+    #[serial_test::serial(credential_owners)]
+    async fn a_stored_credential_is_checked_through_its_claim() {
+        install_test_claim();
+        assert_eq!(
+            stored_credential("test-claim"),
+            None,
+            "the claim's key stores nothing"
+        );
+        assert_eq!(
+            stored_credential("no-such-channel"),
+            None,
+            "nothing claims the name"
+        );
+        let error = validate_stored_credential("test-claim")
+            .await
+            .expect_err("the test claim owns a key nothing stores");
+        assert!(error.to_string().contains("test-claim"), "{error}");
+        assert!(error.to_string().contains(TEST_CLAIM_KEY), "{error}");
+        assert!(validate_stored_credential("no-such-channel").await.is_err());
     }
 
     /// A key nothing claims is not checked at all; a claimed one is checked through its claim,

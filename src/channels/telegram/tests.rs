@@ -3056,9 +3056,6 @@ fn is_control_message_covers_commands_and_callbacks() {
     assert!(control_input(&callback).is_none());
 
     assert!(!is_control_message(&test_msg(
-        "alice", "/board", "gui", "chat"
-    )));
-    assert!(!is_control_message(&test_msg(
         "alice", "hello", "telegram", "chat"
     )));
     assert!(!is_control_message(&test_msg(
@@ -5975,10 +5972,11 @@ impl crate::channels::Operations for RecordingOperations {
 
     async fn set_media_model(
         &self,
-        _user_name: &str,
+        user_name: &str,
         _kind: GenerationKind,
-        _model: &str,
+        model: &str,
     ) -> Result<String, String> {
+        self.record(format!("model:{user_name}:{model}"));
         Ok(String::new())
     }
 
@@ -6028,6 +6026,7 @@ impl RecordingAccounts {
 impl crate::channels::Accounts for RecordingAccounts {
     async fn resolve_sender(
         &self,
+        _channel: &str,
         sender: &SenderIdentity,
         address: &str,
     ) -> anyhow::Result<Option<String>> {
@@ -6189,4 +6188,132 @@ async fn control_commands_hand_every_decision_to_the_product() {
     // `/clear` and `/update` deliver their own answer through the product, so the channel sent
     // nothing for them: only the two text commands above appear here.
     assert_eq!(outbound.replies().len(), 2);
+}
+
+/// The channel answers its own control plane through the interface: a command is handled and
+/// awaited, a button action is handled in a task of its own, and everything else — ordinary
+/// content, a command that opened with the urgent mark, a rich message, a bare button press — is
+/// left to the agent.
+#[tokio::test]
+async fn the_channel_answers_only_its_own_control_input() {
+    let operations = Arc::new(RecordingOperations::answering("the product's answer"));
+    let outbound = Arc::new(RecordingOutbound::default());
+    let channel = TelegramChannel::new_with(
+        "token-a".into(),
+        CLOUD_API_BASE.into(),
+        false,
+        recording_services(operations.clone(), outbound.clone()),
+    );
+
+    assert!(
+        channel
+            .handle_control(&telegram_msg("alice", "/board"))
+            .await
+    );
+    assert_eq!(
+        outbound.replies().last().cloned(),
+        Some((NAME.to_string(), "the product's answer".to_string())),
+        "a command is answered on the channel it arrived on"
+    );
+
+    // An action payload is answered in a task of its own, so a slow model write never holds the
+    // caller's dispatch loop.
+    let mut action = telegram_msg("alice", "__act__set_image_model|the-model");
+    action.origin = Some(
+        MessageOrigin::conversation("chat")
+            .message(7)
+            .interaction("1"),
+    );
+    assert!(channel.handle_control(&action).await);
+    until("the spawned action reaches the product", || async {
+        operations
+            .calls()
+            .iter()
+            .any(|call| call == "model:alice:the-model")
+    })
+    .await;
+
+    let mut urgent = telegram_msg("alice", "/clear");
+    urgent.urgent = true;
+    let mut rich = telegram_msg("alice", "/clear");
+    rich.rich = true;
+    let mut press = telegram_msg("alice", "anything");
+    press.origin = Some(MessageOrigin::conversation("chat").interaction("1"));
+    for message in [urgent, rich, press, telegram_msg("alice", "hello")] {
+        assert!(
+            !channel.handle_control(&message).await,
+            "{:?} is not control input and must reach the agent",
+            message.content
+        );
+    }
+}
+
+/// The join between the product's dispatch and this transport: a real channel registered under its
+/// own name answers a command the dispatch hands it, and the same content on another surface is
+/// that surface's, never this transport's.
+#[tokio::test]
+#[serial_test::serial(channel_registry)]
+async fn the_dispatch_hands_a_command_to_the_registered_transport() {
+    // The mirror checks keep a spy under this name for the process's life and serialize on their
+    // own lock, so hold it: neither check may see the other's channel.
+    let _mirror = acquire_mirror_lock().await;
+    let registry =
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
+    let operations = Arc::new(RecordingOperations::answering("the product's answer"));
+    let outbound = Arc::new(RecordingOutbound::default());
+    let channel: Arc<dyn Channel> = Arc::new(TelegramChannel::new_with(
+        "token-a".into(),
+        CLOUD_API_BASE.into(),
+        false,
+        recording_services(operations.clone(), outbound),
+    ));
+    // `replace`, not `register`: the spy may already hold the name.
+    let previous = registry.replace(Arc::clone(&channel));
+
+    assert!(
+        crate::channels::dispatch_control_input(&telegram_msg("alice", "/board")).await,
+        "a command that arrived on this transport is answered"
+    );
+    assert_eq!(
+        operations.calls().last().map(String::as_str),
+        Some("board:alice")
+    );
+    assert!(
+        !crate::channels::dispatch_control_input(&test_msg("alice", "/board", "gui", "chat")).await,
+        "another channel's content is never read as this transport's command"
+    );
+
+    // Put back what was there: the mirror checks keep using it. The test channel is then retired
+    // from the name's replaced list, so `get_or_last` cannot hand it out for the rest of the
+    // process.
+    match previous {
+        Some(previous) => {
+            registry.replace(previous);
+        }
+        None => {
+            registry.unregister_if(&channel);
+        }
+    }
+    registry.replaced(NAME).retire(&channel);
+}
+
+/// The transport spells the key it owns itself — it imports no configuration — so this is what
+/// keeps its claim and the key the product writes from drifting apart.
+#[test]
+fn the_claim_names_the_key_the_product_writes() {
+    let claim = credential_claim(crate::channels::product::services(
+        NAME,
+        Arc::new(FakeRelay {
+            mode: RelayMode::Platform,
+            base: None,
+            incoming: None,
+        }),
+    ));
+    assert_eq!(claim.channel, NAME);
+    assert!(
+        claim
+            .keys
+            .contains(&crate::config::CONFIG_KEY_TELEGRAM_BOT_TOKEN),
+        "the claim must name the key the product's write path checks"
+    );
 }

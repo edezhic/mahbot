@@ -589,7 +589,7 @@ pub static CONFIG: ConfigReload = ConfigReload::const_new();
 
 /// Serializes every settled-field persist (settings-page autosave), held across
 /// the whole persist — including the provider warmup call — so read-modify-write
-/// sequences and side-effect settles (warmup, Telegram restart) cannot race and
+/// sequences and side-effect settles (warmup, a channel restart) cannot race and
 /// clobber each other's rows with stale snapshots.
 static CONFIG_PERSIST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
@@ -1077,8 +1077,8 @@ pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<Pers
         // re-validated here: the image catalog is endpoint-keyed, so validating
         // committed models against the new endpoint could deadlock a switch to a
         // disjoint catalog (endpoint rejects until the model changes, model
-        // rejects until the endpoint changes). Telegram picker taps validate
-        // against the default endpoint instead, so a switch is two independently
+        // rejects until the endpoint changes). Picker taps validate against
+        // the default endpoint instead, so a switch is two independently
         // valid steps — endpoint first, then model.
         CONFIG_KEY_PROVIDER_ENDPOINT => {
             let probe = probe_validate_write(key, &trimmed).await?;

@@ -14,8 +14,8 @@ fn format_reply_marker(reply: &ReplyReference) -> String {
     )
 }
 
-/// Prepend the reply marker to routed content — at the very front, before any Telegram
-/// `[Forwarded from …]` prefix embedded in `content`.
+/// Prepend the reply marker to routed content — at the very front, before any
+/// `[Forwarded from …]` prefix a transport embeds in `content`.
 #[must_use]
 pub fn apply_reply_marker(content: &str, reply: &ReplyReference) -> String {
     format!("{}{content}", format_reply_marker(reply))

@@ -1757,7 +1757,7 @@ impl BoardStore {
     }
 
     /// Archive every non-archived done/cancelled ticket in the installation — every ticket row,
-    /// including those whose workspace is gone or was never registered. The Telegram `/archive`
+    /// including those whose workspace is gone or was never registered. The chat `/archive`
     /// command and the GUI bulk action both come through here, so the two cannot diverge.
     pub async fn archive_all_done_and_cancelled(&self) -> Result<u64> {
         let now = db::now();
@@ -1774,7 +1774,7 @@ impl BoardStore {
         Ok(updated)
     }
 
-    // The GUI board and the Telegram `/board` command must show tickets in exactly the same order;
+    // The GUI board and the chat `/board` command must show tickets in exactly the same order;
     // these helpers are the single source of truth both use.
 
     /// Partition tickets into the three kanban columns in GUI board order: completed
@@ -1830,7 +1830,7 @@ impl BoardStore {
     }
 
     /// The four board sections in display order: In Progress (pipeline minus Queued), Queued,
-    /// Pending, Completed — shared by the GUI columns and the Telegram `/board` listing so the two
+    /// Pending, Completed — shared by the GUI columns and the chat `/board` listing so the two
     /// cannot diverge. Empty sections are included (callers skip them).
     #[must_use]
     pub fn board_sections(tickets: &[Ticket]) -> [Vec<&Ticket>; 4] {
@@ -1849,7 +1849,7 @@ impl BoardStore {
     }
 
     /// Flatten [`Self::board_sections`] into one display-order list — the exact order the GUI board
-    /// shows. The Telegram `/board` command uses it so its listing cannot diverge from the GUI.
+    /// shows. The `/board` command uses it so its listing cannot diverge from the GUI.
     #[must_use]
     pub fn board_display_order(tickets: &[Ticket]) -> Vec<&Ticket> {
         Self::board_sections(tickets)

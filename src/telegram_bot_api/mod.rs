@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::channels::channel_registry;
+use crate::channels::telegram::NAME;
 use crate::config::CONFIG;
 use crate::util::UnwrapPoison;
 
@@ -349,7 +350,7 @@ pub async fn prepare_for_boot() -> Boot {
 
     if migrate::pending() {
         migrate::resume().await;
-        if channel_registry().get("telegram").is_some() {
+        if channel_registry().get(NAME).is_some() {
             return Boot::Running;
         }
     }
@@ -570,7 +571,7 @@ pub async fn run_supervisor() {
                 // listener are stated separately.
                 if up
                     && local_endpoint().is_some()
-                    && crate::channels::lifecycle::listener_base() != local_endpoint()
+                    && crate::channels::lifecycle::listener_base(NAME) != local_endpoint()
                 {
                     start_listener_after_recovery();
                 }
@@ -604,7 +605,7 @@ pub async fn run_supervisor() {
 /// supervisor must not wait for a listen loop that never returns.
 fn start_listener_after_recovery() {
     tokio::spawn(async move {
-        if let Err(e) = crate::channels::lifecycle::restart_telegram() {
+        if let Err(e) = crate::channels::lifecycle::restart(NAME) {
             report_failure(&format!("the bot could not be reconnected: {e}"));
         }
     });

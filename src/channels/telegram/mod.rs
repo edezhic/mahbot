@@ -2,16 +2,22 @@
 //! with Telegram's HTML subset, media up/down), the burst collector and the rich-message
 //! flattening.
 //!
-//! Everything the transport needs from the product is handed over in one [`ChannelServices`] when
-//! the channel is built, so it reaches no product behaviour directly: the intake record that stops
-//! an update being handled twice, the local relay's runtime state, staging, outbound http, the
-//! channel's own configuration, who a sender is, the product's control-plane answers, delivery on
-//! the product's channels and the product's wind-down. What this module keeps is what is Telegram's
-//! own — the wire facts, the command spellings, the HTML subset, splitting a long message, the
-//! media-marker grammar — plus the copyable interface's pure text and path primitives and its
-//! shared marker-target semantics ([`crate::channels::contract`]), which carry no product decision.
-//! Which listener is built, when, and how the one it replaces is waited out belongs to the product
-//! that hosts it.
+//! Everything the transport needs from the product while it runs is handed over in one
+//! [`ChannelServices`] when the channel is built, so it reaches no product behaviour directly: the
+//! intake record that stops an update being handled twice, the local relay's runtime state, staging,
+//! outbound http, the channel's own configuration, who a sender is, the product's control-plane
+//! answers, delivery on the product's channels and the product's wind-down. What this module keeps
+//! is what is Telegram's own — the wire facts, the command spellings, the HTML subset, splitting a
+//! long message, the media-marker grammar — plus the copyable interface's pure text and path
+//! primitives and its shared marker-target semantics ([`crate::channels::contract`]), which carry no
+//! product decision.
+//!
+//! What it reaches beyond that is its own product-side half: [`serve`] is the boot that decides
+//! whether this channel can run at all — its own configuration key, and the local Bot API server it
+//! may be served from, prepared before any listener exists — and [`credential_claim`] is what a
+//! saved credential is checked against before one does. Building, registering and retiring a
+//! listener, and waiting out the one it replaces, are the product's channel lifecycle's, which knows
+//! this channel by name only.
 //!
 //! The control plane — the bot commands, the action callbacks and the model pickers the bot answers
 //! to — is [`commands`].
@@ -22,8 +28,12 @@
 //! naming the update, its chat, its sender when the product knows them and why it ended — never the
 //! sender's own text, since warnings are never pruned.
 
-pub mod commands;
+pub(crate) mod commands;
 pub(crate) mod group;
+/// Its own file, beside `tests.rs`: it drives a real listener over the fake Bot API and shares only
+/// that suite's scaffolding.
+#[cfg(test)]
+mod handover_tests;
 mod rich;
 use commands::is_control_message;
 
@@ -246,7 +256,7 @@ impl MessageContext {
             Some(prefix) => format!("{prefix}{content}"),
             None => content,
         };
-        let mut message = ChannelMessage::new(self.user_name, "telegram", content);
+        let mut message = ChannelMessage::new(self.user_name, NAME, content);
         message.reply_target = self.reply_target;
         message.reply_reference = self.reply_reference;
         message.sent_at = self.update_date;
@@ -1485,11 +1495,58 @@ async fn describe_token(services: &ChannelServices, token: &str) -> anyhow::Resu
 /// Handed to the product at boot, not where the listener starts: a token has to be checkable before
 /// any listener exists, which is exactly when the first one is being saved.
 #[must_use]
-pub fn credential_claim(services: ChannelServices) -> CredentialOwner {
+pub(crate) fn credential_claim(services: ChannelServices) -> CredentialOwner {
     CredentialOwner::new(NAME, CREDENTIAL_KEYS, move |value| {
         let services = services.clone();
         Box::pin(async move { describe_token(&services, &value).await })
     })
+}
+
+/// How the product builds this channel from the services it hands it: the one entry the composition
+/// root registers, so the lifecycle builds a listener without naming it. `Err` while the local mode
+/// has no endpoint yet — then no listener may run at all — and with no credential, since there is
+/// nothing to serve.
+pub(crate) fn build(services: ChannelServices) -> anyhow::Result<std::sync::Arc<dyn Channel>> {
+    let channel = TelegramChannel::from_services(services).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the local Telegram Bot API server has no endpoint yet — the listener cannot start"
+        )
+    })?;
+    Ok(std::sync::Arc::new(channel))
+}
+
+/// Serve this channel for the life of the process: the relay it may be served from is prepared
+/// first, because the base a local-mode listener talks to is only known once the relay runs — and a
+/// switch the last shutdown interrupted has to finish before any listener starts. Building,
+/// registering and listening are the product's channel lifecycle's, which knows this channel by name
+/// only.
+pub(crate) async fn serve(tx: tokio::sync::mpsc::Sender<ChannelMessage>) {
+    use crate::telegram_bot_api::Boot;
+
+    let Some(services) = crate::channels::lifecycle::try_services() else {
+        tracing::warn!("the channel services are not installed — no listener starts");
+        return;
+    };
+    if services.credential.value().is_none() {
+        tracing::info!("No Telegram bot token configured — running in dashboard-only mode");
+        return;
+    }
+
+    match crate::telegram_bot_api::prepare_for_boot().await {
+        Boot::Start => {}
+        Boot::Running => {
+            tracing::info!("Telegram channel already started by the resumed switch");
+            return;
+        }
+        Boot::Waiting => {
+            tracing::warn!(
+                "Telegram: the local Bot API server is not ready — the bot connects once it is"
+            );
+            return;
+        }
+    }
+
+    crate::channels::lifecycle::run(NAME, tx).await;
 }
 
 /// The bot a token belongs to at `api_base`: its id and the username the platform shows, if it has
@@ -1856,7 +1913,10 @@ async fn resolve_authorized_sender(
     // Which account that is, whether the address is recorded and what the owner is told are the
     // product's decisions; the channel only reports what Telegram gave it.
     let identity = SenderIdentity::new(sender.numeric_id, sender.nickname);
-    let Some(user_name) = accounts.resolve_sender(&identity, &reply_target).await? else {
+    let Some(user_name) = accounts
+        .resolve_sender(NAME, &identity, &reply_target)
+        .await?
+    else {
         return Ok(None);
     };
     Ok(Some((user_name, chat_id, reply_target)))
@@ -2376,17 +2436,6 @@ impl TelegramChannel {
     /// Signal this channel's listener to stop, leaving the global token and others alone.
     fn cancel_own(&self) {
         self.cancel.cancel();
-    }
-
-    /// Register the bot's global commands via `setMyCommands`; per-user commands go per chat
-    /// ([`Self::spawn_menu_refresh`]). Failure only warns and never blocks the caller.
-    pub async fn set_my_commands(&self) {
-        let body = serde_json::json!({
-            "commands": [
-                {"command": "clear", "description": CLEAR_COMMAND_DESC},
-            ]
-        });
-        post_set_my_commands(self.http_client(), &self.api_url("setMyCommands"), &body).await;
     }
 
     /// Spawn a per-user command-menu refresh for a chat, after every outbound message.
@@ -4305,7 +4354,39 @@ impl Channel for TelegramChannel {
         }
     }
 
+    async fn handle_control(&self, message: &ChannelMessage) -> bool {
+        match commands::control_input(message) {
+            // Spawned, so a slow catalog validation in `set_image_model` never holds the caller's
+            // dispatch loop.
+            Some(commands::ControlInput::Action(decoded)) => {
+                tokio::spawn(commands::handle_action_callback(
+                    message.clone(),
+                    decoded,
+                    self.services.clone(),
+                ));
+                true
+            }
+            Some(commands::ControlInput::Command(command)) => {
+                commands::handle_bot_command(message, command, &self.services).await;
+                true
+            }
+            None => false,
+        }
+    }
+
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+        // The bot's global command menu, published in a task of its own so a menu that cannot be
+        // published never holds the poll loop. Per-user menus go per chat (`Self::spawn_menu_refresh`).
+        let (client, url) = (self.http_client().clone(), self.api_url("setMyCommands"));
+        tokio::spawn(async move {
+            let body = serde_json::json!({
+                "commands": [
+                    {"command": "clear", "description": CLEAR_COMMAND_DESC},
+                ]
+            });
+            post_set_my_commands(&client, &url, &body).await;
+        });
+
         let frame = ListenerFrame::enter(&self.listener_running, &self.listener_stopped);
         // A listener starting inside a wind-down takes nothing on: an event fetched now would only
         // have to be held until the next start.

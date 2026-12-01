@@ -738,8 +738,8 @@ pub(crate) struct UpdateAvailability {
 }
 
 /// Process-local, single-source-of-truth cache of self-update availability and
-/// progress, read by the GUI (button, tooltip, finalize guards) and the Telegram menu
-/// so the surfaces cannot diverge. Reset implicitly on boot, so an already-installed
+/// progress, read by the GUI (button, tooltip, finalize guards) and the chat menu so the
+/// surfaces cannot diverge. Reset implicitly on boot, so an already-installed
 /// update is never advertised across a restart and a release whose unattended attempt
 /// failed is tried once more by the fresh process.
 struct UpdateCache {
@@ -1478,7 +1478,7 @@ async fn verify_cargo_on_path(action: &str) -> Result<()> {
 /// temp root, swaps and restarts; a downloaded copy fetches this system's release file,
 /// puts it at the standard per-user location and restarts.
 ///
-/// The GUI button, the Telegram `/update` command and the unattended trigger claim the
+/// The GUI button, the chat `/update` command and the unattended trigger claim the
 /// shared in-progress flag ([`claim_update_start`]) before they get here, so only one
 /// update runs at a time; the environment-driven hook does not claim — it can never run
 /// beside the unattended trigger, so `UPDATE_MUTEX` alone serializes it.
@@ -1926,8 +1926,8 @@ impl CargoStep {
 
 /// A failed cargo step of an update: one `body`, rendered under two heads.
 /// [`Display`](std::fmt::Display) is the desktop toast's text;
-/// [`update_failure_notification`] composes the Telegram line, whose head names the step
-/// that failed.
+/// [`update_failure_notification`] composes the chat line, whose head names the step that
+/// failed.
 #[derive(Debug)]
 struct CargoStepFailure {
     toast_head: &'static str,
@@ -2080,14 +2080,14 @@ pub const ADMIN_ONLY_CMD_MSG: &str = "This command is only available to the admi
 const UPDATE_IN_PROGRESS_MSG: &str =
     "An update is already in progress. Please wait for it to complete.";
 
-/// Handle a Telegram `/update` command.
+/// Handle a chat `/update` command.
 ///
 /// Gated on the shared availability cache (admin + update available), with a synchronous
 /// reply for the early failures — not an admin, already in progress, no update, cargo not
 /// on PATH (the last only for a copy that has to build). The update itself runs as a
 /// spawned task so it does not block the dispatch loop; progress goes to the admin's
-/// Telegram binding and a failure is also reported straight to the invoker. There is NO
-/// confirmation modal — invoking `/update` from Telegram is itself sufficient.
+/// bindings and a failure is also reported straight to the invoker. There is NO
+/// confirmation modal — invoking `/update` from the chat is itself sufficient.
 pub async fn handle_update_command(msg: &ChannelMessage) {
     if !crate::users::is_admin(&msg.user_name).await {
         let _ = crate::channels::reply_to(msg, ADMIN_ONLY_CMD_MSG).await;
@@ -2326,7 +2326,7 @@ fn spawn_new_instance_from(binary_path: &Path) -> Result<()> {
     {
         use std::os::unix::process::CommandExt;
         // A session of its own, so a hangup aimed at the replaced instance's session
-        // cannot reach the replacement — the same reason the Telegram helper has one.
+        // cannot reach the replacement — the same reason the Bot API server child has one.
         //
         // SAFETY: `setsid` is async-signal-safe and is the only thing run between the fork
         // and the exec; the child is freshly forked, so it is not a group leader.

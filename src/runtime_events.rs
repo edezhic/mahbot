@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 pub(crate) enum RuntimeEvent {
     /// Agent/non-agent registry lifecycle, activity instrumentation, or live transcript content.
     Registries,
-    /// The local Telegram Bot API server's state: health, mode, version or last error.
+    /// The local Bot API server's state: health, mode, version or last error.
     TelegramLocal,
     VoiceStatus,
     /// The self-update availability cache: a release was found or is no longer offered.

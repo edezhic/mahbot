@@ -1649,7 +1649,7 @@ mod tests {
     async fn ipc_call_serves_the_one_way_send_end_to_end() {
         crate::util::test::init_management_test_stores().await;
         // The handover reaches the owner as an ordinary incoming message, so it
-        // mirrors to Telegram on the way — the registry must exist for that leg.
+        // mirrors to the bound channels on the way — the registry must exist for that leg.
         crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         crate::cli::mark_ready();
         let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");

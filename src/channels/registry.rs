@@ -53,6 +53,12 @@ impl ReplacedChannels {
         }
     }
 
+    /// The most recent channel a replace moved past, if any — a read, not a copy of the list.
+    #[must_use]
+    pub(crate) fn last(&self) -> Option<Arc<dyn Channel>> {
+        self.channels.lock().unwrap_poison().last().cloned()
+    }
+
     /// Drop a channel, once a replacement has confirmed it stopped.
     pub(crate) fn retire(&self, channel: &Arc<dyn Channel>) {
         self.channels
@@ -89,8 +95,14 @@ impl ChannelRegistry {
     /// reload takes the live channel out of the registry for a moment, and exactly then a send has
     /// to reach the instance still winding down instead of finding nothing.
     pub fn get_or_last(&self, name: &str) -> Option<Arc<dyn Channel>> {
-        self.get(name)
-            .or_else(|| self.replaced(name).snapshot().last().cloned())
+        self.get(name).or_else(|| self.last_replaced(name))
+    }
+
+    /// The most recent channel a replace moved past under `name`, when there is one. A pure read,
+    /// unlike [`Self::replaced`]: a caller on the message path must not create the name's record
+    /// for every channel name it sees.
+    fn last_replaced(&self, name: &str) -> Option<Arc<dyn Channel>> {
+        self.replaced.read().unwrap_poison().get(name)?.last()
     }
 
     /// Replace a channel, returning the previous one if any and recording it as a channel the new
@@ -155,11 +167,11 @@ impl ChannelRegistry {
 
     /// Note that `name`'s transport is configured, before its listener has registered anything.
     ///
-    /// A live instance appears only once its listener is prepared — the self-hosted Telegram channel
-    /// waits for the local Bot API server — so for the first moments of a boot a binding's channel
-    /// is absent for two very different reasons: it is coming up, or its transport has been retired
-    /// and will never come back. Only the first is worth waiting for, and this is what tells them
-    /// apart.
+    /// A live instance appears only once its listener is prepared — a transport served from the
+    /// product's own local server waits for that server — so for the first moments of a boot a
+    /// binding's channel is absent for two very different reasons: it is coming up, or its transport
+    /// has been retired and will never come back. Only the first is worth waiting for, and this is
+    /// what tells them apart.
     ///
     /// A declaration also starts a fresh report for a name that was waited on before: a transport
     /// retired and declared again is coming up once more, and its next outage is worth a line.

@@ -8,9 +8,7 @@
 //! needs a downcast to reach one. What a command means — the board, the archive, a session, an
 //! update, a model choice — is the product's ([`crate::channels::contract::Operations`],
 //! [`crate::channels::contract::Accounts`]); this module only knows Telegram's own command
-//! spellings. [`control_input`] is the one place that asks which channel a message came from, and
-//! it is the classifier rather than a handler: the vocabulary it reads is Telegram's own, so no
-//! other channel's content is ever read as either.
+//! spellings, and [`control_input`] is the classifier that reads them.
 
 use crate::channels::contract::{ChannelMessage, ChannelServices, GenerationKind, SendMessage};
 use std::sync::OnceLock;
@@ -18,7 +16,7 @@ use tracing::{debug, warn};
 
 /// A Telegram bot text command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BotCommand {
+pub(crate) enum BotCommand {
     /// `/start` — show the welcome message.
     Start,
     /// `/clear` — reset the user's current session.
@@ -42,7 +40,7 @@ pub enum BotCommand {
 /// Parse a Telegram bot text command, case-insensitively. `None` for anything else,
 /// including other `/`-prefixed text, which is routed to the agent pipeline.
 #[must_use]
-pub fn parse_bot_command(content: &str) -> Option<BotCommand> {
+pub(crate) fn parse_bot_command(content: &str) -> Option<BotCommand> {
     let content = content.trim();
     let cmd = content.split_once(' ').map_or(content, |(cmd, _)| cmd);
     match cmd.to_ascii_lowercase().as_str() {
@@ -75,19 +73,19 @@ fn decode_action(content: &str) -> Option<(String, String)> {
 /// The control-plane input a message carries, handled without the assistant; `None` for the agent
 /// path, a button press of no known kind included.
 #[derive(Debug)]
-pub enum ControlInput {
+pub(crate) enum ControlInput {
     Action((String, String)),
     Command(BotCommand),
 }
 
 /// Which control-plane input a message carries. Both conventions are Telegram's own — a bot command
-/// and a `__act__` button payload — so a second channel's content is never read as either. A
-/// message that opened with the urgent mark is never one.
+/// and a `__act__` button payload. A message that opened with the urgent mark, or a rich message, is
+/// never one.
 #[must_use]
-pub fn control_input(msg: &ChannelMessage) -> Option<ControlInput> {
+pub(crate) fn control_input(msg: &ChannelMessage) -> Option<ControlInput> {
     // The mark was consumed from `!/clear`, which arrives here as `/clear`. A rich message is
     // content whatever its first line looks like, so it is never read as a command or a payload.
-    if msg.urgent || msg.rich || msg.channel != "telegram" {
+    if msg.urgent || msg.rich {
         return None;
     }
     if let Some(action) = decode_action(&msg.content) {
@@ -99,7 +97,7 @@ pub fn control_input(msg: &ChannelMessage) -> Option<ControlInput> {
 /// True for input the burst collector must never hold: anything [`control_input`] recognizes, or a
 /// button press — a superset of [`control_input`].
 #[must_use]
-pub fn is_control_message(msg: &ChannelMessage) -> bool {
+pub(crate) fn is_control_message(msg: &ChannelMessage) -> bool {
     msg.origin
         .as_ref()
         .is_some_and(|origin| origin.interaction.is_some())
@@ -107,7 +105,11 @@ pub fn is_control_message(msg: &ChannelMessage) -> bool {
 }
 
 /// Handle a bot command on Telegram, already classified and parsed by [`control_input`].
-pub async fn handle_bot_command(msg: &ChannelMessage, cmd: BotCommand, services: &ChannelServices) {
+pub(crate) async fn handle_bot_command(
+    msg: &ChannelMessage,
+    cmd: BotCommand,
+    services: &ChannelServices,
+) {
     match cmd {
         BotCommand::Start => handle_start_command(msg, services).await,
         BotCommand::Clear => services.operations.clear_session(msg).await,
@@ -200,7 +202,7 @@ async fn handle_models_command(
 /// Handle an action callback (`__act__` prefix).
 ///
 /// Actions are processed inline without involving the Manager agent queue.
-pub async fn handle_action_callback(
+pub(crate) async fn handle_action_callback(
     msg: ChannelMessage,
     decoded: (String, String),
     services: ChannelServices,

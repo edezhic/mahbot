@@ -1,6 +1,6 @@
 //! The pulse dot: a filled dot whose opacity pulses, marking work in progress —
 //! an agent session that is working, a tool call whose result is still to come,
-//! a busy Telegram switch, a voice recording.
+//! a busy local Bot API switch, a voice recording.
 //!
 //! Phase is read from a monotonic clock at draw time, so the widget keeps no
 //! per-frame state: each frame self-arms a [`window::RedrawRequest::At`] redraw

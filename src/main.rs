@@ -9,7 +9,7 @@
 //!
 //! The module tree is the library's; this file owns only the wiring the library
 //! cannot do for itself — bootstrap, background-task spawn, the message pipeline,
-//! the dispatch loop that hands a message to the agent or to the Telegram control plane,
+//! the dispatch loop that hands a message to the agent or to its channel's own control plane,
 //! and the shutdown drain. A Unix launch started from a terminal is detached from it before
 //! anything else: the launcher starts the service in a session of its own and holds the terminal
 //! only until the service reports that it is up (or says it is still starting), and what the
@@ -36,9 +36,6 @@ use tokio_util::sync::CancellationToken;
 
 use mahbot::agent::message_router;
 use mahbot::channels::broadcast_and_persist_incoming_message;
-use mahbot::channels::telegram::commands::{
-    ControlInput, control_input, handle_action_callback, handle_bot_command,
-};
 use mahbot::channels::{Channel, ChannelMessage};
 use mahbot::cli::EntryPoint;
 use mahbot::gui::{Dashboard, JETBRAINS_MONO, Message as DashboardMessage};
@@ -120,19 +117,10 @@ async fn bootstrap_mahbot(
     // on its way out must not wait for a second signal to join it.
     spawn_stop_listener();
     // Before the config is read: the first credential an installation saves has to be checkable
-    // before any listener exists to ask, and the store may already hold one. The services are the
-    // product's answer to the channel interface — the intake record, the local relay, staging,
-    // outbound http, the channel's own configuration, who a sender is, the control-plane answers,
-    // delivery and the wind-down — handed to the one place that builds a channel, and to the
-    // credential claim the write path asks.
-    let services = mahbot::channels::product::services(
-        mahbot::channels::telegram::NAME,
-        mahbot::telegram_bot_api::relay(),
-    );
-    mahbot::channels::install_credential_owner(mahbot::channels::telegram::credential_claim(
-        services.clone(),
-    ));
-    mahbot::channels::lifecycle::install(services);
+    // before any listener exists to ask, and the store may already hold one. The composition root
+    // is the one place that names the transport the product serves — it builds the services it is
+    // handed, installs its claim on the credential it owns and registers how it is built.
+    mahbot::channels::composition::install();
     mahbot::config::load_or_init()
         .await
         .map_err(|e| mahbot::boot::record_startup_failure("config::load_or_init", e))?;
@@ -482,8 +470,8 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
         mahbot::tools::computer::warm_capture_probe(),
     );
 
-    // Ticks immediately then every 10 minutes, so the GUI update button and the Telegram
-    // `/update` menu cannot diverge. A tick that finds a strictly newer release also starts the
+    // Ticks immediately then every 10 minutes, so the GUI update button and the channel's own
+    // `/update` command cannot diverge. A tick that finds a strictly newer release also starts the
     // unattended update of a downloaded copy (`mahbot::self_update`).
     spawn_cancellable(
         &mut tasks,
@@ -498,8 +486,8 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
     // Spawned detached rather than through `spawn_cancellable`: an update owns the drain hand-off
     // itself — it begins the drain and *waits* for the shutdown token before checkpointing,
     // releasing the lock and starting the replacement — so a task yielding to that token would be
-    // dropped at the one moment it must keep going. The Telegram-triggered update is spawned the
-    // same way.
+    // dropped at the one moment it must keep going. The one a channel's command triggers is
+    // spawned the same way.
     tokio::spawn(mahbot::self_update::run_env_named_update());
 
     // Classifies chrome-use health from the daemon-free status and restarts with bounded
@@ -663,37 +651,9 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
     }
 }
 
-/// The Telegram transport's boot: the relay is prepared here, before the channel exists, because
-/// the base a local-mode listener talks to is only known once the relay runs — and a switch the last
-/// shutdown interrupted has to finish first. Building, registering and listening are
-/// [`mahbot::channels::lifecycle`]'s, the one place that does either.
-async fn telegram_channel(tx: tokio::sync::mpsc::Sender<ChannelMessage>) {
-    use mahbot::telegram_bot_api::Boot;
-
-    if mahbot::config::CONFIG.telegram_bot_token().is_none() {
-        tracing::info!("No Telegram bot token configured — running in dashboard-only mode");
-        return;
-    }
-
-    match mahbot::telegram_bot_api::prepare_for_boot().await {
-        Boot::Start => {}
-        Boot::Running => {
-            tracing::info!("Telegram channel already started by the resumed switch");
-            return;
-        }
-        Boot::Waiting => {
-            tracing::warn!(
-                "Telegram: the local Bot API server is not ready — the bot connects once it is"
-            );
-            return;
-        }
-    }
-
-    mahbot::channels::lifecycle::run_configured_channel(tx).await;
-}
-
 /// Creates the shared mpsc and broadcast channels and the channel registry, and spawns the
-/// Telegram + GUI listeners. Returns the receiver half for [`run_message_dispatch_loop`].
+/// configured channel's listener and the GUI's. Returns the receiver half for
+/// [`run_message_dispatch_loop`].
 fn init_message_pipeline(
     tasks: &mut JoinSet<()>,
     cancel: &CancellationToken,
@@ -728,8 +688,8 @@ fn init_message_pipeline(
     spawn_cancellable(
         tasks,
         cancel,
-        "telegram-channel",
-        telegram_channel(tx.clone()),
+        "channel-listener",
+        mahbot::channels::composition::serve(tx.clone()),
     );
 
     // Always — even in dashboard-only mode it is the bridge between the Iced UI and the pipeline.
@@ -1344,12 +1304,6 @@ where
 
 async fn run_message_dispatch_loop(mut rx: tokio::sync::mpsc::Receiver<ChannelMessage>) {
     let shutdown_token = mahbot::shutdown::shutdown_token();
-    // What the product hands its channel, for the control plane's own handlers: the model pickers
-    // read the lists they show through the same services a send does.
-    let Some(services) = mahbot::channels::lifecycle::try_services().cloned() else {
-        tracing::error!("the channel services are not installed — the control plane cannot start");
-        return;
-    };
 
     loop {
         let msg = tokio::select! {
@@ -1360,30 +1314,19 @@ async fn run_message_dispatch_loop(mut rx: tokio::sync::mpsc::Receiver<ChannelMe
             },
         };
 
-        // This classification decides what the control plane does itself; the burst collector's
-        // gate is it plus the button press, so nothing handled here is collected into a burst.
-        match control_input(&msg) {
-            // An action payload is handled without the agent. Spawned so a slow catalog validation
-            // in set_image_model never stalls this loop.
-            Some(ControlInput::Action(decoded)) => {
-                spawn(handle_action_callback(msg, decoded, services.clone()));
-            }
-            Some(ControlInput::Command(cmd)) => {
-                handle_bot_command(&msg, cmd, &services).await;
-            }
-            // An ordinary message — or a button press that is neither action nor command — goes
-            // to the agent, as it always has.
-            None => {
-                spawn(process_channel_message(msg));
-            }
+        // The channel the message arrived on answers its own control input; everything else is the
+        // agent's (`channels::dispatch_control_input`). Whatever the intake holds back before an
+        // agent turn is a superset of that, so nothing answered here waits in it.
+        if !mahbot::channels::dispatch_control_input(&msg).await {
+            spawn(process_channel_message(msg));
         }
     }
 }
 
 async fn process_channel_message(msg: ChannelMessage) {
     // A collected burst is one message whose `parts` are the individual messages in send order
-    // (`channels::telegram::group`); a lone message is the one-part case of the same flow. Either
-    // way parts are never empty.
+    // (a channel's own burst collector); a lone message is the one-part case of the same flow.
+    // Either way parts are never empty.
     let user_name = msg.user_name.clone();
     let channel = msg.channel.clone();
     let reply_target = msg.reply_target.clone();

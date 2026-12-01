@@ -92,7 +92,7 @@ pub struct AgentJob {
     pub kind: MessageKind,
     /// The agent's [`Role`], embedded so the router never parses agent IDs.
     pub role: Role,
-    /// Original reply target (e.g. Telegram chat_id), used by
+    /// Original reply target (e.g. a chat id), used by
     /// [`deliver_unregistered_user_response`] when the users DB has no record.
     pub reply_target: Option<String>,
     /// Durable pending_jobs row id. The consumer deletes the row only after `run_agent`
@@ -568,7 +568,7 @@ pub(crate) async fn route_guest_message(
 
 /// Hand one message from the COMMAND LINE to the owner's own assistant as an ordinary
 /// incoming message — broadcast to the GUI, persisted to `chat_history`, mirrored to his
-/// bound Telegram — attributed to [`crate::cli::CHANNEL`], never in the message itself, so
+/// other bound channels — attributed to [`crate::cli::CHANNEL`], never in the message itself, so
 /// a shell-sent message can be told from a typed (`gui`) or spoken (`voice`) one. The
 /// durable handover comes FIRST and the history copy second, the opposite of the other
 /// producers: the conversation must not show a message the caller was told did not get
@@ -1968,7 +1968,7 @@ async fn deliver_single_user_response(
 
 /// Deliver a response to an unregistered user (no [`UserRecord`] in the users DB), falling
 /// back to the originating channel with `job.reply_target` (or `job.user_name`) as the reply
-/// target, so the original message's target (e.g. a Telegram chat_id) is preserved. Also used
+/// target, so the original message's target (e.g. a chat id) is preserved. Also used
 /// by the binary for inline confirmations via raw `reply_target` passthrough.
 ///
 /// Broadcast + persisted first, so it reaches the GUI chat history even if the transport
@@ -2002,7 +2002,7 @@ pub async fn deliver_unregistered_user_response(
         return;
     };
 
-    // Use reply_target from the original message when available (e.g. Telegram chat_id).
+    // Use reply_target from the original message when available (e.g. a chat id).
     let reply_target = job.reply_target.as_deref().unwrap_or(user_name);
     match deliver_on_channel(chan.as_ref(), user_name, reply_target, response, file_roots).await {
         DeliverOutcome::Unresolvable => warn!(
@@ -3237,8 +3237,8 @@ mod tests {
         assert_eq!(resolved.name, "path_resolved_ws");
     }
 
-    /// Unique to these delivery tests, so the spy never collides with a real "telegram"
-    /// channel a parallel test (e.g. `channels::telegram::tests`) may have registered.
+    /// Unique to these delivery tests, so the spy never collides with a real channel a parallel
+    /// test of a transport may have registered.
     const TEST_SPY_CHANNEL: &str = "__test_spy_channel";
 
     async fn setup_response_test_infra() {

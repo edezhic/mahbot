@@ -1366,7 +1366,7 @@ impl HomeState {
                 let clear_task = Task::perform(
                     async move {
                         // Clear the session the admin actually talks to — the
-                        // same resolution as routing and Telegram /clear (see
+                        // same resolution as routing and the chat /clear command (see
                         // [`crate::users::resolve_session_target`]): the
                         // workspace resolves from the admin's DB record, never
                         // from the GUI picker position, and the Assistant is
@@ -1863,9 +1863,9 @@ impl HomeState {
 
         // Generate an optimistic ID for non-command messages so the Home page can show the user's
         // message at once and replace it when the pipeline confirms. A command is read from what
-        // was typed, only when it leads the message; it is NOT optimistically shown, because
-        // `handle_bot_command` intercepts it before the GUI broadcast and the confirmation never
-        // arrives, leaving an orphan entry.
+        // was typed, only when it leads the message; it is NOT optimistically shown, because the
+        // control plane answers it before the GUI broadcast, so the confirmation never arrives and
+        // the entry would be left orphaned.
         let is_command = voice.is_none() && markers.is_empty() && trimmed.starts_with('/');
         let optimistic_id = if is_command {
             None

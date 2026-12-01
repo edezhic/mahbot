@@ -10,6 +10,11 @@ use crate::db::{self, TxGuard};
 use crate::users::{ADMIN_USER_NAME, ChannelBinding, UserStore};
 use anyhow::Result;
 
+/// The channel this policy is for: the name the transport registers under. Spelled here rather than
+/// imported so the account policy carries no dependency on the transport's module — the one that
+/// moves into a package — and the composition root pins the two spellings together.
+pub(crate) const CHANNEL: &str = "telegram";
+
 /// The account store, or a refusal while boot has not brought it up. These helpers are reached from
 /// a GUI task and from the `mahbot_config` tool, so an uninitialised store is an error the surface
 /// shows rather than a panic inside the task.
@@ -147,7 +152,7 @@ pub(crate) fn label(identifier: &str) -> String {
 /// legacy account may hold several.
 #[must_use]
 pub(crate) fn of(bindings: &[ChannelBinding]) -> Option<&ChannelBinding> {
-    bindings.iter().find(|c| c.channel == "telegram")
+    bindings.iter().find(|c| c.channel == CHANNEL)
 }
 
 /// The refusal for a Telegram value another account already holds: `bind_channel` would silently
@@ -278,7 +283,7 @@ pub(crate) async fn unbind(user_name: &str) -> Result<bool> {
         return Ok(false);
     };
     store()?
-        .unbind_channel(user_name, "telegram", &existing)
+        .unbind_channel(user_name, CHANNEL, &existing)
         .await?;
     Ok(true)
 }
@@ -388,11 +393,17 @@ async fn resolve_user(
 /// confirm a nickname binding the moment its account first proves it owns it.
 ///
 /// The channel reports only what Telegram told it — the numeric id and the handle; everything that
-/// decides which account that is, and what the owner is told, is here.
+/// decides which account that is, and what the owner is told, is here. `channel` is where the
+/// message arrived, and every record and reply this makes is on that channel — the product resolves
+/// a sender on the channel that carried them, never on a name this module assumed.
 pub(crate) async fn resolve_sender(
+    channel: &str,
     sender: &crate::channels::SenderIdentity,
     address: &str,
 ) -> Result<Option<String>> {
+    if channel != CHANNEL {
+        return Ok(None);
+    }
     let Some(matched) =
         resolve_user(sender.numeric_id.as_deref(), sender.nickname.as_deref()).await?
     else {
@@ -410,7 +421,7 @@ pub(crate) async fn resolve_sender(
     // final: a failed one is logged and the confirmation withheld, so the owner is told the binding
     // is confirmed only once the address that carries the reply is actually stored.
     let recorded =
-        crate::users::update_channel_contact("telegram", &matched.identifier, address).await;
+        crate::users::update_channel_contact(channel, &matched.identifier, address).await;
     if let Err(e) = &recorded {
         tracing::warn!(error = %e, "a Telegram address could not be recorded for delivery");
     }
@@ -418,7 +429,7 @@ pub(crate) async fn resolve_sender(
         // Best-effort: the owner's message is processed whatever the confirmation's own delivery
         // does, so a failed send is only a log line here.
         if let Err(e) = crate::channels::send_text(
-            "telegram",
+            channel,
             address,
             "Owner confirmed — this Telegram account now owns MahBot.",
         )
@@ -467,7 +478,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .filter(|binding| binding.channel == "telegram")
+            .filter(|binding| binding.channel == CHANNEL)
             .filter_map(|binding| binding.reply_target)
             .collect()
     }
@@ -508,7 +519,7 @@ mod tests {
         let store = store().expect("the test store is up");
         store.add_user("bind_guard_owner").await.unwrap();
         store
-            .bind_channel("bind_guard_owner", "telegram", "guard_handle")
+            .bind_channel("bind_guard_owner", CHANNEL, "guard_handle")
             .await
             .unwrap();
 
@@ -575,7 +586,7 @@ mod tests {
                 .await
                 .unwrap()
                 .iter()
-                .filter(|binding| binding.channel == "telegram")
+                .filter(|binding| binding.channel == CHANNEL)
                 .count(),
             1,
             "a rebind must leave exactly one Telegram row"
@@ -637,7 +648,7 @@ mod tests {
         bind(ADMIN_USER_NAME, "legacy_owner").await.unwrap();
         // What the old Settings bind wrote: the nickname as its own starting address.
         store
-            .update_channel_contact("telegram", "legacy_owner", "legacy_owner")
+            .update_channel_contact(CHANNEL, "legacy_owner", "legacy_owner")
             .await
             .unwrap();
         assert_eq!(owner_targets(store).await, vec!["legacy_owner".to_string()]);
@@ -660,7 +671,7 @@ mod tests {
         // An address the account EARNED at first contact is not the legacy artifact: the same
         // idempotent re-run keeps it, so the owner stays reachable.
         store
-            .update_channel_contact("telegram", "legacy_owner", "424242")
+            .update_channel_contact(CHANNEL, "legacy_owner", "424242")
             .await
             .unwrap();
         let kept = rebind_for_admin("legacy_owner").await.unwrap();
@@ -754,11 +765,11 @@ mod tests {
 
         // A stored spelling of the same number is the same binding.
         store
-            .unbind_channel("num_owner", "telegram", "123")
+            .unbind_channel("num_owner", CHANNEL, "123")
             .await
             .unwrap();
         store
-            .bind_channel("nick_owner", "telegram", "00123 ")
+            .bind_channel("nick_owner", CHANNEL, "00123 ")
             .await
             .unwrap();
         let matched = resolve_user(Some("123"), None)
@@ -769,7 +780,7 @@ mod tests {
 
         // A stored service identity authorizes nobody.
         store
-            .bind_channel("nick_owner", "telegram", "777000")
+            .bind_channel("nick_owner", CHANNEL, "777000")
             .await
             .unwrap();
         assert!(resolve_user(Some("777000"), None).await.unwrap().is_none());
@@ -778,7 +789,7 @@ mod tests {
         // nickname match, so a sender reporting that nickname cannot authorize
         // through it.
         store
-            .bind_channel("nick_owner", "telegram", "unknown")
+            .bind_channel("nick_owner", CHANNEL, "unknown")
             .await
             .unwrap();
         assert!(resolve_user(None, Some("unknown")).await.unwrap().is_none());
@@ -787,7 +798,7 @@ mod tests {
         // in this process: remove them so the numbers they hold bind nobody else.
         for identifier in ["frank", "00123 ", "777000", "unknown"] {
             store
-                .unbind_channel("nick_owner", "telegram", identifier)
+                .unbind_channel("nick_owner", CHANNEL, identifier)
                 .await
                 .unwrap();
         }
@@ -812,13 +823,13 @@ mod tests {
             Some("!ranknick".to_string()),
         );
         assert_eq!(
-            resolve_sender(&sender, "42").await.unwrap(),
+            resolve_sender(CHANNEL, &sender, "42").await.unwrap(),
             Some("num_rank".to_string()),
             "the number must outrank the nickname"
         );
         for (name, identifier) in [("num_rank", "27182818"), ("nick_rank", "!ranknick")] {
             store
-                .unbind_channel(name, "telegram", identifier)
+                .unbind_channel(name, CHANNEL, identifier)
                 .await
                 .unwrap();
         }
@@ -839,13 +850,13 @@ mod tests {
                 Some("!servicebound".to_string()),
             );
             assert_eq!(
-                resolve_sender(&sender, "42").await.unwrap(),
+                resolve_sender(CHANNEL, &sender, "42").await.unwrap(),
                 None,
                 "{service_id} is a service identity, not a person"
             );
         }
         store
-            .unbind_channel("service_owner", "telegram", "!servicebound")
+            .unbind_channel("service_owner", CHANNEL, "!servicebound")
             .await
             .unwrap();
     }

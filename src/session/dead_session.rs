@@ -501,7 +501,7 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
         role,
         // reply_target is not available from session metadata — the recovery response is persisted
         // to chat_history and broadcast via the GUI channel, but may not reach unregistered
-        // Telegram users. An accepted limitation.
+        // chat users. An accepted limitation.
         reply_target: None,
         pending_job_id: None,
         pause_notice_id: None,

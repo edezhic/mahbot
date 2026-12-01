@@ -31,7 +31,7 @@ use std::time::Duration;
 /// local relay `relay` answers for, staging, outbound http, its configuration, who a sender is, the
 /// control-plane answers, delivery and the wind-down.
 #[must_use]
-pub fn services(channel: &'static str, relay: Arc<dyn LocalRelay>) -> ChannelServices {
+pub(crate) fn services(channel: &'static str, relay: Arc<dyn LocalRelay>) -> ChannelServices {
     services_over(channel, Arc::new(Ledger::Product), relay)
 }
 
@@ -207,8 +207,8 @@ impl OutboundHttp for Http {
     }
 }
 
-/// The credential of one channel, as the product stores it. The product serves one channel today;
-/// a channel this bundle does not serve reads no credential rather than another channel's.
+/// The credential of one channel, as the product stores it: the value the claim that channel
+/// installed at boot names, so this needs no idea which channel that is or which key it owns.
 pub(crate) struct Credential(&'static str);
 
 impl Credential {
@@ -219,11 +219,7 @@ impl Credential {
 
 impl ChannelCredential for Credential {
     fn value(&self) -> Option<String> {
-        if self.0 == crate::channels::telegram::NAME {
-            crate::config::CONFIG.telegram_bot_token()
-        } else {
-            None
-        }
+        crate::channels::stored_credential(self.0)
     }
 }
 
@@ -234,10 +230,11 @@ struct ProductAccounts;
 impl Accounts for ProductAccounts {
     async fn resolve_sender(
         &self,
+        channel: &str,
         sender: &SenderIdentity,
         address: &str,
     ) -> anyhow::Result<Option<String>> {
-        crate::users::telegram::resolve_sender(sender, address).await
+        crate::users::resolve_sender(channel, sender, address).await
     }
 
     async fn resolve_address(&self, channel: &str, address: &str) -> Option<String> {

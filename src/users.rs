@@ -36,6 +36,11 @@ use tracing::{error, warn};
 /// The product's Telegram account-binding policy.
 pub(crate) mod telegram;
 
+/// Who a sender is, on the channel the message arrived on: each channel's binding policy decides,
+/// and the product keeps one — Telegram's is [`telegram`]. A channel it keeps no policy for
+/// resolves nobody, so its messages carry no account.
+pub(crate) use telegram::resolve_sender;
+
 /// The app's own admin account — the single owner identity the desktop GUI always acts as. Seeded
 /// idempotently by [`UserStore::ensure_admin_user`].
 pub(crate) const ADMIN_USER_NAME: &str = "admin";
@@ -427,7 +432,7 @@ impl UserStore {
         Ok(())
     }
 
-    /// Set the user's active image-generation model (their Telegram picker choice). An
+    /// Set the user's active image-generation model (their picker choice in a chat). An
     /// empty/whitespace value resolves to the default at read time.
     pub async fn set_image_gen_model(&self, name: &str, model: &str) -> Result<()> {
         let tx = self.conn.begin_tx().await?;
@@ -436,8 +441,8 @@ impl UserStore {
         Ok(())
     }
 
-    /// Set the user's active video model (their Telegram picker choice). An empty/whitespace value
-    /// resolves to the default at read time.
+    /// Set the user's active video model (their picker choice in a chat). An empty/whitespace
+    /// value resolves to the default at read time.
     pub async fn set_video_model(&self, name: &str, model: &str) -> Result<()> {
         let tx = self.conn.begin_tx().await?;
         upsert_user_column(&tx, name, "video_model", Some(model)).await?;
@@ -765,11 +770,11 @@ pub(crate) fn validate_new_user_name(name: &str) -> Result<()> {
 
 #[derive(Debug, Clone)]
 pub struct ChannelBinding {
-    /// The channel type (e.g. "telegram").
+    /// The channel type (the name its transport registers under).
     pub channel: String,
-    /// The channel-specific identifier (e.g. a Telegram nickname, or a numeric id).
+    /// The channel-specific identifier (e.g. a chat nickname, or a numeric id).
     pub identifier: String,
-    /// Routing address for replies on this channel (e.g. Telegram chat_id:thread_id).
+    /// Routing address for replies on this channel (e.g. a chat id and thread).
     pub reply_target: Option<String>,
 }
 
@@ -850,16 +855,16 @@ pub(crate) async fn ensure_personal_workspace(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Active image-gen model for `user_name`: the user's explicit Telegram picker choice, or the
-/// hardcoded default when unset/unresolvable.
+/// Active image-gen model for `user_name`: the user's explicit picker choice, or the hardcoded
+/// default when unset/unresolvable.
 pub async fn resolve_image_gen_model(user_name: &str) -> String {
     resolve_user_model_column(user_name, "image_gen_model")
         .await
         .unwrap_or_else(|| crate::config::DEFAULT_IMAGE_GEN_MODEL.to_string())
 }
 
-/// Active video model for `user_name`: the user's explicit Telegram picker choice, or the hardcoded
-/// default when unset/unresolvable.
+/// Active video model for `user_name`: the user's explicit picker choice, or the hardcoded default
+/// when unset/unresolvable.
 pub async fn resolve_video_model(user_name: &str) -> String {
     resolve_user_model_column(user_name, "video_model")
         .await
@@ -1085,7 +1090,8 @@ pub fn effective_workspace_for_role(role: Role, ws: Workspace, user_name: &str) 
 }
 
 /// Resolve the (role, workspace) an account's messages route to and their session lives in — the
-/// same resolution as routing, so ClearChat and Telegram /clear always clear the actual recipient:
+/// same resolution as routing, so the ClearChat action and the chat `/clear` command always clear
+/// the actual recipient:
 /// the account's selected workspace with Assistant pinning applied, and the Assistant role, every
 /// account's only role, which the session-key builders consume alongside it.
 pub async fn resolve_session_target(user_name: &str) -> (Role, Workspace) {

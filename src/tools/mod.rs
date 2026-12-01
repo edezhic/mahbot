@@ -1851,7 +1851,7 @@ pub(crate) async fn resolve_local_media_path(
 /// Save generated media bytes into the caller's output directory ([`output_directory`]), naming the
 /// file `{prefix}_{timestamp}.{ext}` and reserving a free name so nothing is overwritten; returns
 /// the path of a COMPLETE file. Bytes are content-sniffed and stripped (`util::provenance`) on the
-/// way out, so the one written file is what the GUI preview, the Telegram delivery and the model
+/// way out, so the one written file is what the GUI preview, the chat delivery and the model
 /// payload consume. Security: deliberately bypasses path security — the output directory is
 /// tool-owned or already vetted by the command line. Never use it for user-uploaded or arbitrary
 /// content.

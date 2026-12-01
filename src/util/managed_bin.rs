@@ -1,6 +1,6 @@
 //! Generic managed-binary release mechanics shared by every installer that fetches a prebuilt
 //! artifact: the rust-installed tool managers (chrome-use via `chrome_daemon`, the managed bun
-//! runtime), the self-hosted Telegram Bot API server and the product's own ffmpeg pair.
+//! runtime), the self-hosted Bot API server and the product's own ffmpeg pair.
 //!
 //! Each tool is installed where its own installer puts it — bun in `~/.bun/bin`, the browser helper
 //! in `/usr/local/bin` when that already holds a copy or can be written, else `~/.local/bin` on

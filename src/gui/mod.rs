@@ -1691,7 +1691,7 @@ impl Dashboard {
             Message::EscapePressed => self.process_escape(),
             Message::UpdateBot => {
                 // Opens the confirmation modal only; availability comes from the shared
-                // cache, so a Telegram-initiated update disables the button here too.
+                // cache, so an update started from a chat disables the button here too.
                 let availability = crate::self_update::update_availability();
                 if availability.available && !availability.in_progress {
                     self.show_update_confirm = true;

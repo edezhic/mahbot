@@ -9,7 +9,7 @@
 //! workspace-confined; the other kinds deliberately accept any location on disk. A local path
 //! that does not exist is offered [`repaired_local_target`] next: one directory component the
 //! sender clearly misspelled is corrected, and a file name never is.
-//! What a placed target becomes is decided here too — [`local_refusal`] gates delivery (Telegram,
+//! What a placed target becomes is decided here too — [`local_refusal`] gates delivery (a transport,
 //! which must ship bytes), [`remote_marker`] and [`inline_marker_refusal`] answer wherever a
 //! marker of an unservable kind is refused, and [`marker_refusal`] words the refusal shared by
 //! the display layer and the transport's post-accept failure notices.

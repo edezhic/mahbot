@@ -1,6 +1,6 @@
 //! Files the desktop chat composer attaches to a message.
 //!
-//! A send stages them the way the Telegram receive path stages inbound media — bytes copied into
+//! A send stages them the way an inbound channel's media is staged — bytes copied into
 //! one directory under [`crate::staging::root`] — so the message carries the same
 //! `[IMAGE:…]` / `[VIDEO:…]` / `[FILE:…]` markers and `attachment_dirs` entry, and
 //! `channels::enrich_message` hands it to the agent with no channel-side special case.

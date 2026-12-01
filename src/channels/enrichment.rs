@@ -17,7 +17,7 @@
 //! directory) is inert text: IMAGE/AUDIO/VIDEO degrade to a plain annotation and
 //! `[FILE:...]` stays verbatim, so nothing is read, transcribed, copied or deleted. The
 //! desktop composer stages attachments the same way (`gui::attachment`), so a GUI message is
-//! enriched exactly like a Telegram one.
+//! enriched exactly like one a transport produced.
 //!
 //! Entry points are [`enrich_message`] and [`enrich_links`]; [`has_inbound_temp_marker`] is
 //! called by `channels::persist_content` to decide what is persisted to chat history.
@@ -86,12 +86,12 @@ async fn transcribe_audio_marker(path: &std::path::Path) -> Option<String> {
 
 /// Whether `path` is above the size automatic processing stops at.
 ///
-/// `bound` is the transport's own limit, and only the Telegram receive path has one: a file above
-/// it could only have arrived through the local Bot API server, and receiving such a file means
-/// saving it. The bound stays on the conversions that read the whole file into memory — a document,
-/// or a recording, whose sound the recogniser reads whole: from the file itself, or from what the
-/// media toolchain converted it to. A video is not one of them: its timeline is decoded from the
-/// file on disk, a piece at a time, so every inbound video gets one.
+/// `bound` is the transport's own limit — a channel that puts none on a message has none — and a
+/// file above it could only have arrived through a local Bot API server, and receiving such a file
+/// means saving it. The bound stays on the conversions that read the whole file into memory — a
+/// document, or a recording, whose sound the recogniser reads whole: from the file itself, or from
+/// what the media toolchain converted it to. A video is not one of them: its timeline is decoded
+/// from the file on disk, a piece at a time, so every inbound video gets one.
 async fn too_large_to_process(path: &std::path::Path, bound: u64) -> bool {
     tokio::fs::metadata(path)
         .await
@@ -869,7 +869,7 @@ pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&st
     let mut batch = EnrichmentBatch::default();
     let mut result = msg.content.clone();
     let uploads_dir = workspace_path.map(|p| p.join("uploads"));
-    // The staging directories this message's producer created: the Telegram receive path or the
+    // The staging directories this message's producer created: a transport's receive path or the
     // desktop composer. Empty when it has no attachment.
     let staging_dirs = msg.attachment_dirs.clone();
     // Automatic processing stops at the carrying transport's bound for the conversions that read
