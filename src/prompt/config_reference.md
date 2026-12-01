@@ -101,7 +101,8 @@ edited through the configuration tool as well.
   needed, and turning it off turns voice off too, since they share it.
 - `voice_enabled` — wake-word voice input; off unless turned on. Refuses to turn on while
   transcription is off (they share the recogniser) or with an enrolment the current encoder cannot
-  score. Needs a microphone: without one the pipeline reports the device failure.
+  score. Needs a microphone: without one the pipeline reports the device failure and re-opens it by
+  itself once a device is usable again.
 - `tts_enabled` — spoken replies; off unless turned on. Turning it on fetches the voice model;
   speaking needs an audio output, and says so.
 - `autoupdate` — install newer versions by itself. Only a downloaded build updates itself (a

@@ -156,6 +156,13 @@ pub(crate) fn is_listening_failed() -> bool {
     ENCODER.is_failed()
 }
 
+/// Test-only: pin the listening tier's lifecycle state, for a caller exercising the states a real
+/// load takes minutes to reach.
+#[cfg(test)]
+pub(crate) fn test_set_listening_state(state: ModelState) {
+    ENCODER.test_set_state(state);
+}
+
 /// Retry the listening tier after a `Failed` state, or start it when it has not been asked for
 /// yet: a load that failed must never stay off until the owner opens Settings.
 pub(crate) fn retry_listening() {
