@@ -977,7 +977,7 @@ mod tests {
     fn sanitation_toolset_is_read_shell_stray_processes_and_reference() {
         // Acceptance pin: the Sanitation role advertises NO search tools — even with web search
         // configured.
-        let snapshot = crate::config::CONFIG.snapshot();
+        let _config = crate::util::test::ConfigFixture::snapshot();
         crate::config::CONFIG.swap(crate::config::ConfigData::STRUCT_FIELDS_DEFAULT);
         let _ = crate::config::CONFIG.set_string_field("web_search_provider", "exa");
         let _ = crate::config::CONFIG.set_string_field("exa_key", "test-key");
@@ -986,7 +986,6 @@ mod tests {
             .iter()
             .map(|t| t.name())
             .collect();
-        crate::config::CONFIG.swap(snapshot);
         assert_eq!(
             names,
             ["read", "shell", "stray_processes", "reference"],
@@ -1002,11 +1001,10 @@ mod tests {
         // worker shell (Full mode, background included) — but it must not change the workspace, so
         // it gets no `edit`. The prohibition itself is prompt text (`prompt/role/qa.md`), not a
         // tool restriction.
-        let snapshot = crate::config::CONFIG.snapshot();
+        let _config = crate::util::test::ConfigFixture::snapshot();
         crate::config::CONFIG.swap(crate::config::ConfigData::STRUCT_FIELDS_DEFAULT);
         let ws = crate::workspace::test_ws("test");
         let qa = crate::Role::Qa.tools(&ws, false, test_sessions());
-        crate::config::CONFIG.swap(snapshot);
 
         let names: Vec<&str> = qa.iter().map(|t| t.name()).collect();
         assert_eq!(

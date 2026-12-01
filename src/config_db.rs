@@ -363,9 +363,9 @@ mod tests {
     async fn test_persist_settled_never_touches_wake_word_templates() {
         crate::util::test::init_test_stores().await;
         let store = crate::config_db::store();
-        // Restore the global CONFIG on exit: the persist below mutates it, and a leftover key
-        // with its DB row deleted would leak a phantom key into parallel agent tests.
-        let original = crate::config::CONFIG.snapshot();
+        // The persist below mutates the global CONFIG, and a leftover key with its DB row deleted
+        // would leak a phantom key into parallel agent tests.
+        let _config = crate::util::test::ConfigFixture::snapshot();
 
         let template_json =
             r#"{"templates":[{"name":"hey","embeddings":[[0.1]],"threshold":0.5}]}"#;
@@ -418,7 +418,6 @@ mod tests {
 
         let _ = store.delete_kv("wake_word_templates").await;
         let _ = store.delete_kv("deepseek_key").await;
-        crate::config::CONFIG.swap(original);
     }
 
     // `persist_settled_*` writes through the global `CONFIG_STORE` and `CONFIG` singleton,
@@ -467,9 +466,8 @@ mod tests {
         crate::util::test::init_test_stores().await;
         let store = crate::config_db::store();
         let _ = store.delete_kv("exa_key").await;
-        // Restore the global CONFIG on exit: the persists below mutate `CONFIG.exa_key` and
-        // must not leak the value into parallel tests.
-        let original = crate::config::CONFIG.snapshot();
+        // The persists below mutate `CONFIG.exa_key`; nothing may leak into parallel tests.
+        let _config = crate::util::test::ConfigFixture::snapshot();
 
         let persisted = crate::config::persist_settled_string_field("exa_key", "  exa-abc  ")
             .await
@@ -501,7 +499,6 @@ mod tests {
             store.get_kv("exa_key").await.unwrap().is_none(),
             "cleared value deletes the row"
         );
-        crate::config::CONFIG.swap(original);
     }
 
     /// An unreachable custom chat endpoint is saved anyway: the
@@ -515,9 +512,9 @@ mod tests {
         let store = crate::config_db::store();
         let _ = store.delete_kv("provider_endpoint").await;
         let _ = store.delete_kv("provider_endpoint_key").await;
-        // Restore the global CONFIG on exit: the persist below mutates it.
-        let original = crate::config::CONFIG.snapshot();
-        // The persist rebuilds the provider singleton too; the guard leaves it as it found it.
+        // The persist below mutates the global CONFIG; the provider guard leaves the singleton it
+        // also rebuilds as it found it.
+        let _config = crate::util::test::ConfigFixture::snapshot();
         let _provider = crate::util::test::ProviderSnapshot::take();
 
         let outcome = crate::config::persist_settled_string_field(
@@ -543,9 +540,8 @@ mod tests {
             "saved despite being unreachable"
         );
 
-        // Clean up the shared store and restore the global CONFIG.
+        // Clean up the shared store.
         let _ = store.delete_kv("provider_endpoint").await;
         let _ = store.delete_kv("provider_endpoint_key").await;
-        crate::config::CONFIG.swap(original);
     }
 }

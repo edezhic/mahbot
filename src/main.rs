@@ -176,8 +176,8 @@ async fn bootstrap_mahbot(
     mahbot::providers::init_global()
         .map_err(|e| mahbot::boot::record_startup_failure("providers::init_global", e))?;
 
-    // The speech output device is opened at start when the owner has it on, so the first phrase
-    // is not refused while a cold device open runs. No model is loaded here.
+    // The speech output device is opened at start when the owner has it on: for an owner who only
+    // speaks, this is what opens it, and a phrase is refused until it is. No model is loaded here.
     mahbot::audio::open_speech_output_if_enabled();
 
     // `mahbot paused`: every managed workspace is paused here, while the stores are up and
@@ -562,6 +562,15 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
         &shutdown_token,
         "voice-pipeline",
         mahbot::audio::voice::run_voice_pipeline(),
+    );
+
+    // Re-opens the machine's audio output device after it is lost, so spoken replies and the
+    // wake-word cues come back without a restart.
+    spawn_cancellable(
+        &mut tasks,
+        &shutdown_token,
+        "speech-output-recovery",
+        mahbot::audio::run_output_recovery(),
     );
 
     // Drops a speech engine that has had no use for five minutes, and hands the released weights

@@ -6,6 +6,7 @@
 
 use crate::Role;
 use crate::Workspace;
+use crate::audio::output::Unplayable;
 use crate::config::CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL;
 use crate::config::CONFIG_KEY_VOICE_ENABLED;
 use crate::config::{
@@ -3441,31 +3442,34 @@ impl SettingsState {
 
     /// The speech-output row: the toggle, and the engine's state in the same words and the same
     /// shape the transcription row uses — ready, loading, released, or a failure with its retry.
+    ///
+    /// What the machine can actually play outranks the engine: a host with no audio at all, or a
+    /// device that has gone away, is what the person can act on, and both are read whatever the
+    /// engine is doing — released for being idle, or not loaded yet — so the row cannot claim
+    /// speech works while nothing can be played. The engine's own state is reported again once the
+    /// device is back. A failed load is the exception: its retry is the one control the row can
+    /// offer, so it keeps the row with the device reported beside it.
     fn tts_row(&self) -> Element<'_, SettingsMessage> {
         let enabled = crate::config::flag_opt_in(self.config.tts_enabled.as_deref());
-        let status: Element<'_, SettingsMessage> = if !enabled {
-            disabled_status()
-        } else {
-            match crate::speech::synth::state() {
-                ModelState::Ready => {
-                    if crate::audio::output::audio_output_ready() {
-                        status_label("Ready")
-                    } else {
-                        Text::new("No audio output device")
-                            .size(theme::TEXT_13)
-                            .color(theme::STATUS_ERROR)
-                            .into()
-                    }
-                }
-                ModelState::Failed => {
+        // Read only when the switch is on: the answer costs a library probe and the device lock,
+        // and an off switch claims nothing about either.
+        let unplayable = enabled.then(unplayable_reason).flatten();
+        let status: Element<'_, SettingsMessage> =
+            match tts_status(enabled, crate::speech::synth::state(), unplayable) {
+                TtsStatus::Disabled => disabled_status(),
+                TtsStatus::Failed(Some(reason)) => retry_status_row(
+                    format!("{reason} — the speech model also failed to load"),
+                    SettingsMessage::TtsRetryModels,
+                ),
+                TtsStatus::Failed(None) => {
                     retry_status_row("Model unavailable", SettingsMessage::TtsRetryModels)
                 }
-                ModelState::Loading => status_label("Loading…"),
-                // Released for being idle, not switched off: the next phrase loads it again.
-                ModelState::Released => status_label("Released — loads on first use"),
-                ModelState::Uninit => status_label("Loads on first use"),
-            }
-        };
+                TtsStatus::Unplayable(reason) => Text::new(reason)
+                    .size(theme::TEXT_13)
+                    .color(theme::STATUS_ERROR)
+                    .into(),
+                TtsStatus::Engine(label) => status_label(label),
+            };
         row_hint(
             field_row(
                 "Text to Speech",
@@ -4095,6 +4099,46 @@ fn disabled_status() -> Element<'static, SettingsMessage> {
         .into()
 }
 
+/// What the speech row says about the engine and the machine: the row's one precedence rule, kept
+/// apart from the widgets so it can be checked without building them.
+#[derive(Debug, PartialEq, Eq)]
+enum TtsStatus {
+    /// The switch is off: nothing is claimed about the engine or the device.
+    Disabled,
+    /// Nothing can be played, for this reason.
+    Unplayable(&'static str),
+    /// The model failed to load — the retry control — with the device's reason beside it when there
+    /// is one.
+    Failed(Option<&'static str>),
+    /// The engine's own state.
+    Engine(&'static str),
+}
+
+/// What the machine can play outranks the engine, so the row never claims speech works while
+/// nothing can be played — whatever the engine is doing, released for being idle or not loaded yet.
+/// A failed load is the one exception: its retry is the only control the row can offer, so it keeps
+/// the row and the device is reported beside it.
+fn tts_status(enabled: bool, engine: ModelState, unplayable: Option<&'static str>) -> TtsStatus {
+    match (enabled, engine, unplayable) {
+        (false, ..) => TtsStatus::Disabled,
+        (true, ModelState::Failed, reason) => TtsStatus::Failed(reason),
+        (true, _, Some(reason)) => TtsStatus::Unplayable(reason),
+        (true, ModelState::Ready, None) => TtsStatus::Engine("Ready"),
+        (true, ModelState::Loading, None) => TtsStatus::Engine("Loading…"),
+        // Released for being idle, not switched off: the next phrase loads it again.
+        (true, ModelState::Released, None) => TtsStatus::Engine("Released — loads on first use"),
+        (true, ModelState::Uninit, None) => TtsStatus::Engine("Loads on first use"),
+    }
+}
+
+/// Why nothing can be played out of this machine right now, in the speech row's own words: the host
+/// has no audio at all, or the output device is gone. `None` while the device is open, and before
+/// the first open — nothing is known then, so nothing is claimed.
+fn unplayable_reason() -> Option<&'static str> {
+    crate::audio::no_audio_on_host()
+        .or_else(|| crate::audio::output::audio_output_unplayable().and_then(Unplayable::row_text))
+}
+
 /// A hover hint over the whole strip of a settings row: the row is stretched to the column
 /// so the hint answers the title, the toggle, the status and the empty tail alike.
 fn row_hint<'a>(
@@ -4118,7 +4162,7 @@ fn toggle_status_row<'a>(
 }
 
 fn retry_status_row(
-    label: &'static str,
+    label: impl IntoFragment<'static>,
     on_retry: SettingsMessage,
 ) -> Element<'static, SettingsMessage> {
     row![
@@ -4373,6 +4417,47 @@ fn modal_dialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The speech row's one precedence rule: an off switch claims nothing, a machine that cannot
+    /// play outranks whatever the engine is doing, and a failed load keeps its retry with the
+    /// device reported beside it.
+    #[test]
+    fn the_speech_row_never_claims_readiness_while_nothing_can_play() {
+        let gone = Some("No audio output device");
+        assert_eq!(
+            tts_status(false, ModelState::Ready, gone),
+            TtsStatus::Disabled,
+            "an off switch claims nothing about the engine or the device"
+        );
+        assert_eq!(
+            tts_status(true, ModelState::Ready, gone),
+            TtsStatus::Unplayable("No audio output device"),
+            "a device that is gone outranks a ready engine"
+        );
+        assert_eq!(
+            tts_status(
+                true,
+                ModelState::Released,
+                Some("No access to the audio output")
+            ),
+            TtsStatus::Unplayable("No access to the audio output"),
+            "and an engine released for being idle"
+        );
+        assert_eq!(
+            tts_status(true, ModelState::Failed, None),
+            TtsStatus::Failed(None),
+            "a failed load keeps its retry"
+        );
+        assert_eq!(
+            tts_status(true, ModelState::Failed, gone),
+            TtsStatus::Failed(gone),
+            "with the device reported beside it"
+        );
+        assert_eq!(
+            tts_status(true, ModelState::Ready, None),
+            TtsStatus::Engine("Ready")
+        );
+    }
 
     /// Adding trims its input and clears the buffer — a blank input does nothing at all —
     /// and a duplicate never lands twice.

@@ -570,6 +570,28 @@ pub fn set_env_var(key: &str, value: Option<&str>) -> EnvVarGuard {
     }
 }
 
+/// Restore the global config at the end of a test that changes it: a panic between the change and
+/// the restore would otherwise leave every later test running on it.
+pub struct ConfigFixture(crate::config::ConfigData);
+
+impl ConfigFixture {
+    /// Snapshot the config to restore; the caller then changes [`crate::config::CONFIG`] as it
+    /// needs.
+    #[must_use]
+    pub fn snapshot() -> Self {
+        Self(crate::config::CONFIG.snapshot())
+    }
+}
+
+impl Drop for ConfigFixture {
+    fn drop(&mut self) {
+        crate::config::CONFIG.swap(std::mem::replace(
+            &mut self.0,
+            crate::config::ConfigData::STRUCT_FIELDS_DEFAULT,
+        ));
+    }
+}
+
 /// Make a file executable (0o755). Unix only, like the tests that need it:
 /// every one of them drives a `sh` stub, and the file's mode is the only way to
 /// make one runnable there.

@@ -11,7 +11,7 @@
 //!
 //! Nothing is spoken by itself: an assistant reply, an automation or a confirmation reaches
 //! the engine only through a `say` call. A phrase is then spoken when speech output is enabled
-//! ([`is_config_enabled`]), the model set can be loaded, an output device could be opened, and
+//! ([`is_config_enabled`]), the model set can be loaded, an output device is open, and
 //! someone is at the computer ([`crate::user_activity`]) — a phrase is not spoken to an empty
 //! room. A newer phrase stops the one being spoken.
 //!
@@ -33,6 +33,7 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 use crate::audio::output;
+use crate::audio::output::Unplayable;
 use crate::channels::MEDIA_MARKER_RE;
 use crate::speech::load::Lazy;
 use crate::speech::models::{self, Purpose};
@@ -44,9 +45,9 @@ const SAMPLE_RATE: u32 = mahbot_inference::synth::SAMPLE_RATE;
 /// How often playback checks whether a newer phrase has taken over.
 const PLAYBACK_POLL: Duration = Duration::from_millis(50);
 
-/// The longest one phrase's playback is waited on: a sink that stopped draining (the device
-/// was lost, or the host stopped consuming) never reports itself empty, and the speaking flag
-/// it holds must not latch the microphone shut.
+/// The longest one phrase's playback is waited on: a sink that stopped draining (the host stopped
+/// consuming, or a device that died without reporting it) never reports itself empty, and the
+/// speaking flag it holds must not latch the microphone shut.
 const PLAYBACK_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 /// The product's one synthesiser: the talker pair from the machine-wide root.
@@ -75,7 +76,9 @@ pub(crate) enum NotReady {
     /// The set could not be loaded: an open failed, or the set is not on this machine. Never the
     /// end — a set on disk is opened again by the next use, and a missing one is fetched again.
     LoadFailed,
-    NoAudioDevice,
+    /// Nothing can be played out of the machine's output: no device is open, whether because none
+    /// has been asked for yet or because the one there was went away.
+    NoOutput(Unplayable),
     /// The platform's audio library is not installed at all, so no device can be opened: the
     /// service runs, and only voice is unavailable.
     NoAudioLibrary,
@@ -132,11 +135,10 @@ pub(crate) async fn say_phrase(text: &str) -> SayOutcome {
     if !crate::audio::library_available() {
         return SayOutcome::NotReady(NotReady::NoAudioLibrary);
     }
-    if !output::audio_output_ready() {
-        // Detached on purpose: the open outlives this answer, and a blocking task cannot be
-        // cancelled.
-        drop(tokio::task::spawn_blocking(output::ensure_audio_output));
-        return SayOutcome::NotReady(NotReady::NoAudioDevice);
+    if let Some(unplayable) = output::audio_output_unplayable() {
+        // The output's own ladder re-opens a device that went away; a phrase is not spoken into a
+        // sink that is not there.
+        return SayOutcome::NotReady(NotReady::NoOutput(unplayable));
     }
     let Ok(dir) = models::root() else {
         return SayOutcome::NotReady(NotReady::ModelsMissing);
@@ -219,8 +221,13 @@ async fn play(samples: Vec<f32>, generation: u64) {
 
     let deadline = tokio::time::Instant::now() + PLAYBACK_WAIT_LIMIT;
     loop {
-        // Over when the sound has played out, or when a newer phrase has taken over.
-        if player.empty() || generation != GENERATION.load(Ordering::Acquire) {
+        // Over when the sound has played out, when a newer phrase has taken over, or when the
+        // device went away under it — the stream reports that, and the ladder re-opens it for the
+        // next phrase.
+        if player.empty()
+            || generation != GENERATION.load(Ordering::Acquire)
+            || !output::audio_output_ready()
+        {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -487,14 +494,12 @@ mod tests {
     // engine nor the audio device.
     /// Run `say_phrase` under a known config, restoring it afterwards.
     async fn say_under(config: &str) -> SayOutcome {
-        let snapshot = CONFIG.snapshot();
+        let _config = crate::util::test::ConfigFixture::snapshot();
         assert!(
             CONFIG.set_string_field("tts_enabled", config),
             "tts_enabled is a known config key"
         );
-        let outcome = say_phrase("A short phrase.").await;
-        CONFIG.swap(snapshot);
-        outcome
+        say_phrase("A short phrase.").await
     }
 
     #[tokio::test]

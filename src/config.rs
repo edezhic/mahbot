@@ -2051,9 +2051,8 @@ mod tests {
     async fn an_integration_namespace_survives_the_reload_that_purges_unknown_keys() {
         crate::util::test::init_test_stores().await;
         let store = crate::config_db::store();
-        // The reload below swaps the process-global CONFIG; a leftover one would leak into every
-        // parallel test that reads it.
-        let original = crate::config::CONFIG.snapshot();
+        // The reload below swaps the process-global CONFIG; nothing may leak into parallel tests.
+        let _config = crate::util::test::ConfigFixture::snapshot();
         let _ = store.delete_kv("mail:api_key").await;
         let _ = store.delete_kv("video_transcription_model").await;
 
@@ -2092,7 +2091,6 @@ mod tests {
         );
 
         let _ = store.delete_kv("mail:api_key").await;
-        crate::config::CONFIG.swap(original);
     }
 
     /// A no-op when a slot holds the target default, a genuine override, or a

@@ -104,7 +104,8 @@ edited through the configuration tool as well.
   score. Needs a microphone: without one the pipeline reports the device failure and re-opens it by
   itself once a device is usable again.
 - `tts_enabled` — spoken replies; off unless turned on. Turning it on fetches the voice model;
-  speaking needs an audio output, and says so.
+  speaking needs an audio output, and says so. A device that goes away after the open is reported,
+  and re-opened by itself once one is available again.
 - `autoupdate` — install newer versions by itself. Only a downloaded build updates itself (a
   registry-cache install included); elsewhere the window hides the control and `set` refuses for the
   same reason.

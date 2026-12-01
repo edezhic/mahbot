@@ -18,6 +18,8 @@
 //! the record persists under `wake_word_templates` in schema 3, older records being refused.
 
 use crate::audio::cue::{self, Cue};
+use crate::audio::output;
+use crate::audio::reopen::Reopen;
 use crate::audio::wake_word::{self, Detection, WakeDetector, WakeWordEnrollment};
 use crate::config::CONFIG;
 use crate::config::{CONFIG_KEY_VOICE_ENABLED, CONFIG_KEY_WAKE_WORD_TEMPLATES};
@@ -180,8 +182,9 @@ pub fn is_transcription_disabled() -> bool {
 /// checks — transcription on, the pipeline's switch on (which carries an unusable enrolment's
 /// forced-off), and a stored enrolment the engine can score — as one answer for callers that do
 /// not need to report which one failed. The idle release keeps the listening tier resident only
-/// while this is true.
-fn wake_word_enabled() -> bool {
+/// while this is true, and the wake-word cues want the output device only while it is.
+#[must_use]
+pub(crate) fn wake_word_enabled() -> bool {
     !is_transcription_disabled() && is_enabled() && !enrollment_unusable()
 }
 
@@ -839,26 +842,12 @@ fn convert_and_send_audio_to_pipeline<T, F>(
     let _ = tx.try_send(resampled);
 }
 
-/// Whether a stream error means the microphone can no longer deliver audio: the device went away,
-/// the host behind it did, or the stream was invalidated and must be rebuilt. Everything else
-/// keeps voice running — an overrun recovers, a busy device recovers, and
-/// [`cpal::ErrorKind::DeviceChanged`] says the default route changed and the stream was rerouted in
-/// place, so plugging in headphones must not tear the microphone down.
-fn is_mic_loss(kind: cpal::ErrorKind) -> bool {
-    matches!(
-        kind,
-        cpal::ErrorKind::DeviceNotAvailable
-            | cpal::ErrorKind::HostUnavailable
-            | cpal::ErrorKind::StreamInvalidated
-    )
-}
-
 /// Error callback: report the error, and when no audio can be delivered any more report that on
 /// the stream's loss channel, which the pipeline answers by re-opening the device. The stream owns
 /// the channel (see [`Microphone`]), so a late report from a replaced stream dies with it.
 fn mic_error(err: &cpal::Error, lost_tx: &mpsc::UnboundedSender<()>) {
     error!("Microphone stream error: {err}");
-    if is_mic_loss(err.kind()) {
+    if crate::audio::is_device_loss(err.kind()) {
         let _ = lost_tx.send(());
     }
 }
@@ -1386,12 +1375,9 @@ impl Wake {
     }
 }
 
-/// The first re-open of a lost microphone: with the pipeline's one-second tick, a device that came
-/// back is in use within three.
+/// The microphone's first re-open after a loss, and every later one while it stays away; the
+/// ladder's promise is in [`crate::audio::reopen`].
 const MIC_RETRY_FIRST: Duration = Duration::from_secs(2);
-
-/// Every re-open after the first while no device is available. Four seconds rather than five, so
-/// the one-second tick that fires an attempt cannot stretch the gap between two attempts past it.
 const MIC_RETRY_INTERVAL: Duration = Duration::from_secs(4);
 
 /// What a test's queued microphone open answers.
@@ -1402,10 +1388,9 @@ type MicOpenAnswer = Box<dyn FnOnce() -> Result<Microphone, MicOpenError>>;
 struct PipelineCtx {
     mic: Option<Microphone>,
     is_listening: bool,
-    /// When the lost microphone's next re-open is due; `Some` while the re-open ladder — a first
-    /// attempt soon, then [`MIC_RETRY_INTERVAL`] apart — is armed, which is also when the status row
+    /// The re-open ladder of a lost microphone; armed, it also owns the status row, which then
     /// belongs to the loss rather than to the model state.
-    mic_retry_at: Option<Instant>,
+    mic_ladder: Reopen,
     /// Test-only: what the next microphone open answers instead of touching a device.
     #[cfg(test)]
     mic_open: Option<MicOpenAnswer>,
@@ -1451,7 +1436,7 @@ impl PipelineCtx {
         Self {
             mic: None,
             is_listening: false,
-            mic_retry_at: None,
+            mic_ladder: Reopen::new(MIC_RETRY_FIRST, MIC_RETRY_INTERVAL),
             #[cfg(test)]
             mic_open: None,
             recording: None,
@@ -1694,7 +1679,7 @@ impl PipelineCtx {
         self.is_listening = true;
         // A cold cue open on the detection path would delay the start cue past the opening
         // the recording discards, leaking it into recognized audio.
-        cue::warm_up();
+        output::warm_up();
         Ok(())
     }
 
@@ -1716,7 +1701,7 @@ impl PipelineCtx {
     /// arrived.
     fn adopt_microphone(&mut self, mic: Microphone) {
         self.mic = Some(mic);
-        self.mic_retry_at = None;
+        self.mic_ladder.clear();
     }
 
     /// Open the session microphone and write its outcome: listening, or the failure's own row,
@@ -1742,7 +1727,7 @@ impl PipelineCtx {
     fn mic_open_failed(&mut self, err: &MicOpenError) -> VoiceStatus {
         if err.refused() {
             // Only the owner can grant access: a retry would only repeat the answer.
-            self.mic_retry_at = None;
+            self.mic_ladder.clear();
             warn!("Microphone access refused: {err}");
         } else {
             self.note_microphone_lost(err);
@@ -1753,26 +1738,26 @@ impl PipelineCtx {
     /// Record a microphone that is gone: the ladder re-opens it while the switch is on. The log
     /// carries the transition — lost, recovered — never the attempts that keep failing.
     fn note_microphone_lost(&mut self, reason: impl std::fmt::Display) {
-        if let Some(at) = &mut self.mic_retry_at {
-            *at = Instant::now() + MIC_RETRY_INTERVAL;
+        if self.mic_ladder.armed() {
+            self.mic_ladder.note_lost();
             return;
         }
         info!("Voice pipeline: microphone unavailable — voice input stopped: {reason}");
         if is_enabled() {
-            self.mic_retry_at = Some(Instant::now() + MIC_RETRY_FIRST);
+            self.mic_ladder.note_lost();
         }
     }
 
     /// Whether the microphone is lost and the ladder owns the row until it re-opens.
     fn mic_recovery_armed(&self) -> bool {
-        self.mic_retry_at.is_some()
+        self.mic_ladder.armed()
     }
 
     /// Whether the ladder may re-open the device now: it is armed and due, nothing else owns the
     /// microphone, and the wake word's tier is loaded — the re-open exists to feed the wake word,
     /// so a load still in flight postpones it instead of failing it.
     fn mic_recovery_ready(&self) -> bool {
-        self.mic_retry_at.is_some_and(|at| Instant::now() >= at)
+        self.mic_ladder.due()
             && !self.is_listening
             && self.recording.is_none()
             && !self.enrollment_mode
@@ -1784,7 +1769,7 @@ impl PipelineCtx {
     /// retries, whatever the ladder still holds.
     fn check_mic_recovery(&mut self) {
         if !is_enabled() {
-            self.mic_retry_at = None;
+            self.mic_ladder.clear();
             return;
         }
         if !self.mic_recovery_ready() {
@@ -1818,7 +1803,7 @@ impl PipelineCtx {
     fn handle_stop_listening(&mut self) {
         set_enrollment_start_pending(false);
         // The switch is off: nothing re-opens the device from here on.
-        self.mic_retry_at = None;
+        self.mic_ladder.clear();
         self.teardown_microphone("*Voice: recording discarded — voice assistant turned off*");
         set_resting_status(VoiceStatus::Disabled);
         info!("Voice pipeline: stopped listening");
@@ -2667,7 +2652,7 @@ pub async fn run_voice_pipeline() {
                 if is_transcription_disabled() {
                     std::future::pending::<()>().await;
                 } else {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::time::sleep(crate::audio::TICK).await;
                 }
             } => ctx.resolve_model_status_tick(),
 
@@ -3822,7 +3807,7 @@ mod tests {
             cpal_failure(cpal::ErrorKind::DeviceBusy),
             cpal_failure(cpal::ErrorKind::UnsupportedConfig),
         ] {
-            ctx.mic_retry_at = None;
+            ctx.mic_ladder.clear();
             assert_eq!(ctx.mic_open_failed(&missing), VoiceStatus::MicDisconnected);
             assert!(ctx.mic_recovery_armed());
         }
@@ -3863,7 +3848,7 @@ mod tests {
         set_enabled(true);
         let _tier = ListeningTier::set(crate::util::model_state::ModelState::Ready);
         let mut ctx = PipelineCtx::new();
-        ctx.mic_retry_at = Some(Instant::now());
+        ctx.mic_ladder = Reopen::due_now();
         ctx.mic_open = Some(Box::new(|| Ok(Microphone::fake())));
         set_status(VoiceStatus::MicDisconnected);
 
@@ -3882,7 +3867,7 @@ mod tests {
         let _ = init_global();
         set_enabled(true);
         let mut ctx = PipelineCtx::new();
-        ctx.mic_retry_at = Some(Instant::now());
+        ctx.mic_ladder = Reopen::due_now();
 
         {
             let _tier = ListeningTier::set(crate::util::model_state::ModelState::Uninit);
@@ -3906,7 +3891,8 @@ mod tests {
         assert!(!ctx.mic_recovery_ready(), "a running session owns it");
         ctx.is_listening = false;
 
-        ctx.mic_retry_at = Some(Instant::now() + MIC_RETRY_FIRST);
+        ctx.mic_ladder = Reopen::new(MIC_RETRY_FIRST, MIC_RETRY_INTERVAL);
+        ctx.mic_ladder.note_lost();
         assert!(!ctx.mic_recovery_ready(), "a fresh ladder is not due yet");
 
         // A failed attempt pushes the next one out by the steady interval.
@@ -3922,7 +3908,7 @@ mod tests {
         set_enabled(true);
         let _tier = ListeningTier::set(crate::util::model_state::ModelState::Ready);
         let mut ctx = PipelineCtx::new();
-        ctx.mic_retry_at = Some(Instant::now());
+        ctx.mic_ladder = Reopen::due_now();
         ctx.mic_open = Some(Box::new(|| Ok(Microphone::fake())));
 
         set_enabled(false);
@@ -3986,30 +3972,10 @@ mod tests {
 
         // The same tick with the ladder armed leaves the row alone.
         set_status(VoiceStatus::LoadingModels);
-        ctx.mic_retry_at = Some(Instant::now() + MIC_RETRY_FIRST);
+        ctx.mic_ladder = Reopen::new(MIC_RETRY_FIRST, MIC_RETRY_INTERVAL);
+        ctx.mic_ladder.note_lost();
         ctx.resolve_model_status_tick();
         assert!(matches!(get_status(), VoiceStatus::LoadingModels));
-    }
-
-    /// A rerouted output is not a lost input: plugging in headphones must not tear the microphone
-    /// down, while a device or host that went away must.
-    #[test]
-    fn an_output_route_change_is_not_a_microphone_loss() {
-        for kind in [
-            cpal::ErrorKind::DeviceNotAvailable,
-            cpal::ErrorKind::HostUnavailable,
-            cpal::ErrorKind::StreamInvalidated,
-        ] {
-            assert!(is_mic_loss(kind), "{kind:?} stops the capture");
-        }
-        for kind in [
-            cpal::ErrorKind::DeviceChanged,
-            cpal::ErrorKind::DeviceBusy,
-            cpal::ErrorKind::Xrun,
-            cpal::ErrorKind::PermissionDenied,
-        ] {
-            assert!(!is_mic_loss(kind), "{kind:?} leaves the capture running");
-        }
     }
 
     #[test]

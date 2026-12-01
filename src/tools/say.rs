@@ -8,12 +8,12 @@
 //!
 //! A phrase is one short sentence, not a reading: anything over
 //! [`MAX_PHRASE_CHARS`] is refused rather than spoken. Every refusal — too long,
-//! speech output switched off, the models absent, nobody at the computer, a text the
-//! engine would not speak — is this tool's ordinary answer, not a failure: the
-//! Assistant did nothing wrong, and each one says what to do instead. An engine that
-//! is merely released or still loading is waited for; only an absent model set (whose
-//! fetch runs in the background), a set that failed to load, and the device open are
-//! not.
+//! speech output switched off, the models absent, nobody at the computer, no audio
+//! output device, a text the engine would not speak — is this tool's ordinary answer,
+//! not a failure: the Assistant did nothing wrong, and each one says what to do
+//! instead. An engine that is merely released or still loading is waited for; only an
+//! absent model set (whose fetch runs in the background), a set that failed to load,
+//! and a device that is gone are not — the product re-opens a lost device by itself.
 //!
 //! The refusal for an absent user is the tool's one use of the machine-wide
 //! user-activity state ([`crate::user_activity`]), and it comes before the engine is
@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use crate::Workspace;
+use crate::audio::output::{LossCause, Unplayable};
 use crate::speech::synth::{self, NotReady, SayOutcome};
 use crate::tools::Tool;
 
@@ -100,7 +101,15 @@ fn not_ready_reason(reason: &NotReady) -> &'static str {
         NotReady::LoadFailed => {
             "the speech models could not be loaded; the next attempt loads them again"
         }
-        NotReady::NoAudioDevice => "this machine has no audio output device",
+        NotReady::NoOutput(Unplayable::Unopened) => {
+            "this machine's audio output has not been opened yet"
+        }
+        NotReady::NoOutput(Unplayable::Lost(LossCause::Unavailable)) => {
+            "this machine has no audio output device"
+        }
+        NotReady::NoOutput(Unplayable::Lost(LossCause::Refused)) => {
+            "this machine refused access to the audio output device"
+        }
         NotReady::NoAudioLibrary => crate::audio::LIBRARY_UNAVAILABLE,
     }
 }
@@ -113,17 +122,15 @@ mod tests {
     /// duration, restoring the config afterwards: every answer below then comes
     /// from the length gate or from the engine's own refusal, never from a device.
     async fn say(args: serde_json::Value) -> String {
-        let snapshot = crate::config::CONFIG.snapshot();
+        let _config = crate::util::test::ConfigFixture::snapshot();
         assert!(
             crate::config::CONFIG.set_string_field("tts_enabled", ""),
             "tts_enabled is a known config key"
         );
-        let answer = SayTool
+        SayTool
             .execute(&crate::workspace::test_ws("test"), args)
             .await
-            .unwrap();
-        crate::config::CONFIG.swap(snapshot);
-        answer
+            .unwrap()
     }
 
     #[tokio::test]
@@ -153,6 +160,26 @@ mod tests {
         assert!(
             say(json!({})).await.contains("`text` is required"),
             "a missing phrase must be answered plainly"
+        );
+    }
+
+    /// The three device answers the model reads: nothing is known yet, no device is there, or the
+    /// OS refused access — the last two have different fixes, so they are never one sentence.
+    #[test]
+    fn a_phrase_with_no_output_says_which_kind_of_no_output() {
+        assert_eq!(
+            not_ready_reason(&NotReady::NoOutput(Unplayable::Unopened)),
+            "this machine's audio output has not been opened yet"
+        );
+        assert_eq!(
+            not_ready_reason(&NotReady::NoOutput(Unplayable::Lost(
+                LossCause::Unavailable
+            ))),
+            "this machine has no audio output device"
+        );
+        assert_eq!(
+            not_ready_reason(&NotReady::NoOutput(Unplayable::Lost(LossCause::Refused))),
+            "this machine refused access to the audio output device"
         );
     }
 }

@@ -496,7 +496,7 @@ impl Setting {
             ),
             Self::TtsEnabled => switch_line(
                 crate::config::flag_opt_in(config.tts_enabled.as_deref()),
-                audio_inert_reason(),
+                crate::audio::no_audio_on_host(),
             ),
             Self::Autoupdate => switch_line(
                 crate::config::flag_on(config.autoupdate.as_deref()),
@@ -510,26 +510,28 @@ impl Setting {
 /// A switch's line: `on` plus the durable reason it cannot act on this host, when there is one.
 fn switch_line(on: bool, inert: Option<&'static str>) -> String {
     match (on, inert) {
-        (true, Some(reason)) => format!("on (inert — {reason})"),
+        (true, Some(reason)) => format!("on (inert — {})", as_clause(reason)),
         _ => on_off(on).to_string(),
     }
+}
+
+/// A status sentence as a clause after "inert —": the same words the row shows, lowercased at the
+/// start, so one literal serves both places.
+fn as_clause(sentence: &str) -> String {
+    let mut chars = sentence.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_lowercase().chain(chars).collect()
+    })
 }
 
 /// Why the wake word cannot act here: transcription off (they share the recogniser) or no audio at
 /// all.
 fn voice_inert_reason(config: &ConfigData) -> Option<&'static str> {
     if crate::config::flag_on(config.audio_transcription_use_local.as_deref()) {
-        audio_inert_reason()
+        crate::audio::no_audio_on_host()
     } else {
         Some("transcription is off")
     }
-}
-
-/// Why a switch that needs sound cannot act here. Only what the code can prove cheaply: a pipeline
-/// that is merely not running yet is NOT inert — it reads the stored state when it starts — so it
-/// is not reported.
-fn audio_inert_reason() -> Option<&'static str> {
-    (!crate::audio::library_available()).then_some("this host has no audio")
 }
 
 /// The web-search read-back: the stored choice, or "automatic", beside the backends text and
@@ -1078,14 +1080,17 @@ pub(crate) async fn apply_voice_toggle(enabled: bool) -> Result<(), String> {
 
 /// The spoken-replies switch: the row, then the audio output and the model load-or-fetch chain
 /// when turning on. What the host can do about it is the read-back's to report
-/// ([`audio_inert_reason`]), not this helper's to guess.
+/// ([`crate::audio::no_audio_on_host`]), not this helper's to guess.
 pub(crate) async fn apply_speech_output_toggle(enabled: bool) -> Result<(), String> {
     let _applied = SWITCH.lock().await;
     write_switch_row(CONFIG_KEY_TTS_ENABLED, enabled).await?;
     if !enabled {
         return Ok(());
     }
-    let _ = crate::audio::output::ensure_audio_output();
+    // One attempt now, on a blocking thread, so the row and the next phrase see its result. What a
+    // failure means is the recovery loop's: it climbs while the switch is on, and stops for good if
+    // the OS refused access.
+    let _ = tokio::task::spawn_blocking(crate::audio::output::ensure_audio_output).await;
     if crate::speech::synth::state() != crate::util::model_state::ModelState::Ready {
         crate::speech::synth::retry();
     }

@@ -3626,7 +3626,7 @@ async fn sanitation_commit_failure_stops_round_and_freezes_workspace() {
 async fn a_paused_pending_workspace_is_still_picked_up_for_its_first_discovery() {
     let _guard = STORE_LOCK.lock().await;
     init_management_test_stores().await;
-    let snapshot = crate::config::CONFIG.snapshot();
+    let _config = crate::util::test::ConfigFixture::snapshot();
     crate::config::CONFIG.swap(crate::config::ConfigData {
         provider_key: Some("sk-test".to_string()),
         ..crate::config::ConfigData::STRUCT_FIELDS_DEFAULT
@@ -3663,7 +3663,6 @@ async fn a_paused_pending_workspace_is_still_picked_up_for_its_first_discovery()
         live().await.paused,
         "and the owner's pause stays in force for the pipeline",
     );
-    crate::config::CONFIG.swap(snapshot);
 }
 
 /// The ticket pipeline runs only for a workspace that is unpaused and past its first discovery: a

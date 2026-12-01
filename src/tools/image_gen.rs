@@ -1787,7 +1787,7 @@ mod tests {
     use super::*;
     use crate::tools::media_catalog::image::{ImageCatalog, parse_catalog};
     use crate::util::UnwrapPoison;
-    use crate::util::test::assert_contains_not_contains;
+    use crate::util::test::{ConfigFixture, assert_contains_not_contains};
     use RefusalVoice::OwnModel;
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
@@ -2000,7 +2000,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(active_models, config_persist)]
     async fn a_models_body_carries_its_provider_pin() {
-        let _config = ConfigFixture(Some(crate::config::CONFIG.snapshot()));
+        let _config = ConfigFixture::snapshot();
         let _ = crate::config::CONFIG
             .set_string_field("provider_endpoint", "http://127.0.0.1:11434/v1");
         let scripted = Scripted::new();
@@ -2664,18 +2664,6 @@ mod tests {
     impl Drop for CatalogFixture {
         fn drop(&mut self) {
             seed_fixture();
-        }
-    }
-
-    /// Restore the global config at the end of a test that changes it: a panic between the change
-    /// and the restore would otherwise leave every later test running on it.
-    struct ConfigFixture(Option<crate::config::ConfigData>);
-
-    impl Drop for ConfigFixture {
-        fn drop(&mut self) {
-            if let Some(config) = self.0.take() {
-                crate::config::CONFIG.swap(config);
-            }
         }
     }
 
@@ -3732,7 +3720,7 @@ mod tests {
 
     /// Everything the picture path reads from the config, restored however the test ends.
     fn batch_config(picker: &str) -> ConfigFixture {
-        let guard = ConfigFixture(Some(crate::config::CONFIG.snapshot()));
+        let guard = ConfigFixture::snapshot();
         let _ = crate::config::CONFIG.set_string_field("provider_key", "test-key");
         let _ = crate::config::CONFIG.set_string_field("image_gen_models", picker);
         guard

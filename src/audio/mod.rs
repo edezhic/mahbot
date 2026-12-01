@@ -9,12 +9,53 @@
 //! The wake word ([`wake_word`]) is on every platform too: it feeds VAD-gated windows to the
 //! inference crate's listener and acts on the decision, and its recording cues ([`cue`]) play
 //! through the shared output device.
+//!
+//! The output device ([`output`]) is one shared sink for everything the product plays; a device
+//! that goes away is reported by the stream itself and re-opened by [`run_output_recovery`], so
+//! neither spoken replies nor the cues stay dead until a restart.
 
 pub(crate) mod cue;
 pub(crate) mod output;
+pub(crate) mod reopen;
 pub(crate) mod util;
 pub mod voice;
 pub(crate) mod wake_word;
+
+pub use output::run_output_recovery;
+
+use std::time::Duration;
+
+/// The audio subsystem's one-second tick: the voice pipeline's loop and both re-open ladders run on
+/// it.
+pub(crate) const TICK: Duration = Duration::from_secs(1);
+
+/// What the settings page says about a host with no audio stack at all: the speech row's status,
+/// and — as a clause after "inert —" — the reason its switch cannot act.
+const NO_AUDIO_ON_HOST: &str = "No audio on this host";
+
+/// That sentence for a host with no audio library, or `None` when the host has one: the one rule
+/// every surface asks, so the wording and its precondition cannot drift apart. Nothing else counts
+/// as "no audio here": a pipeline that is merely not running yet reads the stored state when it
+/// starts, and a device that is gone is re-opened by the product itself — reporting either would be
+/// stale before it is read.
+pub(crate) fn no_audio_on_host() -> Option<&'static str> {
+    (!library_available()).then_some(NO_AUDIO_ON_HOST)
+}
+
+/// Whether a stream error means no audio can be delivered any more: the device went away, the host
+/// behind it did, or the stream was invalidated and must be rebuilt. Everything else keeps the
+/// stream — an overrun recovers, a busy device recovers, and [`cpal::ErrorKind::DeviceChanged`] says
+/// the default route changed and the stream was rerouted in place, so plugging in headphones must
+/// not tear it down.
+#[must_use]
+pub(crate) fn is_device_loss(kind: cpal::ErrorKind) -> bool {
+    matches!(
+        kind,
+        cpal::ErrorKind::DeviceNotAvailable
+            | cpal::ErrorKind::HostUnavailable
+            | cpal::ErrorKind::StreamInvalidated
+    )
+}
 
 /// The audio library's soname on Linux — the one the shim (`vendor/alsa-sys-dlopen`) resolves
 /// every `snd_*` call through. The literal exists once per side because the shim is a separate
@@ -60,16 +101,17 @@ pub(crate) const LIBRARY_UNAVAILABLE: &str = concat!(
     "machine."
 );
 
-/// Open the speech output device at start when the owner has speech output on. No model is
-/// touched: both engines load on first use, and a phrase is not refused while a cold device
-/// open runs.
+/// Open the speech output device at start when the owner has speech output on: for an owner who
+/// only speaks, this is the one thing that opens it, and a phrase is refused until it is. No model
+/// is touched — both engines load on first use — and a failed open is the recovery loop's to retry.
+/// A host with no audio library at all says so once here.
 pub fn open_speech_output_if_enabled() {
     if !library_available() {
         tracing::info!("{LIBRARY_UNAVAILABLE}");
         return;
     }
     if crate::speech::synth::is_config_enabled() {
-        let _ = output::ensure_audio_output();
+        output::ensure_audio_output();
     }
 }
 
@@ -97,6 +139,32 @@ pub(crate) fn remove_retired_models() {
 mod tests {
     use sha2::Digest as _;
     use std::collections::BTreeSet;
+
+    /// Only a stream that can no longer deliver audio is a loss, on the microphone and on the
+    /// output alike. `DeviceChanged` is a reroute the audio layer performs in place — the platform
+    /// where unplugging headphones must change nothing — and an overrun or a momentarily busy device
+    /// recovers by itself.
+    #[test]
+    fn only_a_dead_stream_is_a_loss() {
+        for kind in [
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::HostUnavailable,
+            cpal::ErrorKind::StreamInvalidated,
+        ] {
+            assert!(
+                super::is_device_loss(kind),
+                "{kind:?} means no audio can be delivered"
+            );
+        }
+        for kind in [
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::DeviceBusy,
+            cpal::ErrorKind::Xrun,
+            cpal::ErrorKind::PermissionDenied,
+        ] {
+            assert!(!super::is_device_loss(kind), "{kind:?} keeps the stream");
+        }
+    }
 
     /// The shim's two sources: the frozen bindings and the header macros beside them. `None` for the
     /// published package, which replaces the shim with the registry crate.
