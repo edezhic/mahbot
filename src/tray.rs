@@ -1,10 +1,11 @@
 //! The tray icon: the product's own icon in the platform's status area — the macOS menu bar and the
 //! Windows notification area — with a click that brings the window up and a native one-item menu
-//! whose item quits. It is the only way back to a window a close hid, and the product's only
-//! in-app quit. Linux has no tray, and nothing here is compiled there. Nothing runs periodically:
-//! each platform hands a gesture to the handlers [`install`] sets, and they only enqueue it. A tray
-//! that cannot be created is not fatal — it is reported, the daemon runs without it, and a window
-//! then never hides (a hidden window with no tray to bring it back would leave no way to quit).
+//! whose item quits. It is the in-app way back to a window a close hid (a second launch of the
+//! product is the other), and the product's only in-app quit. Linux has no tray, and nothing here
+//! is compiled there. Nothing runs periodically: each platform hands a gesture to the handlers
+//! [`install`] sets, and they only enqueue it. A tray that cannot be created is not fatal — it is
+//! reported, the daemon runs without it, and a window then never hides (a hidden window with no
+//! tray to bring it back would leave no way to quit).
 use std::sync::atomic::{AtomicBool, Ordering};
 use tray_icon::TrayIconBuilder;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};

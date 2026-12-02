@@ -1336,9 +1336,10 @@ fn engine_failure(
 /// ([`grep_engine::STALE_BINARY_LOCK_MSG`]), else the first non-blank line, else a generic cause.
 /// Trimmed and length-capped; [`grep_engine::unserved_failure`] renders the agent-facing message.
 ///
-/// The lock message is looked up by its text because it is not always the first line: a launch that
-/// meets the instance lock files its durable record before printing the lock error, so the
-/// failure-record pointer ([`crate::boot::record_launch_failure`]'s) comes first.
+/// The lock message is looked up by its text because it is not always the first line: the build
+/// that produces it reports the lock failure as an error chain, so the message can sit below the
+/// chain's head. Only a previous build produces it — a current one serves the search, and a
+/// second launch files nothing.
 fn engine_cause(text: &str, marked: bool) -> String {
     // The marked branch is one forward scan; only the two-scan branch below needs the lines
     // materialised.

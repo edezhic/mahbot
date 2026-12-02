@@ -808,11 +808,11 @@ const PRODUCT_READ_ONLY_SUBCOMMANDS: &[&str] = &[
 
 /// The verdict for the product's own binary: only its read-only forms run.
 ///
-/// Its other command lines start it, change it or drive it: `config`/
-/// `workspace` carry the owner's configuration and workspace authority, `send`
-/// dispatches the agents the owner's dispatch tool reaches, and the producing
-/// families ([`crate::cli::producing_families`]) make files with the owner's
-/// account — a read-only shell must not be a way around those roles' permissions.
+/// Its other command lines start it, change it or drive it — a launch that finds one running brings
+/// its window forward. `config`/`workspace` carry the owner's configuration and workspace
+/// authority, `send` dispatches the agents the owner's dispatch tool reaches, and the producing
+/// families ([`crate::cli::producing_families`]) make files with the owner's account — a read-only
+/// shell must not be a way around those roles' permissions.
 /// `second` is the word right after the verb (scanning the list would admit
 /// `mahbot foo debug`); `None` for a bare `mahbot`, a daemon launch, refused.
 /// `mahbot chrome …` is refused deliberately: the CLI drives the LIVE daemon,
@@ -836,9 +836,10 @@ fn check_product_segment(segment: &str, second: Option<&str>) -> Result<(), Stri
         segment,
         &format!(
             "{called} is the product's own binary, and not one of its read-only forms ({allowed}). \
-             Its other command lines start the product, change it or drive it: its \
-             `config`/`workspace` families carry the owner's own configuration and workspace \
-             authority, its `send` family dispatches the agents its dispatch tool reaches, and \
+             Its other command lines start the product, change it or drive it: a launch that \
+             finds one already running brings its window forward, its `config`/`workspace` \
+             families carry the owner's own configuration and workspace authority, its `send` \
+             family dispatches the agents its dispatch tool reaches, and \
              its {producing} families run the assistant's own tools for them, making files with \
              the owner's own account (a picture or a video paid for through his provider account, \
              a document written where the caller says) — \

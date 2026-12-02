@@ -9,7 +9,7 @@
     clippy::collapsible_if
 )]
 
-/// The dashboard's window on the platforms whose window is the app's own (see its docs).
+/// The dashboard's window on every desktop platform where the product has one (see its docs).
 pub mod app_window;
 pub(crate) mod attachment;
 pub(crate) mod automations;
@@ -32,7 +32,8 @@ pub(crate) mod menus;
 pub(crate) mod pasteboard;
 pub(crate) mod pulse;
 pub(crate) mod running;
-/// The screen a fresh window opens on, which bounds its size (see its docs).
+/// The desktop a window opens on: the monitors it must land on and the work area that bounds it
+/// (see its docs).
 pub mod screen;
 pub(crate) mod selectable;
 pub(crate) mod session_view;
@@ -79,7 +80,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 use futures_util::StreamExt;
@@ -348,20 +349,22 @@ pub enum Message {
     /// Geometry, tracked for persist-on-exit, and file drops, which attach to the composer
     /// while Home is showing.
     WindowEvent(window::Id, window::Event),
-    /// The dashboard window was created: macOS hides the title strip first
-    /// ([`crate::gui::app_window`]), Windows takes the taskbar/Alt-Tab icons.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    WindowOpened(window::Id),
+    /// The dashboard window was created. macOS hides the title strip first
+    /// ([`crate::gui::app_window`]), Windows takes the taskbar/Alt-Tab icons; every platform
+    /// records where the window actually opened, which is the one report that is not a move.
+    WindowOpened(window::Id, Option<iced::Point>),
     /// The window's own platform handle — the `HWND` — answering [`Message::WindowOpened`].
     #[cfg(target_os = "windows")]
     WindowHandle(u64),
     /// A window action the rail asks for ([`WindowAction`]).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     WindowAction(WindowAction),
-    /// A gesture from outside the window ([`crate::window_requests`]): the window
-    /// comes up, or the product quits. A show during a drain does nothing.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    /// A way into the window from outside it ([`crate::window_requests`]): the window
+    /// comes forward, or the product quits.
     WindowRequested(crate::window_requests::WindowRequest),
+    /// The raise a show request asked for: [`crate::window_requests::answered`] hands it to a
+    /// launch that is waiting for it.
+    Raised(Result<(), String>),
     /// Keyboard shortcut: Cmd+F — focus the primary search input on the current page.
     FocusSearch,
     /// Keyboard shortcut: Cmd+L — open the Logs page, which has no rail item.
@@ -608,9 +611,168 @@ enum StartupWidth {
     /// Owed, waiting for the window's own report of its size — the platform rounds the
     /// requested size to its pixel grid.
     AwaitingReport,
-    /// Owed, with the opening size in [`Dashboard::last_size`]: a different width is the
+    /// Owed, with the opening size in [`WindowGeometry::size`]: a different width is the
     /// user's own drag, which wins over the decision.
     Owed,
+}
+
+/// The dashboard's window geometry: where the window opened, what the owner has done with it
+/// since, and the pair the exit path persists.
+///
+/// That pair is a placement the owner chose, and only [`Self::note_position`] and [`Self::note_size`]
+/// change it: the platform reports a minimized window at the place it parks one and at 0×0, and
+/// it reports its own opening placement right after creating the window. None of those is the
+/// owner's.
+struct WindowGeometry {
+    /// The window's size, as last reported: the exit path persists it.
+    size: iced::Size,
+    /// The window's origin, as last recorded: the exit path persists it. Seeded from the state
+    /// file, so a start-up fallback never replaces it.
+    position: iced::Point,
+    /// The desktop the window was last measured against: the monitors a reported position must
+    /// lie on. Read before iced's event loop exists, and again when a report falls outside it — a
+    /// display attached since is not in the snapshot (see [`Self::note_position`]).
+    desktop: screen::Desktop,
+    /// Where a fresh monitor list comes from when a report lands outside the cached one: the
+    /// platform's own read, or a test's.
+    read_monitors: fn() -> screen::Desktop,
+    /// When the monitor list was last read from `read_monitors`: a drag that leaves every monitor
+    /// reports many positions, and one read answers whether a display was attached since.
+    monitors_read_at: Option<Instant>,
+    /// The origin the window was actually opened at (the platform's own report once it arrives).
+    opened_at: iced::Point,
+    /// Whether the window has opened: before that a reported position is the platform placing it.
+    opened: bool,
+    /// Whether the owner has moved the window since it opened.
+    moved: bool,
+    /// Where the one start-up width decision stands (see [`StartupWidth`]).
+    startup_width: StartupWidth,
+    /// The fresh window's size with its ticket column ([`fresh_size`]): the width the start-up
+    /// decision widens to, at the height the window has by then.
+    startup_size: iced::Size,
+}
+
+impl WindowGeometry {
+    /// The geometry `window` opens with: [`WindowState::opening_size`] capped to the desktop's work
+    /// area, and [`WindowState::position`] kept only where it lands on a monitor. A fresh one
+    /// leaves the start-up width owed.
+    fn opening(window: &WindowState, desktop: &screen::Desktop) -> Self {
+        let work_area = desktop.work_area_size();
+        Self {
+            size: window.opening_size(work_area),
+            // The saved value, so a start-up fallback never replaces the stored position: only a
+            // move the owner makes does (see `note_position`).
+            position: window.origin(),
+            desktop: desktop.clone(),
+            read_monitors: screen::Desktop::read,
+            monitors_read_at: None,
+            opened_at: window.opening_origin(desktop),
+            opened: false,
+            moved: false,
+            startup_width: if window.has_saved_size() {
+                StartupWidth::Settled
+            } else {
+                StartupWidth::AwaitingReport
+            },
+            startup_size: fresh_size(work_area),
+        }
+    }
+
+    /// The platform's own report of where it put the window it was asked to create: the one report
+    /// that is not a move, and the placement a later echo is compared against.
+    fn opened(&mut self, position: Option<iced::Point>) {
+        self.opened = true;
+        self.opened_at = position.unwrap_or(self.opened_at);
+    }
+
+    /// Record a reported size unless it is not a real one — a minimized window reports 0×0 — and
+    /// settle the start-up width decision the report speaks to.
+    fn note_size(&mut self, size: iced::Size) {
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        match self.startup_width {
+            // The first report is the size the platform gave the window, not a resize.
+            StartupWidth::AwaitingReport => self.startup_width = StartupWidth::Owed,
+            // A different width is the user's own drag, even before the board's first read; a
+            // report of the width the window already has is the platform's again. Only the width
+            // decides.
+            #[expect(
+                clippy::float_cmp,
+                reason = "the platform reports a width exactly; a different width is not an approximate one"
+            )]
+            StartupWidth::Owed if size.width != self.size.width => {
+                self.startup_width = StartupWidth::Settled;
+            }
+            StartupWidth::Settled | StartupWidth::Owed => {}
+        }
+        self.size = size;
+    }
+
+    /// Record a reported position unless it is not a real placement: the platform reports a
+    /// minimized window at the place it parks one, and it reports its own opening placement again
+    /// right after creating the window. A report is the owner's move only once the window has
+    /// opened, at a position on a monitor that exists, and — until the first real move — not the
+    /// position the window was opened at.
+    ///
+    /// A report outside the cached monitors asks the platform for the list again before it is
+    /// dismissed: a display attached while the window is open is not in the start-up snapshot, and
+    /// a move onto it is the owner's. The read is synchronous on purpose — it is the same read
+    /// start-up takes, a bounded set of platform queries, and on macOS one AppKit answers only on
+    /// the main thread, which is where `update` runs — and it happens at most once per
+    /// [`MONITOR_REREAD`], so a drag that leaves every monitor does not ask on each of its events.
+    fn note_position(&mut self, position: iced::Point) {
+        if !self.opened {
+            return;
+        }
+        if !self.desktop.contains(position) && !self.reread_monitors(position) {
+            return;
+        }
+        if !self.moved && same_spot(position, self.opened_at) {
+            return;
+        }
+        self.moved = true;
+        // A recorded move arms the next look, so a report that follows it is judged against a list
+        // as fresh as the platform can give.
+        self.monitors_read_at = None;
+        self.position = position;
+    }
+
+    /// Ask the platform for the monitor list again, at most once per [`MONITOR_REREAD`], and answer
+    /// whether `position` lies on one. A list that comes back unreadable leaves the cached one in
+    /// place — a report is then judged against what was last known, never accepted because the
+    /// platform went quiet.
+    fn reread_monitors(&mut self, position: iced::Point) -> bool {
+        let now = Instant::now();
+        if self
+            .monitors_read_at
+            .is_some_and(|read| now.duration_since(read) < MONITOR_REREAD)
+        {
+            return false;
+        }
+        self.monitors_read_at = Some(now);
+        let fresh = (self.read_monitors)();
+        if fresh.monitors.is_some() {
+            // The fresh read's work area when it has one: the previous one belonged to a primary
+            // that may be gone.
+            self.desktop = screen::Desktop {
+                monitors: fresh.monitors,
+                work_area: fresh.work_area.or(self.desktop.work_area),
+            };
+        }
+        self.desktop.contains(position)
+    }
+
+    /// The width the window is still owed: `nothing_to_show` is the board's own answer, and it
+    /// keeps the narrow opening.
+    fn take_startup_width(&mut self, nothing_to_show: bool) -> Option<iced::Size> {
+        let owed = !matches!(self.startup_width, StartupWidth::Settled);
+        self.startup_width = StartupWidth::Settled;
+        if !owed || nothing_to_show {
+            return None;
+        }
+        Some(iced::Size::new(self.startup_size.width, self.size.height))
+    }
 }
 
 pub struct Dashboard {
@@ -622,14 +784,9 @@ pub struct Dashboard {
     page: Page,
     log_store: Option<LogStore>,
 
-    /// Tracked window geometry: what the exit path persists.
-    last_size: iced::Size,
-    last_position: iced::Point,
-    /// Where the one start-up width decision stands (see [`StartupWidth`]).
-    startup_width: StartupWidth,
-    /// The fresh window's size with its ticket column ([`fresh_size`]): the width the start-up
-    /// decision widens to, at the height the window has by then.
-    startup_size: iced::Size,
+    /// Tracked window geometry: the rules that make the persisted pair a placement the owner chose
+    /// live in [`WindowGeometry`].
+    geometry: WindowGeometry,
     toasts: Vec<Toast>,
 
     /// Per-workspace records keyed by name, rebuilt whole from the store on
@@ -689,25 +846,17 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
-    /// The dashboard before its boot task finishes. `window` is the geometry it opens with
-    /// (`WindowState::opening_size`, which `work_area` caps); a fresh one leaves the start-up width
-    /// owed.
+    /// The dashboard before its boot task finishes. `window` is the geometry it opens with (see
+    /// [`WindowGeometry::opening`]); a fresh one leaves the start-up width owed.
     #[must_use]
-    pub fn loading(window: &WindowState, work_area: Option<iced::Size>) -> Self {
+    pub fn loading(window: &WindowState, desktop: &screen::Desktop) -> Self {
         Self {
             ready: false,
             boot_error: None,
             exit_after_boot: false,
             page: Page::Home,
             log_store: None,
-            last_size: window.opening_size(work_area),
-            last_position: iced::Point::new(-1.0, -1.0),
-            startup_width: if window.restored {
-                StartupWidth::Settled
-            } else {
-                StartupWidth::AwaitingReport
-            },
-            startup_size: fresh_size(work_area),
+            geometry: WindowGeometry::opening(window, desktop),
             toasts: Vec::new(),
             workspaces: HashMap::new(),
             workspaces_error: None,
@@ -770,11 +919,11 @@ impl Dashboard {
             }
         };
         // A failed boot has nothing to keep running hidden, and a hidden window with no tray icon
-        // has no way back — the tray is the only one, since no launch raises the window. Either
-        // way the window comes up, a quiet login start included.
+        // has no way back — the tray is the one in-app way, and a second launch of the product is
+        // the other. Either way the window comes forward, a quiet login start included.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if self::app_window::hidden() && (!self.ready || !crate::tray::available()) {
-            return tasks.chain(self::app_window::show());
+            return tasks.chain(self::app_window::raise().map(|_| Message::Nop));
         }
         tasks
     }
@@ -837,22 +986,15 @@ impl Dashboard {
     }
 
     fn persist_window_state(&self) {
-        save_window_state(self.last_position, self.last_size);
+        save_window_state(self.geometry.position, self.geometry.size);
     }
 
     /// The one start-up width decision, taken on the board's first read ([`StartupWidth`]): a board
     /// with nothing to show keeps the narrow opening, one that draws the column takes the fresh
     /// width back, its work-area cap included.
     fn take_startup_width(&mut self) -> Option<iced::Size> {
-        let owed = !matches!(self.startup_width, StartupWidth::Settled);
-        self.startup_width = StartupWidth::Settled;
-        if !owed || self.board_state.has_nothing_to_show() {
-            return None;
-        }
-        Some(iced::Size::new(
-            self.startup_size.width,
-            self.last_size.height,
-        ))
+        self.geometry
+            .take_startup_width(self.board_state.has_nothing_to_show())
     }
 
     fn settle_startup_width(&mut self) -> Task<Message> {
@@ -1389,20 +1531,27 @@ impl Dashboard {
             } => self.apply_boot_workspaces(workspaces, &restored_name, remember, generation),
             Message::CloseRequested(_) => self.close_window(),
             // A quit from outside the window — the tray menu's item — ends the process in
-            // every state, as a platform quit does.
+            // every state, as a platform quit does. Only the tray sends it.
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Message::WindowRequested(crate::window_requests::WindowRequest::Quit) => {
                 self.request_exit(Some(crate::shutdown::TRAY_QUIT_TRIGGER))
             }
-            // The tray icon's click: a window a restart left hidden comes up before boot finishes
-            // too. A product on its way out has none to bring up.
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            // The tray icon's click, or a second launch of the product asking for the window: the
+            // raise is performed and its answer handed back. Nothing is raised while the product is
+            // shutting down — the window is on its way out — and a launch waiting for an answer is
+            // told so, in the same words the instance's own channel answers with.
             Message::WindowRequested(crate::window_requests::WindowRequest::Show) => {
                 if crate::shutdown::aborting() {
-                    Task::none()
-                } else {
-                    self::app_window::show()
+                    crate::window_requests::answered(Err(
+                        crate::window_requests::SHUTTING_DOWN.to_string()
+                    ));
+                    return Task::none();
                 }
+                self::app_window::raise().map(Message::Raised)
+            }
+            Message::Raised(result) => {
+                crate::window_requests::answered(result);
+                Task::none()
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Message::WindowAction(action) => match action {
@@ -1443,29 +1592,11 @@ impl Dashboard {
             }
             Message::WindowEvent(_, event) => match event {
                 window::Event::Resized(new_size) => {
-                    match self.startup_width {
-                        // The first report is the size the platform gave the window, not
-                        // a resize.
-                        StartupWidth::AwaitingReport => {
-                            self.startup_width = StartupWidth::Owed;
-                        }
-                        // A different width is the user's own drag, even before the board's
-                        // first read; a report of the width the window already has is the
-                        // platform's again. Only the width decides.
-                        #[expect(
-                            clippy::float_cmp,
-                            reason = "the platform reports a width exactly; a different width is not an approximate one"
-                        )]
-                        StartupWidth::Owed if new_size.width != self.last_size.width => {
-                            self.startup_width = StartupWidth::Settled;
-                        }
-                        StartupWidth::Settled | StartupWidth::Owed => {}
-                    }
-                    self.last_size = new_size;
+                    self.geometry.note_size(new_size);
                     Task::none()
                 }
                 window::Event::Moved(new_pos) => {
-                    self.last_position = new_pos;
+                    self.geometry.note_position(new_pos);
                     Task::none()
                 }
                 // A dropped file attaches to the next chat message: the whole Home page
@@ -1488,10 +1619,10 @@ impl Dashboard {
                 }
                 _ => Task::none(),
             },
-            #[cfg(target_os = "macos")]
-            Message::WindowOpened(_) => self::app_window::opened(),
-            #[cfg(target_os = "windows")]
-            Message::WindowOpened(id) => window::raw_id::<Message>(id).map(Message::WindowHandle),
+            Message::WindowOpened(id, position) => {
+                self.geometry.opened(position);
+                window_ready(id)
+            }
             #[cfg(target_os = "windows")]
             Message::WindowHandle(raw) => {
                 crate::app_icon::apply_window_icons(raw);
@@ -2582,10 +2713,13 @@ impl Dashboard {
     pub fn subscription(&self) -> iced::Subscription<Message> {
         // Window events are subscribed from the start, before boot completes — a close request
         // included, which must reach the dashboard in every state (see `close_window`).
-        // Resized carries the start-up width decision ([`StartupWidth`]), and Resized and Moved
-        // keep last_size and last_position at the window's real geometry for the exit path to
-        // persist (iced does not replay missed events). The platform's quit requests are
-        // subscribed from the start for the same reason: it can ask before boot has finished.
+        // Resized carries the start-up width decision ([`StartupWidth`]); a report that is not a
+        // real placement or a real size — a minimized window's parked origin, its 0×0 — is
+        // dropped by [`WindowGeometry::note_position`] and [`WindowGeometry::note_size`], and
+        // `Opened` is what tells the window's own opening placement from a move, so the exit path
+        // persists only geometry the owner chose (iced does not replay missed events). The
+        // platform's quit requests are subscribed from the start for the same reason: it can ask
+        // before boot has finished.
         let always_on = iced::Subscription::batch([
             window::resize_events()
                 .map(|(id, size)| Message::WindowEvent(id, window::Event::Resized(size))),
@@ -2594,9 +2728,11 @@ impl Dashboard {
                     Some(Message::WindowEvent(id, event))
                 }
                 // The window is created after this subscription registers, so its first
-                // `Opened` arrives here: macOS hides the title strip, Windows sets the icons.
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                window::Event::Opened { .. } => Some(Message::WindowOpened(id)),
+                // `Opened` arrives here: macOS hides the title strip, Windows sets the icons, and
+                // every platform records where the window actually opened.
+                window::Event::Opened { position, .. } => {
+                    Some(Message::WindowOpened(id, *position))
+                }
                 _ => None,
             }),
             window::close_requests().map(Message::CloseRequested),
@@ -2606,9 +2742,8 @@ impl Dashboard {
             // drain-watch behind it at all, so this is the only place its end is observed.
             iced::Subscription::run(shutdown_subscription),
             // The ways into the window from outside it, subscribed from the start like the quit
-            // asks: the tray menu's quit ends the process as a platform quit does, and the way
-            // back brings up even a booting window. A platform without them has no gestures.
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            // asks: the tray menu's quit ends the process as a platform quit does, and a launch
+            // asking for the window brings up even a booting one.
             iced::Subscription::run(window_requests_subscription),
         ]);
         if !self.ready {
@@ -2737,11 +2872,10 @@ fn quit_requests_subscription() -> impl futures_util::Stream<Item = Message> {
     })
 }
 
-/// Turns the ways into the window from outside it into their messages: the tray icon's click
-/// brings it up, the tray menu's item is an ordinary exit request. Source:
-/// [`crate::window_requests`], filled before iced runs. The platform's handlers only enqueue,
-/// so its menu tracking is never held up by the interface.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// Turns the ways into the window from outside it into their messages: the tray icon's click and a
+/// second launch's request bring it forward, the tray menu's item is an ordinary exit request.
+/// Source: [`crate::window_requests`], filled before iced runs. The platform's handlers only
+/// enqueue, so its menu tracking is never held up by the interface.
 fn window_requests_subscription() -> impl futures_util::Stream<Item = Message> {
     use futures_util::SinkExt;
     use iced::futures::channel::mpsc;
@@ -2761,6 +2895,24 @@ fn window_requests_subscription() -> impl futures_util::Stream<Item = Message> {
             }
         }
     })
+}
+
+/// What a freshly created window still needs from its platform: macOS hides the title strip before
+/// it is shown, Windows takes its taskbar and Alt-Tab icons.
+#[cfg_attr(not(target_os = "windows"), expect(unused_variables))]
+fn window_ready(id: window::Id) -> Task<Message> {
+    #[cfg(target_os = "macos")]
+    {
+        self::app_window::opened()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        window::raw_id::<Message>(id).map(Message::WindowHandle)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Task::none()
+    }
 }
 
 /// Emits [`Message::RuntimeChanged`] (coalesced) when a source the GUI renders directly
@@ -3842,26 +3994,57 @@ pub struct WindowState {
     pub x: i32,
     pub y: i32,
     /// Whether a geometry was actually read from the state file rather than falling back to
-    /// [`WindowState::default`]: a saved geometry opens as it was saved, a fresh one as
-    /// [`WindowState::opening_size`] derives it.
+    /// [`WindowState::default`]: a saved geometry opens as it was saved — only where it still
+    /// lands on a monitor, and only when it is a placement at all ([`Self::is_fresh_origin`]) —
+    /// and a fresh one as [`WindowState::opening_size`] derives it.
     #[serde(skip)]
     restored: bool,
 }
 
 impl WindowState {
+    /// The origin as saved (a fresh window's own value when nothing was saved).
     #[expect(clippy::cast_precision_loss)]
+    const fn origin(&self) -> iced::Point {
+        iced::Point::new(self.x as f32, self.y as f32)
+    }
+
+    /// Whether the state file's position is the value a window has before any was reported — the
+    /// point the exit path writes when the owner never moved a fresh window. It is not a placement,
+    /// so a file holding it opens the way a fresh window does rather than somewhere derived from it.
+    const fn is_fresh_origin(&self) -> bool {
+        self.x == -1 && self.y == -1
+    }
+
+    /// The origin the window opens at: the saved one when it lies on a monitor that exists now, the
+    /// primary monitor's work area corner when it does not, and a fresh window's own value
+    /// otherwise — a position that was never reported is not a placement. An unreadable monitor
+    /// list leaves the saved value as it is.
+    fn opening_origin(&self, desktop: &screen::Desktop) -> iced::Point {
+        if !self.restored || self.is_fresh_origin() || desktop.contains(self.origin()) {
+            return self.origin();
+        }
+        desktop.fallback_origin().unwrap_or_else(|| self.origin())
+    }
+
+    /// The window's opening position ([`Self::opening_origin`]).
     #[must_use]
-    pub const fn position(&self) -> iced::window::Position {
-        iced::window::Position::Specific(iced::Point::new(self.x as f32, self.y as f32))
+    pub fn position(&self, desktop: &screen::Desktop) -> iced::window::Position {
+        iced::window::Position::Specific(self.opening_origin(desktop))
+    }
+
+    /// Whether the state file holds a size the owner left: a window minimized before it quit was
+    /// saved at 0×0, which is no size at all.
+    const fn has_saved_size(&self) -> bool {
+        self.restored && self.width > 0.0 && self.height > 0.0
     }
 
     /// The size the window opens at: a saved geometry exactly as saved, a fresh one from
     /// [`fresh_size`] without the ticket column's share, so the chat's line length is the one it
     /// has beside the column (the board's first read then settles the one width decision,
-    /// [`StartupWidth`]).
+    /// [`StartupWidth`]). A saved size that is no size at all opens as a fresh window does.
     #[must_use]
     pub fn opening_size(&self, work_area: Option<iced::Size>) -> iced::Size {
-        if self.restored {
+        if self.has_saved_size() {
             return iced::Size::new(self.width, self.height);
         }
         let full = fresh_size(work_area);
@@ -3948,6 +4131,17 @@ fn save_window_state(pos: iced::Point, size: iced::Size) {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join(WINDOW_STATE_FILE), state.to_string());
     }
+}
+
+/// How long after a look at the monitor list another rejected report waits before looking again: a
+/// drag that leaves every monitor reports many positions, and a display attached during it must
+/// still be found.
+const MONITOR_REREAD: Duration = Duration::from_secs(1);
+
+/// Whether two reported origins are the same spot: the platform rounds the logical point it was
+/// given to whole device pixels, so its own echo can differ by less than one.
+fn same_spot(a: iced::Point, b: iced::Point) -> bool {
+    (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0
 }
 
 /// Reload the full workspace map from the store (CDC workspaces event, stream lag, toggle
@@ -4225,7 +4419,7 @@ mod tests {
 
     /// A ready dashboard, so the post-ready handlers run instead of the `!ready` guard.
     fn ready_dashboard() -> Dashboard {
-        let mut dash = Dashboard::loading(&WindowState::default(), None);
+        let mut dash = Dashboard::loading(&WindowState::default(), &screen::Desktop::default());
         dash.ready = true;
         dash
     }
@@ -4288,6 +4482,17 @@ mod tests {
             iced::window::Id::unique(),
             window::Event::Resized(iced::Size::new(width, height)),
         )
+    }
+
+    fn moved(x: f32, y: f32) -> Message {
+        Message::WindowEvent(
+            iced::window::Id::unique(),
+            window::Event::Moved(iced::Point::new(x, y)),
+        )
+    }
+
+    fn opened(position: Option<iced::Point>) -> Message {
+        Message::WindowOpened(iced::window::Id::unique(), position)
     }
 
     fn reloaded(names: &str, generation: u64) -> Message {
@@ -4412,9 +4617,9 @@ mod tests {
             ),
         ] {
             let window = window.unwrap_or_default();
-            let mut dash = Dashboard::loading(&window, None);
+            let mut dash = Dashboard::loading(&window, &screen::Desktop::default());
             dash.ready = true;
-            assert_eq!(dash.last_size, window.opening_size(None), "case {name}");
+            assert_eq!(dash.geometry.size, window.opening_size(None), "case {name}");
             for step in steps {
                 match step {
                     Direct(read) => drop(dash.board_state.update(read)),
@@ -4423,7 +4628,7 @@ mod tests {
                     Refresh => drop(dash.board_state.refresh()),
                 }
             }
-            let state = match dash.startup_width {
+            let state = match dash.geometry.startup_width {
                 StartupWidth::Settled => "settled",
                 StartupWidth::AwaitingReport => "awaiting",
                 StartupWidth::Owed => "owed",
@@ -4437,11 +4642,19 @@ mod tests {
     /// The start-up width's target is the fresh size, so the work area's cap reaches the widen too.
     #[test]
     fn the_start_up_width_follows_the_work_area() {
-        let area = Some(iced::Size::new(1400.0, 900.0));
-        let mut dash = Dashboard::loading(&WindowState::default(), area);
+        let desktop = screen::Desktop {
+            monitors: None,
+            work_area: Some(iced::Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 1400.0,
+                height: 900.0,
+            }),
+        };
+        let mut dash = Dashboard::loading(&WindowState::default(), &desktop);
         dash.ready = true;
         // The narrow opening: 1120 - (1120 - 56) * 3/10.
-        let opening = dash.last_size;
+        let opening = dash.geometry.size;
         assert!(
             (opening.width - 800.8).abs() < 0.01 && (opening.height - 720.0).abs() < 0.01,
             "{opening:?}"
@@ -4452,6 +4665,327 @@ mod tests {
             Some(iced::Size::new(1120.0, 720.0)),
             "the capped widen"
         );
+    }
+
+    /// The monitors a test desktop has, primary first: the primary at the origin with a menu bar
+    /// above its work area, one to its left with a negative origin, and one to its right.
+    fn desktop() -> screen::Desktop {
+        screen::Desktop {
+            monitors: Some(vec![
+                iced::Rectangle {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+                iced::Rectangle {
+                    x: -1920.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+                iced::Rectangle {
+                    x: 1920.0,
+                    y: 0.0,
+                    width: 2560.0,
+                    height: 1440.0,
+                },
+            ]),
+            work_area: Some(iced::Rectangle {
+                x: 0.0,
+                y: 25.0,
+                width: 1920.0,
+                height: 1055.0,
+            }),
+        }
+    }
+
+    /// A window whose geometry was read from the state file.
+    fn saved_at(x: i32, y: i32) -> WindowState {
+        WindowState {
+            width: 1000.0,
+            height: 700.0,
+            x,
+            y,
+            restored: true,
+        }
+    }
+
+    /// A saved position opens where it was saved, on every monitor of the desktop — the one with a
+    /// negative origin and the second monitor included.
+    #[test]
+    fn a_saved_position_opens_exactly_where_it_was() {
+        let desktop = desktop();
+        for (x, y, point) in [
+            (100, 200, iced::Point::new(100.0, 200.0)),
+            (-1500, 300, iced::Point::new(-1500.0, 300.0)),
+            (2500, 900, iced::Point::new(2500.0, 900.0)),
+        ] {
+            let window = saved_at(x, y);
+            assert_eq!(
+                window.opening_origin(&desktop),
+                point,
+                "{x},{y} is on a monitor"
+            );
+            assert!(
+                matches!(
+                    window.position(&desktop),
+                    iced::window::Position::Specific(at) if at == point
+                ),
+                "{x},{y}: the window opens there"
+            );
+        }
+    }
+
+    /// A saved position on no monitor at all opens at the primary work area's own corner.
+    #[test]
+    fn a_saved_position_off_every_monitor_opens_at_the_work_areas_corner() {
+        let desktop = desktop();
+        let window = saved_at(100, 4000);
+        assert_eq!(
+            window.opening_origin(&desktop),
+            iced::Point::new(0.0, 25.0),
+            "the work area's own corner, below the menu bar"
+        );
+        assert!(
+            matches!(
+                window.position(&desktop),
+                iced::window::Position::Specific(at) if at == iced::Point::new(0.0, 25.0)
+            ),
+            "and the window opens there"
+        );
+    }
+
+    /// A monitor list we could not read leaves the saved position as it is: a window is never moved
+    /// because we could not ask where the monitors are. A readable list with no work area still
+    /// moves a rejected position onto the primary monitor, which is the first of the list.
+    #[test]
+    fn an_unreadable_monitor_list_keeps_the_saved_position() {
+        let saved = iced::Point::new(100.0, 4000.0);
+        let window = saved_at(100, 4000);
+        let unreadable = screen::Desktop {
+            monitors: None,
+            ..desktop()
+        };
+        assert_eq!(window.opening_origin(&unreadable), saved, "no monitor list");
+        let no_work_area = screen::Desktop {
+            monitors: desktop().monitors,
+            work_area: None,
+        };
+        assert_eq!(
+            window.opening_origin(&no_work_area),
+            iced::Point::new(0.0, 0.0),
+            "the primary monitor's own corner"
+        );
+    }
+
+    /// A position that was never reported is not a placement: a fresh window — and a state file
+    /// holding the value the exit path writes for one — keeps the value it opens at today rather
+    /// than the work area's corner.
+    #[test]
+    fn a_fresh_window_keeps_its_own_placement() {
+        let fresh = iced::Point::new(-1.0, -1.0);
+        assert_eq!(
+            WindowState::default().opening_origin(&desktop()),
+            fresh,
+            "a fresh window's value"
+        );
+        assert_eq!(
+            saved_at(-1, -1).opening_origin(&desktop()),
+            fresh,
+            "a file the exit path wrote for a window nobody moved"
+        );
+    }
+
+    /// The place Windows parks a minimized window is not a position the owner chose.
+    #[test]
+    fn a_minimized_windows_parking_spot_is_never_recorded() {
+        let saved = iced::Point::new(100.0, 200.0);
+        let mut dash = Dashboard::loading(&saved_at(100, 200), &desktop());
+        drop(dash.update(opened(Some(saved))));
+        assert_eq!(
+            dash.geometry.position, saved,
+            "the window opened at the saved spot"
+        );
+        drop(dash.update(moved(-32000.0, -32000.0)));
+        assert_eq!(
+            dash.geometry.position, saved,
+            "a parked window's origin is not the owner's move"
+        );
+    }
+
+    thread_local! {
+        /// The monitor list a test's injected read answers with: a display attached after the
+        /// window opened, which the platform cannot be asked for from a test thread.
+        static ATTACHED: std::cell::RefCell<Option<screen::Desktop>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The read a test installs: [`ATTACHED`] when it set one, and an unreadable list otherwise.
+    fn attached() -> screen::Desktop {
+        ATTACHED
+            .with(|slot| slot.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    /// A report outside the cached monitors asks the platform for the list again — a display
+    /// attached since is not in the start-up snapshot — and the look is throttled rather than
+    /// taken once: the drag that leaves every monitor reports many positions, and a display
+    /// attached while it is under way must still be found.
+    #[test]
+    fn a_rejected_report_looks_at_the_monitor_list_again() {
+        let mut dash = Dashboard::loading(&saved_at(100, 200), &desktop());
+        // The display attached after start-up: it is not in the snapshot the window opened with.
+        let mut known = desktop();
+        known.monitors.as_mut().unwrap().push(iced::Rectangle {
+            x: 3000.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        });
+        ATTACHED.with(|slot| *slot.borrow_mut() = Some(known));
+        dash.geometry.read_monitors = attached;
+
+        drop(dash.update(opened(Some(iced::Point::new(100.0, 200.0)))));
+        let on_the_new_display = iced::Point::new(3200.0, 300.0);
+        drop(dash.update(moved(on_the_new_display.x, on_the_new_display.y)));
+        assert_eq!(
+            dash.geometry.position, on_the_new_display,
+            "a move onto a display attached after start-up is the owner's"
+        );
+
+        // A platform that has gone quiet is not believed: the report is judged against what was
+        // last known, never accepted because no list came back.
+        ATTACHED.with(|slot| *slot.borrow_mut() = None);
+        drop(dash.update(moved(9000.0, 9000.0)));
+        assert_eq!(
+            dash.geometry.position, on_the_new_display,
+            "an unreadable list leaves the cached one in place"
+        );
+    }
+
+    /// The look is throttled: the rest of a drag that leaves every monitor does not ask again, and
+    /// a recorded move arms the next look.
+    #[test]
+    fn the_look_at_the_monitor_list_is_throttled() {
+        let mut dash = Dashboard::loading(&saved_at(100, 200), &desktop());
+        dash.geometry.read_monitors = attached;
+        drop(dash.update(opened(Some(iced::Point::new(100.0, 200.0)))));
+        // A look that has only just happened: the throttle holds whatever the clock does while the
+        // test runs, so the assertion does not rest on two updates landing inside one second.
+        let just_looked = Instant::now() + MONITOR_REREAD;
+        dash.geometry.monitors_read_at = Some(just_looked);
+        drop(dash.update(moved(-32000.0, -32000.0)));
+        assert_eq!(
+            dash.geometry.monitors_read_at,
+            Some(just_looked),
+            "the rest of the drag does not look again"
+        );
+        // Once the gap has passed, a rejected report looks.
+        dash.geometry.monitors_read_at = None;
+        drop(dash.update(moved(-32000.0, -32000.0)));
+        assert!(
+            dash.geometry.monitors_read_at.is_some(),
+            "a rejection after the gap looks"
+        );
+        drop(dash.update(moved(300.0, 300.0)));
+        assert_eq!(
+            dash.geometry.position,
+            iced::Point::new(300.0, 300.0),
+            "a report on a monitor is the owner's move"
+        );
+        assert_eq!(
+            dash.geometry.monitors_read_at, None,
+            "and arms the next look"
+        );
+    }
+
+    /// A minimized window reports 0×0, which is not a size the owner chose.
+    #[test]
+    fn a_zero_size_report_does_not_replace_the_size() {
+        let size = iced::Size::new(1000.0, 700.0);
+        let mut dash = Dashboard::loading(&saved_at(100, 200), &screen::Desktop::default());
+        assert_eq!(dash.geometry.size, size, "the saved size");
+        drop(dash.update(resize(0.0, 0.0)));
+        assert_eq!(dash.geometry.size, size, "before the window opened");
+        drop(dash.update(opened(Some(iced::Point::new(100.0, 200.0)))));
+        drop(dash.update(resize(0.0, 0.0)));
+        assert_eq!(dash.geometry.size, size, "and after it opened");
+    }
+
+    /// A state file written before this rule existed for a window minimized before quitting holds
+    /// a 0×0 size. That is no size at all: the window opens as a fresh one does — and the exit path
+    /// then heals the file with the size it really has. The position in the same file is still a
+    /// placement.
+    #[test]
+    fn a_poisoned_zero_size_opens_as_a_fresh_window_does() {
+        let poisoned = WindowState {
+            width: 0.0,
+            height: 0.0,
+            x: 100,
+            y: 200,
+            restored: true,
+        };
+        let desktop = desktop();
+        let work_area = desktop.work_area_size();
+        assert!(
+            !poisoned.has_saved_size(),
+            "0×0 is not a size the owner left"
+        );
+        assert_eq!(
+            poisoned.opening_size(work_area),
+            WindowState::default().opening_size(work_area),
+            "the size a fresh window opens with"
+        );
+        assert_eq!(
+            poisoned.opening_origin(&desktop),
+            iced::Point::new(100.0, 200.0),
+            "the position beside it is still a placement"
+        );
+        assert!(
+            matches!(
+                Dashboard::loading(&poisoned, &desktop)
+                    .geometry
+                    .startup_width,
+                StartupWidth::AwaitingReport
+            ),
+            "a window with no saved size gets the fresh window's width dance"
+        );
+    }
+
+    /// The platform reports its own opening placement again right after creating the window; that
+    /// echo is not a move, so a saved position that could not be used is not overwritten by the
+    /// fallback the window actually opened at.
+    #[test]
+    fn the_platforms_echo_of_the_opening_position_is_not_a_move() {
+        let saved = iced::Point::new(100.0, 4000.0);
+        let mut dash = Dashboard::loading(&saved_at(100, 4000), &desktop());
+        assert_eq!(
+            dash.geometry.position, saved,
+            "the stored position is the saved one"
+        );
+        let fallback = iced::Point::new(0.0, 25.0);
+        drop(dash.update(opened(Some(fallback))));
+        drop(dash.update(moved(fallback.x, fallback.y)));
+        assert_eq!(
+            dash.geometry.position, saved,
+            "the platform's echo of its own placement is not a move"
+        );
+        drop(dash.update(moved(300.0, 300.0)));
+        assert_eq!(
+            dash.geometry.position,
+            iced::Point::new(300.0, 300.0),
+            "a real move is recorded"
+        );
+    }
+
+    /// Before the window opens, a reported position is the platform placing it.
+    #[test]
+    fn a_move_before_the_window_opens_is_the_platform_placing_it() {
+        let saved = iced::Point::new(100.0, 200.0);
+        let mut dash = Dashboard::loading(&saved_at(100, 200), &desktop());
+        drop(dash.update(moved(400.0, 400.0)));
+        assert_eq!(dash.geometry.position, saved, "nothing has opened yet");
     }
 
     /// The conversation's first load hangs off the app opening, never off a workspace selection.
@@ -4556,7 +5090,12 @@ mod tests {
             dash.workspaces = ws_map("ws1");
             for step in steps {
                 match step {
-                    Booting => dash = Dashboard::loading(&WindowState::default(), None),
+                    Booting => {
+                        dash = Dashboard::loading(
+                            &WindowState::default(),
+                            &screen::Desktop::default(),
+                        );
+                    }
                     Map(names) => dash.workspaces = ws_map(names),
                     Select(selected) => drop(dash.apply_workspace_selection(selected)),
                     Bump(generation) => dash.workspaces_reload_gen = generation,

@@ -914,9 +914,12 @@ pub(crate) fn take_quit_requests() -> Option<tokio::sync::mpsc::UnboundedReceive
 /// and raises nothing. A Dock click and a programmatic reopen (`open -a`, LaunchServices) arrive
 /// as the one event, so the platform cannot tell a deliberate click from a launch that asked to
 /// reopen the application: a Dock click that does nothing is preferred to a window coming up over
-/// whatever the user is doing, and the tray icon is the way back (see
-/// [`crate::window_requests`]). AppKit's documented answer is the one given — `NO` makes the
-/// application do nothing — so the platform's own default reopen cannot raise it either.
+/// whatever the user is doing, and a window a close hid is reachable from the tray icon or from a
+/// second launch of the binary (see [`crate::window_requests`]). A double click on the product's
+/// own file is that second launch, not a reopen — the product ships as a bare binary, so the
+/// system starts a second process and the instance lock answers it. AppKit's documented answer is
+/// the one given — `NO` makes the application do nothing — so the platform's own default reopen
+/// cannot raise it either.
 ///
 /// # Which ask it is
 ///
@@ -952,7 +955,7 @@ pub(crate) fn take_quit_requests() -> Option<tokio::sync::mpsc::UnboundedReceive
 ///   class already implements the method, the thread cannot be spawned): an ordinary quit keeps
 ///   today's behaviour — the platform ends the process — reported, never fatal. The same
 ///   failure leaves the reopen unanswered, which costs nothing: AppKit's own default reopen
-///   raises no window of this product's either.
+///   raises no window of this product's either, and the window is reachable without it.
 /// - The exit bound firing: a hard end with no closing steps, the same class as a force quit. A
 ///   quit arriving while a self-update is finalizing is armed like any other, so the bound can cut
 ///   that hand-off where the exit path would otherwise wait for it: a tail outrunning the
@@ -1113,8 +1116,8 @@ mod macos_quit {
     /// The delegate method AppKit asks about a reopen — the Dock icon clicked while the
     /// application runs, and every programmatic reopen (`open -a`), which the platform delivers
     /// as the same event. Nothing comes up: AppKit documents `NO` as "the application should do
-    /// nothing", which is exactly this, and the tray is the one way back (see
-    /// [`crate::window_requests`]).
+    /// nothing", which is exactly this, and the window is still reachable from the tray icon or a
+    /// second launch of the binary (see [`crate::window_requests`]).
     ///
     /// # Safety
     ///

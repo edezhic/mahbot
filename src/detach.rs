@@ -19,7 +19,13 @@
 //! a slow first install holds the installer's terminal for up to that long before saying how the
 //! launch went — the honest cost of never reporting success before the service is up.
 //!
-//! A launch that is not from a terminal is left exactly as it was.
+//! A launch that is not from a terminal is never detached.
+//!
+//! A second launch — one the instance lock turned away — says its one line the same way: the
+//! running copy's window came forward (`raised`), or it did not, with the sentence naming why
+//! (`not-raised: …`). A launch that never detached has no launcher to print it: on Unix it says it
+//! on the streams it still has, and on Windows, a windowed image with no console at all, the
+//! window coming forward is the whole answer and a refusal is a message box.
 
 use std::path::Path;
 
@@ -58,9 +64,29 @@ pub fn report_running() {
 }
 
 /// Tell the waiting launcher the product is already running — this launch started nothing and
-/// changed nothing.
+/// changed nothing. The login start's answer alone: a second launch of the product asks the running
+/// copy to bring its window forward instead ([`report_raised`] / [`report_not_raised`]).
 pub fn report_already_running() {
     send(ALREADY_RUNNING);
+}
+
+/// Say the running instance's window came forward.
+pub fn report_raised() {
+    say(RAISED);
+}
+
+/// Say it did not, in the complete sentence the caller already has (one line).
+pub fn report_not_raised(sentence: &str) {
+    say(&format!("{NOT_RAISED_PREFIX}{sentence}"));
+}
+
+/// Say how the launch went, in one line — down the readiness pipe when this process has one (the
+/// launcher prints it), and here when it has none: a launch that never detached, which is a
+/// non-terminal Unix launch and every Windows launch, the windowed one having no console at all.
+fn say(word: &str) {
+    if !send(word) {
+        announce_here(word);
+    }
 }
 
 /// Tell the waiting launcher the launch failed, naming the reason it prints. The reason is the
@@ -76,8 +102,40 @@ const RUNNING: &str = "running";
 
 const ALREADY_RUNNING: &str = "already running";
 
+/// The word that says the running instance's window came forward.
+const RAISED: &str = "raised";
+
+/// The prefix of the word that carries the sentence a failed raise prints.
+const NOT_RAISED_PREFIX: &str = "not-raised: ";
+
 /// The prefix of the word that carries a launch failure's reason.
 const FAILED_PREFIX: &str = "failed: ";
+
+/// The one line [`RAISED`] stands for, shared by the launcher's [`announce`] and by
+/// [`announce_here`] so the two cannot drift apart. Windows needs no line: a window coming forward
+/// is its own answer there.
+#[cfg(unix)]
+const RAISED_LINE: &str = "MahBot is already running — its window has been brought forward.";
+
+/// The sentence a refusal word carries, or `None` for any other word — the success word included,
+/// which says itself on Unix and needs no line on Windows. One reading for the launcher and for a
+/// launch that never detached, so the two cannot say different things.
+#[cfg(any(unix, windows))]
+fn refusal(word: &str) -> Option<&str> {
+    word.strip_prefix(NOT_RAISED_PREFIX)
+}
+
+/// Say a raise's outcome in one line — the success line on stdout, the refusal on stderr — and
+/// answer whether the window came forward. `None` for a word that is not a raise's.
+#[cfg(unix)]
+fn say_raise(word: &str) -> Option<bool> {
+    if word == RAISED {
+        print_stdout(RAISED_LINE);
+        return Some(true);
+    }
+    print_stderr(refusal(word)?);
+    Some(false)
+}
 
 #[cfg(unix)]
 use std::io::{IsTerminal as _, Read as _, Write as _};
@@ -281,6 +339,9 @@ fn announce(ready: Ready, log_path: &Path) -> ! {
             print_stdout("MahBot is already running.");
         }
         Ready::Said(word) => {
+            if let Some(came_forward) = say_raise(&word) {
+                std::process::exit(i32::from(!came_forward));
+            }
             let reason = word.strip_prefix(FAILED_PREFIX).unwrap_or(word.as_str());
             print_stderr(&format!("MahBot could not start: {reason}"));
             std::process::exit(1);
@@ -296,15 +357,54 @@ fn announce(ready: Ready, log_path: &Path) -> ! {
     std::process::exit(0);
 }
 
-/// Write the word and close the pipe: the launcher reads one line and then its end.
+/// Say how the launch went when there is no launcher to say it: this process is the launch, so the
+/// line is its own.
 #[cfg(unix)]
-fn send(word: &str) {
-    let mut held = READY.lock().unwrap_poison();
-    if let Some(mut pipe) = held.take() {
-        let _ = pipe.write_all(format!("{word}\n").as_bytes());
+fn announce_here(word: &str) {
+    say_raise(word);
+}
+
+/// Say how the launch went when there is no launcher to say it. A Windows launch is the windowed
+/// image with no console at all: a window coming forward is its own answer, and a refusal is a box,
+/// because saying nothing is what makes the shortcut look broken.
+#[cfg(windows)]
+fn announce_here(word: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+    };
+    use windows::core::HSTRING;
+
+    if let Some(sentence) = refusal(word) {
+        // SAFETY: both strings outlive the call, and the box is the user's to dismiss.
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(sentence),
+                &HSTRING::from("MahBot"),
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+            );
+        }
     }
 }
 
-/// Nothing to say: no launch detaches from a terminal on this platform.
+/// Nothing to say: no launch reaches this platform.
+#[cfg(not(any(unix, windows)))]
+fn announce_here(_word: &str) {}
+
+/// Write the word and close the pipe: the launcher reads one line and then its end. `false` when
+/// this process holds no pipe — a launch that never detached.
+#[cfg(unix)]
+fn send(word: &str) -> bool {
+    let mut held = READY.lock().unwrap_poison();
+    let Some(mut pipe) = held.take() else {
+        return false;
+    };
+    let _ = pipe.write_all(format!("{word}\n").as_bytes());
+    true
+}
+
+/// Nothing to say down a pipe: no launch detaches from a terminal on this platform.
 #[cfg(not(unix))]
-fn send(_word: &str) {}
+fn send(_word: &str) -> bool {
+    false
+}

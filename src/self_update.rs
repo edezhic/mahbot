@@ -2427,21 +2427,26 @@ mod tests {
         );
     }
 
-    /// Tripwire: a launch of the executable raises nothing, so a window can only come up on a
-    /// user's gesture. The tray icon's click is the one producer of a show request
-    /// ([`crate::window_requests::show`]), and the dashboard's own boot rescue
-    /// ([`crate::gui::app_window::show`]) is the one other place the window is shown — no launch,
-    /// no service channel and no reopen of the application may reach either, nor the iced calls
-    /// they are built on.
+    /// Tripwire: the window comes up on a user's gesture or on a second launch of the product, and
+    /// on nothing else. The tray icon's click and a launch's request are the producers of a show
+    /// request ([`crate::window_requests::show`] / [`crate::window_requests::raise`]), and the
+    /// dashboard is the only thing that performs one ([`crate::gui::app_window::raise`]) — a
+    /// launch raises the window through the instance's own dashboard, never itself, so neither a
+    /// message on the product's own channel bus nor a reopen of the application may reach either,
+    /// nor the iced calls they are built on.
     ///
     /// It is a source scan, not a proof: line comments are skipped, block comments are not, and
     /// the patterns are spelled split so this table does not match itself.
     #[test]
-    fn nothing_but_a_gesture_raises_the_window() {
+    fn only_a_gesture_or_a_launch_raises_the_window() {
         const WINDOW: &[&str] = &["src/gui/app_window.rs"];
         let patterns = [
             (concat!("window_requests::", "show()"), &["src/tray.rs"][..]),
-            (concat!("app_window::", "show()"), &["src/gui/mod.rs"][..]),
+            (
+                concat!("window_requests::", "raise()"),
+                &["src/db/ipc.rs"][..],
+            ),
+            (concat!("app_window::", "raise()"), &["src/gui/mod.rs"][..]),
             (concat!("Mode::", "Windowed"), WINDOW),
             (concat!("gain_", "focus"), WINDOW),
         ];
@@ -2463,11 +2468,11 @@ mod tests {
         }
         assert!(
             violations.is_empty(),
-            "the window comes up on a user's gesture alone — the tray icon's click, and the \
-             dashboard's boot rescue when a hidden window has no tray to bring it back. A launch \
-             of the executable must not raise it (a keepalive automation's start branch, an \
-             agent's restart and a script's \"open the app\" all do nothing), and neither must \
-             the service channel or the platform's reopen.\n{}",
+            "the window comes up on a user's gesture or on a second launch of the product, and \
+             nothing else: the tray icon's click, the dashboard's boot rescue when a hidden window \
+             has no tray to bring it back, and a launch asking the running copy — which raises it \
+             through the instance's own dashboard, never from the launching process. A reopen of \
+             the application must not raise it, and neither must a message on the channel bus.\n{}",
             violations.join("\n")
         );
     }

@@ -137,8 +137,8 @@ pub(crate) mod runtime_events;
 // The macOS menu bar / Windows notification area icon, its click and quit menu.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod tray;
-// The ways into the window from outside it, and the product's one in-app quit.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+// The ways into the window from outside it — the tray, a second launch — and the product's one
+// in-app quit.
 pub mod window_requests;
 
 // The operation channel a `mahbot` command line carries into the live instance.

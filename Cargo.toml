@@ -414,13 +414,15 @@ dispatch2 = "0.3"
 atspi = { version = "0.30", default-features = false, features = ["proxies", "wrappers", "tokio"] }
 enigo = { version = "0.6", default-features = false, features = ["x11rb"] }
 # The `screensaver` feature adds the screen-saver extension's idle time — how long
-# since the X server last saw input, read by `user_activity::os_idle`. The same client
-# reads the desktop's `_NET_WORKAREA`, which caps a fresh window's size (`gui::screen`).
+# since the X server last saw input, read by `user_activity::os_idle`. `randr` is the
+# monitor list and each monitor's rectangle (`gui::screen`), and the same client reads
+# the desktop's `_NET_WORKAREA`, which caps a fresh window's size. Both are already in
+# the graph through `enigo` and `winit`; naming them keeps that from being an accident.
 # 0.14 is out, but every consumer this tree has still asks for 0.13: `enigo` (input),
 # `winit` (windowing), `softbuffer` (iced's software renderer) and `clipboard_x11`
 # (iced's clipboard). Moving alone would put two majors of the same client in one
 # process, so this waits for them.
-x11rb = { version = "0.13", features = ["screensaver"] }
+x11rb = { version = "0.13", features = ["randr", "screensaver"] }
 # `atspi` 0.30 — the newest release of the accessibility crate — is built on zbus 5,
 # so this stays one generation behind D-Bus's own newest (6) for as long as that
 # crate does; the AT-SPI proxies and this client must share one connection type.

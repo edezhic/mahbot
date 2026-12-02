@@ -9,9 +9,9 @@
 //! The same socket carries three request shapes, all length-prefixed JSON (`[u32 LE
 //! payload_len][payload]`): a diagnostic query (`IpcRequest` with no `call`, answered with
 //! `QueryResponse`); a command-line operation (any family [`crate::cli`] publishes, which adds
-//! `call` and names its family's protocol value in `store`, answered with `CallReply`); and, where
-//! the window can be hidden (macOS, Windows), a second launch asking whether the copy is taking
-//! launches — nothing of the product raises the window on a launch (see
+//! `call` and names its family's protocol value in `store`, answered with `CallReply`); and a
+//! second launch asking the running copy to bring its window forward (answered with a
+//! `QueryResponse` whose `error` is the one line the launch prints — see
 //! [`crate::window_requests`]).
 //!
 //! The compatibility rule is why the operation rides the old frame: an operation frame carries a
@@ -257,20 +257,12 @@ pub(crate) const CALL_STORES: &[&str] = &[
 ];
 
 /// The store value a second launch's frame names: not a store, and nothing is queried — the frame
-/// asks whether this copy is taking launches, and nothing of the product raises the window on a
-/// launch (see [`crate::window_requests`]). A product that does not know the value refuses it,
-/// which the caller reads as "not taken" — so a launch of an older build cannot raise this copy's
-/// window either, its frame naming the retired `window` value instead.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-const LAUNCH_STORE: &str = "launch";
-
-/// The answer a launch probe gets when the socket could not be restricted to the instance's own
-/// user: the fail-closed rule stated for this request.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-const LAUNCH_UNRESTRICTED_ANSWER: &str = concat!(
-    "the command-line channel could not be restricted to this machine's own user, so a launch ",
-    "is not taken through it"
-);
+/// asks this copy to bring its window forward (see [`crate::window_requests`]). A new value rather
+/// than the old `launch` one: an older copy answered that value "taken" while raising nothing, and
+/// a launch must never read that as a window coming forward. A product that does not know
+/// `"raise"` refuses it as an unknown store, which the launch reports as a window that could not
+/// be brought forward — the honest answer.
+const RAISE_STORE: &str = "raise";
 
 /// One command-line operation: the tool the frontend addressed and its arguments.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -412,7 +404,6 @@ fn response_error(msg: &str) -> QueryResponse {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn response_ok() -> QueryResponse {
     QueryResponse {
         columns: Vec::new(),
@@ -440,12 +431,19 @@ fn malformed_response(e: impl std::fmt::Display) -> QueryResponse {
     response_error(&format!("malformed IPC request: {e}"))
 }
 
+/// Why an endpoint that could not be restricted to this machine's own user serves no operations: the
+/// channel can carry a side effect, and a query cannot.
+const UNRESTRICTED_CHANNEL: &str =
+    "the command-line channel could not be restricted to this machine's own user";
+
 /// The answer when the socket could not be restricted to the instance's own user: operations are
 /// refused while diagnostic queries keep working.
-const UNRESTRICTED_SOCKET_ANSWER: &str = concat!(
-    "the command-line channel could not be restricted to this machine's own user, so ",
-    "operations are not served through it (diagnostic queries are unaffected)"
-);
+fn unrestricted_answer() -> String {
+    format!(
+        "{UNRESTRICTED_CHANNEL}, so operations are not served through it (diagnostic queries are \
+         unaffected)"
+    )
+}
 
 async fn handle_connection(
     mut stream: LocalSocketStream,
@@ -462,19 +460,22 @@ async fn handle_connection(
         }
     };
 
-    // A second launch of the product: its one frame asks whether this copy is taking launches.
-    // Nothing is asked of the interface and nothing is raised — a launch never brings the window
-    // up (see `crate::window_requests`) — so the answer only says whether the launch is answered
-    // as "already running" or refused: served on a channel restricted to the instance's own user,
-    // and not while a drain or exit is under way.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    if req.store == LAUNCH_STORE {
+    // A second launch of the product asks this copy to bring its window forward (see
+    // `crate::window_requests`). Served on a channel restricted to the instance's own user, and
+    // not while a drain or exit is under way; every other answer is the one line the launch
+    // prints, so it says what happened instead of guessing.
+    if req.store == RAISE_STORE {
         let resp = if !serve_calls {
-            response_error(LAUNCH_UNRESTRICTED_ANSWER)
+            response_error(&raise_line(UNRESTRICTED_CHANNEL))
         } else if crate::shutdown::aborting() {
-            response_error("the product is shutting down, so this launch was not taken")
+            response_error(&raise_line(crate::window_requests::SHUTTING_DOWN))
+        } else if !crate::window_requests::windowed() {
+            response_error(&service_line())
         } else {
-            response_ok()
+            match crate::window_requests::raise().await {
+                Ok(()) => response_ok(),
+                Err(reason) => response_error(&raise_line(&reason)),
+            }
         };
         write_json_frame(&mut stream, &resp).await?;
         return Ok(());
@@ -500,7 +501,7 @@ async fn handle_connection(
         let reply = if serve_calls {
             crate::cli::instance::execute(call).await
         } else {
-            CallReply::unavailable(UNRESTRICTED_SOCKET_ANSWER)
+            CallReply::unavailable(unrestricted_answer())
         };
         write_json_frame(&mut stream, &reply).await?;
         return Ok(());
@@ -930,52 +931,113 @@ fn read_frame_sync(stream: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> 
     Ok(payload)
 }
 
-/// Ask the running instance whether it is taking launches — the one request a second launch of
-/// the product makes (see `main`). It asks nothing else: no launch raises the window (see
-/// `crate::window_requests`).
+/// Ask the running instance to bring its window forward — the one request a second launch of the
+/// product makes (see `main`). `Ok` means the window came forward; `Err` is the complete one-line
+/// sentence the launch prints, either the instance's own answer or, when the exchange did not
+/// produce one, the fact that it did not answer.
 ///
-/// A single short attempt with no retry: this runs at startup, before any interface exists in
-/// this process, and `false` means the instance has not bound the endpoint yet (a boot or an
-/// update hand-off under way), stopped answering, is shutting down, or does not serve the
-/// request at all. The caller then answers the launch with the refusal, as it always has.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-#[must_use]
-pub fn launch_taken(storage_root: &Path) -> bool {
-    /// Bound on the whole exchange: the instance either answers at once or is not there to,
-    /// and a launch must not wait on one that never will.
-    const WAIT: Duration = Duration::from_secs(2);
+/// A single short attempt with no retry: this runs at startup, before any interface exists in this
+/// process, and a raise is answered at once — an instance still booting, one that stopped
+/// answering, one shutting down, or one that does not know the request at all has nothing to
+/// report but silence, and a launch must not wait on it.
+pub fn raise_window(storage_root: &Path) -> Result<(), String> {
+    /// Bound on the whole exchange: a raise is answered at once or the instance is not there to
+    /// answer, and a launch must not wait on one that never will. It outlasts the instance's own
+    /// wait for its interface, so a raise the interface answered late is still the instance's
+    /// answer rather than this bound's "it did not answer".
+    const WAIT: Duration =
+        crate::window_requests::ANSWER_WAIT.saturating_add(Duration::from_secs(2));
 
+    raise_window_within(storage_root, WAIT)
+}
+
+/// [`raise_window`] with the launch's own bound named, so a test does not have to sit out the real
+/// one to see what a silent instance produces.
+fn raise_window_within(storage_root: &Path, wait: Duration) -> Result<(), String> {
     // The exchange runs on a thread of its own so the wait has a bound everywhere: a Windows
     // named pipe carries no I/O timeout at all (see `ipc_query_sync_once`), and an instance
     // that took the frame but stopped answering must not hang the launch.
     let (sent, answer) = std::sync::mpsc::channel();
     let root = storage_root.to_path_buf();
     let spawned = std::thread::Builder::new()
-        .name("launch-probe".to_string())
+        .name("launch-raise".to_string())
         .spawn(move || {
-            let _ = sent.send(ask_launch_taken(&root));
+            let _ = sent.send(ask_raise(&root));
         });
     if spawned.is_err() {
-        return false;
+        return Err(raise_line(crate::window_requests::NO_ANSWER));
     }
-    answer.recv_timeout(WAIT).unwrap_or(false)
+    answer
+        .recv_timeout(wait)
+        .unwrap_or_else(|_| Err(raise_line(crate::window_requests::NO_ANSWER)))
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn ask_launch_taken(storage_root: &Path) -> bool {
+/// The launch's one line for a window that did not come forward, around the reason it did not.
+fn raise_line(reason: &str) -> String {
+    format!("MahBot is already running, but its window could not be brought forward: {reason}.")
+}
+
+/// The launch's line for a running copy that has no window at all — a service. Not a failed raise:
+/// the launch is told what it found, but it still did not get a window, so it leaves through the
+/// refusal channel (the `not-raised:` word, exit 1, a box on Windows).
+fn service_line() -> String {
+    format!(
+        "MahBot is already running as a service — {}.",
+        crate::window_requests::NO_WINDOW
+    )
+}
+
+fn ask_raise(storage_root: &Path) -> Result<(), String> {
     let Ok(mut stream) = connect_sync(storage_root) else {
-        return false;
+        return Err(raise_line(crate::window_requests::NO_ANSWER));
     };
+    #[cfg(windows)]
+    grant_foreground(&stream);
     let request = IpcRequest {
-        store: LAUNCH_STORE.to_string(),
+        store: RAISE_STORE.to_string(),
         sql: String::new(),
         params: Vec::new(),
         call: None,
     };
     let Ok(payload) = exchange_sync(&mut stream, &request) else {
-        return false;
+        return Err(raise_line(crate::window_requests::NO_ANSWER));
     };
-    serde_json::from_slice::<QueryResponse>(&payload).is_ok_and(|response| response.error.is_none())
+    let Ok(response) = serde_json::from_slice::<QueryResponse>(&payload) else {
+        return Err(raise_line(crate::window_requests::NO_ANSWER));
+    };
+    // The instance's own answer is the whole sentence: no error means the window came forward.
+    match response.error {
+        // A copy that does not know the request answers as an unknown store — an older build,
+        // which cannot bring its window forward at all. Say that rather than its parser's wording.
+        Some(reason) if reason.contains(&format!("unknown store '{RAISE_STORE}'")) => {
+            Err(raise_line("that copy is an older build"))
+        }
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
+}
+
+/// Hand the running instance the foreground right, and only it.
+///
+/// Windows refuses a foreground change from a process that does not already own the foreground.
+/// The one process that may hand the right over is this launch — the one the user just started —
+/// and the process it belongs to is the connection's own peer, which the pipe reports. Naming it
+/// is the whole grant: `ASFW_ANY` would hand the same right to every process on the machine.
+#[cfg(windows)]
+fn grant_foreground(stream: &interprocess::local_socket::Stream) {
+    use interprocess::local_socket::traits::StreamCommon as _;
+    use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+
+    // A peer whose pid cannot be read costs only the grant: the raise is still asked for, and its
+    // answer says whether the platform let it happen. The grant lasts until the user's next input.
+    let Ok(creds) = stream.peer_creds() else {
+        return;
+    };
+    let Some(pid) = creds.pid() else {
+        return;
+    };
+    // SAFETY: no pointers; the call only grants the foreground right to that one process.
+    let _ = unsafe { AllowSetForegroundWindow(pid) };
 }
 
 pub(crate) enum CallAttempt {
@@ -1347,13 +1409,17 @@ mod tests {
     }
 
     /// A hand-rolled listener for the client tests below: it accepts EVERY connection, reads one
-    /// request frame, then answers after `answer_after` — or never, when that is `None` (the
-    /// instance that took the query and went quiet). Streams are held, connections counted so a
-    /// test can prove a taken query was not sent again, and the stop signal (or the listener's
-    /// drop) ends it. No store is involved.
-    fn slow_listener(
+    /// request frame, then answers with `answer` after its delay — or never, when there is nothing
+    /// to answer with (the instance that took the request and went quiet). Streams are held,
+    /// connections counted so a test can prove a taken request was not sent again, and the stop
+    /// signal (or the listener's drop) ends it. No store is involved.
+    ///
+    /// It binds before returning, so a client that makes one attempt finds it — on Unix where the
+    /// socket is a file, and on Windows where the endpoint is a named pipe that no path test can
+    /// see.
+    fn test_listener(
         root: &Path,
-        answer_after: Option<Duration>,
+        answer: Option<(Duration, QueryResponse)>,
     ) -> (
         std::thread::JoinHandle<()>,
         std::sync::mpsc::Sender<()>,
@@ -1365,6 +1431,7 @@ mod tests {
         let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let accepted_in_server = accepted.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let (bound_tx, bound_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let name = socket
                 .as_path()
@@ -1380,21 +1447,16 @@ mod tests {
             listener
                 .set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)
                 .expect("nonblocking accept");
+            let _ = bound_tx.send(());
             let mut held = Vec::new();
             loop {
                 match listener.accept() {
                     Ok(mut stream) => {
                         accepted_in_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let _ = read_frame_sync(&mut stream);
-                        if let Some(after) = answer_after {
-                            std::thread::sleep(after);
-                            let body = serde_json::to_vec(&QueryResponse {
-                                columns: vec!["COUNT(*)".to_string()],
-                                rows: vec![vec![WireValue::Integer(1)]],
-                                error: None,
-                                truncated: false,
-                            })
-                            .expect("serialize the answer");
+                        if let Some((after, response)) = &answer {
+                            std::thread::sleep(*after);
+                            let body = serde_json::to_vec(response).expect("serialize the answer");
                             let _ = write_frame_sync(&mut stream, &body);
                         }
                         held.push(stream);
@@ -1408,7 +1470,18 @@ mod tests {
                 }
             }
         });
+        bound_rx.recv().expect("the listener thread must bind");
         (server, stop_tx, accepted)
+    }
+
+    /// The answer the query client tests expect: one counted row.
+    fn counted_answer() -> QueryResponse {
+        QueryResponse {
+            columns: vec!["COUNT(*)".to_string()],
+            rows: vec![vec![WireValue::Integer(1)]],
+            error: None,
+            truncated: false,
+        }
     }
 
     /// A spent budget is reported, never raced against: with the limit at zero the
@@ -1422,7 +1495,7 @@ mod tests {
     async fn a_spent_budget_never_reaches_the_instance() {
         let _env = crate::util::test::set_env_var(crate::db::read_limit::ENV, Some("0"));
         let dir = tempfile::TempDir::new().expect("temp dir for the socket");
-        let (server, stop, accepted) = slow_listener(dir.path(), None);
+        let (server, stop, accepted) = test_listener(dir.path(), None);
 
         let budget = crate::db::read_limit::Budget::start();
         let read = crate::db::read_limit::Read::over_channel("logs", &budget);
@@ -1465,7 +1538,10 @@ mod tests {
     async fn a_slow_but_alive_instance_answers_inside_the_read_limit() {
         let _env = crate::util::test::set_env_var(crate::db::read_limit::ENV, Some("5"));
         let dir = tempfile::TempDir::new().expect("temp dir for the socket");
-        let (server, stop, _accepted) = slow_listener(dir.path(), Some(Duration::from_millis(700)));
+        let (server, stop, _accepted) = test_listener(
+            dir.path(),
+            Some((Duration::from_millis(700), counted_answer())),
+        );
 
         let budget = crate::db::read_limit::Budget::start();
         let read = crate::db::read_limit::Read::over_channel("logs", &budget);
@@ -1499,7 +1575,7 @@ mod tests {
     async fn a_query_a_silent_instance_took_fails_with_the_read_limit_and_is_not_resent() {
         let _env = crate::util::test::set_env_var(crate::db::read_limit::ENV, Some("1"));
         let dir = tempfile::TempDir::new().expect("temp dir for the socket");
-        let (server, stop, accepted) = slow_listener(dir.path(), None);
+        let (server, stop, accepted) = test_listener(dir.path(), None);
 
         let budget = crate::db::read_limit::Budget::start();
         let read = crate::db::read_limit::Read::over_channel("logs", &budget);
@@ -1551,7 +1627,7 @@ mod tests {
     fn a_silent_instance_fails_the_sync_config_read_with_the_read_limit() {
         let _env = crate::util::test::set_env_var(crate::db::read_limit::ENV, Some("1"));
         let dir = tempfile::TempDir::new().expect("temp dir for the socket");
-        let (server, stop, accepted) = slow_listener(dir.path(), None);
+        let (server, stop, accepted) = test_listener(dir.path(), None);
 
         let budget = crate::db::read_limit::Budget::start();
         let read = crate::db::read_limit::Read::over_channel("config", &budget);
@@ -1764,5 +1840,100 @@ mod tests {
         crate::agent::message_router::unregister_agent(&assistant);
         listener.abort();
         let _ = listener.await;
+    }
+
+    /// A launch that finds a service is told exactly that — there is no window to bring forward,
+    /// which is neither a window that came forward nor a failure of the product.
+    // `drain`: the answer depends on no drain being under way. `window_requests`: the answer is
+    // "a service" only while no test has installed the window layer.
+    #[serial_test::serial(drain, window_requests)]
+    // The client below is the launch's own blocking one: it must not starve the listener of the
+    // runtime thread it answers on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_that_finds_a_service_is_told_there_is_no_window() {
+        let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
+        let root = dir.path().to_path_buf();
+        let listener_root = root.clone();
+        let listener = tokio::spawn(async move {
+            crate::db::ipc::run_ipc_listener(&listener_root, std::sync::Arc::new(store)).await;
+        });
+        // The launch makes one attempt, so the server must be there before it asks. Connecting is
+        // the one probe both platforms share — on Windows the endpoint is a named pipe, which no
+        // path test can see — and a probe the listener cannot read a frame from is a connection it
+        // simply drops.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while connect_sync(&root).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the test listener never bound its socket"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut stream = connect_sync(&root).expect("the listener must be reachable");
+        let request = IpcRequest {
+            store: RAISE_STORE.to_string(),
+            sql: String::new(),
+            params: Vec::new(),
+            call: None,
+        };
+        let payload = exchange_sync(&mut stream, &request).expect("the listener must answer");
+        let response: QueryResponse = serde_json::from_slice(&payload).expect("a query answer");
+        let sentence = response.error.expect("a service has no window to raise");
+        assert!(
+            sentence.contains("as a service") && sentence.contains("no window"),
+            "the launch is told what it found: {sentence}"
+        );
+
+        listener.abort();
+        let _ = listener.await;
+    }
+
+    /// A launch reads the running copy's own answer as the whole outcome: no error is a window
+    /// that came forward, an error is the sentence it prints — and a copy that does not know the
+    /// request at all is named as the older build it is, not as its parser's wording.
+    #[test]
+    fn a_launch_reads_the_instances_answer() {
+        for (response, expected) in [
+            (response_ok(), None),
+            (
+                response_error(
+                    "MahBot is already running as a service — there is no window to bring forward.",
+                ),
+                Some("as a service"),
+            ),
+            (
+                response_error("unknown store 'raise' (expected \"core\" or \"logs\")"),
+                Some("older build"),
+            ),
+        ] {
+            let dir = tempfile::TempDir::new().expect("temp dir for the socket");
+            let (server, stop, _accepted) =
+                test_listener(dir.path(), Some((Duration::ZERO, response)));
+            let outcome = raise_window(dir.path());
+            let _ = stop.send(());
+            server.join().expect("the listener thread must end");
+            match (outcome, expected) {
+                (Ok(()), None) => {}
+                (Err(sentence), Some(fragment)) => assert!(
+                    sentence.contains(fragment),
+                    "the launch prints the instance's own answer: {sentence}"
+                ),
+                (outcome, expected) => {
+                    panic!("expected {expected:?}, got {outcome:?}")
+                }
+            }
+        }
+    }
+
+    /// An instance that took the request and went quiet never reads as a window that came forward.
+    #[test]
+    fn a_silent_instance_does_not_claim_the_window_came_forward() {
+        let dir = tempfile::TempDir::new().expect("temp dir for the socket");
+        let (server, stop, _accepted) = test_listener(dir.path(), None);
+        let outcome = raise_window_within(dir.path(), Duration::from_millis(100));
+        let _ = stop.send(());
+        server.join().expect("the listener thread must end");
+        assert_eq!(outcome, Err(raise_line(crate::window_requests::NO_ANSWER)));
     }
 }
