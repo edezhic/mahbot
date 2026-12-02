@@ -30,6 +30,7 @@ pub(crate) mod markdown_breaks;
 pub(crate) mod media_markers;
 pub(crate) mod menus;
 pub(crate) mod pasteboard;
+pub(crate) mod provider_picker;
 pub(crate) mod pulse;
 pub(crate) mod running;
 /// The desktop a window opens on: the monitors it must land on and the work area that bounds it
@@ -420,6 +421,11 @@ pub enum Message {
     Sessions(sessions::SessionsMessage),
     Automations(automations::AutomationsMessage),
     RunningAgents(running::RunningMessage),
+    /// The whole-window provider picker (fresh install, no provider configured).
+    ProviderPicker(provider_picker::Message),
+    /// The provider gate's tick: it opens the picker when nothing is configured and closes it once
+    /// something is, so a provider configured or removed by another route applies to the window.
+    ProviderCheck,
     /// Diff modal overlay, not a page — named so around the removed `Page::Diff` variant.
     DiffModal(diff::DiffMessage),
     /// The read-only foreign commit view's own messages. Routing is by origin, not by what is
@@ -469,11 +475,41 @@ impl Message {
         match self {
             Message::Board(board::BoardMessage::LinkClicked(url))
             | Message::Sessions(sessions::SessionsMessage::LinkClicked(url))
+            | Message::ProviderPicker(provider_picker::Message::LinkClicked(url))
             | Message::Settings(settings::SettingsMessage::WorkspaceMsg(
                 workspaces::WorkspacesMessage::LinkClicked(url),
             )) => Some(url.as_str()),
             _ => None,
         }
+    }
+
+    /// Whether this message comes from a surface the provider picker covers — the rail, the footer,
+    /// a dashboard dialog, a global shortcut. Such a message is dropped while the picker is up.
+    /// Everything else still runs: boot and task results fill the pages the picker hides, so the
+    /// window is ready the moment a choice closes it.
+    ///
+    /// Obligation: every new rail, footer, dialog or global-shortcut message belongs in this list.
+    /// The picker already hides those surfaces and drops their subscriptions (see `subscription`),
+    /// so this is the backstop for a task created before it opened. A blacklist rather than an
+    /// allow-list: a page namespace (`Home`, `Git`) carries both the actions listed here and the
+    /// results that must keep filling the hidden pages, and dropping a result loses state.
+    fn is_covered_by_picker(&self) -> bool {
+        matches!(
+            self,
+            Message::Navigation(_)
+                | Message::FocusSearch
+                | Message::OpenLogs
+                | Message::OpenSessions
+                | Message::EscapePressed
+                | Message::Toggle(_)
+                | Message::WorkspacePick(_)
+                | Message::UpdateBot
+                | Message::ConfirmUpdate
+                | Message::CancelUpdate
+                | Message::OpenDiffModal(_)
+                | Message::CloseDiffModal
+                | Message::Git(git::GitMessage::OpenModal | git::GitMessage::Sync)
+        )
     }
 }
 
@@ -818,6 +854,9 @@ pub struct Dashboard {
     /// The update starts only on [`Message::ConfirmUpdate`], so dismissing leaves the system
     /// untouched.
     show_update_confirm: bool,
+    /// The provider picker while it covers the window (`None` once a provider is configured):
+    /// nothing behind it is reachable until a choice is stored.
+    provider_picker: Option<provider_picker::State>,
     /// The work item awaiting manual-stop confirmation, while the Running Agents dialog shows;
     /// the stop runs on [`running::RunningMessage::StopConfirmed`], whose message carries the key.
     pending_stop: Option<running::StopTarget>,
@@ -867,6 +906,7 @@ impl Dashboard {
             exit_requested_during_update: false,
             draining: false,
             show_update_confirm: false,
+            provider_picker: None,
             pending_stop: None,
             running_expanded: HashSet::new(),
             logs_state: logs::LogsState::new(),
@@ -902,15 +942,16 @@ impl Dashboard {
                 // persisted composer draft; never by a workspace selection.
                 let open_chat = self.home_state.open().map(Message::Home);
 
-                // The Home chat runs the Phase-1 scripted onboarding while no LLM provider is
-                // configured (and the Phase-2 Assistant kickoff once one is), so no boot redirect
-                // to Settings. A trimmed non-empty key counts as set — `provider_key()` collapses
-                // empty/whitespace to None — and so does an active custom endpoint.
+                // A fresh install has no provider yet: the window opens on the provider picker
+                // (see `sync_provider_gate`), which covers every page until a choice is stored.
+                // The chat and the board still load underneath, so they are ready when it closes.
+                let provider_gate = self.sync_provider_gate();
                 Task::batch([
                     refresh_logs.map(Message::Logs),
                     refresh_board.map(Message::Board),
                     boot_workspaces,
                     open_chat,
+                    provider_gate,
                 ])
             }
             Err(e) => {
@@ -1103,6 +1144,9 @@ impl Dashboard {
     }
 
     pub fn title(&self) -> String {
+        if self.provider_picker_open() {
+            return "MahBot — Set up a provider".to_string();
+        }
         let page_name = self.page.label();
         format!("MahBot — {page_name}")
     }
@@ -1503,6 +1547,12 @@ impl Dashboard {
             }
         }
 
+        // The provider picker covers the window, so a message only a covered surface can produce is
+        // dropped; boot, task results and the picker's own still run (see `is_covered_by_picker`).
+        if self.provider_picker_open() && message.is_covered_by_picker() {
+            return Task::none();
+        }
+
         match message {
             Message::Boot(result) => {
                 // An exit requested while the boot was writing the stores takes effect now: the
@@ -1522,6 +1572,22 @@ impl Dashboard {
                 // The boot hung past [`BOOT_EXIT_WAIT`]: the waiting exit ends the
                 // process anyway.
                 self.save_and_exit()
+            }
+            Message::ProviderCheck => self.sync_provider_gate(),
+            // The picker's heading is the window's drag handle.
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            Message::ProviderPicker(provider_picker::Message::DragWindow) => drag_window(),
+            Message::ProviderPicker(message) => {
+                let Some(picker) = self.provider_picker.as_mut() else {
+                    return Task::none();
+                };
+                let task = picker.update(message).map(Message::ProviderPicker);
+                // A stored choice closes the picker and starts the onboarding's second step at
+                // once, rather than waiting for the next gate tick to notice.
+                if picker.is_done() {
+                    return Task::batch([task, self.sync_provider_gate()]);
+                }
+                task
             }
             Message::BootWorkspaces {
                 workspaces,
@@ -1556,7 +1622,7 @@ impl Dashboard {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Message::WindowAction(action) => match action {
                 // The window follows the pointer for the rest of the gesture.
-                WindowAction::Drag => iced::window::latest().and_then(iced::window::drag),
+                WindowAction::Drag => drag_window(),
                 // Where it cannot hide — the splash, a failed boot — the control quits
                 // instead (`close_window`).
                 WindowAction::Close => self.close_window(),
@@ -2278,14 +2344,48 @@ impl Dashboard {
 
     /// Whether a dashboard-level overlay modal is open over the current page. Gates the
     /// editor's keyboard ownership and the rail-replacing shortcuts: the overlay covers
-    /// the rail, so those keys do nothing from under one. The board ticket modal is not
-    /// included (it renders inside the Home page content, never the global overlay
-    /// stack), and neither is `pending_stop` (rendered inside the Running Agents body).
+    /// the rail, so those keys do nothing from under one. The provider picker is one of them —
+    /// it covers the whole window. The board ticket modal is not included (it renders inside the
+    /// Home page content, never the global overlay stack), and neither is `pending_stop`
+    /// (rendered inside the Running Agents body).
     fn overlay_modal_open(&self) -> bool {
-        self.foreign_workspace.is_some()
+        self.provider_picker_open()
+            || self.foreign_workspace.is_some()
             || self.show_diff_modal
             || self.show_update_confirm
             || self.git_state.is_modal_open()
+    }
+
+    /// Whether the provider picker covers the window: no rail, no footer, no page and no shortcut
+    /// behind it is reachable until a choice is stored.
+    fn provider_picker_open(&self) -> bool {
+        self.provider_picker.is_some()
+    }
+
+    /// Keep the provider picker in step with the configuration, which is the one truth: the picker
+    /// is the provider entry, so it opens while nothing is configured and closes once something is
+    /// — a provider configured by the command line or the assistant's setup action while the window
+    /// is open closes it too, and the onboarding's second step follows.
+    fn sync_provider_gate(&mut self) -> Task<Message> {
+        // A store in flight is about to settle the configuration; reading the rows it mirrors one
+        // by one would close the picker on a half-applied choice.
+        if self
+            .provider_picker
+            .as_ref()
+            .is_some_and(provider_picker::State::is_saving)
+        {
+            return Task::none();
+        }
+        if crate::config::provider_configured() {
+            if self.provider_picker.take().is_some() {
+                return home::onboarding_kickoff_task().map(|_| Message::Nop);
+            }
+            return Task::none();
+        }
+        if self.provider_picker.is_none() {
+            self.provider_picker = Some(provider_picker::State::new());
+        }
+        Task::none()
     }
 
     /// The Home page: the chat, and the ticket column beside it while the board has a
@@ -2346,6 +2446,7 @@ impl Dashboard {
                 .center_x(Length::Fill)
                 .center_y(Length::Fill)
                 .into(),
+                true,
             );
         }
 
@@ -2369,7 +2470,14 @@ impl Dashboard {
                 .center_x(Length::Fill)
                 .center_y(Length::Fill)
                 .into(),
+                true,
             );
+        }
+
+        // A fresh install opens on the provider picker: it covers the whole window — no rail, no
+        // footer, no chat — and only the window's own close control stays reachable.
+        if let Some(picker) = &self.provider_picker {
+            return Self::window_chrome(picker.view().map(Message::ProviderPicker), false);
         }
 
         let footer_hidden = self.footer_hidden();
@@ -2749,6 +2857,13 @@ impl Dashboard {
         if !self.ready {
             return always_on;
         }
+        // The provider picker covers the window: no page's subscription — an editor shortcut, a
+        // page tick — may act on a surface nobody can see. Only the gate and the window's own
+        // events stay live; the page streams re-subscribe once the picker closes, though the chat
+        // broadcast does not replay what arrived while it was down.
+        if self.provider_picker_open() {
+            return iced::Subscription::batch([always_on, provider_gate_tick()]);
+        }
         iced::Subscription::batch([
             always_on,
             keyboard::listen().filter_map(|event| {
@@ -2795,6 +2910,9 @@ impl Dashboard {
             // commit-only changes.
             iced::time::every(git::REMOTE_REFRESH_INTERVAL)
                 .map(|_| Message::Git(git::GitMessage::PeriodicSyncTick)),
+            // The provider gate: the picker opens while nothing is configured and closes once
+            // something is, whichever route configured or removed it.
+            provider_gate_tick(),
             // Board tickets from CDC deltas instead of a 1s full re-poll.
             iced::Subscription::run(board_change_subscription),
             // Workspaces change-stream subscription: a full map reload whenever a workspaces row
@@ -2850,6 +2968,21 @@ fn record_exit_route(route: Option<&'static str>) {
     if let Some(route) = route {
         crate::shutdown::record_exit_trigger(route);
     }
+}
+
+/// The provider gate's clock (see [`Dashboard::sync_provider_gate`]): frequent enough that a
+/// provider configured or removed elsewhere reaches the window within a second.
+const PROVIDER_GATE_INTERVAL: Duration = Duration::from_secs(1);
+
+fn provider_gate_tick() -> iced::Subscription<Message> {
+    iced::time::every(PROVIDER_GATE_INTERVAL).map(|_| Message::ProviderCheck)
+}
+
+/// The window follows the pointer for the rest of the gesture: the shared action behind the rail,
+/// the splash's chrome and the provider picker's heading.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn drag_window() -> Task<Message> {
+    iced::window::latest().and_then(iced::window::drag)
 }
 
 /// Turns an ordinary platform quit — one of the asks [`Message::QuitRequested`] names — into
@@ -3255,15 +3388,27 @@ impl Dashboard {
         col
     }
 
-    /// A view with no rail — the start-up splash, a failed boot — with the window's own chrome
-    /// above it: its control at the top, the whole surface draggable.
-    fn window_chrome(view: Element<'_, Message>) -> Element<'_, Message> {
+    /// A view with no rail — the start-up splash, a failed boot, the provider picker — with the
+    /// window's own chrome above it: its control at the top. `draggable` adds the whole-surface
+    /// drag area the splash wants; the picker, full of fields, keeps presses for carets and drags
+    /// by its heading instead.
+    fn window_chrome(view: Element<'_, Message>, draggable: bool) -> Element<'_, Message> {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        return view;
+        {
+            let _ = draggable;
+            return view;
+        }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        mouse_area(column![Self::chrome_window_control(), view])
-            .on_press(Message::WindowAction(WindowAction::Drag))
-            .into()
+        {
+            let chrome = column![Self::chrome_window_control(), view];
+            if draggable {
+                mouse_area(chrome)
+                    .on_press(Message::WindowAction(WindowAction::Drag))
+                    .into()
+            } else {
+                chrome.into()
+            }
+        }
     }
 
     /// The window's one control, built like the rail's entries. `glyph` is what the press does
@@ -5000,6 +5145,114 @@ mod tests {
             dash.home_state.history_generation(),
             generation.wrapping_add(1),
             "opening the app must issue the conversation's load"
+        );
+    }
+
+    /// The provider picker covers the window: the rail, the shortcuts and the dashboard's own
+    /// dialogs behind it do nothing while it is up, and its own messages still reach it.
+    #[test]
+    fn the_provider_picker_covers_the_pages_behind_it() {
+        let mut dash = ready_dashboard();
+        dash.provider_picker = Some(provider_picker::State::new());
+
+        for message in [
+            Message::Navigation(Page::Logs),
+            Message::OpenLogs,
+            Message::OpenSessions,
+            Message::FocusSearch,
+            Message::EscapePressed,
+        ] {
+            drop(dash.update(message));
+            assert_eq!(dash.page, Page::Home, "the picker blocks it");
+        }
+        assert!(dash.provider_picker_open(), "the picker is still up");
+
+        drop(
+            dash.update(Message::ProviderPicker(provider_picker::Message::Select(
+                provider_picker::Choice::Custom,
+            ))),
+        );
+        assert!(
+            dash.provider_picker_open(),
+            "the picker's own messages are handled"
+        );
+    }
+
+    /// The gate follows the configuration: no provider opens the picker, a configured one closes
+    /// it — whichever route configured or removed it.
+    #[test]
+    #[serial_test::serial(config_persist)]
+    fn the_provider_gate_follows_the_configuration() {
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        let _ = crate::config::CONFIG.set_string_field(crate::config::CONFIG_KEY_PROVIDER_KEY, "");
+        let _ =
+            crate::config::CONFIG.set_string_field(crate::config::CONFIG_KEY_PROVIDER_ENDPOINT, "");
+        let mut dash = ready_dashboard();
+
+        drop(dash.sync_provider_gate());
+        assert!(dash.provider_picker_open(), "no provider opens the picker");
+
+        let _ = crate::config::CONFIG
+            .set_string_field(crate::config::CONFIG_KEY_PROVIDER_KEY, "sk-test");
+        drop(dash.sync_provider_gate());
+        assert!(
+            !dash.provider_picker_open(),
+            "a configured provider closes it"
+        );
+    }
+
+    /// A boot with no provider opens the picker on the spot: a fresh install never shows a chat.
+    #[tokio::test]
+    #[serial_test::serial(config_persist)]
+    async fn a_boot_without_a_provider_opens_the_picker() {
+        let (log_store, _logs_dir) = crate::open_test_store!(LogStore, "logs");
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        let _ = crate::config::CONFIG.set_string_field(crate::config::CONFIG_KEY_PROVIDER_KEY, "");
+        let _ =
+            crate::config::CONFIG.set_string_field(crate::config::CONFIG_KEY_PROVIDER_ENDPOINT, "");
+        let mut dash = ready_dashboard();
+
+        drop(dash.update(Message::Boot(Ok(log_store))));
+        assert!(
+            dash.provider_picker_open(),
+            "a fresh install opens on the picker"
+        );
+    }
+
+    /// The gate waits for a save in flight: the choice's rows are mirrored into `CONFIG` one at a
+    /// time, so a tick between them must not close the picker on a half-applied choice. The
+    /// picker's own answer is what closes it.
+    #[test]
+    #[serial_test::serial(config_persist)]
+    fn the_gate_waits_for_a_save_in_flight() {
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        let mut dash = ready_dashboard();
+        dash.provider_picker = Some(provider_picker::State::new());
+        for message in [
+            provider_picker::Message::Field {
+                field: provider_picker::Field::OpenRouterKey,
+                action: editor_widget::EditorAction::Paste("sk-test".to_string()),
+            },
+            provider_picker::Message::Confirm,
+        ] {
+            drop(dash.update(Message::ProviderPicker(message)));
+        }
+
+        // As if the commit had mirrored the first rows and a tick landed before the rest.
+        let _ = crate::config::CONFIG
+            .set_string_field(crate::config::CONFIG_KEY_PROVIDER_KEY, "sk-test");
+        drop(dash.sync_provider_gate());
+        assert!(
+            dash.provider_picker_open(),
+            "the gate waits for the save to settle"
+        );
+
+        drop(dash.update(Message::ProviderPicker(
+            provider_picker::Message::Confirmed(Ok(())),
+        )));
+        assert!(
+            !dash.provider_picker_open(),
+            "the picker closes on its own answer"
         );
     }
 

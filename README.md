@@ -29,9 +29,10 @@ On Windows (PowerShell):
 irm https://raw.githubusercontent.com/edezhic/mahbot/main/install.ps1 | iex
 ```
 
-After the install mahbot asks you to provide one of:
-- OpenRouter API key, or
-- a custom OpenAI-compatible endpoint
+After the install mahbot opens on a provider picker, where you choose one of:
+- OpenRouter — the recommended option: an API key from your OpenRouter account, and the default chat model comes with it;
+- OpenCode — OpenCode's inference API, with an API key from your OpenCode account;
+- a custom OpenAI-compatible endpoint — the URL, an optional key, and the model to run.
 
 The rest of the onboarding will be explained and done through the assistant. Further updates will be installed & applied automatically, with graceful pause&resume and very little downtime for your agents.
 

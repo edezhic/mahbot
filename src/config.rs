@@ -548,7 +548,7 @@ pub(crate) fn is_custom_endpoint(endpoint: &str) -> bool {
 
 /// Whether the LLM provider is configured: a non-empty OpenRouter key OR a
 /// genuinely custom endpoint (keyless ones count; the default URL never does).
-/// Gates pipeline pickup and the GUI boot-to-Settings redirect.
+/// Gates pipeline pickup and the desktop provider picker.
 #[must_use]
 pub(crate) fn provider_configured() -> bool {
     is_custom_endpoint(&CONFIG.provider_endpoint()) || CONFIG.provider_key().is_some()
@@ -1166,6 +1166,76 @@ pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<Pers
     })
 }
 
+/// One provider choice as it is written: the custom endpoint and its own credential (`None` is
+/// OpenRouter's own, the default), the OpenRouter account key when the choice sets one, and the
+/// models the two chat slots take.
+pub(crate) struct ProviderConfig<'a> {
+    pub endpoint: Option<(&'a str, &'a str)>,
+    pub provider_key: Option<&'a str>,
+    pub manager_model: &'a str,
+    pub worker_model: &'a str,
+}
+
+/// Persist one whole provider choice — both chat model slots, the endpoint, that endpoint's own
+/// key and, for OpenRouter's own, the account key — as a single transaction: either the choice is
+/// stored completely or nothing changes.
+///
+/// `endpoint: None` is OpenRouter's own: the default endpoint settles to the empty row and drops
+/// the custom endpoint's key, which is only meaningful while a custom endpoint is active.
+/// `provider_key: None` leaves the account row alone, so a choice naming only a custom endpoint
+/// does not erase an account media generation may still ride.
+///
+/// Unlike a single settled field, the endpoint is not probed in the foreground: the provider is
+/// rebuilt with a background warmup, so a slow or unreachable endpoint never holds the caller.
+pub(crate) async fn persist_provider_choice(choice: ProviderConfig<'_>) -> Result<()> {
+    let _guard = persist_lock().lock().await;
+    let manager_model = choice.manager_model.trim();
+    let worker_model = choice.worker_model.trim();
+    anyhow::ensure!(
+        !manager_model.is_empty() && !worker_model.is_empty(),
+        "a provider choice needs a model"
+    );
+    let (endpoint, endpoint_key) = match choice.endpoint {
+        None => ("", ""),
+        Some((endpoint, key)) => {
+            let endpoint = endpoint.trim();
+            // Neither an empty nor the default URL counts as configured, so storing one would leave
+            // the install with no provider at all.
+            anyhow::ensure!(!endpoint.is_empty(), "a custom endpoint needs a URL");
+            anyhow::ensure!(
+                !is_default_endpoint(endpoint),
+                "OpenRouter's own address is not a custom endpoint — pick OpenRouter"
+            );
+            (endpoint, key.trim())
+        }
+    };
+    let provider_key = choice.provider_key.map(str::trim);
+    anyhow::ensure!(
+        provider_key.is_none_or(|key| !key.is_empty()),
+        "a provider choice's OpenRouter key cannot be empty"
+    );
+
+    let mut rows: Vec<(&str, &str)> = vec![
+        (CONFIG_KEY_MANAGER_MODEL, manager_model),
+        (CONFIG_KEY_WORKER_MODEL, worker_model),
+        (CONFIG_KEY_PROVIDER_ENDPOINT, endpoint),
+        (CONFIG_KEY_PROVIDER_ENDPOINT_KEY, endpoint_key),
+    ];
+    if let Some(key) = provider_key {
+        rows.push((CONFIG_KEY_PROVIDER_KEY, key));
+    }
+
+    // Everything is validated before the first row: a refused endpoint must change nothing.
+    validated_probe(&rows)?;
+
+    crate::config_db::store().set_kv_rows(&rows).await?;
+    for (key, value) in &rows {
+        let _ = CONFIG.set_string_field(key, value);
+    }
+    crate::providers::recreate_all(&CONFIG.snapshot(), true);
+    Ok(())
+}
+
 /// Save one channel credential and name what it identifies: the live check a changed value earns
 /// belongs to the channel that owns the key, and that same answer is what names the account, so a
 /// caller that wants both does not ask the platform twice. Returns the identity described for a
@@ -1209,6 +1279,18 @@ async fn write_channel_credential(key: &str, value: Option<&str>) -> Result<Opti
     Ok(identity)
 }
 
+/// The configuration `rows` would settle, validated — nothing is written. A caller checks the whole
+/// set before the first row, so a refused value cannot leave half of it behind.
+fn validated_probe(rows: &[(&str, &str)]) -> Result<ConfigData> {
+    let mut probe = CONFIG.snapshot();
+    for (key, value) in rows {
+        let _ = probe.set_string_field(key, value);
+    }
+    probe.normalize();
+    validate_config(&probe)?;
+    Ok(probe)
+}
+
 /// Probe→validate→write for the provider arms: snapshot the live CONFIG, apply
 /// `key = trimmed`, normalize, validate, then write the KV row and mirror it into
 /// CONFIG. Returns the probe — the live config with only this field applied, so
@@ -1221,10 +1303,7 @@ async fn write_channel_credential(key: &str, value: Option<&str>) -> Result<Opti
 /// probe is consumed only by the endpoint arm (for warmup); the key arm
 /// discards it via `let _ = …`.
 async fn probe_validate_write(key: &str, trimmed: &str) -> Result<ConfigData> {
-    let mut probe = CONFIG.snapshot();
-    let _ = probe.set_string_field(key, trimmed);
-    probe.normalize();
-    validate_config(&probe)?;
+    let probe = validated_probe(&[(key, trimmed)])?;
     write_kv_and_update_config(key, trimmed).await?;
     Ok(probe)
 }

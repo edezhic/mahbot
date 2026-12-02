@@ -492,9 +492,6 @@ pub enum ChatEvent {
         /// Optional ID the GUI sender generated (via `ChannelMessage::optimistic_id`) so the Home
         /// page can replace its optimistic message with the confirmed one.
         optimistic_id: Option<String>,
-        /// Live GUI display only, deliberately NOT persisted to chat_history (e.g. the
-        /// scripted onboarding exchange).
-        transient: bool,
         #[serde(default)]
         reply_reference: Option<crate::channels::ReplyReference>,
     },

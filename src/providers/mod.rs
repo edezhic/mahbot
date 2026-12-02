@@ -164,12 +164,19 @@ pub(crate) fn media_provider_json(provider: &str) -> Option<serde_json::Value> {
 /// Wrapped in `Arc` so we can clone-and-drop the lock before awaiting.
 static PROVIDER: RwLock<Option<Arc<dyn Provider>>> = RwLock::new(None);
 
+/// Whether the detached warm-up runs in this build. A test build must never open a socket to a
+/// provider endpoint, and nothing in a test observes a pre-warmed pool; the product keeps it.
+const WARMUP_ENABLED: bool = !cfg!(test);
+
 /// Spawn a non-fatal background provider warmup.
 ///
 /// The provider is Arc-cloned so the task outlives the caller; the endpoint
 /// string is captured for the failure log. The endpoint is the effective
 /// chat endpoint — a persisted custom value is honored.
 fn spawn_warmup(provider: Arc<dyn Provider>, config: &crate::config::ConfigData) {
+    if !WARMUP_ENABLED {
+        return;
+    }
     let endpoint_str = crate::config::effective_chat_endpoint(config);
     tokio::spawn(async move {
         if let Err(e) = provider.warmup().await {

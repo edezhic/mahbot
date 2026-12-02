@@ -1,25 +1,20 @@
-//! Onboarding flow: the Phase-1 scripted provider-setup scenario (GUI Home chat) and the Phase-2
-//! Assistant kickoff ("hi mah bot" auto-send).
+//! Onboarding: the provider picker's choices and the Assistant kickoff that follows them.
 //!
-//! Phase 1 runs in the GUI Home chat while no LLM provider is configured: a hard-coded scripted
-//! scenario guides the admin to enter an OpenRouter key or a custom endpoint+key, persisted through
-//! the public config path so the live in-memory CONFIG updates. That exchange is transient (never
-//! written to chat_history).
+//! The desktop app opens on the provider picker (`crate::gui::provider_picker`) while no LLM
+//! provider is configured; [`apply_provider_choice`] is what a confirmed choice settles — the
+//! endpoint, its credential and both chat model slots — and it closes the flow's first step. The
+//! second step fires once a provider is configured and the onboarding state is `Init` for an
+//! admin: [`kickoff_onboarding`] persists `OnboardingState::Finished` and routes a single real
+//! "hi mah bot" user message through the normal pipeline. The Assistant drives onboarding from
+//! there; the guide reaches the greeting session through the pending-guide bridge, not the
+//! onboarding state.
 //!
-//! Phase 2 fires once a provider is configured and the onboarding state is `Init` for an admin: the
-//! kickoff persists `OnboardingState::Finished` (closing the flow) and routes a single real "hi mah
-//! bot" user message through the normal pipeline. The Assistant drives onboarding now; the guide
-//! reaches the greeting session through the pending-guide bridge, not the onboarding state.
-//!
-//! The state has two writers, and only the closing half is shared: the desktop kickoff
-//! ([`kickoff_onboarding`]) and the terminal setup (`crate::setup`), which closes the flow through
-//! [`finish_onboarding`] and sends no greeting — nothing is listening in a window it never opened.
+//! The state has two writers, and only the closing half is shared: the desktop kickoff and the
+//! terminal setup (`crate::setup`), which closes the flow through [`finish_onboarding`] and sends
+//! no greeting — nothing is listening in a window it never opened.
 
-use crate::channels::ChannelMessage;
-use crate::config::{
-    CONFIG_KEY_ONBOARDING_STATE, CONFIG_KEY_PROVIDER_ENDPOINT, CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
-    CONFIG_KEY_PROVIDER_KEY, OnboardingState,
-};
+use crate::config::CONFIG_KEY_ONBOARDING_STATE;
+use crate::config::OnboardingState;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Process-local CAS guard ensuring only one `kickoff_onboarding` attempt is in flight per process;
@@ -46,119 +41,72 @@ pub fn take_greeting_guide_pending() -> bool {
     GREETING_GUIDE_PENDING.swap(false, Ordering::SeqCst)
 }
 
-#[derive(Debug)]
-pub enum ProviderInput {
-    /// An OpenRouter API key (a token containing `sk-or-v1-`).
-    OpenRouterKey(String),
-    /// A custom endpoint URL, with an optional per-endpoint key.
-    CustomEndpoint { url: String, key: Option<String> },
-    /// Input that is neither a recognized key nor a URL.
-    Invalid,
+/// The three providers the picker offers, with the values that choice settles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderChoice {
+    /// OpenRouter itself: its account key, the default endpoint and the product's default chat
+    /// model in both slots.
+    OpenRouter { key: String },
+    /// OpenCode's inference API: the key is that endpoint's own credential, and the two models are
+    /// the plan's chat models. `deepseek` picks DeepSeek (the console's global region must be on)
+    /// over GLM, which needs no extra account setup.
+    OpenCode { key: String, deepseek: bool },
+    /// Any OpenAI-compatible endpoint: the URL, its optional key (keyless local servers are a
+    /// supported install) and the model both slots take.
+    Custom {
+        endpoint: String,
+        key: String,
+        model: String,
+    },
 }
 
-/// Parse the user's Phase-1 provider entry: an OpenRouter key (a token containing `sk-or-v1-…`), a
-/// custom endpoint (URL on line 1, optional key on line 2), or a bare URL alone (a keyless custom
-/// endpoint, which counts as configured).
-#[must_use]
-pub fn parse_provider_input(raw: &str) -> ProviderInput {
-    let trimmed = raw.trim();
-    let lines: Vec<&str> = trimmed
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.len() >= 2 && is_http_url(lines[0]) {
-        let key = lines[1].to_string();
-        // A default OpenRouter endpoint + a `sk-or-v1-` key is an OpenRouter key: the user meant
-        // "use OpenRouter", not a custom endpoint.
-        if crate::config::is_default_endpoint(lines[0]) && key.contains("sk-or-v1-") {
-            return ProviderInput::OpenRouterKey(key);
-        }
-        return custom_endpoint(lines[0], Some(key));
-    }
-    if lines.len() == 1 && is_http_url(lines[0]) {
-        return custom_endpoint(lines[0], None);
-    }
-    // A line carrying a `sk-or-v1-` token is an OpenRouter key. Extract the line rather than the
-    // whole input, so a reversed entry (key first, then URL) never persists a multi-line blob as
-    // the key.
-    if let Some(key_line) = lines.iter().find(|l| l.contains("sk-or-v1-")) {
-        return ProviderInput::OpenRouterKey(key_line.to_string());
-    }
-    ProviderInput::Invalid
-}
+/// OpenCode's OpenAI-compatible chat base — the pay-as-you-go plan's. The product appends
+/// `/chat/completions` to whatever is stored, so the base carries the `/openai/v1` path; the bare
+/// service root (`https://opencode.ai/inference`) answers 404. The Go plan has its own base
+/// (`.../inference/go/openai/v1`) and its own key type, and is not what the picker targets.
+const OPENCODE_ENDPOINT: &str = "https://opencode.ai/inference/openai/v1";
 
-/// Shared validation tail for both URL branches: reject the default endpoint (a bare default URL,
-/// or one with a non-OpenRouter key, can never become configured) and malformed URL lines;
-/// otherwise build the endpoint.
-fn custom_endpoint(url_line: &str, key: Option<String>) -> ProviderInput {
-    if crate::config::is_default_endpoint(url_line) {
-        return ProviderInput::Invalid;
-    }
-    if !is_clean_url_line(url_line) {
-        return ProviderInput::Invalid;
-    }
-    ProviderInput::CustomEndpoint {
-        url: url_line.to_string(),
-        key,
-    }
-}
+/// OpenCode's chat models: DeepSeek is served only with the console's global region switched on;
+/// GLM needs no extra account setup.
+const OPENCODE_DEEPSEEK_MODEL: &str = "deepseek-v4.1-flash";
+const OPENCODE_GLM_MODEL: &str = "glm-5.3-flash";
 
-// Deliberately case-insensitive, unlike the prefix-only `util::is_http_url` (whose case-sensitive
-// contract config validation relies on) — onboarding accepts pasted endpoint URLs leniently
-// regardless of scheme casing.
-fn is_http_url(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
-}
-
-/// A URL cannot contain a literal space, so a candidate line must be a single whitespace-delimited
-/// token. A line with trailing junk (a key pasted beside the URL) is malformed.
-fn is_clean_url_line(s: &str) -> bool {
-    s.split_whitespace().count() == 1
-}
-
-/// Persist a parsed provider input via the public config path (updating the live CONFIG and the
-/// `config_kv` row). Errors for [`ProviderInput::Invalid`].
-pub async fn persist_provider_input(input: &ProviderInput) -> anyhow::Result<()> {
-    match input {
-        ProviderInput::OpenRouterKey(key) => {
-            crate::config::persist_settled_string_field(CONFIG_KEY_PROVIDER_KEY, key).await?;
-        }
-        ProviderInput::CustomEndpoint { url, key } => {
-            if let Some(k) = key {
-                crate::config::persist_settled_string_field(CONFIG_KEY_PROVIDER_ENDPOINT_KEY, k)
-                    .await?;
+/// Store a confirmed picker choice: the endpoint, its credential and both chat model slots, all
+/// or nothing ([`crate::config::persist_provider_choice`]). The provider is usable immediately —
+/// its warmup runs in the background.
+pub async fn apply_provider_choice(choice: &ProviderChoice) -> anyhow::Result<()> {
+    let config = match choice {
+        ProviderChoice::OpenRouter { key } => crate::config::ProviderConfig {
+            endpoint: None,
+            provider_key: Some(key),
+            manager_model: crate::config::DEFAULT_MANAGER_MODEL,
+            worker_model: crate::config::DEFAULT_WORKER_MODEL,
+        },
+        ProviderChoice::OpenCode { key, deepseek } => {
+            let model = if *deepseek {
+                OPENCODE_DEEPSEEK_MODEL
+            } else {
+                OPENCODE_GLM_MODEL
+            };
+            crate::config::ProviderConfig {
+                endpoint: Some((OPENCODE_ENDPOINT, key)),
+                provider_key: None,
+                manager_model: model,
+                worker_model: model,
             }
-            // Persist the endpoint LAST — it is the gating field for `provider_configured()`, so a
-            // failure here leaves the provider unconfigured and the script re-prompts instead of
-            // proceeding with a keyless endpoint.
-            crate::config::persist_settled_string_field(CONFIG_KEY_PROVIDER_ENDPOINT, url).await?;
         }
-        ProviderInput::Invalid => anyhow::bail!("invalid provider input"),
-    }
-    Ok(())
-}
-
-/// Phase-1 scripted intro messages (shown in the GUI Home chat).
-#[must_use]
-pub fn intro_messages() -> [&'static str; 2] {
-    [
-        "Welcome to MahBot! Before we start, I need an LLM provider to power your agents.",
-        "Enter your OpenRouter API key (it starts with `sk-or-v1-`), or paste a custom endpoint. For a custom endpoint, put the URL on the FIRST line and your API key on the SECOND line (the key is optional).",
-    ]
-}
-
-/// Phase-1 success message after the provider is configured.
-#[must_use]
-pub fn success_message() -> &'static str {
-    "Provider configured! Setting up your admin Assistant — one moment."
-}
-
-/// Phase-1 re-prompt for unparseable input.
-#[must_use]
-pub fn invalid_message() -> &'static str {
-    "That doesn't look right. Enter an OpenRouter key (starts with `sk-or-v1-`) or a custom endpoint URL (first line) + optional API key (second line)."
+        ProviderChoice::Custom {
+            endpoint,
+            key,
+            model,
+        } => crate::config::ProviderConfig {
+            endpoint: Some((endpoint, key)),
+            provider_key: None,
+            manager_model: model,
+            worker_model: model,
+        },
+    };
+    crate::config::persist_provider_choice(config).await
 }
 
 /// Close the desktop onboarding flow: persist [`OnboardingState::Finished`] and nothing else. The
@@ -173,9 +121,9 @@ pub async fn finish_onboarding() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Phase-2 kickoff: if the onboarding state is `Init` and a provider is configured, persist
-/// `OnboardingState::Finished` and auto-send a single real "hi mah bot" user message through the
-/// normal GUI pipeline. No-op when the state is not `Init`, no provider is configured, or the user
+/// The second onboarding step: if the onboarding state is `Init` and a provider is configured,
+/// persist `OnboardingState::Finished` and auto-send a single real "hi mah bot" user message
+/// through the normal GUI pipeline. No-op when the state is not `Init`, no provider is configured, or the user
 /// is not an admin. Onboarding is strictly one-shot: the `== Init` gate plus the `KICKOFF_FIRED`
 /// CAS make a re-trigger impossible, even after a provider reconnection or a second workspace — the
 /// state only moves `Init` → `Finished`. A guest never triggers onboarding: the `is_admin` gate
@@ -188,10 +136,10 @@ pub async fn kickoff_onboarding(user_name: &str) -> anyhow::Result<()> {
     if !crate::config::provider_configured() {
         return Ok(());
     }
-    // The onboarding flow is admin-only: bail before touching the
-    // global state when the triggering user is not an admin (fails closed).
-    // This keeps a guest (created via the Settings bypass pre-provider)
-    // from consuming the onboarding state or emitting the auto-message.
+    // The onboarding flow is admin-only: bail before touching the global state when the
+    // triggering user is not an admin (fails closed), so a guest account added by the
+    // assistant or the command line can never consume the onboarding state or emit the
+    // auto-message.
     if !crate::users::is_admin(user_name).await {
         return Ok(());
     }
@@ -214,7 +162,7 @@ pub async fn kickoff_onboarding(user_name: &str) -> anyhow::Result<()> {
     // bridge so `Session::build_context_messages` still injects the onboarding
     // guide into exactly that session.
     mark_greeting_guide_pending();
-    let mut msg = ChannelMessage::new(user_name, "gui", "hi mah bot");
+    let mut msg = crate::channels::ChannelMessage::new(user_name, "gui", "hi mah bot");
     msg.reply_target = user_name.to_string();
     msg.workspace = crate::users::personal_workspace_name(user_name);
     if let Some(tx) = crate::GUI_MESSAGE_TX.get()
@@ -232,69 +180,133 @@ pub async fn kickoff_onboarding(user_name: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    /// Every shape the owner's Phase-1 entry can take, and the one form it is
-    /// read as: the `sk-or-v1-` token wherever it stands in a pasted blob, the
-    /// two-line and keyless custom endpoints, and the entries that must be
-    /// refused rather than persisted — a bare default endpoint, a URL with junk
-    /// pasted on its line, a default endpoint under a key that is not
-    /// OpenRouter's, and text that is neither. Refusing rather than persisting is
-    /// what keeps `provider_configured()` from turning true on a value that
-    /// cannot reach a provider (which would re-prompt forever).
+    /// Each choice stores exactly the rows the picker promises: OpenRouter's own endpoint and
+    /// default model with the account key; OpenCode's OpenAI-compatible base with its own key and
+    /// the model the checkbox names; a custom endpoint with its optional key and the model the
+    /// person typed. The account key row is left alone off OpenRouter's own rather than erased.
+    #[tokio::test]
+    #[serial_test::serial(config_persist, provider)]
+    async fn each_choice_stores_the_rows_it_names() {
+        crate::util::test::init_test_stores().await;
+        let store = crate::config_db::store();
+        let _provider = crate::util::test::ProviderSnapshot::take();
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        // The rows are put back even when an assertion below fails.
+        crate::util::test::with_config_rows(
+            &[
+                "provider_key",
+                "provider_endpoint",
+                "provider_endpoint_key",
+                "manager_model",
+                "worker_model",
+            ],
+            async {
+                // Another provider's rows first, so OpenRouter's reset is pinned rather than
+                // trivially true on a clean store.
+                for (key, value) in [
+                    ("provider_key", "stale-account-key"),
+                    ("provider_endpoint", "http://127.0.0.1:8080/v1"),
+                    ("provider_endpoint_key", "stale-endpoint-key"),
+                    ("manager_model", "stale-manager-model"),
+                    ("worker_model", "stale-worker-model"),
+                ] {
+                    store.set_kv(key, value).await.unwrap();
+                }
+
+                let openrouter = ProviderChoice::OpenRouter {
+                    key: "sk-or-v1-abc".to_string(),
+                };
+                apply_provider_choice(&openrouter).await.unwrap();
+                assert_eq!(
+                    store.get_kv("provider_key").await.unwrap().as_deref(),
+                    Some("sk-or-v1-abc")
+                );
+                assert_eq!(store.get_kv("provider_endpoint").await.unwrap(), None);
+                assert_eq!(
+                    store.get_kv("provider_endpoint_key").await.unwrap(),
+                    None,
+                    "OpenRouter's own stores no custom-endpoint credential"
+                );
+                for (slot, default) in [
+                    ("manager_model", crate::config::DEFAULT_MANAGER_MODEL),
+                    ("worker_model", crate::config::DEFAULT_WORKER_MODEL),
+                ] {
+                    assert_eq!(
+                        store.get_kv(slot).await.unwrap().as_deref(),
+                        Some(default),
+                        "OpenRouter keeps the product's default model"
+                    );
+                }
+
+                for (deepseek, model) in
+                    [(true, OPENCODE_DEEPSEEK_MODEL), (false, OPENCODE_GLM_MODEL)]
+                {
+                    let opencode = ProviderChoice::OpenCode {
+                        key: "oc-key".to_string(),
+                        deepseek,
+                    };
+                    apply_provider_choice(&opencode).await.unwrap();
+                    assert_eq!(
+                        store.get_kv("provider_endpoint").await.unwrap().as_deref(),
+                        Some(OPENCODE_ENDPOINT),
+                        "deepseek = {deepseek}"
+                    );
+                    assert_eq!(
+                        store
+                            .get_kv("provider_endpoint_key")
+                            .await
+                            .unwrap()
+                            .as_deref(),
+                        Some("oc-key")
+                    );
+                    for slot in ["manager_model", "worker_model"] {
+                        assert_eq!(
+                            store.get_kv(slot).await.unwrap().as_deref(),
+                            Some(model),
+                            "deepseek = {deepseek}"
+                        );
+                    }
+                    assert_eq!(
+                        store.get_kv("provider_key").await.unwrap().as_deref(),
+                        Some("sk-or-v1-abc"),
+                        "the account key row is left alone off OpenRouter's own"
+                    );
+                }
+
+                let custom = ProviderChoice::Custom {
+                    endpoint: "http://127.0.0.1:8080/v1".to_string(),
+                    key: String::new(),
+                    model: "qwen3.8-27b".to_string(),
+                };
+                apply_provider_choice(&custom).await.unwrap();
+                assert_eq!(
+                    store.get_kv("provider_endpoint").await.unwrap().as_deref(),
+                    Some("http://127.0.0.1:8080/v1")
+                );
+                assert_eq!(
+                    store.get_kv("provider_endpoint_key").await.unwrap(),
+                    None,
+                    "a keyless endpoint stores no credential"
+                );
+                for slot in ["manager_model", "worker_model"] {
+                    assert_eq!(
+                        store.get_kv(slot).await.unwrap().as_deref(),
+                        Some("qwen3.8-27b")
+                    );
+                }
+            },
+        )
+        .await;
+    }
+
+    /// The OpenCode base is the one the product's own URL builder completes: the service root the
+    /// vendor calls the plan's base answers 404 once `/chat/completions` is appended, so the stored
+    /// value must already carry `/openai/v1`.
     #[test]
-    fn provider_input_is_read_as_the_one_form_it_is() {
-        /// What an entry must be read as, compared field for field.
-        #[derive(Debug, PartialEq, Eq)]
-        enum Read {
-            Key(String),
-            Endpoint { url: String, key: Option<String> },
-            Invalid,
-        }
-
-        let key = |key: &str| Read::Key(key.to_string());
-        let endpoint = |url: &str, name: Option<&str>| Read::Endpoint {
-            url: url.to_string(),
-            key: name.map(str::to_string),
-        };
-        let read = |raw: &str| match parse_provider_input(raw) {
-            ProviderInput::OpenRouterKey(key) => Read::Key(key),
-            ProviderInput::CustomEndpoint { url, key } => Read::Endpoint { url, key },
-            ProviderInput::Invalid => Read::Invalid,
-        };
-
-        for (raw, expected) in [
-            // A token containing `sk-or-v1-` is an OpenRouter key however it was pasted — alone,
-            // with the default endpoint above it, or with a custom URL below it (the reversed order
-            // the grammar does not document, whose whole blob must never become the provider key).
-            (" sk-or-v1-abc123def456 ", key("sk-or-v1-abc123def456")),
-            (
-                "https://openrouter.ai/api/v1\nsk-or-v1-abc123def456",
-                key("sk-or-v1-abc123def456"),
-            ),
-            (
-                "sk-or-v1-abc123def456\nhttps://custom.example/v1",
-                key("sk-or-v1-abc123def456"),
-            ),
-            // A custom endpoint is a URL on line 1 and an optional key on line 2; a bare URL is a
-            // keyless one.
-            (
-                "https://ollama.local:11434/v1",
-                endpoint("https://ollama.local:11434/v1", None),
-            ),
-            (
-                "http://localhost:8080/v1\nsk-local-123",
-                endpoint("http://localhost:8080/v1", Some("sk-local-123")),
-            ),
-            // The default endpoint alone never configures the provider, and neither does it under a
-            // foreign key.
-            ("https://openrouter.ai/api/v1", Read::Invalid),
-            ("https://openrouter.ai/api/v1\nmy-random-key", Read::Invalid),
-            // A URL cannot contain a literal space: a key pasted onto its line is outside the
-            // documented grammar.
-            ("https://custom.example/v1 sk-local-123", Read::Invalid),
-            ("https://custom.example/v1 extra", Read::Invalid),
-            ("just some chat text", Read::Invalid),
-        ] {
-            assert_eq!(read(raw), expected, "entry {raw:?}");
-        }
+    fn the_opencode_base_is_the_one_the_product_completes() {
+        assert_eq!(
+            crate::providers::ensure_chat_completions_url(OPENCODE_ENDPOINT),
+            "https://opencode.ai/inference/openai/v1/chat/completions"
+        );
     }
 }

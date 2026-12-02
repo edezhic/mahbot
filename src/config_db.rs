@@ -78,6 +78,28 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// Write several `config_kv` rows as one transaction, an empty value deleting its row. A
+    /// provider choice settles its model slots, credentials and endpoint together, so a failure
+    /// leaves the store exactly as it was instead of half a configuration.
+    pub async fn set_kv_rows(&self, rows: &[(&str, &str)]) -> Result<()> {
+        let tx = self.conn.begin_tx().await?;
+        for (key, value) in rows {
+            if value.is_empty() {
+                tx.execute(DELETE_KV_SQL, db::params![key]).await?;
+            } else {
+                tx.upsert_row(
+                    UPDATE_KV_SQL,
+                    || db::params![value, key],
+                    INSERT_KV_SQL,
+                    db::params![key, value],
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Set `value` to `new_value` only when the existing row holds exactly `old_value`,
     /// returning the number of rows changed (`0` when absent, already at `new_value`, or
     /// holding a different value). Idempotent by construction, and the count lets the caller
@@ -108,28 +130,14 @@ impl ConfigStore {
         transcription_enabled: bool,
         cascade_voice_off: bool,
     ) -> Result<()> {
-        let tx = self.conn.begin_tx().await?;
-        if transcription_enabled {
-            tx.execute(
-                DELETE_KV_SQL,
-                db::params![CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL],
-            )
-            .await?;
-        } else {
-            tx.upsert_row(
-                UPDATE_KV_SQL,
-                || db::params!["false", CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL],
-                INSERT_KV_SQL,
-                db::params![CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL, "false"],
-            )
-            .await?;
-        }
+        let mut rows = vec![(
+            CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL,
+            if transcription_enabled { "" } else { "false" },
+        )];
         if cascade_voice_off {
-            tx.execute(DELETE_KV_SQL, db::params![CONFIG_KEY_VOICE_ENABLED])
-                .await?;
+            rows.push((CONFIG_KEY_VOICE_ENABLED, ""));
         }
-        tx.commit().await?;
-        Ok(())
+        self.set_kv_rows(&rows).await
     }
 
     pub async fn get_kv(&self, key: &str) -> Result<Option<String>> {
@@ -456,6 +464,58 @@ mod tests {
         assert!(
             store.get_kv("provider_key").await.unwrap().is_none(),
             "rejected key must not be written"
+        );
+    }
+
+    /// A refused provider choice changes nothing: the endpoint is validated before the first row,
+    /// so neither the model slots nor the endpoint are half-written. The row sets a successful
+    /// choice settles are covered by `onboarding::tests::each_choice_stores_the_rows_it_names`.
+    #[tokio::test]
+    #[serial_test::serial(config_persist)]
+    async fn test_a_refused_provider_choice_writes_nothing() {
+        crate::util::test::init_test_stores().await;
+        let store = crate::config_db::store();
+        let before = [
+            store.get_kv("manager_model").await.unwrap(),
+            store.get_kv("worker_model").await.unwrap(),
+            store.get_kv("provider_endpoint").await.unwrap(),
+        ];
+
+        let err = crate::config::persist_provider_choice(crate::config::ProviderConfig {
+            endpoint: Some(("not-a-url", "k")),
+            provider_key: None,
+            manager_model: "other-model",
+            worker_model: "other-model",
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("valid URL"), "got: {err}");
+
+        // OpenRouter's own URL is refused as a custom endpoint, and an empty one is refused as a
+        // missing URL — two distinct refusals, so each says what is wrong.
+        for (endpoint, expected) in [
+            (crate::config::DEFAULT_PROVIDER_ENDPOINT, "OpenRouter"),
+            ("", "needs a URL"),
+        ] {
+            let err = crate::config::persist_provider_choice(crate::config::ProviderConfig {
+                endpoint: Some((endpoint, "k")),
+                provider_key: None,
+                manager_model: "other-model",
+                worker_model: "other-model",
+            })
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "got: {err}");
+        }
+
+        assert_eq!(
+            [
+                store.get_kv("manager_model").await.unwrap(),
+                store.get_kv("worker_model").await.unwrap(),
+                store.get_kv("provider_endpoint").await.unwrap(),
+            ],
+            before,
+            "a refused choice must not half-write any row"
         );
     }
 

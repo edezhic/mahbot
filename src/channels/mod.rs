@@ -629,7 +629,6 @@ pub(crate) async fn broadcast_and_persist_agent_response(
         None, // agent messages must not carry one
         None, // agent responses never carry a reply reference
         &timestamp,
-        false,
     );
 
     let store = crate::channels::chat_history::store();
@@ -652,9 +651,6 @@ pub(crate) async fn broadcast_and_persist_agent_response(
 /// every message broadcast (typing indicators go straight to the channel), so construction stays
 /// consistent. The caller generates a stable [`message_id`] and [`timestamp`] if it must
 /// correlate the broadcast with a persist.
-///
-/// `transient` marks an event for live GUI display only: it is never persisted to chat_history
-/// (e.g. the Phase-1 scripted onboarding exchange). Pass `false` for every persisted path.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn broadcast_chat_event(
     message_id: &str,
@@ -667,7 +663,6 @@ pub(crate) fn broadcast_chat_event(
     optimistic_id: Option<String>,
     reply_reference: Option<crate::channels::ReplyReference>,
     timestamp: &str,
-    transient: bool,
 ) {
     use crate::ChatEvent;
 
@@ -682,7 +677,6 @@ pub(crate) fn broadcast_chat_event(
             agent_role,
             workspace: workspace.to_string(),
             optimistic_id,
-            transient,
             reply_reference,
         });
     }
@@ -727,7 +721,6 @@ pub async fn broadcast_and_persist_incoming_message(
         msg.optimistic_id.clone(),
         msg.reply_reference.clone(),
         &timestamp,
-        false,
     );
 
     tokio::join!(

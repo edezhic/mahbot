@@ -138,6 +138,17 @@ fn refused_toast(refused: &[String]) -> Task<HomeMessage> {
     )))
 }
 
+/// The onboarding's second step — the Assistant's "hi mah bot" greeting — as a task. Fired after
+/// each history load (so the greeting joins the rendered transcript) and when the provider picker
+/// closes; `kickoff_onboarding` itself is a no-op unless a provider is configured and the state is
+/// still `Init`, so the repeated firing is harmless.
+pub(crate) fn onboarding_kickoff_task() -> Task<HomeMessage> {
+    Task::perform(
+        async { crate::onboarding::kickoff_onboarding(crate::users::ADMIN_USER_NAME).await },
+        |_res| HomeMessage::OnboardingKickoffDone,
+    )
+}
+
 /// Remove a send's staged copy on the runtime: a discard can land while a large staging copy is
 /// still running, so it must not hold the update thread.
 fn discard_staged(dirs: Vec<String>) {
@@ -157,33 +168,6 @@ async fn pick_attachment_files() -> Result<Option<Vec<std::path::PathBuf>>, Stri
     tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_files())
         .await
         .map_err(|error| format!("The file chooser could not be opened: {error}"))
-}
-
-/// Broadcast a transient GUI chat event via [`crate::channels::broadcast_chat_event`] with the
-/// constants shared by every GUI call site: the `"gui"` channel, no reply reference, a fresh
-/// timestamp, and the transient flag set (shown live, never persisted).
-fn broadcast_gui_transient(
-    user: &str,
-    workspace: &str,
-    message_id: &str,
-    content: &str,
-    direction: ChatDirection,
-    agent_role: Option<String>,
-    optimistic_id: Option<String>,
-) {
-    crate::channels::broadcast_chat_event(
-        message_id,
-        user,
-        content,
-        direction,
-        "gui",
-        agent_role,
-        workspace,
-        optimistic_id,
-        None,
-        &crate::db::now(),
-        true, // transient: shown live, never persisted
-    );
 }
 
 /// Derive the [`ReplyReference`] captured for a reply-to action. User messages are the admin's
@@ -425,10 +409,7 @@ pub enum HomeMessage {
     /// Progress of a voice recording, whichever way it started: the field is committed when it
     /// stops and the message goes out once the transcript joins it.
     VoiceRecording(RecordingEvent),
-    /// The scripted onboarding exchange completed (provider configured) — re-run the check, now
-    /// firing the Phase-2 kickoff.
-    OnboardingScriptCompleted,
-    OnboardingScriptRePrompt,
+    /// The onboarding kickoff's task finished; the greeting's own chat event carries the rest.
     OnboardingKickoffDone,
 }
 
@@ -452,9 +433,6 @@ pub struct HomeState {
     sending: bool,
     typing: bool,
     typing_tick_state: u8,
-    /// Whether the Phase-1 scripted onboarding scenario is active (`provider_configured()` is
-    /// false).
-    onboarding_script_active: bool,
     /// Names the send in flight, so a stale result is ignored: bumped when a timeout guard is armed
     /// and when the conversation is cleared.
     sending_gen: u64,
@@ -536,7 +514,6 @@ impl HomeState {
             sending: false,
             typing: false,
             typing_tick_state: 0,
-            onboarding_script_active: false,
             sending_gen: 0,
             auto_scroll_enabled: true,
             undo_stack: super::common::UndoStack::new(),
@@ -623,7 +600,7 @@ impl HomeState {
     }
 
     /// Replace the stored history with `entries`. What is on screen but not stored (the message
-    /// being sent, the scripted introduction) is kept, and nothing is ever shown twice; no task is
+    /// being sent, a live arrival) is kept, and nothing is ever shown twice; no task is
     /// issued (the caller batches the snap and the onboarding check).
     fn replace_stored_history(&mut self, entries: Vec<ChatHistoryEntry>) {
         let mut kept: Vec<DisplayMessage> = std::mem::take(&mut self.messages)
@@ -658,7 +635,7 @@ impl HomeState {
                     && instant(s.timestamp.as_deref()).is_some_and(|at| at >= sent_at)
             })
         });
-        // What is kept goes back where it belongs: both a scripted transient and
+        // What is kept goes back where it belongs: both an unstored live message and
         // a pending send carry the instant of the event that produced them, and
         // go before the first stored message that is newer.
         let mut merged = stored;
@@ -682,9 +659,6 @@ impl HomeState {
     /// The in-memory mutation happens synchronously at schedule time — the
     /// file write lags behind the debounce, so the in-memory draft is always current.
     fn capture_draft(&mut self, delay_ms: u64) -> Task<HomeMessage> {
-        if self.onboarding_script_active {
-            return Task::none();
-        }
         let text = self.editor_content.text();
         let reply = self.pending_reply.clone();
         self.drafts.set(text, reply);
@@ -713,42 +687,6 @@ impl HomeState {
         if self.auto_scroll_enabled {
             iced::widget::operation::snap_to_end(CHAT_SCROLL_ID)
         } else {
-            Task::none()
-        }
-    }
-
-    /// Start the Phase-1 scripted onboarding (no provider) or fire the Phase-2
-    /// Assistant kickoff (provider configured, state Init). Called after the first
-    /// history load. No-op when the scenario is already active.
-    fn maybe_start_onboarding(&mut self) -> Task<HomeMessage> {
-        if !crate::config::provider_configured() {
-            if self.onboarding_script_active {
-                return Task::none();
-            }
-            let workspace = Self::conversation_workspace();
-            self.onboarding_script_active = true;
-            for (i, msg) in crate::onboarding::intro_messages().into_iter().enumerate() {
-                broadcast_gui_transient(
-                    crate::users::ADMIN_USER_NAME,
-                    &workspace,
-                    &format!("onboarding-intro-{i}"),
-                    msg,
-                    crate::ChatDirection::Agent,
-                    Some("assistant".to_string()),
-                    None,
-                );
-            }
-            Task::none()
-        } else if crate::config::CONFIG.onboarding_stage() == crate::config::OnboardingState::Init {
-            self.onboarding_script_active = false;
-            Task::perform(
-                async {
-                    crate::onboarding::kickoff_onboarding(crate::users::ADMIN_USER_NAME).await
-                },
-                |_res| HomeMessage::OnboardingKickoffDone,
-            )
-        } else {
-            self.onboarding_script_active = false;
             Task::none()
         }
     }
@@ -1315,8 +1253,7 @@ impl HomeState {
                 }
                 self.history_error = None;
                 self.replace_stored_history(entries);
-                let onboarding = self.maybe_start_onboarding();
-                Task::batch([self.maybe_snap(), onboarding])
+                Task::batch([self.maybe_snap(), onboarding_kickoff_task()])
             }
             HomeMessage::HistoryLoadError { generation, error } => {
                 tracing::warn!(error = %error, "Home: failed to load chat history");
@@ -1355,9 +1292,8 @@ impl HomeState {
                 // dropped: superseding it keeps it from landing in front of the reload.
                 self.history_gen = self.history_gen.wrapping_add(1);
                 // A deliberate clear empties the screen (including a message
-                // being sent) and re-arms the no-provider script, so the reset
-                // conversation is shown from its own beginning at the bottom.
-                self.onboarding_script_active = false;
+                // being sent), so the reset conversation is shown from its own
+                // beginning at the bottom.
                 self.auto_scroll_enabled = true;
                 // Capture synchronously (not from the ChatCleared callback): the
                 // reply is dropped but the draft text is kept.
@@ -1624,15 +1560,6 @@ impl HomeState {
                 Task::none()
             }
             HomeMessage::VoiceRecording(event) => self.voice_recording(event),
-            HomeMessage::OnboardingScriptCompleted => {
-                self.sending = false;
-                self.onboarding_script_active = false;
-                self.maybe_start_onboarding()
-            }
-            HomeMessage::OnboardingScriptRePrompt => {
-                self.sending = false;
-                Task::none()
-            }
             HomeMessage::OnboardingKickoffDone => Task::none(),
         }
     }
@@ -1715,14 +1642,6 @@ impl HomeState {
         if self.selected_workspace.is_none() {
             tracing::warn!("Home: attempted to send message without a workspace selected");
             return Err(Task::none());
-        }
-
-        // The scripted setup exchange reads the provider's settings and never
-        // reaches the pipeline, so nothing attached could be delivered from it.
-        if self.onboarding_script_active && !self.attachments.is_empty() {
-            return Err(Task::done(HomeMessage::Toast(ToastMessage::Warning(
-                "Attachments cannot be sent during setup. Remove them to continue.".to_string(),
-            ))));
         }
 
         // A command is read from the message's first character, and a
@@ -1876,14 +1795,9 @@ impl HomeState {
         // Push optimistic message immediately so the user sees their own
         // message without waiting for the pipeline round-trip. The pending
         // reply reference (if any) attaches to the bubble so the quote header
-        // renders live; the scripted onboarding path must never flash one, so
-        // the reference is skipped (and left untouched) there.
+        // renders live.
         if let Some(ref opt_id) = optimistic_id {
-            let reply = if self.onboarding_script_active {
-                None
-            } else {
-                self.pending_reply.clone()
-            };
+            let reply = self.pending_reply.clone();
             // Carries the instant it was sent: the load reconciles it against
             // the stored copy of the same send (see `replace_stored_history`).
             // A user bubble renders no time label, so this is not displayed.
@@ -1897,21 +1811,6 @@ impl HomeState {
                 reply,
                 true,
             ));
-        }
-
-        // Phase-1 scripted onboarding intercepts the send before the pipeline:
-        // the provider entry is parsed and persisted directly, and the
-        // exchange is rendered as transient (never persisted) events. The
-        // pending reply is dropped with the send — scripted messages never
-        // carry one, and a stale reference must not attach to a later send.
-        if self.onboarding_script_active {
-            // The exchange takes the text, but nothing of a staged copy reaches
-            // it: a copy that started before the exchange did gives its files
-            // back to the composer.
-            discard_staged(dirs);
-            self.restore_attachments(attachments);
-            self.pending_reply = None;
-            return self.send_scripted_message(content, optimistic_id);
         }
 
         // Capture the pending reply reference for the confirmed message — a
@@ -2104,80 +2003,6 @@ impl HomeState {
             },
             |msg| msg,
         )
-    }
-
-    /// Handle a Phase-1 scripted submit: broadcast the user's message
-    /// (transient, replacing the optimistic bubble), persist the provider
-    /// input, broadcast the success or re-prompt message, then emit the
-    /// completion/re-prompt message.
-    fn send_scripted_message(
-        &mut self,
-        content: String,
-        optimistic_id: Option<String>,
-    ) -> Task<HomeMessage> {
-        let user = crate::users::ADMIN_USER_NAME;
-        let workspace = Self::conversation_workspace();
-        let send_task = Task::perform(
-            async move {
-                let parsed = crate::onboarding::parse_provider_input(&content);
-                // Replace the optimistic bubble with the user's transient message.
-                broadcast_gui_transient(
-                    user,
-                    &workspace,
-                    &crate::generate_id(),
-                    &content,
-                    crate::ChatDirection::User,
-                    None,
-                    optimistic_id,
-                );
-                let outcome: Result<(), String> = match parsed {
-                    crate::onboarding::ProviderInput::Invalid => {
-                        broadcast_gui_transient(
-                            user,
-                            &workspace,
-                            &crate::generate_id(),
-                            crate::onboarding::invalid_message(),
-                            crate::ChatDirection::Agent,
-                            Some("assistant".to_string()),
-                            None,
-                        );
-                        Err("invalid provider input".to_string())
-                    }
-                    valid => match crate::onboarding::persist_provider_input(&valid).await {
-                        Ok(()) => {
-                            broadcast_gui_transient(
-                                user,
-                                &workspace,
-                                &crate::generate_id(),
-                                crate::onboarding::success_message(),
-                                crate::ChatDirection::Agent,
-                                Some("assistant".to_string()),
-                                None,
-                            );
-                            Ok(())
-                        }
-                        Err(e) => {
-                            broadcast_gui_transient(
-                                user,
-                                &workspace,
-                                &crate::generate_id(),
-                                &format!("Couldn't save that: {e:#}"),
-                                crate::ChatDirection::Agent,
-                                Some("assistant".to_string()),
-                                None,
-                            );
-                            Err(e.to_string())
-                        }
-                    },
-                };
-                match outcome {
-                    Ok(()) => HomeMessage::OnboardingScriptCompleted,
-                    Err(_) => HomeMessage::OnboardingScriptRePrompt,
-                }
-            },
-            std::convert::identity,
-        );
-        Task::batch([send_task, self.sending_timeout_task()])
     }
 }
 
@@ -2460,8 +2285,8 @@ mod tests {
         }
     }
 
-    /// A message the page keeps but the store does not: a live arrival, a
-    /// pending send or the scripted introduction, with its own instant and id.
+    /// A message the page keeps but the store does not: a live arrival or a pending
+    /// send, with its own instant and id.
     fn seed_msg(
         message_id: &str,
         content: &str,
@@ -2489,7 +2314,6 @@ mod tests {
             agent_role: None,
             workspace: HomeState::conversation_workspace(),
             optimistic_id: optimistic_id.map(std::string::ToString::to_string),
-            transient: false,
             reply_reference: None,
         })
     }
@@ -2901,7 +2725,6 @@ mod tests {
                 agent_role: Some("assistant".to_string()),
                 workspace: workspace.to_string(),
                 optimistic_id: None,
-                transient: false,
                 reply_reference: None,
             })
         };
@@ -2933,8 +2756,8 @@ mod tests {
         seed_msg(id, content, ChatDirection::User, None, false, Some(db_id))
     }
 
-    /// A transient message the page keeps: never stored, carrying its instant.
-    fn transient(id: &str, content: &str, at: &str) -> DisplayMessage {
+    /// A live message the page keeps: never stored, carrying its instant.
+    fn unstored(id: &str, content: &str, at: &str) -> DisplayMessage {
         seed_msg(id, content, ChatDirection::Agent, Some(at), false, None)
     }
 
@@ -2978,13 +2801,13 @@ mod tests {
                 optimistic: Some(&[false, false, false, true]),
             },
             ReloadCase {
-                name: "a kept transient message goes back among the stored ones",
-                // The scripted onboarding exchange is transient — never stored —
-                // and carries the timestamp of the event that produced it.
-                on_screen: vec![transient("intro-1", "intro", SENT)],
+                name: "a kept unstored message goes back among the stored ones",
+                // A live message the store never received carries the timestamp of the
+                // event that produced it.
+                on_screen: vec![unstored("unstored-1", "intro", SENT)],
                 seen: &[],
                 stored: &[(5, "reply", "the reply", Some(LATER))],
-                page: &[("intro-1", "intro"), ("reply", "the reply")],
+                page: &[("unstored-1", "intro"), ("reply", "the reply")],
                 stored_ids: None,
                 optimistic: None,
             },

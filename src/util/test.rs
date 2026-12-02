@@ -592,6 +592,29 @@ impl Drop for ConfigFixture {
     }
 }
 
+/// Run `body` with the `config_kv` `keys` it writes captured, and put them back afterwards — on a
+/// panic too, so a failed assertion cannot leak an account key or a model slot into the store every
+/// test in the process shares. The restore has to sit outside `body` for that: a cleanup at the end
+/// of the body never runs when an assertion panics.
+pub async fn with_config_rows<T>(keys: &[&'static str], body: impl Future<Output = T>) -> T {
+    let store = crate::config_db::store();
+    let mut saved = Vec::with_capacity(keys.len());
+    for key in keys {
+        saved.push((*key, store.get_kv(key).await.unwrap()));
+    }
+    let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(body)).await;
+    for (key, value) in saved {
+        match value {
+            Some(value) => store.set_kv(key, &value).await.unwrap(),
+            None => store.delete_kv(key).await.unwrap(),
+        }
+    }
+    match outcome {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 /// Make a file executable (0o755). Unix only, like the tests that need it:
 /// every one of them drives a `sh` stub, and the file's mode is the only way to
 /// make one runnable there.

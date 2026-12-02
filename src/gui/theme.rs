@@ -26,6 +26,8 @@ pub const TEXT_FAINT: Color = Color::from_rgb(0.204, 0.200, 0.192); // #343331
 
 pub const ACCENT: Color = Color::from_rgb(0.227, 0.663, 0.624); // #3aa99f
 pub const ACCENT_LIGHT: Color = Color::from_rgb(0.357, 0.749, 0.710); // #5bbfb5
+/// The accent under a press: darker than [`ACCENT`] so a pressed primary button reads as pushed.
+pub const ACCENT_PRESSED: Color = Color::from_rgb(0.18, 0.55, 0.52); // #2e8c85
 pub const ACCENT_DIM: Color = Color::from_rgba(0.227, 0.663, 0.624, 0.3);
 
 // Find match highlights (Flexoki amber #D0A215): the current match at higher alpha for
@@ -683,6 +685,31 @@ pub fn button_secondary(
             radius: 4.0.into(),
             width: 1.0,
             color: BORDER,
+        },
+        ..iced::widget::button::Style::default()
+    }
+}
+
+/// Primary button: the accent fill that marks the one action a surface exists for (the provider
+/// picker's confirm).
+#[must_use]
+pub fn button_primary(
+    _: &iced::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    let (bg, text) = match status {
+        iced::widget::button::Status::Active => (ACCENT, BG_BASE),
+        iced::widget::button::Status::Hovered => (ACCENT_LIGHT, BG_BASE),
+        iced::widget::button::Status::Pressed => (ACCENT_PRESSED, BG_BASE),
+        iced::widget::button::Status::Disabled => (BG_ELEVATED, TEXT_MUTED),
+    };
+    iced::widget::button::Style {
+        background: Some(iced::Background::Color(bg)),
+        text_color: text,
+        border: iced::Border {
+            radius: 4.0.into(),
+            width: 0.0,
+            color: Color::TRANSPARENT,
         },
         ..iced::widget::button::Style::default()
     }

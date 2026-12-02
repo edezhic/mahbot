@@ -877,8 +877,9 @@ impl OpenAiCompatibleProvider {
 const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
 /// Whether an endpoint is the OpenCode gateway. Matched by host, never by path: the gateway's
-/// documentation names several path shapes (`/zen/v1`, `/zen/go/v1`, `/inference/go/openai/v1`) for
-/// one service, so a path match would leave the header off for a shape this build does not know.
+/// documentation names several path shapes for one service — the pay-as-you-go base
+/// (`/inference/openai/v1`), the Go base (`/inference/go/openai/v1`) and the older `/zen` paths —
+/// so a path match would leave the header off for a shape this build does not know.
 fn is_opencode_endpoint(endpoint: &str) -> bool {
     url::Url::parse(endpoint)
         .ok()
@@ -1514,14 +1515,15 @@ mod tests {
 
     /// Only the gateway's host gets the header: its documentation names several path shapes for one
     /// service, so the match is on the host, and no other endpoint is sent a session it never asked
-    /// for.
+    /// for. The base the provider picker stores is the pay-as-you-go one.
     #[test]
     fn only_the_opencode_host_receives_the_session_header() {
         for endpoint in [
             "https://opencode.ai",
+            "https://opencode.ai/inference/openai/v1",
+            "https://opencode.ai/inference/go/openai/v1",
             "https://opencode.ai/zen/v1",
             "https://opencode.ai/zen/go/v1",
-            "https://opencode.ai/inference/go/openai/v1",
         ] {
             assert!(is_opencode_endpoint(endpoint), "{endpoint} is the gateway");
         }
