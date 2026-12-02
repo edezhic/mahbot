@@ -477,10 +477,7 @@ mod tests {
 
     /// The contents of `name(...)`, when the predicate is exactly that call.
     fn gate_bound<'a>(predicate: &'a str, name: &str) -> Option<&'a str> {
-        predicate
-            .strip_prefix(name)?
-            .strip_prefix('(')?
-            .strip_suffix(')')
+        predicate.strip_prefix(name)?.strip_circumfix('(', ')')
     }
 
     /// Split `all`/`any` arguments at nesting depth zero.

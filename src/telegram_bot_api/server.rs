@@ -236,7 +236,7 @@ pub(super) async fn reported_version_at(path: &std::path::Path) -> Option<String
         return None;
     }
     // The banner goes through tdlib's plain log, which writes to stderr.
-    let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
+    let mut text = String::from_utf8_lossy_owned(output.stderr);
     text.push_str(&String::from_utf8_lossy(&output.stdout));
     let lines: Vec<&str> = text
         .lines()

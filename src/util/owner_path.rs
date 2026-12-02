@@ -740,10 +740,7 @@ mod unix {
     /// The directories one body line names, in the spelling the block writes them, for either
     /// form (posix or fish). Empty for a line that is not a body line at all.
     fn body_entries(line: &str) -> Vec<&str> {
-        if let Some(rest) = line
-            .strip_prefix(SH_BODY_PREFIX)
-            .and_then(|rest| rest.strip_suffix(SH_BODY_SUFFIX))
-        {
+        if let Some(rest) = line.strip_circumfix(SH_BODY_PREFIX, SH_BODY_SUFFIX) {
             return rest.split(':').collect();
         }
         if let Some(rest) = line.strip_prefix(FISH_BODY_PREFIX) {
@@ -1691,7 +1688,7 @@ mod unix {
             let body = |name: &str| -> String {
                 script
                     .lines()
-                    .find_map(|line| line.strip_prefix(name)?.strip_suffix('\''))
+                    .find_map(|line| line.strip_circumfix(name, '\''))
                     .unwrap_or_else(|| panic!("install.sh must set {name}…'"))
                     .to_string()
             };

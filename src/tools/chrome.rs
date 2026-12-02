@@ -2279,10 +2279,7 @@ fn normalize_action(action: Value, args: &Value) -> Result<(Value, Option<String
             if s.starts_with('{') {
                 return parse_embedded_json(s, args, "stringified JSON");
             }
-            if let Some(inner) = s
-                .strip_prefix("<![CDATA[")
-                .and_then(|r| r.strip_suffix("]]>"))
-            {
+            if let Some(inner) = s.strip_circumfix("<![CDATA[", "]]>") {
                 return parse_embedded_json(inner.trim(), args, "CDATA-wrapped JSON");
             }
             // XML-wrapped action (exact observed patterns only).
@@ -2397,18 +2394,12 @@ fn parse_xml_action(s: &str) -> Option<(Value, &'static str)> {
     let s = s.trim();
     // `<open><url>URL</url></open>` or `<open>URL</open>`, whitespace tolerated, stray `</action>` too.
     let s = s.strip_suffix("</action>").map_or(s, str::trim);
-    if let Some(inner) = s
-        .strip_prefix("<open>")
-        .and_then(|r| r.strip_suffix("</open>"))
-    {
+    if let Some(inner) = s.strip_circumfix("<open>", "</open>") {
         let inner = inner.trim();
         if inner.is_empty() {
             return None; // <open></open> — open requires a url.
         }
-        if let Some(url) = inner
-            .strip_prefix("<url>")
-            .and_then(|r| r.strip_suffix("</url>"))
-        {
+        if let Some(url) = inner.strip_circumfix("<url>", "</url>") {
             return Some((
                 json!({"open": {"url": url.trim()}}),
                 "XML <open><url>…</url></open>",
@@ -2416,10 +2407,7 @@ fn parse_xml_action(s: &str) -> Option<(Value, &'static str)> {
         }
         return Some((json!({"open": {"url": inner}}), "XML <open>URL</open>"));
     }
-    if let Some(inner) = s
-        .strip_prefix("<find>")
-        .and_then(|r| r.strip_suffix("</find>"))
-    {
+    if let Some(inner) = s.strip_circumfix("<find>", "</find>") {
         let mut fields = serde_json::Map::new();
         for (tag, key) in [
             ("by", "by"),

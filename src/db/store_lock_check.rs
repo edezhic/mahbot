@@ -315,7 +315,7 @@ mod tests {
         let _env = crate::util::test::env_lock().lock().unwrap_poison();
         let home = tempfile::TempDir::new().expect("hermetic home");
         let created = boot_stores(&home);
-        let text = String::from_utf8_lossy(&created.stdout).into_owned();
+        let text = String::from_utf8_lossy_owned(created.stdout);
         assert!(
             created.status.success(),
             "the stores must be created first:\n{text}"

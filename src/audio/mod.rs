@@ -426,8 +426,8 @@ mod tests {
         let mut lines = lock.lines();
         while let Some(line) = lines.next() {
             if line == format!("name = \"{package}\"") {
-                let version = lines.next()?.strip_prefix("version = \"")?;
-                return Some(version.strip_suffix('"')?.to_owned());
+                let version = lines.next()?.strip_circumfix("version = \"", '"')?;
+                return Some(version.to_owned());
             }
         }
         None

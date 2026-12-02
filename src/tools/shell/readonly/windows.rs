@@ -411,8 +411,7 @@ fn normalize(path: &str) -> Option<String> {
 /// The inner text of a balanced pair of surrounding DOUBLE quotes. cmd.exe quotes only with
 /// `"`, so a single-quoted word keeps its quotes and the lexical model fails closed on it.
 fn strip_double_quotes(word: &str) -> Option<&str> {
-    word.strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
+    word.strip_circumfix('"', '"')
         .filter(|inner| !inner.contains('"'))
 }
 

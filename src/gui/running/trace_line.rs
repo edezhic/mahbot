@@ -150,11 +150,9 @@ fn plain_text(text: &str) -> String {
 /// Whether a strong-emphasis span's source is `__` around one unspaced word — an identifier
 /// (`__init__`) rather than a bold pair.
 fn dunder_markers(span: &str) -> bool {
-    span.strip_prefix("__")
-        .and_then(|body| body.strip_suffix("__"))
-        .is_some_and(|body| {
-            !body.is_empty() && !body.contains(|c: char| c.is_whitespace() || c == '`')
-        })
+    span.strip_circumfix("__", "__").is_some_and(|body| {
+        !body.is_empty() && !body.contains(|c: char| c.is_whitespace() || c == '`')
+    })
 }
 
 /// Start a new word: a pending block or line boundary becomes one space between the text

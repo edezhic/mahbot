@@ -3111,8 +3111,7 @@ mod tests {
         // round: the harness names its legs once and the run walks that list.
         let legs = script
             .lines()
-            .find_map(|line| line.trim().strip_prefix("LEGS='"))
-            .and_then(|line| line.strip_suffix('\''))
+            .find_map(|line| line.trim().strip_circumfix("LEGS='", '\''))
             .expect("the harness names its legs once");
         for leg in [
             "clean-server",
@@ -3244,7 +3243,7 @@ mod tests {
         file.lines()
             .filter_map(|line| line.split_once('='))
             .find(|(name, _)| name.trim() == key)
-            .and_then(|(_, value)| value.trim().strip_prefix('"')?.strip_suffix('"'))
+            .and_then(|(_, value)| value.trim().strip_circumfix('"', '"'))
             .unwrap_or_else(|| panic!("the file names no {key}"))
     }
 

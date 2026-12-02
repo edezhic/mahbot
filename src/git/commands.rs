@@ -317,7 +317,7 @@ async fn run_git_command_env(
         anyhow::bail!("git {} failed: {stderr}", args.join(" "));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(String::from_utf8_lossy_owned(output.stdout))
 }
 
 /// Run a git command and return its trimmed stdout — shared by the helpers that return a
@@ -2674,7 +2674,7 @@ mod tests {
             rev_parse(&repo_path, "HEAD")
         );
         let upstream_refs =
-            String::from_utf8_lossy(&git_ok(&upstream, &["for-each-ref"]).stdout).to_string();
+            String::from_utf8_lossy_owned(git_ok(&upstream, &["for-each-ref"]).stdout);
         assert!(
             upstream_refs.trim().is_empty(),
             "the fetch-only remote received nothing: {upstream_refs}"
@@ -2835,8 +2835,7 @@ mod tests {
         assert_eq!(report.not_pushed.as_deref(), Some(reason.as_str()));
         assert!(report.output.is_empty(), "nothing ran: {}", report.output);
         for remote in [&origin, &backup] {
-            let refs =
-                String::from_utf8_lossy(&git_ok(remote, &["for-each-ref"]).stdout).to_string();
+            let refs = String::from_utf8_lossy_owned(git_ok(remote, &["for-each-ref"]).stdout);
             assert!(refs.trim().is_empty(), "nothing was pushed: {refs}");
         }
     }

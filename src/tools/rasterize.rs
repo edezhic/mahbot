@@ -640,8 +640,7 @@ mod tests {
             .await
             .expect("the input renders");
         let produced = answer
-            .strip_prefix("[IMAGE:")
-            .and_then(|marker| marker.strip_suffix(']'))
+            .strip_circumfix("[IMAGE:", ']')
             .unwrap_or_else(|| panic!("the answer carries the delivery marker: {answer}"));
         (
             produced.to_string(),

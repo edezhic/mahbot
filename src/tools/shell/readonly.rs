@@ -2372,13 +2372,9 @@ fn apply_single_binding(name: &str, value: &str, state: &mut ValidationState) {
 }
 
 fn substitution_body(value: &str) -> Option<&str> {
-    if let Some(inner) = value.strip_prefix("$(") {
-        return inner.strip_suffix(')');
-    }
-    if let Some(inner) = value.strip_prefix('`') {
-        return inner.strip_suffix('`');
-    }
-    None
+    value
+        .strip_circumfix("$(", ')')
+        .or_else(|| value.strip_circumfix('`', '`'))
 }
 
 /// Detect a `NAME=$(mktemp ...)` assignment and return a temp-tagged binding

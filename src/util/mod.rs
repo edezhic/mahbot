@@ -1219,7 +1219,7 @@ pub(crate) fn cargo_bin_dir() -> Option<PathBuf> {
 /// `unquote_c_style`.
 #[must_use]
 pub(crate) fn unquote_c_style(raw: &str) -> Option<String> {
-    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+    if let Some(inner) = raw.strip_circumfix('"', '"') {
         unescape_c_style(inner)
     } else {
         Some(raw.to_string())
@@ -1306,7 +1306,7 @@ fn unescape_c_style(input: &str) -> Option<String> {
         i += 1;
     }
 
-    Some(String::from_utf8_lossy(&result).into_owned())
+    Some(String::from_utf8_lossy_owned(result))
 }
 
 #[cfg(test)]

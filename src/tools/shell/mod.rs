@@ -5456,8 +5456,7 @@ mod tests {
                     assert_eq!(output.lines().last(), Some("[exit status: 3]"));
                     let path = output
                         .lines()
-                        .find_map(|line| line.strip_prefix("[view with: read "))
-                        .and_then(|line| line.strip_suffix(']'))
+                        .find_map(|line| line.strip_circumfix("[view with: read ", ']'))
                         .expect("a view hint naming the file");
                     assert!(Path::new(path).starts_with(&spill_dir));
                     paths.push(path.to_string());
@@ -5495,8 +5494,7 @@ mod tests {
                 assert!(output.contains("more chars on this line"));
                 let path = output
                     .lines()
-                    .find_map(|line| line.strip_prefix("[view with: read "))
-                    .and_then(|line| line.strip_suffix(']'))
+                    .find_map(|line| line.strip_circumfix("[view with: read ", ']'))
                     .expect("a view hint naming the file");
                 assert!(Path::new(path).starts_with(&long_dir));
                 let file = std::fs::read_to_string(path).expect("the complete output");

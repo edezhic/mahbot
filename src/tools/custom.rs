@@ -256,7 +256,7 @@ fn read_header_source(path: &Path) -> std::io::Result<String> {
     std::fs::File::open(path)?
         .take(MAX_HEADER_BYTES)
         .read_to_end(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(String::from_utf8_lossy_owned(buf))
 }
 
 /// Candidate tool files: regular files directly in the folder whose extension the managed

@@ -549,7 +549,7 @@ async fn execute_content(resolved_path: &Path, args: &serde_json::Value) -> anyh
             }
 
             let text = crate::tools::shell::decode_session_output(resolved_path, &bytes)
-                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+                .unwrap_or_else(move || String::from_utf8_lossy_owned(bytes));
             Ok(text)
         }
     }
@@ -1193,8 +1193,7 @@ mod tests {
             "the omitted count is {marker:?}: {result}"
         );
         let body = result
-            .strip_prefix(header)
-            .and_then(|rest| rest.strip_suffix(marker))
+            .strip_circumfix(header, marker)
             .and_then(|rest| rest.strip_prefix('\n'))
             .expect("the header and marker frame the body");
         assert!(

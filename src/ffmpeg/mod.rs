@@ -368,7 +368,7 @@ async fn run_tool(
     Ok(Output {
         success: finished.status.success(),
         stdout: finished.stdout,
-        stderr: String::from_utf8_lossy(&finished.stderr).into_owned(),
+        stderr: String::from_utf8_lossy_owned(finished.stderr),
     })
 }
 

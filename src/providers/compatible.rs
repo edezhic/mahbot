@@ -1201,8 +1201,8 @@ impl Provider for OpenAiCompatibleProvider {
                 class,
             } => (partial, Some((message, class))),
         };
-        let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
         let actual_len = body_bytes.len();
+        let body_str = String::from_utf8_lossy_owned(body_bytes);
 
         if let Some((read_msg, class)) = read_failure {
             let err = anyhow::anyhow!("{} error reading response body: {read_msg}", self.name);
@@ -1284,7 +1284,7 @@ async fn scoped_http_error(
             partial, message, ..
         } => (partial, Some(message)),
     };
-    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+    let body = String::from_utf8_lossy_owned(body_bytes);
 
     let http_err = HttpError::new(status, body.clone(), provider.name.clone());
     let inner = anyhow::Error::from(http_err);

@@ -178,10 +178,7 @@ pub(super) fn unquoted_semicolon(command: &str) -> bool {
 /// quotes, or the word itself without a quote character. `None` for an interior or
 /// unbalanced `"`, which cmd reads differently, so callers fail closed instead.
 fn strip_double_quotes(word: &str) -> Option<&str> {
-    if let Some(inner) = word
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    {
+    if let Some(inner) = word.strip_circumfix('"', '"') {
         return (!inner.contains('"')).then_some(inner);
     }
     (!word.contains('"')).then_some(word)

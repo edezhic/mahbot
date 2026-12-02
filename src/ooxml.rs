@@ -327,8 +327,7 @@ fn fallback_slide_parts<R: Read + Seek>(archive: &ZipArchive<R>) -> Vec<Option<S
         .filter_map(|name| {
             let number = name
                 .strip_prefix(PPT_SLIDES_PREFIX)?
-                .strip_prefix("slide")?
-                .strip_suffix(".xml")?
+                .strip_circumfix("slide", ".xml")?
                 .parse()
                 .ok()?;
             Some((number, name.into_owned()))
@@ -1084,8 +1083,7 @@ fn is_chart_part(name: &str, prefix: &str) -> bool {
 /// Whether `name` is a `<stem><N>.xml` part — numbered parts a reading names by count.
 /// A non-numeric remainder (`charts/colors1.xml`) is another kind of part.
 fn is_numbered_part(name: &str, prefix: &str, stem: &str) -> bool {
-    name.strip_prefix(prefix)
-        .and_then(|rest| rest.strip_suffix(".xml"))
+    name.strip_circumfix(prefix, ".xml")
         .and_then(|rest| rest.strip_prefix(stem))
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }

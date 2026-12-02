@@ -3218,8 +3218,7 @@ mod tests {
         );
         let text = text_of(&bytes);
         let address = text
-            .strip_prefix("long (link: ")
-            .and_then(|rest| rest.strip_suffix(')'))
+            .strip_circumfix("long (link: ", ')')
             .expect("a link mark");
         assert_eq!(
             address,

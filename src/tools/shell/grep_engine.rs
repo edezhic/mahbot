@@ -5002,7 +5002,7 @@ mod parity_tests {
         let (specs, _, _, _) =
             analyze_joined("grep -r x ign", &ws, &home, true).expect("ign walk servable");
         let (eout, _, ecode) = engine_run(&specs[0]);
-        let text = String::from_utf8_lossy(&eout).to_string();
+        let text = String::from_utf8_lossy_owned(eout);
         assert_eq!(ecode, 0);
         assert!(text.contains("ign/visible.txt"), "visible searched: {text}");
         assert!(!text.contains(".hidden.txt"), "hidden skipped: {text}");
@@ -5014,7 +5014,7 @@ mod parity_tests {
                 .expect("explicit operands servable");
         let (eout, _, ecode) = engine_run(&specs[0]);
         assert_eq!(ecode, 0);
-        let text = String::from_utf8_lossy(&eout).to_string();
+        let text = String::from_utf8_lossy_owned(eout);
         assert!(text.contains("ign/.hidden.txt"), "explicit hidden: {text}");
         assert!(text.contains("ign/skip.log"), "explicit gitignored: {text}");
     }

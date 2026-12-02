@@ -309,7 +309,7 @@ fn exe_path(pid: u32) -> Option<PathBuf> {
         return None;
     }
     buffer.truncate(usize::try_from(len).ok()?);
-    Some(PathBuf::from(String::from_utf8_lossy(&buffer).into_owned()))
+    Some(PathBuf::from(String::from_utf8_lossy_owned(buffer)))
 }
 
 /// The working directory libproc reports for `pid`; `None` for another user's process, which is not
@@ -416,7 +416,7 @@ fn vnode_path(path: &libc::vnode_info_path) -> PathBuf {
         }
         text.push(byte.cast_unsigned());
     }
-    PathBuf::from(String::from_utf8_lossy(&text).into_owned())
+    PathBuf::from(String::from_utf8_lossy_owned(text))
 }
 
 #[cfg(target_os = "macos")]
@@ -453,7 +453,7 @@ async fn output(program: &str, args: &[&str]) -> Result<String> {
             )
         })?
         .with_context(|| format!("running `{program}`"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stdout = String::from_utf8_lossy_owned(output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success() || (stdout.trim().is_empty() && stderr.trim().is_empty()) {
         return Ok(stdout);

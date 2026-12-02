@@ -622,8 +622,7 @@ pub(super) fn is_output_file(path: &Path) -> bool {
     let shaped = path
         .file_name()
         .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix(OUTPUT_FILE_PREFIX))
-        .and_then(|name| name.strip_suffix(OUTPUT_FILE_SUFFIX))
+        .and_then(|name| name.strip_circumfix(OUTPUT_FILE_PREFIX, OUTPUT_FILE_SUFFIX))
         .is_some_and(|hex| hex.len() == 4 && hex.chars().all(|c| c.is_ascii_hexdigit()));
     shaped
         && path

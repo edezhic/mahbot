@@ -1110,7 +1110,7 @@ mod evidence {
             .expect("the same shell lists its environment");
         // Keep only what sits between the markers: a startup file's own output
         // before them is not the listing.
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = String::from_utf8_lossy_owned(bytes);
         match (text.find(&start), text.find(&end)) {
             (Some(from), Some(to)) if from < to => text.as_bytes()[from + start.len()..to].to_vec(),
             _ => Vec::new(),

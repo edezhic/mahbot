@@ -644,8 +644,7 @@ fn is_mahbot_spill_filename(name: &str) -> bool {
     if name.ends_with(".full.log") {
         return true;
     }
-    name.strip_prefix("spill_")
-        .and_then(|s| s.strip_suffix(".txt"))
+    name.strip_circumfix("spill_", ".txt")
         .is_some_and(|hex| hex.len() == 4 && hex.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
