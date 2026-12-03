@@ -462,8 +462,8 @@ pub(crate) const DOCUMENT_READ: &str = "read";
 
 const PROFILE_READ: Operation = Operation {
     action: Some("profile"),
-    purpose: "Read a workspace's profile: who staffs each stage and verification role, what \
-              confirmation puts in force and the project's checks",
+    purpose: "Read a workspace's profile: who staffs development, the reviewer and the tester, \
+              what confirmation puts in force and the project's checks",
     flags: &[Flag {
         arg: "workspace",
         kind: FlagKind::Value,
@@ -496,8 +496,7 @@ const PROFILE_SET: Operation = Operation {
         Flag {
             arg: "stage",
             kind: FlagKind::Value,
-            purpose: "The stage or verification role whose staffing changes: analysis, \
-                      in_development, reviewer, tester or in_sanitation",
+            purpose: "The stage whose staffing changes: in_development, reviewer or tester",
         },
         Flag {
             arg: "role",
@@ -533,11 +532,12 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "config",
         tool: "mahbot_config",
-        // Its surface gained the per-slot staffing profile, so it carries the generation that
-        // knows it: a product built before it would answer `set_profile` with a stage and a role
-        // as a usage error, and the frame is refused as an unknown store instead, with nothing
-        // run. The generations it carried before are still served for a frontend one build behind.
-        protocol: crate::db::ipc::CALL_STORE_PROFILE_STAFFING,
+        // Its surface gained the staffable-stage vocabulary, so it carries the generation that
+        // knows it: a product built before it would accept `analysis` as a stage and staff a phase
+        // that no longer has a slot, and the frame is refused as an unknown store instead, with
+        // nothing run. The generations it carried before are still served for a frontend one build
+        // behind.
+        protocol: crate::db::ipc::CALL_STORE_PROFILE_STAGES,
         purpose: "Read and write the running product's settings — provider and endpoint, models, \
                   media, web search, Telegram, audio, updates, accounts, grants, custom roles, a \
                   workspace's profile — and set it all up in one command",
@@ -809,9 +809,9 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "workspace",
         tool: "workspace",
-        // Its surface gained the per-slot staffing profile — see
-        // [`CALL_STORE_PROFILE_STAFFING`](crate::db::ipc::CALL_STORE_PROFILE_STAFFING).
-        protocol: crate::db::ipc::CALL_STORE_PROFILE_STAFFING,
+        // Its surface gained the staffable-stage vocabulary — see
+        // [`CALL_STORE_PROFILE_STAGES`](crate::db::ipc::CALL_STORE_PROFILE_STAGES).
+        protocol: crate::db::ipc::CALL_STORE_PROFILE_STAGES,
         purpose: "Work with the running product's workspaces — add, delete or re-analyse one, \
                   its commands and rules, its profile, the active project and its maintenance — \
                   plus their tickets and board",
@@ -3349,6 +3349,32 @@ mod tests {
         }
     }
 
+    /// The `stage` flag names exactly the stages the profile accepts, so the command line offers
+    /// nothing the tool refuses and names no phase that lost its slot.
+    #[test]
+    fn the_stage_flag_names_exactly_the_staffable_stages() {
+        let stage = PROFILE_SET
+            .flags
+            .iter()
+            .find(|flag| flag.arg == "stage")
+            .expect("the profile operation takes a stage");
+        for slot in crate::workspace_profile::Slot::ALL {
+            assert!(
+                stage.purpose.contains(slot.token()),
+                "the staffable stage '{}' is not named: {}",
+                slot.token(),
+                stage.purpose
+            );
+        }
+        for retired in ["analysis", "in_sanitation"] {
+            assert!(
+                !stage.purpose.contains(retired),
+                "the stage flag must not offer '{retired}': {}",
+                stage.purpose
+            );
+        }
+    }
+
     /// The command line and the tools must agree on what exists, in both directions:
     /// an operation the tool cannot run, an action the command line cannot reach, a
     /// duplicate on either side. A tool taking no `action` has none in the registry
@@ -3913,16 +3939,16 @@ mod tests {
             vec!["photocraft"],
             "the family added after the channel had served its second generation"
         );
-        let staffing: Vec<&str> = FAMILIES
+        let stages: Vec<&str> = FAMILIES
             .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_PROFILE_STAFFING)
+            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_PROFILE_STAGES)
             .map(|cli| cli.word)
             .collect();
         assert_eq!(
-            staffing,
+            stages,
             vec!["config", "workspace"],
-            "the families whose profile surface became per-slot staffing — a product built before \
-             it would refuse `set_profile` with a stage and a role"
+            "the families whose profile surface gained the staffable-stage vocabulary — a product \
+             built before it would accept `analysis` as a stage"
         );
         // The generations this build has outgrown are served but carried by no family any more: a
         // frontend one build behind still sends them, so the listener must keep answering them.
@@ -3932,6 +3958,7 @@ mod tests {
             crate::db::ipc::CALL_STORE_SEND_CHAIN,
             crate::db::ipc::CALL_STORE_SEND,
             crate::db::ipc::CALL_STORE_WORKSPACE_PROFILE,
+            crate::db::ipc::CALL_STORE_PROFILE_STAFFING,
         ] {
             assert!(
                 crate::db::ipc::CALL_STORES.contains(&retired),

@@ -290,9 +290,17 @@ impl FolderHold {
     }
 
     /// Whether `phase` waits for the folder: exactly while another editor holds it and the stage's
-    /// staffed role can change the tree — the tick's form of [`waits_for_folder`].
+    /// role can change the tree — the tick's form of [`waits_for_folder`]. A phase no slot staffs
+    /// answers with the role it always runs, so sanitation still waits for a free folder and
+    /// analysis still runs beside a holder.
     fn waits(&self, phase: TicketPhase) -> bool {
-        self.held && self.roles(phase).any(SlotRole::edits_tree)
+        if !self.held {
+            return false;
+        }
+        match fixed_role(phase) {
+            Some(role) => crate::work_unit::role_edits_tree(role),
+            None => self.roles(phase).any(SlotRole::edits_tree),
+        }
     }
 
     /// Whether `phase` can run at all: a slot staffed with a role the store could not be read for
@@ -393,6 +401,23 @@ async fn stage_staffing(
     ticket_id: &str,
 ) -> Option<Staffed> {
     staffed_stage(profile.staffed(slot).await, ws, ticket_id)
+}
+
+/// The role that runs a stage the profile does not staff: analysis and sanitation always run their
+/// shipped role, and the folder rule still applies to them — `None` while another editor holds the
+/// folder and that role edits the tree, or for a phase the profile staffs (which never asks).
+fn fixed_staffing(ws: &Workspace, ticket_id: &str, phase: TicketPhase) -> Option<Staffed> {
+    let role = fixed_role(phase)?;
+    staffed_stage(SlotRole::Run(Staffed::fixed(role)), ws, ticket_id)
+}
+
+/// The role a phase no slot staffs always runs.
+fn fixed_role(phase: TicketPhase) -> Option<crate::Role> {
+    match phase {
+        TicketPhase::Analysis => Some(crate::Role::Analyst),
+        TicketPhase::InSanitation => Some(crate::Role::Sanitation),
+        _ => None,
+    }
 }
 
 /// The decision itself, split from the store read so both halves are testable: a slot that runs a

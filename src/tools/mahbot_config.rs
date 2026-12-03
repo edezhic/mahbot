@@ -217,7 +217,7 @@ fn build_schema() -> serde_json::Value {
             },
             "stage": {
                 "type": "string",
-                "description": super::workspace::STAGE_FIELD
+                "description": super::workspace::stage_field()
             },
             "role": {
                 "type": "string",
@@ -282,10 +282,10 @@ impl Tool for MahbotConfigTool {
         self.answer(args).await
     }
 
-    /// The `reference` and `about` answers must reach the model whole — each is one text, and a
-    /// cut reference or README is worse than none — while every other answer keeps the framework's
-    /// ~5 KB budget, so a role's whole prompt cannot dump into the context. The flag rides the
-    /// call, not the tool.
+    /// The `reference`, `about` and `profile` answers must reach the model whole — a cut reference
+    /// or README is worse than none, and a profile read-back says where an omitted criteria text can
+    /// be read in full — while every other answer keeps the framework's ~5 KB budget, so a role's
+    /// whole prompt cannot dump into the context. The flag rides the call, not the tool.
     async fn execute_with_payloads(
         &self,
         ws: &Workspace,
@@ -293,7 +293,7 @@ impl Tool for MahbotConfigTool {
     ) -> anyhow::Result<crate::tools::ToolOutput> {
         let preserve_text = matches!(
             args.get("action").and_then(serde_json::Value::as_str),
-            Some("reference" | "about")
+            Some("reference" | "about" | "profile")
         );
         let text = self.execute(ws, args.clone()).await?;
         let mut output = crate::tools::with_image_payload(self, text, ws, &args).await;
@@ -721,6 +721,8 @@ mod tests {
 
     /// The reference and the README arrive whole while every other answer keeps the framework's
     /// budget: the flag rides the call, so the text arrives whole without un-truncating a listing.
+    /// The `profile` read-back sets the same flag and is asserted with the store it needs in
+    /// [`crate::tools::workspace`]'s `the_config_tool_reads_confirms_edits_and_resets_the_profile`.
     #[tokio::test]
     async fn the_static_texts_arrive_whole_and_other_answers_do_not() {
         let tool = MahbotConfigTool;

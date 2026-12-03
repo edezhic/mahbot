@@ -1114,7 +1114,7 @@ async fn first_request_failure_discards_only_empty_round_sessions() {
     let (results, paused) = super::run_parallel_agents(
         &std::sync::Arc::new(expect_ticket(store, &id).await),
         &ws,
-        &Staffed::builtin(Slot::Analysis),
+        &Staffed::builtin(Slot::Tester),
         "extract the verdict",
         super::ExtractionMode::ScorelessVerdict,
         &job_id,
@@ -4545,6 +4545,14 @@ async fn the_stage_gate_waits_only_for_an_editing_role_behind_a_writer() {
         )
         .is_none(),
         "a role that could not be read waits rather than run the shipped one"
+    );
+    assert!(
+        super::fixed_staffing(&ws, "t1", TicketPhase::Analysis).is_some(),
+        "analysis has no slot and reads, so it runs beside the writer"
+    );
+    assert!(
+        super::fixed_staffing(&ws, "t1", TicketPhase::InSanitation).is_none(),
+        "sanitation always runs a role that edits the tree, so it waits for the writer"
     );
     crate::agent::registry::AGENT_REGISTRY.deregister(&holder, generation);
 }

@@ -41,7 +41,7 @@ pub mod session;
 pub mod users;
 // Workspace records, discovery and analysis, and the editor's open tabs.
 pub mod workspace;
-// The per-workspace profile: who staffs each stage and what each verification role judges by.
+// The per-workspace profile: who staffs the staffable stages, and what verification judges by.
 pub(crate) mod workspace_profile;
 // Why a run stopped — one vocabulary — and the one place a run's stop is owned.
 pub(crate) mod stop;

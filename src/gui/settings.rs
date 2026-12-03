@@ -23,6 +23,7 @@ use crate::tools::media_catalog::image::validate_image_model;
 use crate::users::telegram;
 use crate::util::model_state::ModelState;
 use crate::workspace::MAX_WORKSPACE_NOTES_CHARS;
+use crate::workspace_profile::MAX_CRITERIA_BYTES;
 use strum::{EnumCount, IntoEnumIterator};
 
 use iced::widget::Text;
@@ -1911,6 +1912,24 @@ impl SettingsState {
                                         ),
                                     )),
                             );
+                            // Every row offers the profile, whatever its badge: a confirmed
+                            // workspace has no other way to its stages.
+                            left = left.push(
+                                button(
+                                    text("Profile")
+                                        .size(theme::TEXT_14)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .padding(button::DEFAULT_PADDING)
+                                .style(theme::button_text)
+                                .on_press(
+                                    SettingsMessage::WorkspaceMsg(
+                                        workspaces::WorkspacesMessage::OpenProfile(
+                                            ws_item.name.clone(),
+                                        ),
+                                    ),
+                                ),
+                            );
                             left
                         },
                     ]
@@ -2836,6 +2855,198 @@ impl SettingsState {
         .into()
     }
 
+    /// The workspace profile popup: one block per stage — what runs it, the picker that changes it,
+    /// and for verification's roles the list in force beside the owner's own criteria. A document
+    /// this build cannot read shows its error and the whole-profile reset alone. A refusal is
+    /// reported in place and leaves the owner's values where they are.
+    fn profile_dialog(editor: &workspaces::ProfileEditor) -> Element<'_, SettingsMessage> {
+        let mut body = Column::new().spacing(theme::SPACE_10);
+
+        if let Some(err) = editor.error.as_deref() {
+            body = body.push(widgets::error_banner(err));
+        }
+        if let Some(err) = editor.unreadable.as_deref() {
+            body = body.push(widgets::error_banner(err));
+            body = body.push(
+                text(if editor.unconfirmed {
+                    "This profile cannot be read, and the workspace is not confirmed yet — reset \
+                     it to the default to make it readable, then confirm it."
+                } else {
+                    "This profile cannot be read — the workspace runs on the default profile \
+                     until it is reset."
+                })
+                .size(theme::TEXT_12)
+                .color(theme::TEXT_SECONDARY),
+            );
+        } else {
+            if editor.unconfirmed {
+                body = body.push(
+                    text(
+                        "This profile is not confirmed yet — the workspace's pipeline waits until \
+                         it is, so an edit here takes effect only after that.",
+                    )
+                    .size(theme::TEXT_12)
+                    .color(theme::TEXT_SECONDARY),
+                );
+            }
+            for slot in &editor.slots {
+                body = body.push(Self::profile_slot_block(slot));
+            }
+        }
+
+        let mut actions = Row::new()
+            .spacing(theme::SPACE_8)
+            .align_y(Alignment::Center);
+        if editor.unreadable.is_some() {
+            actions = actions.push(
+                button(text("Reset to the default").size(theme::TEXT_12))
+                    .style(theme::button_secondary)
+                    .on_press_maybe((!editor.busy).then_some(SettingsMessage::WorkspaceMsg(
+                        workspaces::WorkspacesMessage::ResetProfile,
+                    ))),
+            );
+        } else {
+            actions = actions.push(Space::new().width(Length::Fill)).push(
+                button(
+                    text(if editor.busy {
+                        "Saving…"
+                    } else {
+                        "Save Profile"
+                    })
+                    .size(theme::TEXT_12),
+                )
+                .style(theme::button_secondary)
+                .on_press_maybe((!editor.busy).then_some(
+                    SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::SaveProfile),
+                )),
+            );
+        }
+
+        dialog::dialog_shell(
+            column![
+                dialog::dialog_title_row(
+                    dialog::dialog_title(format!("Profile: {}", editor.workspace)),
+                    SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::ProfileDiscard),
+                ),
+                Space::new().height(16),
+                widgets::vscroll_sized(body, Length::Fill, Length::Fixed(480.0)),
+                actions,
+            ]
+            .spacing(theme::SPACE_4)
+            .width(Length::Fill),
+            720.0,
+            24.0,
+        )
+        .into()
+    }
+
+    /// One stage of the profile popup: the label, what runs it and where that came from, the
+    /// picker, and — for verification's roles — the list in force above the owner's own criteria.
+    fn profile_slot_block(slot: &workspaces::SlotEditor) -> Element<'_, SettingsMessage> {
+        let selected = slot
+            .options
+            .iter()
+            .find(|option| option.value == slot.staffing)
+            .cloned();
+        let stage = slot.slot;
+        let mut block = Column::new().spacing(theme::SPACE_6).push(
+            row![
+                text(slot.slot.token())
+                    .size(theme::TEXT_13)
+                    .color(theme::TEXT_PRIMARY)
+                    .font(theme::FONT_BOLD),
+                text(slot.runs.clone())
+                    .size(theme::TEXT_12)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fill),
+                widgets::badge_pill(
+                    slot.origin.clone(),
+                    (theme::TEXT_SECONDARY, theme::HOVER),
+                    widgets::PILL_MODAL,
+                ),
+            ]
+            .spacing(theme::SPACE_6)
+            .align_y(Alignment::Center),
+        );
+        block = block.push(
+            pick_list(slot.options.clone(), selected, move |option| {
+                SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::ProfileRolePicked(
+                    stage,
+                    option.value,
+                ))
+            })
+            .style(theme::pick_list_style)
+            .menu_style(theme::pick_list_menu_style)
+            .padding([theme::PAD_4, theme::PAD_8])
+            .width(Length::Fill),
+        );
+
+        if let Some(field) = &slot.criteria {
+            // The limit is judged on the trimmed text, so the counter measures the same thing —
+            // a trailing newline must not read as over the bound.
+            let bytes = field.buffer.text().trim().len();
+            block = block.push(
+                row![
+                    text(format!("criteria — {}", field.origin))
+                        .size(theme::TEXT_11)
+                        .color(theme::TEXT_MUTED)
+                        .width(Length::Fill),
+                    text(format!("{bytes}/{MAX_CRITERIA_BYTES}"))
+                        .size(theme::TEXT_11)
+                        .color(if bytes > MAX_CRITERIA_BYTES {
+                            theme::STATUS_ERROR
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }),
+                ]
+                .align_y(Alignment::Center),
+            );
+            if !field.in_force.is_empty() {
+                block = block.push(
+                    container(widgets::vscroll_sized(
+                        text(&field.in_force)
+                            .size(theme::TEXT_11)
+                            .color(theme::TEXT_SECONDARY),
+                        Length::Fill,
+                        Length::Fixed(96.0),
+                    ))
+                    .padding(theme::PAD_4)
+                    .style(theme::elevated_card_style),
+                );
+            }
+            block = block.push(
+                container(
+                    iced::Element::new(
+                        super::editor_widget::EditorWidget::new(&field.buffer)
+                            .show_gutter(false)
+                            .code_mode(false)
+                            .enter(super::editor_widget::EnterBehavior::Newline)
+                            .id(Id::from(field.id.clone()))
+                            .keyboard_passthrough(super::is_dashboard_shortcut)
+                            .placeholder(field.placeholder)
+                            .min_height(110.0)
+                            .max_height(220.0)
+                            .padding(theme::PAD_5),
+                    )
+                    .map(move |action| {
+                        SettingsMessage::WorkspaceMsg(
+                            workspaces::WorkspacesMessage::ProfileCriteriaEdited(stage, action),
+                        )
+                    }),
+                )
+                .width(Length::Fill)
+                .height(Length::Shrink)
+                .style(theme::elevated_card_style),
+            );
+        }
+
+        container(block)
+            .padding(theme::PAD_8)
+            .width(Length::Fill)
+            .style(theme::surface_card_style)
+            .into()
+    }
+
     /// The Settings modal overlay: whichever dialog is open, or a type-stable placeholder.
     /// Escape dismisses them in this order of precedence.
     fn render_modal_overlay(&self) -> Element<'_, SettingsMessage> {
@@ -2850,6 +3061,12 @@ impl SettingsState {
             widgets::modal_backdrop(
                 dialog,
                 SettingsMessage::UserMsg(users::UsersMessage::CancelDelete),
+                0.5,
+            )
+        } else if let Some(profile) = self.workspaces_state.profile_editor.as_ref() {
+            widgets::modal_backdrop(
+                Self::profile_dialog(profile),
+                SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::ProfileDismiss),
                 0.5,
             )
         } else if let Some(rules) = self.workspaces_state.rules_editor.as_ref() {

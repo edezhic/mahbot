@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::outcome::Outcome;
 use crate::pipeline::board::Ticket;
 use crate::prompt::{load_prompt, load_prompt_sections, substitute};
-use crate::workspace_profile::{Slot, Staffed};
+use crate::workspace_profile::Staffed;
 use crate::{Role, Workspace};
 
 use super::{
@@ -41,12 +41,10 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
     if guard_job_phase(&ticket.id, TicketPhase::Analysis, &job_id).await {
         return;
     }
-    // Who staffs analysis, resolved once for the round: both cohorts and the consolidated comment
-    // belong to the stage, whoever runs it. An assignment that cannot be read, or one that edits a
-    // folder another editor holds, waits for a later tick.
-    let profile = crate::workspace_profile::read(&ws).profile;
-    let Some(staffed) = super::stage_staffing(&profile, &ws, Slot::Analysis, &ticket.id).await
-    else {
+    // Analysis has no slot: it always runs the shipped analyst, and a folder another editor holds
+    // is not a reason to wait — reading never holds it. The stage still asks, so the rule stays in
+    // one place.
+    let Some(staffed) = super::fixed_staffing(&ws, &ticket.id, TicketPhase::Analysis) else {
         return;
     };
     dispatch_backlog_analysts(ticket, ws, &job_id, &staffed).await;

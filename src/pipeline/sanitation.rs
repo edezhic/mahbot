@@ -5,7 +5,6 @@ use std::sync::Arc;
 use crate::outcome::Outcome;
 use crate::pipeline::board::Ticket;
 use crate::prompt::{load_prompt, substitute};
-use crate::workspace_profile::Slot;
 use crate::{Agent, Role, Workspace};
 
 use super::{
@@ -280,12 +279,9 @@ pub(crate) async fn finalize_sanitation_stage(
 }
 
 async fn dispatch_sanitation(ticket: Arc<Ticket>, ws: Workspace, job_id: &str) {
-    // Who staffs sanitation, resolved before the round's prologue: an assignment that cannot be
-    // read, or one that edits a folder another editor holds, waits for a later tick instead of
-    // re-running that prologue every tick.
-    let profile = crate::workspace_profile::read(&ws).profile;
-    let Some(staffed) = super::stage_staffing(&profile, &ws, Slot::InSanitation, &ticket.id).await
-    else {
+    // Sanitation has no slot: it always runs the shipped sanitation role, and its role edits the
+    // tree, so another editor holding the folder still makes the stage wait for a later tick.
+    let Some(staffed) = super::fixed_staffing(&ws, &ticket.id, TicketPhase::InSanitation) else {
         return;
     };
     let untracked_files = match list_new_or_untracked_files(ws.as_path()).await {
