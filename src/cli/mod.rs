@@ -462,7 +462,7 @@ pub(crate) const DOCUMENT_READ: &str = "read";
 
 const PROFILE_READ: Operation = Operation {
     action: Some("profile"),
-    purpose: "Read a workspace's profile: who staffs each stage, its pass conditions, what \
+    purpose: "Read a workspace's profile: who staffs each stage and verification role, what \
               confirmation puts in force and the project's checks",
     flags: &[Flag {
         arg: "workspace",
@@ -496,26 +496,20 @@ const PROFILE_SET: Operation = Operation {
         Flag {
             arg: "stage",
             kind: FlagKind::Value,
-            purpose: "The stage whose participants change: analysis, planning, \
-                          in_development, verification or in_sanitation",
+            purpose: "The stage or verification role whose staffing changes: analysis, \
+                      in_development, reviewer, tester or in_sanitation",
         },
         Flag {
-            arg: "participants",
-            kind: FlagKind::List,
-            purpose: "The stage's participants — analyst, manager, engineer, reviewer, \
-                          tester or sanitation; repeat once per participant (an empty list \
-                          follows the default again)",
+            arg: "role",
+            kind: FlagKind::Value,
+            purpose: "Who staffs the stage — `builtin` for the shipped role, `none` to drop the \
+                      reviewer, or one of your custom roles by name",
         },
         Flag {
-            arg: "pass_threshold",
-            kind: FlagKind::Number,
-            purpose: "Verification's passing score, 0-10",
-        },
-        Flag {
-            arg: "require_all_checks",
-            kind: FlagKind::Present,
-            purpose: "Whether every project command must pass; write \
-                          `--require-all-checks=false` to let a round pass with a failing check",
+            arg: "criteria",
+            kind: FlagKind::Value,
+            purpose: "The criteria the reviewer or tester judges by — replaces the shipped list; \
+                      empty restores it",
         },
     ],
 };
@@ -539,11 +533,11 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "config",
         tool: "mahbot_config",
-        // Its surface gained the workspace profile's actions, so it carries the generation that
-        // knows them: a product built before them would answer `profile` as an unknown action, and
-        // the frame is refused as an unknown store instead, with nothing run. The settings
-        // generation it carried before is still served for a frontend one build behind.
-        protocol: crate::db::ipc::CALL_STORE_WORKSPACE_PROFILE,
+        // Its surface gained the per-slot staffing profile, so it carries the generation that
+        // knows it: a product built before it would answer `set_profile` with a stage and a role
+        // as a usage error, and the frame is refused as an unknown store instead, with nothing
+        // run. The generations it carried before are still served for a frontend one build behind.
+        protocol: crate::db::ipc::CALL_STORE_PROFILE_STAFFING,
         purpose: "Read and write the running product's settings — provider and endpoint, models, \
                   media, web search, Telegram, audio, updates, accounts, grants, custom roles, a \
                   workspace's profile — and set it all up in one command",
@@ -815,9 +809,9 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "workspace",
         tool: "workspace",
-        // Its surface gained the workspace profile's actions — see
-        // [`CALL_STORE_WORKSPACE_PROFILE`](crate::db::ipc::CALL_STORE_WORKSPACE_PROFILE).
-        protocol: crate::db::ipc::CALL_STORE_WORKSPACE_PROFILE,
+        // Its surface gained the per-slot staffing profile — see
+        // [`CALL_STORE_PROFILE_STAFFING`](crate::db::ipc::CALL_STORE_PROFILE_STAFFING).
+        protocol: crate::db::ipc::CALL_STORE_PROFILE_STAFFING,
         purpose: "Work with the running product's workspaces — add, delete or re-analyse one, \
                   its commands and rules, its profile, the active project and its maintenance — \
                   plus their tickets and board",
@@ -3919,37 +3913,25 @@ mod tests {
             vec!["photocraft"],
             "the family added after the channel had served its second generation"
         );
-        let settings: Vec<&str> = FAMILIES
+        let staffing: Vec<&str> = FAMILIES
             .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_SETTINGS)
+            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_PROFILE_STAFFING)
             .map(|cli| cli.word)
             .collect();
         assert_eq!(
-            settings,
-            Vec::<&str>::new(),
-            "the settings generation the `config` family carried before it gained the profile \
-             actions — no family carries it any more, and the listener still serves it"
-        );
-        let profile: Vec<&str> = FAMILIES
-            .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_WORKSPACE_PROFILE)
-            .map(|cli| cli.word)
-            .collect();
-        assert_eq!(
-            profile,
+            staffing,
             vec!["config", "workspace"],
-            "the families whose surface gained the profile actions — a product built before them \
-             would answer `profile` as an unknown action"
+            "the families whose profile surface became per-slot staffing — a product built before \
+             it would refuse `set_profile` with a stage and a role"
         );
-        // The base generation and the `send` generations this build's `send` has outgrown are
-        // served but carried by no family any more: a frontend one build behind still sends them,
-        // so the listener must keep answering them. The settings generation joined them when the
-        // `config` family gained the profile actions.
+        // The generations this build has outgrown are served but carried by no family any more: a
+        // frontend one build behind still sends them, so the listener must keep answering them.
         for retired in [
             crate::db::ipc::CALL_STORE_BASE,
             crate::db::ipc::CALL_STORE_SETTINGS,
             crate::db::ipc::CALL_STORE_SEND_CHAIN,
             crate::db::ipc::CALL_STORE_SEND,
+            crate::db::ipc::CALL_STORE_WORKSPACE_PROFILE,
         ] {
             assert!(
                 crate::db::ipc::CALL_STORES.contains(&retired),

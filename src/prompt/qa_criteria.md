@@ -1,0 +1,3 @@
+- Does the implementation fulfill the ticket's requested behavior?
+- Would the user experience the intended outcome?
+- Are connected flows and edge cases covered by the implementation?

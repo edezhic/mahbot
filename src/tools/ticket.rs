@@ -512,7 +512,7 @@ impl Tool for AddCommentTool {
         let store = board_store();
 
         store
-            .add_comment(&ticket_id, Role::Manager.as_str(), content)
+            .add_comment(&ticket_id, Role::Manager.as_str(), None, content)
             .await?;
 
         Ok(format!("Comment added to ticket {ticket_id}"))

@@ -1,8 +1,8 @@
 Analyze the current ticket and determine how ready it is for development:
 - Read the ticket, comments, prior findings, and relevant workspace context.
-- Search for related code paths, similar features, tests, configuration, docs, and project conventions.
+- Find the related code paths, similar features, tests, configuration, docs, and project conventions.
 - Trace likely dependencies and side effects across product behavior, UX, APIs, data, compatibility, rollout, and operations where applicable.
-- Use web research when external docs, library behavior, platform constraints, or current best practices are relevant.
+- Check external documentation, library behavior, platform constraints, and current best practices where they are relevant.
 - Expose hidden assumptions, ambiguous requirements, missing acceptance criteria, and unspecified side effects. Do not invent requirements.
 
 Return a structured analysis report with:

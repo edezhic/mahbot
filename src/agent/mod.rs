@@ -391,6 +391,34 @@ fn injected_images_message(
     )))
 }
 
+/// The stage a custom role staffs: the shipped role whose workspace context the run reads, and
+/// whether the role can change the tree. A stage staffed by its shipped role carries no stage —
+/// its [`crate::Role`] already says both.
+#[derive(Clone, Copy)]
+pub(crate) struct StaffedStage {
+    /// The stage's shipped role: what the workspace context block is looked up under.
+    pub role: crate::Role,
+    /// Whether the role can change the tree, so the stage's line follows an editing role.
+    pub edits_tree: bool,
+}
+
+/// A stage-staffed custom role's run: the launch carrying its own instructions and tools, and the
+/// stage whose workspace context the run reads. Both travel together or not at all — a shipped
+/// role runs as itself with neither.
+pub(crate) struct StaffedRun {
+    pub launch: crate::Launch,
+    pub stage: StaffedStage,
+}
+
+/// Who a run is made as, beyond the role it runs under. The three states are the whole vocabulary,
+/// so a caller never has to know which of two adjacent `None`s means what.
+pub(crate) enum RunAs {
+    /// A branch role's launch: its record's tool subset, and no stage.
+    Launch(crate::Launch),
+    /// A stage staffed by a custom role: its launch and the stage it staffs.
+    Staffed(StaffedRun),
+}
+
 /// One-pass derivation of a role's advertised tools and their specs — the single
 /// source for [`Agent::new`] and [`role_tool_specs`], so the frozen replay can never
 /// drift from the live tools (KV-cache byte identity). The caller owns the run-scoped
@@ -494,8 +522,10 @@ impl Agent {
     /// `work` is what this invocation works for — the one descriptor every dispatch path builds;
     /// the registry card's grouping key and label are read from it.
     ///
-    /// `launch` is the launch this agent runs under; it is attached to the session so
-    /// the system prompt is assembled from it.
+    /// `run` is who the run is made as beyond `role`: a branch role's launch, or a stage's custom
+    /// role — its launch attached to the session so the system prompt is assembled from it, and the
+    /// stage it staffs, which makes the run's prompt the stage's and its folder hold follow the
+    /// role's own tools.
     #[must_use]
     #[expect(clippy::too_many_arguments)] // one positional arg per construction field; callers use literals
     pub(crate) fn new(
@@ -506,8 +536,13 @@ impl Agent {
         user_name: String,
         channel: String,
         is_admin: bool,
-        launch: Option<crate::Launch>,
+        run: Option<RunAs>,
     ) -> Self {
+        let (launch, staffed) = match run {
+            Some(RunAs::Launch(launch)) => (Some(launch), None),
+            Some(RunAs::Staffed(run)) => (Some(run.launch), Some(run.stage)),
+            None => (None, None),
+        };
         let chrome_sessions = crate::tools::chrome::ChromeRunSessions::for_run(&agent_id);
         let (tools, tool_specs) = role_tools_and_specs(
             role,
@@ -520,6 +555,14 @@ impl Agent {
         let stop = Arc::new(crate::stop::Stop::default());
         let parent_key = work.parent();
         let parent_label = work.label().map(str::to_string);
+        // The folder's hold: a shipped role follows its own line; a stage staffed by a custom role
+        // answers with that role's own tools, which its stage role cannot know.
+        let edits_tree = staffed.map_or_else(
+            || crate::work_unit::role_edits_tree(role),
+            |stage| stage.edits_tree,
+        );
+        let holds_folder =
+            crate::work_unit::holds_folder_for(parent_key.as_ref(), role.as_str(), edits_tree);
         // Registration-time manual-cancel check: a sub-agent of a research run or
         // analyze round whose cancel signal already fired must never run a round —
         // even when it registers AFTER the registry's cancel sweep (the
@@ -533,14 +576,22 @@ impl Agent {
         {
             stop.fire(StopReason::Cancelled);
         }
+        // The custom role's own name, for the Running Agents view: the token alone is the generic
+        // `custom`, which says nothing about who is running.
+        let role_name = launch
+            .as_ref()
+            .filter(|launch| launch.role == crate::Role::Custom && !launch.name.is_empty())
+            .map(|launch| launch.name.clone());
         let generation = crate::agent::registry::AGENT_REGISTRY.register(
             agent_id.clone(),
             role.to_string(),
+            role_name,
             work.ticket_id().map(str::to_string),
             ws,
             Arc::clone(&stop),
             parent_key,
             parent_label,
+            holds_folder,
         );
 
         // A fresh live-transcript snapshot holder for this run, so the Running
@@ -554,6 +605,7 @@ impl Agent {
         // The launch travels with the session: the prompt is assembled from it at the
         // first turn, and the workspace block re-rendered from it later.
         session.launch = launch;
+        session.stage = staffed.map(|stage| stage.role);
 
         Self {
             agent_id,
@@ -797,7 +849,8 @@ impl Agent {
         // verification stages included, while a discovery pass, the `analyze` tool's rounds and a
         // research run's analysts run on, and the Manager's triage stays deliverable so the notice
         // explaining the pause can be written. A pause that cannot be read is no pause at all:
-        // nothing would lift it, so it is the fault it is.
+        // nothing would lift it, so it is the fault it is. A stage staffed by a custom role runs
+        // under a ticket like any other stage, so the line stops it too.
         if crate::work_unit::stops_on_pause(self.work.parent().as_ref(), self.role.as_str()) {
             match crate::workspace::paused_now(&self.workspace.name).await {
                 Ok(false) => {}
@@ -2695,9 +2748,8 @@ impl Drop for RunEndCleanup {
 /// a cancelled run's result is handled.
 ///
 /// `user_name` and `channel` identify the message's origin, so tools route sub-agent
-/// results to the right user. `work` is what this run works for. `launch` is the launch this
-/// run executes — `Some` for a branch role, `None` for built-ins. `messages` arrives in
-/// arrival order (see [`Agent::work`]).
+/// results to the right user. `work` is what this run works for. `run` is who the run is made as
+/// beyond `role` — see [`Agent::new`]. `messages` arrives in arrival order (see [`Agent::work`]).
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn run_agent(
     agent_id: String,
@@ -2713,7 +2765,7 @@ pub(crate) async fn run_agent(
     >,
     resume: bool,
     round: Option<RoundOpts>,
-    launch: Option<crate::Launch>,
+    run: Option<RunAs>,
 ) -> (Agent, Option<String>) {
     // Unregister from the message router on EVERY exit path, a mid-work panic
     // included — a leaked entry keeps routing comments to a dead agent. Only for
@@ -2728,9 +2780,7 @@ pub(crate) async fn run_agent(
     let _router_guard = incoming_rx
         .is_some()
         .then(|| UnregisterOnDrop(agent_id.clone()));
-    let mut agent = Agent::new(
-        agent_id, role, ws, work, user_name, channel, is_admin, launch,
-    );
+    let mut agent = Agent::new(agent_id, role, ws, work, user_name, channel, is_admin, run);
     agent.incoming_rx = incoming_rx;
     if let Some(round) = round {
         agent.round_ts = Some(round.round_ts);
@@ -3537,7 +3587,7 @@ mod tests {
             )
             .await;
             crate::pipeline::board::store()
-                .add_comment(&ticket_id, author, comment)
+                .add_comment(&ticket_id, author, None, comment)
                 .await
                 .unwrap();
             let ticket =
@@ -3572,7 +3622,7 @@ mod tests {
         .await;
         let content = "the comment content already seen";
         crate::pipeline::board::store()
-            .add_comment(&ticket_id, "manager", content)
+            .add_comment(&ticket_id, "manager", None, content)
             .await
             .unwrap();
         let ticket =

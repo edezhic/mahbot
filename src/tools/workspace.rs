@@ -14,6 +14,7 @@
 use anyhow::anyhow;
 use async_trait::async_trait;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::pipeline::board::{TicketPhase, store as board_store};
@@ -21,6 +22,7 @@ use crate::tools::ToolAnswer;
 use crate::tools::ticket::{GET_TICKET_COMMENT_MAX, GET_TICKET_DESC_MAX, GET_TICKET_LAST_N_FULL};
 use crate::workspace::WorkspaceStore;
 use crate::workspace_profile;
+use crate::workspace_profile::{JudgedBy, Profile, Slot, SlotRole};
 use crate::{Role, Tool, Workspace, WorkspaceStatus};
 
 /// The tool's own byte budget, needed because the framework's ~5 KB tool-output truncation is
@@ -74,14 +76,14 @@ const ACTIONS: [&str; 20] = [
 
 /// The profile fields' descriptions, shared by the `workspace` and `config` schemas: one text for
 /// the one setting, whichever tool the assistant reaches it through.
-pub(crate) const STAGE_FIELD: &str = "The stage whose participants change: analysis, planning, \
-                                      in_development, verification or in_sanitation — passed \
-                                      with its `participants`.";
-pub(crate) const PARTICIPANTS_FIELD: &str = "The stage's participants: analyst, manager, \
-                                             engineer, reviewer, tester or sanitation. An empty \
-                                             list returns the stage to the default.";
-pub(crate) const PASS_THRESHOLD_FIELD: &str = "Verification's passing score, 0-10.";
-pub(crate) const REQUIRE_ALL_CHECKS_FIELD: &str = "Whether every project command must pass.";
+pub(crate) const STAGE_FIELD: &str = "The stage or verification role whose staffing changes: \
+                                      analysis, in_development, reviewer, tester or in_sanitation \
+                                      — passed with `role` or `criteria`.";
+pub(crate) const ROLE_FIELD: &str = "Who staffs the stage: `builtin` for the shipped role, \
+                                     `none` to drop the reviewer, or one of your custom roles by \
+                                     name.";
+pub(crate) const CRITERIA_FIELD: &str = "The criteria the reviewer or tester judges by — \
+                                         replaces the shipped list; empty restores it.";
 
 fn build_schema() -> serde_json::Value {
     let fields = json!({
@@ -158,18 +160,13 @@ fn build_schema() -> serde_json::Value {
             "type": "string",
             "description": STAGE_FIELD
         },
-        "participants": {
-            "type": "array",
-            "items": { "type": "string" },
-            "description": PARTICIPANTS_FIELD
+        "role": {
+            "type": "string",
+            "description": ROLE_FIELD
         },
-        "pass_threshold": {
-            "type": "integer",
-            "description": PASS_THRESHOLD_FIELD
-        },
-        "require_all_checks": {
-            "type": "boolean",
-            "description": REQUIRE_ALL_CHECKS_FIELD
+        "criteria": {
+            "type": "string",
+            "description": CRITERIA_FIELD
         }
     });
     super::tool_params_schema(&fields, &["action"])
@@ -441,8 +438,9 @@ async fn add_workspace(args: &serde_json::Value) -> anyhow::Result<ToolAnswer> {
 /// The `- pipeline:` line of [`show_workspace`]: paused, then the one reason nothing advances —
 /// [`crate::workspace::status_reason`]'s, the same sentence the listing line carries — then a
 /// workspace that claims nothing by its status, then running. A folder an agent edits is a reason
-/// of that first kind: it holds back the `Queued -> InDevelopment` claim and the writing stages'
-/// dispatch, and nothing else — analysis and verification read, so they run beside it.
+/// of that first kind: it holds back the `Queued -> InDevelopment` claim and the dispatch of every
+/// stage whose staffed role can edit the tree, and nothing else — a stage staffed by a reading role
+/// runs beside it.
 fn pipeline_line(ws: &crate::Workspace, read: &workspace_profile::ProfileRead) -> String {
     if ws.paused {
         return "paused".to_string();
@@ -480,8 +478,8 @@ async fn show_workspace(name: &str) -> anyhow::Result<String> {
     let _ = writeln!(out, "- status: {}", ws.status);
     // One line, not two: what the pipeline is doing, and the one thing it is waiting for inside
     // itself. A folder's hold does not stop the pipeline — a reader neither waits for a writer nor
-    // keeps one out — so a hold names what development and sanitation wait for, not a stopped
-    // pipeline.
+    // keeps one out — so a hold names the stages that edit the folder waiting for it, not a
+    // stopped pipeline.
     let _ = writeln!(out, "- pipeline: {}", pipeline_line(&ws, &read));
     // The parse error stays out of the listing line and is spelled here, where the owner asked.
     if let workspace_profile::ProfileState::Invalid(error) = &read.state {
@@ -521,6 +519,82 @@ async fn show_workspace(name: &str) -> anyhow::Result<String> {
     Ok(out.trim_end().to_string())
 }
 
+/// Render the effective profile for a read-back: one line per slot, then verification's criteria.
+/// A staffing name whose custom role did not run reads as the shipped role, because that is what
+/// runs, with a note saying why. Every slot is resolved once — the criteria lines reuse the same
+/// resolution rather than reading the role store again.
+async fn render_profile(profile: &Profile) -> String {
+    let mut out = String::new();
+    let mut resolved: BTreeMap<Slot, SlotRole> = BTreeMap::new();
+    for slot in Slot::ALL {
+        let role = profile.staffed(slot).await;
+        let _ = writeln!(out, "- {}: {}", slot.token(), staffing_line(&role));
+        resolved.insert(slot, role);
+    }
+    let _ = writeln!(out, "criteria:");
+    for slot in [Slot::Reviewer, Slot::Tester] {
+        let _ = writeln!(out, "{}", criteria_line(profile, slot, &resolved[&slot]));
+    }
+    out.trim_end().to_string()
+}
+
+/// The staffing as the read-back prints it: the role's name, the shipped role's word, or the word
+/// for nobody — with a note when the named role did not run.
+fn staffing_line(role: &SlotRole) -> String {
+    let builtin = workspace_profile::BUILTIN;
+    match role {
+        SlotRole::Run(staffed) => match (staffed.name(), staffed.deleted_name()) {
+            (Some(name), _) => name.to_string(),
+            (None, Some(deleted)) => format!(
+                "{builtin} (the custom role '{deleted}' no longer exists — `set_profile` with \
+                 \"role\": \"{builtin}\" clears this)"
+            ),
+            (None, None) => builtin.to_string(),
+        },
+        SlotRole::Waiting(name) => {
+            format!("{name} (could not be read — the stage waits for it)")
+        }
+        SlotRole::Dropped => workspace_profile::NONE.to_string(),
+    }
+}
+
+/// The criteria a verification slot judges by, as the read-back prints them: the list in force from
+/// the one resolution the round's prompt also uses ([`Profile::judged_by`]), and why there is none
+/// when there is not one. A slot that is not running — dropped, or waiting for a role it could not
+/// read — says so beside a list it keeps for later.
+fn criteria_line(profile: &Profile, slot: Slot, role: &SlotRole) -> String {
+    let owner = profile.criteria(slot);
+    let line = |text: &str, from: Option<&str>| {
+        let head = from.map(|from| format!(" ({from})")).unwrap_or_default();
+        // A list starts a line of its own under the label; prose stays beside it.
+        if !text.contains('\n') && !text.starts_with("- ") {
+            return format!("- {} criteria{head}: {text}", slot.token());
+        }
+        let mut out = format!("- {} criteria{head}:", slot.token());
+        for text_line in text.lines() {
+            out.push_str("\n  ");
+            out.push_str(text_line);
+        }
+        out
+    };
+    let none = |reason: &str| format!("- {} criteria: {reason}", slot.token());
+    match role {
+        SlotRole::Run(staffed) => match profile.judged_by(slot, staffed) {
+            Some(JudgedBy::Owner(text)) => line(&text, None),
+            Some(JudgedBy::Shipped(text)) => line(&text, Some("the shipped list")),
+            None => none("the role's own instructions"),
+        },
+        SlotRole::Waiting(_) => match owner {
+            Some(text) => line(text, Some("not in force — the stage waits for its role")),
+            None => none("the stage waits for its role"),
+        },
+        SlotRole::Dropped => match owner {
+            Some(text) => line(text, Some("not staffed; kept for when it is")),
+            None => none("not staffed"),
+        },
+    }
+}
+
 /// The workspace profile as the owner's assistant reads it: what is in force, and the project's
 /// checks — the check list keeps its own column and its own writers.
 pub(crate) async fn show_profile(name: &str) -> anyhow::Result<String> {
@@ -549,14 +623,14 @@ pub(crate) async fn show_profile(name: &str) -> anyhow::Result<String> {
             let _ = writeln!(out, "- status: confirmed");
         }
     }
-    // For an unconfirmed workspace the stages below are what confirmation would put in force, so
-    // the header says so rather than reading as the roster the pipeline runs on.
+    // For an unconfirmed workspace the staffing below is what confirmation would put in force, so
+    // the header says so rather than reading as what the pipeline runs on.
     if matches!(state, ProfileState::Unconfirmed) {
-        let _ = writeln!(out, "stages (what confirmation puts in force):");
+        let _ = writeln!(out, "staffing (what confirmation puts in force):");
     } else {
-        let _ = writeln!(out, "stages:");
+        let _ = writeln!(out, "staffing:");
     }
-    out.push_str(&workspace_profile::render(&read.profile));
+    out.push_str(&render_profile(&read.profile).await);
     let _ = writeln!(out);
     let commands = crate::workspace::store().get_diagnostics(&ws.name).await?;
     match commands.as_ref().filter(|commands| !commands.is_empty()) {
@@ -609,14 +683,64 @@ pub(crate) async fn confirm_profile(name: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// Change part of the workspace's profile. Every named field is pinned; a stage with an
-/// explicitly empty participant list follows the default again.
+/// Resolve one `role` value for a slot: the shipped role, nobody (the reviewer alone), or an
+/// existing custom role's name. A name that does not exist is refused, so a typo cannot leave a
+/// stage nobody staffs.
+async fn staffing_named(
+    slot: crate::workspace_profile::Slot,
+    role: &str,
+) -> anyhow::Result<crate::workspace_profile::Staffing> {
+    use crate::workspace_profile::{BUILTIN, NONE, Staffing};
+    match role.trim() {
+        BUILTIN => Ok(Staffing::Builtin),
+        NONE if slot.droppable() => Ok(Staffing::Dropped),
+        NONE => Err(anyhow!(
+            "usage: only the reviewer may be dropped — hint: pass `builtin` or a custom role name \
+             for '{}'",
+            slot.token()
+        )),
+        name => {
+            if crate::custom_role::get(name).await?.is_none() {
+                return Err(anyhow!(
+                    "usage: no custom role named '{name}' — create it first or pass `builtin`"
+                ));
+            }
+            Ok(Staffing::Custom(name.to_string()))
+        }
+    }
+}
+
+/// Check one `criteria` value for a slot: verification's roles alone judge by a list, and a text
+/// over the bound is refused rather than stored and silently ignored. Empty text means "restore the
+/// shipped list". The stored form is [`StoredProfile::set_criteria`]'s to decide.
+fn criteria_for(slot: crate::workspace_profile::Slot, criteria: &str) -> anyhow::Result<()> {
+    use crate::workspace_profile::MAX_CRITERIA_BYTES;
+    if !slot.judges_by_criteria() {
+        return Err(anyhow!(
+            "usage: only the reviewer and tester judge by criteria — hint: pass \
+             \"stage\": \"reviewer\" or \"tester\""
+        ));
+    }
+    let len = criteria.trim().len();
+    if len > MAX_CRITERIA_BYTES {
+        return Err(anyhow!(
+            "usage: criteria may occupy {MAX_CRITERIA_BYTES} bytes, this text is {len} — hint: \
+             shorten it"
+        ));
+    }
+    Ok(())
+}
+
+/// Change part of the workspace's profile: one slot's staffing, one verification role's criteria,
+/// or both. A field the call does not name is untouched; naming a role or criteria without its
+/// stage is a usage error, because neither names a slot on its own.
 ///
-/// A stage and its participants are one edit: `participants` without a `stage` names nobody's
-/// roster and a `stage` without `participants` would read as "this stage has nobody" and wipe it,
-/// so either alone is a usage error. An invalid result is refused and nothing is stored.
+/// Staffing is `builtin` (the entry is removed, so a later shipped default reaches the slot),
+/// `none` (only the reviewer may be dropped), or an existing custom role's name. Criteria belong
+/// to the reviewer and tester alone; empty text restores the shipped list. An invalid edit is
+/// refused and nothing is stored.
 pub(crate) async fn set_profile(args: &serde_json::Value) -> anyhow::Result<String> {
-    use crate::workspace_profile::StoredProfile;
+    use crate::workspace_profile::{Slot, StoredProfile};
     let ws = managed_workspace(super::get_str(args, "workspace")?).await?;
     let mut stored = match ws.profile.as_deref() {
         Some(json) => StoredProfile::parse(json).map_err(|e| {
@@ -627,59 +751,49 @@ pub(crate) async fn set_profile(args: &serde_json::Value) -> anyhow::Result<Stri
         })?,
         None => StoredProfile::default(),
     };
-    // The two fields are read as a PAIR: an absent key is not an empty roster.
     let stage = super::get_opt_str_strict(args, "stage")?;
-    let participants = args
-        .get("participants")
-        .filter(|value| !value.is_null())
-        .map(|_| super::get_str_array(args, "participants"))
-        .transpose()?;
-    match (stage, participants) {
-        (None, Some(_)) => {
+    let role = super::get_opt_str_strict(args, "role")?;
+    let criteria = super::get_opt_str_strict(args, "criteria")?;
+    let Some(stage) = stage else {
+        if role.is_some() || criteria.is_some() {
             return Err(anyhow!(
-                "usage: \"participants\" is a stage's roster, so the call must name the \
-                 \"stage\" too — hint: pass both, or drop \"participants\""
+                "usage: \"role\" and \"criteria\" describe a stage, so the call must name the \
+                 \"stage\" too — hint: pass \"stage\" with analysis, in_development, reviewer, \
+                 tester or in_sanitation"
             ));
         }
-        (Some(_), None) => {
-            return Err(anyhow!(
-                "usage: a stage needs its participants — hint: pass \"participants\" with the \
-                 stage's participants, or an empty list to return it to the default"
-            ));
-        }
-        (Some(stage), Some(participants)) => {
-            let stage = crate::workspace_profile::stage_named(stage).ok_or_else(|| {
-                anyhow!(
-                    "usage: '{}' is not a stage — pass analysis, planning, in_development, \
-                     verification or in_sanitation",
-                    stage.trim()
-                )
-            })?;
-            if participants.is_empty() {
-                stored.stages.remove(stage.as_ref());
-            } else {
-                stored
-                    .stages
-                    .insert(stage.as_ref().to_string(), participants);
-            }
-        }
-        (None, None) => {}
+        return Err(anyhow!(
+            "usage: nothing to change — hint: pass \"stage\" with \"role\" or \"criteria\""
+        ));
+    };
+    let slot = Slot::parse(stage).ok_or_else(|| {
+        anyhow!(
+            "usage: '{}' is not a stage — pass analysis, in_development, reviewer, tester or \
+             in_sanitation",
+            stage.trim()
+        )
+    })?;
+    if role.is_none() && criteria.is_none() {
+        return Err(anyhow!(
+            "usage: nothing to change — hint: pass \"role\" or \"criteria\" beside the \"stage\""
+        ));
     }
-    if let Some(threshold) = super::get_opt_u64(args, "pass_threshold")? {
-        stored.pass_threshold = Some(u8::try_from(threshold).map_err(|_| {
-            anyhow!("usage: the pass threshold must be a whole number between 0 and 10")
-        })?);
+    if let Some(role) = role {
+        stored.set_role(slot, &staffing_named(slot, role).await?);
     }
-    if args
-        .get("require_all_checks")
-        .is_some_and(|value| !value.is_null())
-    {
-        stored.require_all_checks = Some(super::get_bool(args, "require_all_checks", true)?);
+    if let Some(criteria) = criteria {
+        criteria_for(slot, criteria)?;
+        stored.set_criteria(slot, Some(criteria));
     }
-    stored
-        .validate()
-        .map_err(|e| anyhow!("usage: {e} — the profile was not changed"))?;
-    let json = (!stored.is_empty()).then(|| stored.to_json());
+    let json = if stored.is_empty() {
+        None
+    } else {
+        Some(
+            stored
+                .to_checked_json()
+                .map_err(|e| anyhow!("usage: {e} — the profile was not changed"))?,
+        )
+    };
     crate::workspace::store()
         .set_profile(&ws.name, json.as_deref())
         .await?;
@@ -1134,7 +1248,7 @@ async fn add_note(ticket_id: &str, content: &str) -> anyhow::Result<String> {
         return Err(anyhow!("Ticket {id} not found — no note was left."));
     }
     board_store()
-        .add_comment(&id, Role::Assistant.as_str(), content)
+        .add_comment(&id, Role::Assistant.as_str(), None, content)
         .await?;
     Ok(format!("Note added to ticket {id} as 'assistant'."))
 }
@@ -1637,11 +1751,11 @@ mod tests {
     }
 
     /// The `- pipeline:` line says what the pipeline is doing: a folder an agent edits holds back
-    /// development and sanitation only, so the line names it as what they wait for rather than as a
+    /// only the stages that edit it, so the line names it as what they wait for rather than as a
     /// stopped pipeline — and says it in the listing line's own words. A workspace that claims
     /// nothing by its status still says so once the folder is free.
     #[tokio::test]
-    async fn the_pipeline_line_names_an_editor_as_what_development_waits_for() {
+    async fn the_pipeline_line_names_an_editor_as_what_an_editing_stage_waits_for() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_test_stores().await;
         let ws = crate::Workspace {
@@ -1653,18 +1767,16 @@ mod tests {
         assert_eq!(super::pipeline_line(&ws, &read), "running");
 
         let worker = format!("worker_{}", crate::generate_suffix());
-        let generation = crate::agent::registry::AGENT_REGISTRY.register(
-            worker.clone(),
-            crate::Role::Worker.as_str().to_string(),
-            None,
+        let generation = crate::util::test::register_running_agent(
+            &worker,
+            crate::Role::Worker,
             &ws,
-            std::sync::Arc::new(crate::stop::Stop::default()),
             None,
             None,
         );
         assert_eq!(
             super::pipeline_line(&ws, &read),
-            "a worker is editing the folder, so development and sanitation wait"
+            "a worker is editing the folder, so the stages that edit the folder wait"
         );
         crate::agent::registry::AGENT_REGISTRY.deregister(&worker, generation);
 
@@ -2190,6 +2302,66 @@ mod tests {
         );
     }
 
+    /// A named role that did not run reads as the shipped role — what actually runs — and says why,
+    /// so the owner can tell a deleted role from an unreadable store.
+    #[test]
+    fn a_fallback_names_the_role_it_stood_in_for() {
+        let deleted = SlotRole::Run(crate::workspace_profile::Staffed::deleted(
+            Slot::Analysis,
+            "gone".to_string(),
+        ));
+        let deleted_line = staffing_line(&deleted);
+        assert!(
+            deleted_line.starts_with("builtin (")
+                && deleted_line.contains("'gone' no longer exists")
+                && deleted_line.contains("`set_profile`"),
+            "the shipped role is what runs, and the line names the role and the command that \
+             clears it: {deleted_line}"
+        );
+
+        let waiting = SlotRole::Waiting("unread".to_string());
+        let waiting_line = staffing_line(&waiting);
+        assert!(
+            waiting_line.starts_with("unread (") && waiting_line.contains("could not be read"),
+            "the line names the role and says what happened: {waiting_line}"
+        );
+    }
+
+    /// The read-back names each slot's role and, for verification, the criteria each one judges by
+    /// — the shipped list printed in full, so the owner can read what a reset returns him. A
+    /// dropped reviewer's stored criteria are shown rather than hidden — they apply again when it
+    /// is staffed, and the list's own bullet never shares the label's line.
+    #[tokio::test]
+    async fn the_read_back_names_the_staffing_and_the_criteria() {
+        let out = render_profile(&Profile::default()).await;
+        assert!(out.contains("- in_development: builtin"), "{out}");
+        assert!(
+            out.contains("- reviewer criteria (the shipped list):"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  - No structural regression"),
+            "the shipped list is printed, not just named: {out}"
+        );
+        assert!(
+            out.contains("- tester criteria (the shipped list):"),
+            "{out}"
+        );
+
+        let dropped = Profile::resolve(Some(
+            r#"{"roles":{"reviewer":"none"},"criteria":{"reviewer":"- only the diff"}}"#,
+        ))
+        .expect("a legal profile");
+        let out = render_profile(&dropped).await;
+        assert!(out.contains("- reviewer: none"), "{out}");
+        assert!(
+            out.contains(
+                "- reviewer criteria (not staffed; kept for when it is):\n  - only the diff"
+            ),
+            "{out}"
+        );
+    }
+
     /// The profile is a workspace setting the owner's assistant reads, confirms and edits with no
     /// window open.
     #[tokio::test]
@@ -2221,8 +2393,8 @@ mod tests {
         assert!(
             read.contains("waiting for confirmation")
                 && read.contains("`confirm_profile`")
-                && read.contains("stages (what confirmation puts in force):")
-                && read.contains("- analysis: analyst"),
+                && read.contains("staffing (what confirmation puts in force):")
+                && read.contains("- analysis: builtin"),
             "the profile says how to confirm it: {read}"
         );
 
@@ -2238,10 +2410,8 @@ mod tests {
                 json!({
                     "action": "set_profile",
                     "workspace": "ws_profile",
-                    "stage": "verification",
-                    "participants": ["tester"],
-                    "pass_threshold": 7,
-                    "require_all_checks": false,
+                    "stage": "tester",
+                    "criteria": "the behaviour matches the ticket",
                 }),
             )
             .await
@@ -2252,9 +2422,8 @@ mod tests {
             .await
             .expect("profile");
         assert!(
-            read.contains("- verification: tester")
-                && read.contains("pass threshold: 7/10")
-                && read.contains("every check must pass: no"),
+            read.contains("- tester: builtin")
+                && read.contains("- tester criteria: the behaviour matches the ticket"),
             "got: {read}"
         );
 
@@ -2272,8 +2441,9 @@ mod tests {
             .await
             .expect("profile");
         assert!(
-            read.contains("- verification: reviewer, tester")
-                && read.contains("pass threshold: 9/10"),
+            read.contains("- reviewer: builtin")
+                && read.contains("- tester: builtin")
+                && read.contains("- tester criteria (the shipped list):"),
             "got: {read}"
         );
     }
@@ -2295,7 +2465,8 @@ mod tests {
                 json!({
                     "action": "set_profile",
                     "workspace": "ws_unconfirmed_edit",
-                    "pass_threshold": 8,
+                    "stage": "reviewer",
+                    "role": "none",
                 }),
             )
             .await
@@ -2317,10 +2488,12 @@ mod tests {
         );
     }
 
-    /// A stage and its roster are one edit: either alone is refused, the same participant twice is
-    /// not a roster, and a refused edit stores nothing.
+    /// A slot's staffing and its criteria are edits on a named stage: either field without a
+    /// stage is refused, a role that does not exist and a drop the slot does not allow are
+    /// refused, and a refused edit stores nothing.
     #[tokio::test]
-    async fn a_profile_edit_names_a_stage_with_its_roster() {
+    #[expect(clippy::too_many_lines)] // one table over every refused and every accepted edit
+    async fn a_profile_edit_names_a_stage_with_its_role_or_criteria() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/ws_profile_edits");
@@ -2329,39 +2502,41 @@ mod tests {
         tool.execute(&ws, tool_args("confirm_profile", Some("ws_profile_edits")))
             .await
             .expect("confirm");
-        tool.execute(
-            &ws,
-            json!({
-                "action": "set_profile",
-                "workspace": "ws_profile_edits",
-                "stage": "verification",
-                "participants": ["tester"],
-            }),
-        )
-        .await
-        .expect("set the roster");
 
-        // A roster without its stage would silently change nothing.
+        // A role without its stage names no slot.
         let err = tool
             .execute(
                 &ws,
                 json!({
                     "action": "set_profile",
                     "workspace": "ws_profile_edits",
-                    "participants": ["tester"],
+                    "role": "builtin",
                 }),
             )
             .await
             .unwrap_err()
             .to_string();
         assert!(
-            err.starts_with("usage:")
-                && err.contains("\"participants\"")
-                && err.contains("\"stage\""),
+            err.starts_with("usage:") && err.contains("\"role\"") && err.contains("\"stage\""),
             "got: {err}"
         );
 
-        // A stage without its participants would read as an empty roster and wipe it.
+        // A stage alone has nothing to change.
+        let err = tool
+            .execute(
+                &ws,
+                json!({
+                    "action": "set_profile",
+                    "workspace": "ws_profile_edits",
+                    "stage": "reviewer",
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nothing to change"), "got: {err}");
+
+        // A stage this build does not know is refused, naming the five tokens.
         let err = tool
             .execute(
                 &ws,
@@ -2369,30 +2544,18 @@ mod tests {
                     "action": "set_profile",
                     "workspace": "ws_profile_edits",
                     "stage": "verification",
+                    "role": "builtin",
                 }),
             )
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("a stage needs its participants"), "got: {err}");
+        assert!(
+            err.contains("is not a stage") && err.contains("reviewer"),
+            "got: {err}"
+        );
 
-        // The same participant twice is not a roster.
-        let err = tool
-            .execute(
-                &ws,
-                json!({
-                    "action": "set_profile",
-                    "workspace": "ws_profile_edits",
-                    "stage": "verification",
-                    "participants": ["tester", "tester"],
-                }),
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("twice"), "got: {err}");
-
-        // A participant outside its stage is refused too.
+        // A name that is not a custom role is refused before anything is stored.
         let err = tool
             .execute(
                 &ws,
@@ -2400,74 +2563,254 @@ mod tests {
                     "action": "set_profile",
                     "workspace": "ws_profile_edits",
                     "stage": "analysis",
-                    "participants": ["reviewer"],
+                    "role": "myanalyst",
                 }),
             )
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("does not do the analysis"), "got: {err}");
+        assert!(
+            err.contains("no custom role named 'myanalyst'"),
+            "got: {err}"
+        );
 
-        // Every refusal above left the stored roster alone.
+        // Only the reviewer may be dropped.
+        let err = tool
+            .execute(
+                &ws,
+                json!({
+                    "action": "set_profile",
+                    "workspace": "ws_profile_edits",
+                    "stage": "tester",
+                    "role": "none",
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("only the reviewer may be dropped"),
+            "got: {err}"
+        );
+
+        // Criteria belong to verification alone.
+        let err = tool
+            .execute(
+                &ws,
+                json!({
+                    "action": "set_profile",
+                    "workspace": "ws_profile_edits",
+                    "stage": "analysis",
+                    "criteria": "judge it",
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only the reviewer and tester"), "got: {err}");
+
+        // Over-long criteria are refused, naming the bound.
+        let long = "x".repeat(crate::workspace_profile::MAX_CRITERIA_BYTES + 1);
+        let err = tool
+            .execute(
+                &ws,
+                json!({
+                    "action": "set_profile",
+                    "workspace": "ws_profile_edits",
+                    "stage": "tester",
+                    "criteria": long,
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("criteria may occupy") && err.contains("bytes"),
+            "got: {err}"
+        );
+
+        // Every refusal above left the profile alone.
         let read = tool
             .execute(&ws, tool_args("profile", Some("ws_profile_edits")))
             .await
             .expect("profile");
         assert!(
-            read.contains("- verification: tester") && read.contains("- analysis: analyst"),
+            read.contains("- analysis: builtin") && read.contains("- reviewer: builtin"),
             "a refused edit changes nothing: {read}"
         );
-    }
 
-    /// An explicitly empty participant list is how a stage returns to the default — the one edit
-    /// that is not refused for naming nobody.
-    #[tokio::test]
-    async fn an_empty_roster_returns_a_stage_to_the_default() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
-        let ws = crate::workspace::test_ws("/tmp/ws_profile_default_roster");
-        let tool = WorkspaceTool;
-        crate::util::test::create_test_workspace(
-            "/tmp/ws_profile_default_roster",
-            "ws_profile_default_roster",
-        )
-        .await;
-        tool.execute(
-            &ws,
-            tool_args("confirm_profile", Some("ws_profile_default_roster")),
+        // A custom role that exists is what the slot then runs, and `builtin` removes the entry.
+        crate::custom_role::create(
+            "profile_probe_role",
+            "you do the analysis",
+            &[],
+            crate::custom_role::CustomRoleBehavior::Continuous,
         )
         .await
-        .expect("confirm");
+        .expect("create the custom role");
         tool.execute(
             &ws,
             json!({
                 "action": "set_profile",
-                "workspace": "ws_profile_default_roster",
-                "stage": "verification",
-                "participants": ["tester"],
+                "workspace": "ws_profile_edits",
+                "stage": "analysis",
+                "role": "profile_probe_role",
             }),
         )
         .await
-        .expect("set the roster");
-
-        tool.execute(
-            &ws,
-            json!({
-                "action": "set_profile",
-                "workspace": "ws_profile_default_roster",
-                "stage": "verification",
-                "participants": [],
-            }),
-        )
-        .await
-        .expect("clear the roster");
+        .expect("staff the slot");
         let read = tool
-            .execute(&ws, tool_args("profile", Some("ws_profile_default_roster")))
+            .execute(&ws, tool_args("profile", Some("ws_profile_edits")))
             .await
             .expect("profile");
         assert!(
-            read.contains("- verification: reviewer, tester"),
-            "an empty list returns the stage to the default: {read}"
+            read.contains("- analysis: profile_probe_role"),
+            "got: {read}"
+        );
+
+        tool.execute(
+            &ws,
+            json!({
+                "action": "set_profile",
+                "workspace": "ws_profile_edits",
+                "stage": "analysis",
+                "role": "builtin",
+            }),
+        )
+        .await
+        .expect("reset the slot to the shipped role");
+        let read = tool
+            .execute(&ws, tool_args("profile", Some("ws_profile_edits")))
+            .await
+            .expect("profile");
+        assert!(read.contains("- analysis: builtin"), "got: {read}");
+    }
+
+    /// Empty criteria text is how a verification role returns to the shipped list, and `none`
+    /// drops the reviewer.
+    #[tokio::test]
+    async fn criteria_clear_and_the_reviewer_drops() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+        let ws = crate::workspace::test_ws("/tmp/ws_profile_criteria");
+        let tool = WorkspaceTool;
+        crate::util::test::create_test_workspace("/tmp/ws_profile_criteria", "ws_profile_criteria")
+            .await;
+        tool.execute(
+            &ws,
+            tool_args("confirm_profile", Some("ws_profile_criteria")),
+        )
+        .await
+        .expect("confirm");
+
+        tool.execute(
+            &ws,
+            json!({
+                "action": "set_profile",
+                "workspace": "ws_profile_criteria",
+                "stage": "tester",
+                "criteria": "check the edges",
+            }),
+        )
+        .await
+        .expect("set the criteria");
+        let read = tool
+            .execute(&ws, tool_args("profile", Some("ws_profile_criteria")))
+            .await
+            .expect("profile");
+        assert!(
+            read.contains("- tester criteria: check the edges"),
+            "got: {read}"
+        );
+
+        tool.execute(
+            &ws,
+            json!({
+                "action": "set_profile",
+                "workspace": "ws_profile_criteria",
+                "stage": "tester",
+                "criteria": "",
+            }),
+        )
+        .await
+        .expect("clear the criteria");
+        let read = tool
+            .execute(&ws, tool_args("profile", Some("ws_profile_criteria")))
+            .await
+            .expect("profile");
+        assert!(
+            read.contains("- tester criteria (the shipped list):"),
+            "an empty text restores the shipped list: {read}"
+        );
+
+        tool.execute(
+            &ws,
+            json!({
+                "action": "set_profile",
+                "workspace": "ws_profile_criteria",
+                "stage": "reviewer",
+                "role": "none",
+            }),
+        )
+        .await
+        .expect("drop the reviewer");
+        let read = tool
+            .execute(&ws, tool_args("profile", Some("ws_profile_criteria")))
+            .await
+            .expect("profile");
+        assert!(read.contains("- reviewer: none"), "got: {read}");
+    }
+
+    /// A profile document written by an older build still reads, and an edit carries the document
+    /// forward without its retired keys.
+    #[tokio::test]
+    async fn a_stored_document_with_retired_keys_reads_and_is_edited() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+        let ws = crate::workspace::test_ws("/tmp/ws_retired_profile");
+        let tool = WorkspaceTool;
+        crate::util::test::create_test_workspace("/tmp/ws_retired_profile", "ws_retired_profile")
+            .await;
+        tool.execute(
+            &ws,
+            tool_args("confirm_profile", Some("ws_retired_profile")),
+        )
+        .await
+        .expect("confirm");
+        crate::workspace::store()
+            .set_profile(
+                "ws_retired_profile",
+                Some(r#"{"pass_threshold":7,"require_all_checks":false,"stages":{}}"#),
+            )
+            .await
+            .expect("seed an older document");
+
+        let read = tool
+            .execute(&ws, tool_args("profile", Some("ws_retired_profile")))
+            .await
+            .expect("profile");
+        assert!(read.contains("- analysis: builtin"), "got: {read}");
+
+        tool.execute(
+            &ws,
+            json!({
+                "action": "set_profile",
+                "workspace": "ws_retired_profile",
+                "stage": "reviewer",
+                "role": "none",
+            }),
+        )
+        .await
+        .expect("edit the older document");
+        let stored = managed_workspace("ws_retired_profile")
+            .await
+            .expect("workspace")
+            .profile
+            .expect("the edited document");
+        assert!(stored.contains("reviewer"), "got: {stored}");
+        assert!(
+            !stored.contains("pass_threshold") && !stored.contains("require_all_checks"),
+            "a write drops the retired keys: {stored}"
         );
     }
 
@@ -2507,7 +2850,8 @@ mod tests {
                 json!({
                     "action": "set_profile",
                     "workspace": "ws_config_profile",
-                    "pass_threshold": 6,
+                    "stage": "tester",
+                    "criteria": "the behaviour matches the ticket",
                 }),
             )
             .await

@@ -147,6 +147,8 @@ pub(crate) struct AgentRow {
     pub status: String,
     pub outcome: Option<String>,
     pub task: String,
+    /// The custom role that ran the slot, snapshotted at work time; `None` is the shipped role.
+    pub role_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,12 +198,13 @@ fn job_row_from(row: &Row) -> anyhow::Result<JobRow> {
 
 crate::columns! {
     AGENT_COLUMNS [AGENT] {
-        IDX      => "idx",
-        AGENT_ID => "agent_id",
-        KIND     => "kind",
-        STATUS   => "status",
-        OUTCOME  => "outcome",
-        TASK     => "task",
+        IDX       => "idx",
+        AGENT_ID  => "agent_id",
+        KIND      => "kind",
+        STATUS    => "status",
+        OUTCOME   => "outcome",
+        TASK      => "task",
+        ROLE_NAME => "role_name",
     }
 }
 
@@ -213,6 +216,7 @@ fn agent_row_from(row: &Row) -> anyhow::Result<AgentRow> {
         status: row.get(COL_AGENT_STATUS)?,
         outcome: row.get(COL_AGENT_OUTCOME)?,
         task: row.get(COL_AGENT_TASK)?,
+        role_name: row.get(COL_AGENT_ROLE_NAME)?,
     })
 }
 
@@ -252,23 +256,26 @@ pub(crate) fn pending_job_params(id: &str, envelope: &AgentJob, now: &str) -> Re
 /// `insert_round_slots`, `open_handover_record`, `attach_conversation` and `upsert_job_agent`.
 /// Status is the literal 'launched'.
 pub(crate) const AGENT_INSERT_SQL: &str = "INSERT INTO agents \
-     (job_id, agent_id, kind, idx, status, task) \
-     VALUES (?1, ?2, ?3, ?4, 'launched', ?5)";
+     (job_id, agent_id, kind, idx, status, task, role_name) \
+     VALUES (?1, ?2, ?3, ?4, 'launched', ?5, ?6)";
 
-/// Build the agents roster INSERT params (status is fixed by the SQL).
+/// Build the agents roster INSERT params (status is fixed by the SQL). `role_name` names the
+/// custom role that runs the slot and is `None` for the shipped role.
 pub(crate) fn agent_params(
     job_id: &str,
     agent_id: &str,
     kind: AgentKind,
     idx: Option<i64>,
     task: &str,
-) -> [Value; 5] {
+    role_name: Option<&str>,
+) -> [Value; 6] {
     [
         job_id.into(),
         agent_id.into(),
         kind.as_str().into(),
         idx.into(),
         task.into(),
+        role_name.into(),
     ]
 }
 
@@ -508,7 +515,7 @@ async fn insert_job_tx(
     for a in agents {
         tx.execute(
             AGENT_INSERT_SQL,
-            agent_params(id, &a.agent_id, a.kind, a.idx, &a.task),
+            agent_params(id, &a.agent_id, a.kind, a.idx, &a.task, None),
         )
         .await
         .with_context(|| format!("failed to insert agent roster for job {id}"))?;
@@ -604,7 +611,7 @@ pub(crate) async fn open_handover_record(
     .with_context(|| format!("failed to open the handover record {id}"))?;
     tx.execute(
         &format!("{AGENT_INSERT_SQL} ON CONFLICT DO NOTHING"),
-        agent_params(id, target_agent_id, AgentKind::Turn, None, ""),
+        agent_params(id, target_agent_id, AgentKind::Turn, None, "", None),
     )
     .await
     .with_context(|| format!("failed to record the handover's conversation for {id}"))?;
@@ -669,7 +676,7 @@ pub(crate) async fn attach_conversation(
     let tx = conn.begin_tx().await?;
     tx.execute(
         &format!("{AGENT_INSERT_SQL} ON CONFLICT DO NOTHING"),
-        agent_params(job_id, agent_id, AgentKind::Turn, None, ""),
+        agent_params(job_id, agent_id, AgentKind::Turn, None, "", None),
     )
     .await
     .with_context(|| format!("failed to record the answer's conversation for {job_id}"))?;
@@ -1348,20 +1355,22 @@ pub(crate) async fn round_profile(job_id: &str) -> Result<Option<String>> {
 /// agent id is derived from the ticket and role, so the puller re-driving a job it left
 /// in place registers the same pair again and updates the row. The insert half is the one roster
 /// INSERT ([`AGENT_INSERT_SQL`]), so a row that does not exist yet is created `launched` — the
-/// status this call carries applies to the update half.
+/// status this call carries applies to the update half. `role_name` names the custom role that
+/// runs the slot, `None` for the shipped role.
 pub(crate) async fn upsert_job_agent(
     conn: &Connection,
     job_id: &str,
     agent_id: &str,
     kind: AgentKind,
+    role_name: Option<&str>,
     status: Outcome,
 ) -> Result<()> {
     let insert = format!("{AGENT_INSERT_SQL} ON CONFLICT(job_id, agent_id) DO NOTHING");
     conn.upsert_row(
-        "UPDATE agents SET status = ?1 WHERE job_id = ?2 AND agent_id = ?3",
-        || params![status.as_str(), job_id, agent_id],
+        "UPDATE agents SET status = ?1, role_name = ?4 WHERE job_id = ?2 AND agent_id = ?3",
+        || params![status.as_str(), job_id, agent_id, role_name],
         &insert,
-        agent_params(job_id, agent_id, kind, None, ""),
+        agent_params(job_id, agent_id, kind, None, "", role_name),
     )
     .await
     .with_context(|| format!("failed to upsert job agent {agent_id} for job {job_id}"))?;
@@ -2652,48 +2661,76 @@ pub(crate) async fn recover_from_restart() -> Result<Vec<ResumableJob>> {
         "Boot recovery scan complete",
     );
 
-    // Boot sweep for session pins (S5 terminal deletion): pins for tickets already in a
-    // terminal phase are removed so the TTL guard stops protecting their sessions (the
-    // 5-min archive loop re-runs this — boot just catches up after downtime).
+    // Boot sweep for session pins: a downtime must not leave a pin protecting a session nothing
+    // resumes (the 5-min archive loop re-runs it — boot just catches up).
     let _ = purge_terminal_session_pins().await;
 
     Ok(resumable)
 }
 
 /// Deterministic session-pin agent ID: the per-ticket accumulated session
-/// `ticket_{ticket_id}_{role}`, permanently job_id = NULL.
+/// `ticket_{ticket_id}_{role}`, permanently job_id = NULL. `role` is the pin role token — the
+/// shipped role's name, or `engineer~myrole` for a custom role — so a changed assignment starts a
+/// fresh session instead of resuming one whose instructions belong to another role.
 #[must_use]
-pub(crate) fn session_pin_id(ticket_id: &str, role: Role) -> String {
-    crate::address::AgentAddress::ticket(ticket_id.to_owned(), role.as_str().to_owned()).id()
+pub(crate) fn session_pin_id(ticket_id: &str, role: &str) -> String {
+    crate::address::AgentAddress::ticket(ticket_id.to_owned(), role.to_owned()).id()
 }
 
-/// Upsert the session pin for `role` (engineer/sanitation). NEVER sets job_id (that removes the
-/// row from the partial-index scope → later NULL insert no longer conflicts → duplicate anchor).
-/// The DDL and this write use the IDENTICAL `job_id IS NULL` form, so it can never touch the
-/// job-bound roster row with the same agent id.
+/// Upsert the session pin for a stage slot. NEVER sets job_id (that removes the row from the
+/// partial-index scope → later NULL insert no longer conflicts → duplicate anchor). The DDL and
+/// this write use the IDENTICAL `job_id IS NULL` form, so it can never touch the job-bound roster
+/// row with the same agent id.
 ///
-/// The update half is the normal path: the claim-time write creates the pin and every later
-/// `run_stage_agent` re-upserts it, each bounce/reset round included.
+/// `kind` is the stage's roster kind; `role_token` builds the pin id ([`session_pin_id`]) and is
+/// the shipped role's name or `engineer~myrole`; `role_name` is the custom role's name, `None` for
+/// the shipped role. The update half is the normal path: the claim-time write creates the pin and
+/// every later `run_stage_agent` re-upserts it, each bounce/reset round included.
 pub(crate) async fn upsert_session_pin(
     conn: &Connection,
     ticket_id: &str,
     task: &str,
     status: Outcome,
-    role: Role,
+    kind: AgentKind,
+    role_token: &str,
+    role_name: Option<&str>,
 ) -> Result<()> {
-    let pin_id = session_pin_id(ticket_id, role);
+    let pin_id = session_pin_id(ticket_id, role_token);
     conn.upsert_row(
-        "UPDATE agents SET status = ?1, task = ?2, outcome = NULL \
+        "UPDATE agents SET status = ?1, task = ?2, outcome = NULL, role_name = ?4 \
          WHERE agent_id = ?3 AND job_id IS NULL",
-        || params![status.as_str(), task, pin_id.as_str()],
-        "INSERT INTO agents (job_id, agent_id, kind, idx, status, outcome, task) \
-         VALUES (NULL, ?1, ?4, NULL, ?2, NULL, ?3) \
+        || params![status.as_str(), task, pin_id.as_str(), role_name],
+        "INSERT INTO agents (job_id, agent_id, kind, idx, status, outcome, task, role_name) \
+         VALUES (NULL, ?1, ?4, NULL, ?2, NULL, ?3, ?5) \
          ON CONFLICT(agent_id) WHERE job_id IS NULL DO NOTHING",
-        params![pin_id.as_str(), status.as_str(), task, role.as_str()],
+        params![
+            pin_id.as_str(),
+            status.as_str(),
+            task,
+            kind.as_str(),
+            role_name
+        ],
     )
     .await
-    .with_context(|| format!("failed to upsert {role} session pin for ticket {ticket_id}"))?;
+    .with_context(|| {
+        format!(
+            "failed to upsert {} session pin for ticket {ticket_id}",
+            kind.as_str()
+        )
+    })?;
     Ok(())
+}
+
+/// The ticket a pin protects, read out of its agent id. A ticket id may carry `_`, so the address
+/// module's own split is the parse — only the trailing role is stripped, and the role is not needed:
+/// the pin's own id is what a stage resumes, never a stage name.
+fn pin_ticket(agent_id: &str) -> Option<String> {
+    let crate::address::AgentAddress::Ticket { ticket, .. } =
+        crate::address::AgentAddress::parse(agent_id)?
+    else {
+        return None;
+    };
+    (!ticket.is_empty()).then_some(ticket)
 }
 
 /// Terminal deletion of session-pins (S5 — permanently-NULL seats): pins protect the
@@ -2703,10 +2740,15 @@ pub(crate) async fn upsert_session_pin(
 /// archive loop + boot sweep). Idempotent: parse ticket_id from the pin agent_id,
 /// phase-check on the board side, delete.
 pub(crate) async fn purge_terminal_session_pins() -> usize {
+    // Guarded access — the purge may run before BOARD is initialized (the archive loop
+    // checks later in the same tick; boot sweep runs after init).
+    if crate::pipeline::board::BOARD.get().is_none() {
+        return 0;
+    }
     let conn = &crate::session::store().conn;
     let Ok(rows) = conn
         .query(
-            "SELECT agent_id, kind FROM agents WHERE job_id IS NULL \
+            "SELECT agent_id FROM agents WHERE job_id IS NULL \
              AND kind IN ('engineer', 'sanitation')",
             (),
         )
@@ -2715,57 +2757,34 @@ pub(crate) async fn purge_terminal_session_pins() -> usize {
         return 0;
     };
     let mut deleted = 0usize;
-    // Guarded access — the purge may run before BOARD is initialized (the archive loop
-    // checks later in the same tick; boot sweep runs after init).
-    let board_ready = crate::pipeline::board::BOARD.get().is_some();
-    for row in &rows {
-        let Ok(agent_id) = row.get::<String>(0) else {
+    for agent_id in rows.iter().filter_map(|row| row.get::<String>(0).ok()) {
+        let Some(ticket_id) = pin_ticket(&agent_id) else {
             continue;
         };
-        let Ok(kind) = row.get::<String>(1) else {
-            continue;
-        };
-        // The pin's id names the ticket it protects: the address module's split (a ticket id may
-        // carry `_`, only the trailing role is stripped), with that role checked against `kind`.
-        let Some(crate::address::AgentAddress::Ticket {
-            ticket: ticket_id,
-            role,
-        }) = crate::address::AgentAddress::parse(&agent_id)
-        else {
-            continue;
-        };
-        if role != kind || ticket_id.is_empty() {
-            continue;
-        }
-        let terminal = board_ready
-            && crate::pipeline::board::store()
-                .get_ticket_phase(&ticket_id)
-                .await
-                .is_ok_and(|p| p.is_some_and(|ph| ph.is_terminal()));
+        let terminal = crate::pipeline::board::store()
+            .get_ticket_phase(&ticket_id)
+            .await
+            .is_ok_and(|p| p.is_some_and(|ph| ph.is_terminal()));
         if !terminal {
             continue;
         }
         match conn
             .execute(
                 "DELETE FROM agents WHERE agent_id = ?1 AND job_id IS NULL",
-                params![agent_id.clone()],
+                params![agent_id.as_str()],
             )
             .await
         {
             Ok(_) => deleted += 1,
-            Err(e) => {
-                warn!(
-                    ticket = %ticket_id,
-                    agent = %agent_id,
-                    error = %e,
-                    "Failed to delete terminal session pin",
-                );
-            }
+            Err(e) => warn!(
+                ticket = %ticket_id,
+                agent = %agent_id,
+                error = %e,
+                "Failed to delete a session pin for a terminal ticket",
+            ),
         }
     }
     if deleted > 0 {
-        // Debug: a routine count of pins reclaimed — a failed delete keeps its
-        // warn record above.
         debug!(deleted, "Removed session pins for terminal tickets");
     }
     deleted
@@ -2805,7 +2824,8 @@ mod tests {
             None,
             "a job that recorded no profile reads as none",
         );
-        set_round_profile(job_id, r#"{"pass_threshold":6}"#)
+        let recorded = r#"{"roles":{"reviewer":"myreviewer"},"criteria":{"tester":"be kind"}}"#;
+        set_round_profile(job_id, recorded)
             .await
             .expect("record the round's profile");
         assert_eq!(
@@ -2813,7 +2833,7 @@ mod tests {
                 .await
                 .expect("read the round's profile")
                 .as_deref(),
-            Some(r#"{"pass_threshold":6}"#),
+            Some(recorded),
         );
     }
 
@@ -4056,6 +4076,7 @@ mod tests {
                 AgentKind::Worker,
                 None,
                 "do it",
+                None,
             ),
         )
         .await
@@ -4113,6 +4134,7 @@ mod tests {
                 AgentKind::Worker,
                 None,
                 "do it",
+                None,
             ),
         )
         .await
@@ -4172,6 +4194,7 @@ mod tests {
                     AgentKind::Worker,
                     None,
                     "do it",
+                    None,
                 ),
             )
             .await

@@ -219,18 +219,13 @@ fn build_schema() -> serde_json::Value {
                 "type": "string",
                 "description": super::workspace::STAGE_FIELD
             },
-            "participants": {
-                "type": "array",
-                "items": { "type": "string" },
-                "description": super::workspace::PARTICIPANTS_FIELD
+            "role": {
+                "type": "string",
+                "description": super::workspace::ROLE_FIELD
             },
-            "pass_threshold": {
-                "type": "integer",
-                "description": super::workspace::PASS_THRESHOLD_FIELD
-            },
-            "require_all_checks": {
-                "type": "boolean",
-                "description": super::workspace::REQUIRE_ALL_CHECKS_FIELD
+            "criteria": {
+                "type": "string",
+                "description": super::workspace::CRITERIA_FIELD
             }
         }),
         &["action"],
@@ -710,7 +705,7 @@ impl MahbotConfigTool {
 
     async fn exec_delete_custom_role(&self, args: serde_json::Value) -> anyhow::Result<String> {
         let name = super::get_str(&args, "name")?;
-        crate::custom_role::delete(name).await?;
+        crate::workspace_profile::delete_role(name).await?;
         Ok(format!(
             "Deleted custom role '{name}'. Automations addressed to it can no longer wake anyone, and \
              the owner was notified through the assistant."

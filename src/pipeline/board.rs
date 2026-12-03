@@ -24,9 +24,9 @@ pub async fn run_archive_cancelled_loop() {
             break;
         }
 
-        // Session-pin terminal deletion (S5): remove permanently-NULL seats for tickets in a
-        // terminal phase — with the pin gone the TTL guard stops protecting the accumulated
-        // stage session (idempotent, ≤5-min delay against the session TTL).
+        // Session-pin housekeeping: the terminal deletion (S5) removes permanently-NULL seats for
+        // tickets in a terminal phase — with a pin gone the TTL guard stops protecting its stage
+        // session (idempotent, ≤5-min delay against the session TTL).
         crate::jobs::purge_terminal_session_pins().await;
 
         let Some(board) = BOARD.get() else {
@@ -94,6 +94,7 @@ crate::columns! {
 crate::columns! {
     COMMENT_COLUMNS [COMMENT] {
         ROLE       => "role",
+        ROLE_NAME  => "role_name",
         CONTENT    => "content",
         CREATED_AT => "created_at",
     }
@@ -104,12 +105,6 @@ const PIPELINE_OCCUPIED_PHASES: &[TicketPhase] = &[
     TicketPhase::Verification,
     TicketPhase::InSanitation,
 ];
-
-/// The working phases whose stage edits the tree: development and sanitation write, analysis and
-/// verification read. A writing stage is not dispatched while another editor holds the folder; a
-/// reading one is dispatched whatever the hold. The per-agent rule is
-/// [`crate::work_unit::holds_folder`]'s; this is the stage-level statement of the same line.
-const WRITING_PHASES: &[TicketPhase] = &[TicketPhase::InDevelopment, TicketPhase::InSanitation];
 
 /// The four phases the poll loop drives with phase jobs, in dispatch order.
 pub(crate) const WORKING_PHASES: &[TicketPhase] = &[
@@ -231,6 +226,9 @@ pub(crate) struct TicketParams {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TicketComment {
     pub role: String,
+    /// The custom role that left the comment, snapshotted at work time; `None` is the shipped
+    /// role named by `role`.
+    pub role_name: Option<String>,
     pub content: String,
     pub created_at: String,
 }
@@ -414,13 +412,15 @@ impl Ticket {
         s
     }
 
-    /// A single comment line: `"\n  [{role}] ({timestamp}): {content}"`. Timestamps are cut to
+    /// A single comment line: `"\n  [{author}] ({timestamp}): {content}"`, where the author is the
+    /// custom role that wrote it when one did, else the stage or user token. Timestamps are cut to
     /// seconds (`[..19]`), with a `min()` guard for abnormally short strings.
     #[must_use]
     fn comment_line(c: &TicketComment, content: &str) -> String {
         let end = 19.min(c.created_at.len());
         let ts = &c.created_at[..end];
-        format!("\n  [{}] ({}): {}", c.role, ts, content)
+        let author = c.role_name.as_deref().unwrap_or(&c.role);
+        format!("\n  [{author}] ({ts}): {content}")
     }
 }
 
@@ -530,14 +530,6 @@ impl TicketPhase {
     #[must_use]
     pub fn is_pipeline_occupied(&self) -> bool {
         PIPELINE_OCCUPIED_PHASES.contains(self)
-    }
-
-    /// Whether the phase's stage edits the tree — the phases the workspace folder's single-writer
-    /// hold applies to. Development and sanitation write; analysis and verification only read, so
-    /// their rounds work beside an editor and never keep one out.
-    #[must_use]
-    pub fn edits_tree(&self) -> bool {
-        WRITING_PHASES.contains(self)
     }
 
     /// Human-readable label with spaces instead of underscores (e.g. `"in development"`).
@@ -1410,12 +1402,21 @@ impl BoardStore {
     /// surfaces it: a fresh dispatch on a new session re-renders the ticket comment block, and a
     /// resumed deterministic stage session (engineer/sanitation) injects outstanding comments at
     /// the empty-message resume point.
-    pub async fn add_comment(&self, ticket_id: &str, role: &str, content: &str) -> Result<()> {
+    ///
+    /// `role_name` is the custom role that wrote the comment, snapshotted beside the role token;
+    /// `None` for the shipped role.
+    pub async fn add_comment(
+        &self,
+        ticket_id: &str,
+        role: &str,
+        role_name: Option<&str>,
+        content: &str,
+    ) -> Result<()> {
         // Masked once, here: the same text is persisted AND routed into the context of every
         // running agent on the ticket.
         let content = crate::util::control_token::neutralize(content);
         crate::db::with_tx(&self.conn, ticket_id, "add comment", async |tx| {
-            Self::add_comment_tx(tx, ticket_id, role, content.as_ref()).await
+            Self::add_comment_tx(tx, ticket_id, role, role_name, content.as_ref()).await
         })
         .await?;
 
@@ -1509,20 +1510,29 @@ impl BoardStore {
     /// Masking here is the write half of the ticket-comment rule: a comment is read back into other
     /// agents' prompts and into the GUI, so a token an agent copied out of a refusal body must not
     /// travel any further. `add_comment` masks before routing and passes the result in — the second
-    /// pass is a borrow, not a rewrite.
+    /// pass is a borrow, not a rewrite. `role_name` is the custom role's name, `None` for the
+    /// shipped role.
     pub(crate) async fn add_comment_tx(
         tx: &TxGuard<'_>,
         ticket_id: &str,
         role: &str,
+        role_name: Option<&str>,
         content: &str,
     ) -> Result<()> {
         let content = crate::util::control_token::neutralize(content);
         let comment_id = crate::generate_id();
         let now = db::now();
         tx.execute(
-            "INSERT INTO ticket_comments (id, ticket_id, role, content, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            db::params![comment_id, ticket_id, role, content.as_ref(), now.as_str()],
+            "INSERT INTO ticket_comments (id, ticket_id, role, role_name, content, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            db::params![
+                comment_id,
+                ticket_id,
+                role,
+                role_name,
+                content.as_ref(),
+                now.as_str()
+            ],
         )
         .await?;
         tx.execute(
@@ -1548,6 +1558,7 @@ impl BoardStore {
         for row in rows {
             comments.push(TicketComment {
                 role: row.get(COL_COMMENT_ROLE)?,
+                role_name: row.get(COL_COMMENT_ROLE_NAME)?,
                 content: crate::util::control_token::neutralize_owned(
                     row.get::<String>(COL_COMMENT_CONTENT)?,
                 ),
@@ -2017,25 +2028,6 @@ pub(crate) fn archive_reply(result: Result<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The folder's hold, at the stage level: development and sanitation edit the tree, analysis and
-    /// verification only read it. A stage's dispatch consults this, so a misclassification here
-    /// would either serialize two readers or let two editors into one folder.
-    #[test]
-    fn only_the_writing_stages_edit_the_tree() {
-        for phase in [TicketPhase::InDevelopment, TicketPhase::InSanitation] {
-            assert!(phase.edits_tree(), "{phase} writes the tree");
-        }
-        for phase in [
-            TicketPhase::Analysis,
-            TicketPhase::Verification,
-            TicketPhase::Planning,
-            TicketPhase::Queued,
-            TicketPhase::Backlog,
-        ] {
-            assert!(!phase.edits_tree(), "{phase} reads the tree");
-        }
-    }
 
     /// The `/board` line format is pinned: the channel's HTML conversion relies on it, and a drift
     /// here would silently change the listing the owner reads.

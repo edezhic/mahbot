@@ -104,6 +104,31 @@ pub(crate) fn tool_name(entry: &str) -> &str {
     entry.split(':').next().unwrap_or(entry)
 }
 
+/// Whether one stored entry lets the role change the files of the workspace it runs in: the file
+/// editor, a shell (a custom role's shell is never read-only), the `custom` dispatcher (an
+/// arbitrary script, which is the only way the entry names it), every tool that writes its output
+/// into the workspace, and `send`, whose dispatched worker can edit the tree. A reader's entry —
+/// `read`, `search`, `analyze`, `sleep`, the ticket tools — is not one: `analyze` dispatches
+/// read-only rounds, so a role that only analyses never writes here. An entry this build does not
+/// know grants no tool at all, so it cannot write either.
+#[must_use]
+pub(crate) fn edits_tree(entry: &str) -> bool {
+    matches!(
+        tool_name(entry),
+        "edit"
+            | "shell"
+            | "custom"
+            | "files"
+            | "document"
+            | "rasterize"
+            | "hyperframes"
+            | "image_gen"
+            | "video_gen"
+            | "photocraft"
+            | "send"
+    )
+}
+
 fn canonical_kinds(tool: &str, kinds: &mut [String]) {
     if let Some(vocab) = kinds_of(tool) {
         kinds.sort_by_key(|kind| vocab.iter().position(|v| v == kind).unwrap_or(usize::MAX));
@@ -282,6 +307,60 @@ fn encode(grant: &Grant) -> String {
 mod tests {
     use super::*;
 
+    /// Every registered tool is classified here, so a newly registered tool cannot silently pass as
+    /// a reader — a stage staffed by a role holding it would then dispatch beside a writer without
+    /// taking the folder's hold. A tool's answer changes in this list, deliberately.
+    #[test]
+    fn every_registered_tool_is_classified() {
+        let (mut writers, mut readers) = (Vec::new(), Vec::new());
+        for name in crate::tools::registry::names() {
+            if edits_tree(name) {
+                writers.push(name);
+            } else {
+                readers.push(name);
+            }
+        }
+        assert_eq!(
+            writers,
+            [
+                "send",
+                "shell",
+                "edit",
+                "image_gen",
+                "video_gen",
+                "rasterize",
+                "document",
+                "hyperframes",
+                "photocraft",
+                "files",
+                "custom",
+            ],
+            "the tools that write the workspace tree"
+        );
+        assert_eq!(
+            readers,
+            [
+                "add_automation",
+                "list_automations",
+                "remove_automation",
+                "analyze",
+                "read",
+                "search",
+                "stray_processes",
+                "sleep",
+                "report_gap",
+                "computer",
+                "show_tab",
+                "mahbot_config",
+                "mahbot_debug",
+                "workspace",
+                "say",
+                "search_archived_tickets",
+            ],
+            "the tools that cannot write the workspace tree"
+        );
+    }
+
     fn entries(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
     }
@@ -404,5 +483,40 @@ mod tests {
             1,
             "the repeat is dropped like any other refused entry"
         );
+    }
+
+    /// A stage staffed by a custom role holds the folder only when one of the role's own entries can
+    /// change the tree; a role limited to reading never does.
+    #[test]
+    fn a_writing_entry_edits_the_tree_and_a_reading_one_does_not() {
+        for writing in [
+            "edit",
+            "shell",
+            "shell:full",
+            "custom:script.py",
+            "files",
+            "document",
+            "document:pdf",
+            "rasterize",
+            "hyperframes",
+            "image_gen",
+            "video_gen",
+            "photocraft",
+            "send",
+            "send:worker",
+        ] {
+            assert!(edits_tree(writing), "{writing} writes the tree");
+        }
+        for reading in [
+            "read",
+            "search",
+            "analyze:quick",
+            "sleep",
+            "get_ticket",
+            "web_search",
+            "stray_processes",
+        ] {
+            assert!(!edits_tree(reading), "{reading} reads the tree");
+        }
     }
 }

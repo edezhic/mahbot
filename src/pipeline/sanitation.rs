@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::outcome::Outcome;
 use crate::pipeline::board::Ticket;
 use crate::prompt::{load_prompt, substitute};
+use crate::workspace_profile::Slot;
 use crate::{Agent, Role, Workspace};
 
 use super::{
@@ -205,12 +206,15 @@ async fn finalize_commit_and_transition(
     }
 }
 
+/// The sanitation post-run tail. `role_name` is the custom role that staffs the stage, which the
+/// pass comment is written beside; `None` for the shipped sanitation agent.
 pub(crate) async fn finalize_sanitation_stage(
     ticket: &Ticket,
     agent: &mut Agent,
     response: Option<&str>,
     job_id: &str,
     ws: &Workspace,
+    role_name: Option<&str>,
     paused: bool,
 ) {
     if guard_stage(
@@ -254,7 +258,7 @@ pub(crate) async fn finalize_sanitation_stage(
         .await
     {
         Ok(verdict) => {
-            process_sanitation_verdict(ticket, job_id, verdict, ws).await;
+            process_sanitation_verdict(ticket, job_id, verdict, ws, role_name).await;
         }
         Err(failure) => {
             warn!(
@@ -276,6 +280,14 @@ pub(crate) async fn finalize_sanitation_stage(
 }
 
 async fn dispatch_sanitation(ticket: Arc<Ticket>, ws: Workspace, job_id: &str) {
+    // Who staffs sanitation, resolved before the round's prologue: an assignment that cannot be
+    // read, or one that edits a folder another editor holds, waits for a later tick instead of
+    // re-running that prologue every tick.
+    let profile = crate::workspace_profile::read(&ws).profile;
+    let Some(staffed) = super::stage_staffing(&profile, &ws, Slot::InSanitation, &ticket.id).await
+    else {
+        return;
+    };
     let untracked_files = match list_new_or_untracked_files(ws.as_path()).await {
         Ok(files) if files.is_empty() => {
             // No new/untracked files — skip the sanitation agent and commit straight to Done (no
@@ -315,7 +327,15 @@ async fn dispatch_sanitation(ticket: Arc<Ticket>, ws: Workspace, job_id: &str) {
     let conn = &crate::session::store().conn;
     sync_phase_job_task(conn, &ticket.id, job_id, &prompt).await;
 
-    run_stage_agent(&ticket, &ws, job_id, &prompt, StageRunKind::Sanitation).await;
+    run_stage_agent(
+        &ticket,
+        &ws,
+        job_id,
+        &prompt,
+        StageRunKind::Sanitation,
+        &staffed,
+    )
+    .await;
 }
 
 async fn process_sanitation_verdict(
@@ -323,6 +343,7 @@ async fn process_sanitation_verdict(
     job_id: &str,
     verdict: crate::SanitationVerdict,
     ws: &Workspace,
+    role_name: Option<&str>,
 ) {
     if verdict.pass {
         let passed_suffix = if verdict.garbage_files.is_empty() {
@@ -335,7 +356,7 @@ async fn process_sanitation_verdict(
             rationale = verdict.rationale
         );
         if let Err(e) = board()
-            .add_comment(&ticket.id, Role::Sanitation.as_str(), &comment)
+            .add_comment(&ticket.id, Role::Sanitation.as_str(), role_name, &comment)
             .await
         {
             warn!(ticket = %ticket.id, error = %e, "Failed to record sanitation pass comment");
@@ -354,7 +375,10 @@ async fn process_sanitation_verdict(
             ticket,
             TicketPhase::InSanitation,
             "Sanitation",
-            Role::Sanitation.as_str(),
+            super::Author {
+                role: Role::Sanitation.as_str(),
+                name: role_name,
+            },
             Role::Sanitation.as_str(),
             &comment,
             job_id,

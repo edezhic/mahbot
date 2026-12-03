@@ -614,6 +614,11 @@ fn render_agent_card(card: &AgentCard, expanded: bool) -> Element<'static, Runni
     let (fg, _bg) = theme::role_badge_color(&h.role);
     let role: crate::Role = h.role.parse().unwrap_or(crate::Role::Engineer);
     let icon = theme::role_icon(&role).size(theme::TEXT_24).color(fg);
+    // A custom role's own name, which its `custom` token cannot say.
+    let role_name = h
+        .role_name
+        .as_ref()
+        .map(|name| text(name.clone()).size(theme::TEXT_13).color(fg));
     let elapsed = format_elapsed(h.started_at);
 
     // The live transcript snapshot feeds the trace groups below, scoped to the current user
@@ -631,14 +636,16 @@ fn render_agent_card(card: &AgentCard, expanded: bool) -> Element<'static, Runni
         .spacing(theme::SPACE_6)
         .align_x(Alignment::Start)
         .width(Length::Fill);
-    // The card's first row: role icon then the token / elapsed metrics, at the card's left
-    // edge (no fill spacers).
-    let first_row = Row::new()
+    // The card's first row: role icon, the custom role's name when there is one, then the token /
+    // elapsed metrics, at the card's left edge (no fill spacers).
+    let mut first_row = Row::new()
         .spacing(theme::SPACE_12)
         .align_y(Alignment::Center)
-        .push(icon)
-        .push(render_metrics(token_count, &elapsed));
-    content = content.push(first_row);
+        .push(icon);
+    if let Some(role_name) = role_name {
+        first_row = first_row.push(role_name);
+    }
+    content = content.push(first_row.push(render_metrics(token_count, &elapsed)));
     // The line each visible group renders, and — while no group has one at all — the card-level
     // "clanking" placeholder standing in for it.
     let lines = visible_lines(&groups, expanded);
@@ -1109,6 +1116,7 @@ mod tests {
         AgentHandle {
             agent_id: id.to_string(),
             role: role.to_string(),
+            role_name: None,
             ticket_id: None,
             workspace_path: format!("/ws/{workspace}"),
             workspace_name: workspace.to_string(),
@@ -1118,6 +1126,7 @@ mod tests {
             generation: 0,
             activity: None,
             paused: false,
+            holds_folder: true,
         }
     }
 

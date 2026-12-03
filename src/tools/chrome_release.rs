@@ -3157,6 +3157,7 @@ exit 0
                     crate::jobs::AgentKind::Analyst,
                     Some(0),
                     "task",
+                    None,
                 ),
             )
             .await
@@ -3175,6 +3176,7 @@ exit 0
                     crate::jobs::AgentKind::Analyst,
                     Some(1),
                     "task",
+                    None,
                 ),
             )
             .await

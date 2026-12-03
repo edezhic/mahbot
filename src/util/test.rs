@@ -885,6 +885,7 @@ impl TicketFixture {
     pub(crate) fn comment(mut self, role: &str, content: &str, created_at: &str) -> Self {
         self.0.comments.push(TicketComment {
             role: role.into(),
+            role_name: None,
             content: content.into(),
             created_at: created_at.into(),
         });
@@ -1128,6 +1129,33 @@ pub async fn unconfirm_test_workspace(name: &str) {
         )
         .await
         .expect("unconfirm test workspace");
+}
+
+/// Register a running agent the way a real run does, so a fixture never re-spells the folder's
+/// single-writer rule: the hold is the run's own verdict for its role and grouping.
+pub fn register_running_agent(
+    agent_id: &str,
+    role: crate::Role,
+    ws: &crate::Workspace,
+    ticket: Option<&str>,
+    parent: Option<crate::agent::registry::ParentKey>,
+) -> u64 {
+    let holds = crate::work_unit::holds_folder_for(
+        parent.as_ref(),
+        role.as_str(),
+        crate::work_unit::role_edits_tree(role),
+    );
+    crate::agent::registry::AGENT_REGISTRY.register(
+        agent_id.to_string(),
+        role.to_string(),
+        None,
+        ticket.map(str::to_string),
+        ws,
+        Arc::new(crate::stop::Stop::default()),
+        parent,
+        None,
+        holds,
+    )
 }
 
 /// Seed one session row directly via SQL (the store's `batch_append` is

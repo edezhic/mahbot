@@ -1447,6 +1447,7 @@ mod tests {
         crate::agent::registry::AgentHandle {
             agent_id: agent_id.to_string(),
             role: "engineer".to_string(),
+            role_name: None,
             ticket_id: None,
             workspace_path: "/ws/ws".to_string(),
             workspace_name: "ws".to_string(),
@@ -1456,6 +1457,7 @@ mod tests {
             generation: 0,
             activity: None,
             paused: false,
+            holds_folder: false,
         }
     }
 

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::outcome::Outcome;
 use crate::pipeline::board::Ticket;
 use crate::prompt::{load_prompt, load_prompt_sections, substitute};
+use crate::workspace_profile::{Slot, Staffed};
 use crate::{Role, Workspace};
 
 use super::{
@@ -25,10 +26,10 @@ fn load_ticket_analysis_angles() -> Vec<String> {
     load_prompt_sections("analyze/ticket_angles.md")
 }
 
-pub(super) fn base_slots(ticket_id: &str, prompt: &str) -> Vec<AgentSlot> {
+pub(super) fn base_slots(ticket_id: &str, role_token: &str, prompt: &str) -> Vec<AgentSlot> {
     build_agent_slots(
         ticket_id,
-        Role::Analyst,
+        role_token,
         prompt,
         &load_ticket_analysis_angles(),
         0,
@@ -40,7 +41,15 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
     if guard_job_phase(&ticket.id, TicketPhase::Analysis, &job_id).await {
         return;
     }
-    dispatch_backlog_analysts(ticket, ws, &job_id).await;
+    // Who staffs analysis, resolved once for the round: both cohorts and the consolidated comment
+    // belong to the stage, whoever runs it. An assignment that cannot be read, or one that edits a
+    // folder another editor holds, waits for a later tick.
+    let profile = crate::workspace_profile::read(&ws).profile;
+    let Some(staffed) = super::stage_staffing(&profile, &ws, Slot::Analysis, &ticket.id).await
+    else {
+        return;
+    };
+    dispatch_backlog_analysts(ticket, ws, &job_id, &staffed).await;
 }
 
 /// Build the base analysis slot roster onto the phase job. `None` when the roster could not be
@@ -49,9 +58,15 @@ async fn ensure_analysis_slots(
     ticket: &Ticket,
     job_id: &str,
     prompt: &str,
+    staffed: &Staffed,
 ) -> Option<Vec<AgentSlot>> {
-    let slots = base_slots(&ticket.id, prompt);
-    match insert_round_slots(job_id, &[(crate::jobs::AgentKind::Analyst, &slots)]).await {
+    let slots = base_slots(&ticket.id, &staffed.pin_role(), prompt);
+    match insert_round_slots(
+        job_id,
+        &[(crate::jobs::AgentKind::Analyst, staffed.name(), &slots)],
+    )
+    .await
+    {
         Ok(()) => Some(slots),
         Err(e) => {
             warn!(
@@ -72,6 +87,7 @@ async fn append_analysis_slots(
     ticket: &Ticket,
     job_id: &str,
     prompt: &str,
+    staffed: &Staffed,
 ) -> anyhow::Result<Vec<AgentSlot>> {
     let roster = crate::jobs::list_agents_for_job(&crate::session::store().conn, job_id).await?;
     let next_idx = roster
@@ -81,13 +97,21 @@ async fn append_analysis_slots(
         .map_or(0, |m| m + 1);
     let slots = build_agent_slots(
         &ticket.id,
-        Role::Analyst,
+        &staffed.pin_role(),
         prompt,
         &[],
         next_idx,
         ESCALATION_ANALYST_COUNT,
     );
-    insert_round_slots(job_id, &[(crate::jobs::AgentKind::BlockerVerifier, &slots)]).await?;
+    insert_round_slots(
+        job_id,
+        &[(
+            crate::jobs::AgentKind::BlockerVerifier,
+            staffed.name(),
+            &slots,
+        )],
+    )
+    .await?;
     Ok(slots)
 }
 
@@ -404,6 +428,24 @@ fn split_numbered(line: &str) -> Option<&str> {
     Some(after_ws)
 }
 
+/// The parts of a base analysis round the escalation step extends: the verdicts it appends to, the
+/// pause flag it sets, and the escalation report it records.
+struct AnalysisRoundState<'a> {
+    results: &'a mut Vec<ParallelVerdict>,
+    paused: &'a mut bool,
+    escalation_entries: &'a mut Vec<EscalationEntry>,
+}
+
+/// A finished analysis round's verdicts, ready to finalize: both halves of the results, the joint
+/// round they were grouped into, and the escalation report beside them.
+struct AnalysisVerdicts<'a> {
+    base: &'a [ParallelVerdict],
+    escalation: &'a [ParallelVerdict],
+    round: &'a JointRound,
+    outcome: &'a crate::consensus::RepairOutcome,
+    escalation_entries: &'a [EscalationEntry],
+}
+
 /// Escalate a base analysis round that flagged blocker groups: run a
 /// blocker-verification cohort on the SAME phase job, extending `results`.
 /// Returns `false` when the ticket left the Analysis phase; sets `paused` when
@@ -414,17 +456,15 @@ fn split_numbered(line: &str) -> Option<&str> {
 /// which reconstructs the frozen base verdicts and re-runs only the not-Done
 /// escalation slots from the stored roster — so no duplicate-idx rows
 /// accumulate here and no completed escalation work is re-dispatched.
-#[expect(clippy::too_many_arguments)]
 #[must_use]
 async fn maybe_escalate_analysis(
     ticket: &Arc<Ticket>,
     ws: &Workspace,
     job_id: &str,
-    results: &mut Vec<ParallelVerdict>,
-    paused: &mut bool,
+    state: AnalysisRoundState<'_>,
     round: &JointRound,
     outcome: &crate::consensus::RepairOutcome,
-    escalation_entries: &mut Vec<EscalationEntry>,
+    staffed: &Staffed,
 ) -> bool {
     let entries = escalation_groups(round, outcome);
     if entries.is_empty() {
@@ -446,7 +486,7 @@ async fn maybe_escalate_analysis(
         &load_prompt("analyze/blocker_verification.md"),
         &[("{{blockers}}", &format_blocker_list(&entries))],
     );
-    let extra_slots = match append_analysis_slots(ticket, job_id, &escalation_task).await {
+    let extra_slots = match append_analysis_slots(ticket, job_id, &escalation_task, staffed).await {
         Ok(s) => s,
         Err(e) => {
             warn!(ticket = %ticket.id, error = %e, "Failed to append escalation slots — proceeding with base round");
@@ -457,10 +497,10 @@ async fn maybe_escalate_analysis(
         return true;
     }
     let (extra, extra_paused) =
-        run_blocker_verification(ticket, ws, job_id, &entries, &extra_slots, false).await;
-    results.extend(extra);
-    *paused |= extra_paused;
-    *escalation_entries = entries;
+        run_blocker_verification(ticket, ws, job_id, &entries, &extra_slots, false, staffed).await;
+    state.results.extend(extra);
+    *state.paused |= extra_paused;
+    *state.escalation_entries = entries;
     true
 }
 
@@ -475,6 +515,7 @@ async fn run_blocker_verification(
     entries: &[EscalationEntry],
     slots: &[AgentSlot],
     resume: bool,
+    staffed: &Staffed,
 ) -> (Vec<ParallelVerdict>, bool) {
     let extraction_prompt = load_prompt("extraction/blocker_verification.md");
     let blockers_arc =
@@ -482,7 +523,7 @@ async fn run_blocker_verification(
     let (outcomes, paused) = run_parallel_agents(
         ticket,
         ws,
-        Role::Analyst,
+        staffed,
         &extraction_prompt,
         ExtractionMode::BlockerVerification {
             blockers: blockers_arc,
@@ -508,7 +549,12 @@ async fn run_blocker_verification(
 /// only the not-Done escalation slots are re-run. A roster this build cannot
 /// read back as an analysis round is never resumed at a guessed cohort boundary
 /// — the job is dropped and the round re-runs whole.
-async fn dispatch_backlog_analysts(ticket: Arc<Ticket>, ws: Workspace, job_id: &str) {
+async fn dispatch_backlog_analysts(
+    ticket: Arc<Ticket>,
+    ws: Workspace,
+    job_id: &str,
+    staffed: &Staffed,
+) {
     let message = super::analyst_task_prompt(&ticket);
 
     let conn = &crate::session::store().conn;
@@ -516,10 +562,19 @@ async fn dispatch_backlog_analysts(ticket: Arc<Ticket>, ws: Workspace, job_id: &
         return;
     };
     if roster.is_empty() {
-        let Some(slots) = ensure_analysis_slots(&ticket, job_id, &message).await else {
+        let Some(slots) = ensure_analysis_slots(&ticket, job_id, &message, staffed).await else {
             return;
         };
-        run_analysis_round(&ticket, &ws, job_id, &slots, false).await;
+        run_analysis_round(&ticket, &ws, job_id, &slots, false, staffed).await;
+        return;
+    }
+    if !super::roster_matches_staffing(&roster, staffed.name()) {
+        warn!(
+            ticket = %ticket.id,
+            job = %job_id,
+            "Roster written by another staffing — re-driving the round from scratch",
+        );
+        let _ = crate::jobs::terminalize_job(conn, job_id).await;
         return;
     }
 
@@ -540,7 +595,7 @@ async fn dispatch_backlog_analysts(ticket: Arc<Ticket>, ws: Workspace, job_id: &
     };
     if plan.escalation.is_empty() {
         rearm_resumed_slots(&ticket.id, job_id, "analysis base", &[&plan.base]).await;
-        run_analysis_round(&ticket, &ws, job_id, &plan.base, true).await;
+        run_analysis_round(&ticket, &ws, job_id, &plan.base, true, staffed).await;
     } else {
         // Base round completed (it triggered the escalation): reconstruct the base verdicts
         // from stored outcomes — NOT a re-run — so the blocker list the escalation slots
@@ -550,7 +605,7 @@ async fn dispatch_backlog_analysts(ticket: Arc<Ticket>, ws: Workspace, job_id: &
             .iter()
             .map(|slot| deserialize_verdict_outcome(slot.outcome.as_deref().unwrap_or("")))
             .collect();
-        resume_escalation_round(&ticket, &ws, job_id, base_results, plan.escalation).await;
+        resume_escalation_round(&ticket, &ws, job_id, base_results, plan.escalation, staffed).await;
     }
 }
 
@@ -596,11 +651,12 @@ async fn finalize_analysis_round_with_grouping(
     escalation_results: &[ParallelVerdict],
     escalation_entries: &[EscalationEntry],
     job_id: &str,
+    staffed: &Staffed,
 ) {
     let (round, outcome) = build_round_grouping(
         STAGE,
         base_results,
-        Role::Analyst,
+        staffed.role(),
         false,
         ws,
         &ticket.id,
@@ -609,12 +665,15 @@ async fn finalize_analysis_round_with_grouping(
     .await;
     finalize_analysis_round(
         ticket,
-        base_results,
-        escalation_results,
-        &round,
-        &outcome,
-        escalation_entries,
+        AnalysisVerdicts {
+            base: base_results,
+            escalation: escalation_results,
+            round: &round,
+            outcome: &outcome,
+            escalation_entries,
+        },
         job_id,
+        staffed,
     )
     .await;
 }
@@ -629,10 +688,12 @@ async fn resume_escalation_round(
     job_id: &str,
     base_results: Vec<ParallelVerdict>,
     escalation_slots: Vec<AgentSlot>,
+    staffed: &Staffed,
 ) {
     let entries = parse_escalation_entries(&escalation_slots[0].task);
     if entries.is_empty() {
-        finalize_analysis_round_with_grouping(ws, ticket, &base_results, &[], &[], job_id).await;
+        finalize_analysis_round_with_grouping(ws, ticket, &base_results, &[], &[], job_id, staffed)
+            .await;
         return;
     }
     if crate::shutdown::aborting()
@@ -647,14 +708,30 @@ async fn resume_escalation_round(
         &[&escalation_slots],
     )
     .await;
-    let (extra, extra_paused) =
-        run_blocker_verification(ticket, ws, job_id, &entries, &escalation_slots, true).await;
+    let (extra, extra_paused) = run_blocker_verification(
+        ticket,
+        ws,
+        job_id,
+        &entries,
+        &escalation_slots,
+        true,
+        staffed,
+    )
+    .await;
     if extra_paused {
         pause_freezing(ticket, job_id).await;
         return;
     }
-    finalize_analysis_round_with_grouping(ws, ticket, &base_results, &extra, &entries, job_id)
-        .await;
+    finalize_analysis_round_with_grouping(
+        ws,
+        ticket,
+        &base_results,
+        &extra,
+        &entries,
+        job_id,
+        staffed,
+    )
+    .await;
 }
 
 /// Run an analysis round: parallel analysts, optional blocker-verification escalation, then verdict
@@ -666,12 +743,13 @@ async fn run_analysis_round(
     job_id: &str,
     slots: &[AgentSlot],
     resume: bool,
+    staffed: &Staffed,
 ) {
     let extraction_prompt = load_prompt("extraction/analyst.md");
     let (base_outcomes, base_paused) = run_parallel_agents(
         ticket,
         ws,
-        Role::Analyst,
+        staffed,
         &extraction_prompt,
         ExtractionMode::ScorelessVerdict,
         job_id,
@@ -689,7 +767,7 @@ async fn run_analysis_round(
     let (round, outcome) = build_round_grouping(
         STAGE,
         &base_results,
-        Role::Analyst,
+        staffed.role(),
         false,
         ws,
         &ticket.id,
@@ -699,18 +777,12 @@ async fn run_analysis_round(
     let mut results = base_results;
     let mut escalation_entries: Vec<EscalationEntry> = Vec::new();
     let mut paused = false;
-    if !maybe_escalate_analysis(
-        ticket,
-        ws,
-        job_id,
-        &mut results,
-        &mut paused,
-        &round,
-        &outcome,
-        &mut escalation_entries,
-    )
-    .await
-    {
+    let state = AnalysisRoundState {
+        results: &mut results,
+        paused: &mut paused,
+        escalation_entries: &mut escalation_entries,
+    };
+    if !maybe_escalate_analysis(ticket, ws, job_id, state, &round, &outcome, staffed).await {
         return;
     }
     if paused {
@@ -720,24 +792,24 @@ async fn run_analysis_round(
     let (base_results, escalation_results) = results.split_at(base_count);
     finalize_analysis_round(
         ticket,
-        base_results,
-        escalation_results,
-        &round,
-        &outcome,
-        &escalation_entries,
+        AnalysisVerdicts {
+            base: base_results,
+            escalation: escalation_results,
+            round: &round,
+            outcome: &outcome,
+            escalation_entries: &escalation_entries,
+        },
         job_id,
+        staffed,
     )
     .await;
 }
 
 async fn finalize_analysis_round(
     ticket: &Ticket,
-    base_results: &[ParallelVerdict],
-    escalation_results: &[ParallelVerdict],
-    round: &JointRound,
-    outcome: &crate::consensus::RepairOutcome,
-    escalation_entries: &[EscalationEntry],
+    verdicts: AnalysisVerdicts<'_>,
     job_id: &str,
+    staffed: &Staffed,
 ) {
     if guard_job_phase(&ticket.id, TicketPhase::Analysis, job_id).await {
         return;
@@ -745,16 +817,7 @@ async fn finalize_analysis_round(
     if crate::shutdown::aborting() {
         return;
     }
-    process_analyst_verdicts(
-        ticket,
-        base_results,
-        escalation_results,
-        round,
-        outcome,
-        escalation_entries,
-        job_id,
-    )
-    .await;
+    process_analyst_verdicts(ticket, verdicts, job_id, staffed).await;
     if crate::shutdown::aborting() {
         return;
     }
@@ -784,13 +847,11 @@ async fn reset_analysis_round(ticket: &Ticket, job_id: &str) {
 /// resets the attempt (stay in Analysis, fresh round, no pause) instead of advancing with nothing.
 async fn process_analyst_verdicts(
     ticket: &Ticket,
-    base_results: &[ParallelVerdict],
-    escalation_results: &[ParallelVerdict],
-    round: &JointRound,
-    outcome: &crate::consensus::RepairOutcome,
-    escalation_entries: &[EscalationEntry],
+    verdicts: AnalysisVerdicts<'_>,
     job_id: &str,
+    staffed: &Staffed,
 ) {
+    let base_results = verdicts.base;
     let missing_analysis = base_results
         .iter()
         .filter(|r| r.is_technical_failure())
@@ -806,11 +867,15 @@ async fn process_analyst_verdicts(
     }
     info!(ticket = %ticket.id, "{}", format_grade_summary(base_results));
     let mut joint_comment = render_joint_comment(
-        round,
-        outcome,
-        &crate::consensus::ItemTable::new(&round.issues),
+        verdicts.round,
+        verdicts.outcome,
+        &crate::consensus::ItemTable::new(&verdicts.round.issues),
     );
-    append_escalation_report(&mut joint_comment, escalation_entries, escalation_results);
+    append_escalation_report(
+        &mut joint_comment,
+        verdicts.escalation_entries,
+        verdicts.escalation,
+    );
     if !matches!(
         with_comment_and_transition(
             TransitionCtx::notifying(
@@ -821,7 +886,8 @@ async fn process_analyst_verdicts(
                 Role::Analyst.as_str(),
             ),
             async |tx| {
-                BoardStore::add_comment_tx(tx, &ticket.id, STAGE, &joint_comment).await?;
+                BoardStore::add_comment_tx(tx, &ticket.id, STAGE, staffed.name(), &joint_comment)
+                    .await?;
                 Ok(())
             },
         )

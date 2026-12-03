@@ -1,0 +1,1 @@
+The ticket in your system prompt has been confirmed and approved: implement it in your own way, within the instructions and tools you were given. Other agents will check the result after your round, so always shoot your best shot and never give up.

@@ -9,6 +9,12 @@
 //! order, and a roster that is not the round's shape is never resumed as one. The
 //! identical-content skip, the churn-calibrated reviewer count and the reviewed-base
 //! recording are reviewer-only: the tester is never skipped.
+//!
+//! Who runs each cohort comes from the workspace's profile: the shipped role, a custom role the
+//! owner put in its place, or — the reviewer alone — nobody. A custom role brings its own
+//! instructions and tools, and judges by them: the shipped approval criteria are rendered only for
+//! a slot running its shipped role, and the owner's own criteria text wins over both. The round
+//! bounces on any failed project command or any verdict under [`PASS_SCORE`].
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -23,7 +29,7 @@ use crate::pipeline::board::Ticket;
 use crate::prompt::{load_prompt, load_prompt_sections, substitute};
 use crate::tools::shell::{ShellMode, ShellTool};
 use crate::util::excerpt::failure_excerpt;
-use crate::workspace_profile::{Participant, Profile};
+use crate::workspace_profile::{Profile, Slot, SlotRole, Staffed};
 use crate::{DiagnosticsCommands, Role, Workspace};
 
 use super::{
@@ -59,13 +65,19 @@ so they were not dispatched again. The functional check still ran.\n\n";
 const PROFILE_NO_REVIEW_NOTE: &str = "\
 **Code review not part of this workspace's profile** — the functional check still ran.\n\n";
 
+/// The score a participant's verdict must reach for the round to pass: below it the round bounces
+/// to development.
+const PASS_SCORE: u8 = 9;
+
 /// Static metadata for one participant cohort of a verification round — the code reviewers or the
-/// functional tester. A cohort differs from the other only here: the role (which selects the
-/// system prompt, tools and shell mode), the roster kind its slots are stored under, the work
-/// prompt, the angle supplements and the extraction prompt.
+/// functional tester. A cohort differs from the other only here: the slot it staffs (which decides
+/// the shipped role, the roster kind its slots are stored under and the approval list it reads when
+/// the owner sets none), the work prompt, the angle supplements and the extraction prompt. A slot
+/// staffed by a custom role runs that role's own instructions and tools instead, and the owner's
+/// criteria text replaces the shipped list for either.
 #[derive(Copy, Clone)]
 struct Cohort {
-    role: Role,
+    slot: Slot,
     kind: crate::jobs::AgentKind,
     prompt_template: &'static str,
     angles_path: &'static str,
@@ -74,7 +86,7 @@ struct Cohort {
 
 /// Read-only code reviewers; the cohort size is calibrated per round.
 const REVIEWER: Cohort = Cohort {
-    role: Role::Reviewer,
+    slot: Slot::Reviewer,
     kind: crate::jobs::AgentKind::Reviewer,
     prompt_template: "review.md",
     angles_path: "review_angles.md",
@@ -83,7 +95,7 @@ const REVIEWER: Cohort = Cohort {
 
 /// The functional tester — the participant that may run the product.
 const TESTER: Cohort = Cohort {
-    role: Role::Qa,
+    slot: Slot::Tester,
     kind: crate::jobs::AgentKind::Tester,
     prompt_template: "qa.md",
     angles_path: "qa_angles.md",
@@ -91,14 +103,15 @@ const TESTER: Cohort = Cohort {
 };
 
 impl Cohort {
-    /// The round's work prompt with the engineer's response and the project-commands brief
-    /// baked in.
-    fn prompt(self, ticket: &Ticket, commands_brief: &str) -> String {
+    /// The round's work prompt with the engineer's response, the project-commands brief and the
+    /// approval criteria baked in.
+    fn prompt(self, ticket: &Ticket, commands_brief: &str, criteria_block: &str) -> String {
         substitute(
             &load_prompt(self.prompt_template),
             &[
                 ("{{agent_response}}", engineer_response(ticket)),
                 ("{{project_commands}}", commands_brief),
+                ("{{criteria}}", criteria_block),
             ],
         )
     }
@@ -121,6 +134,27 @@ impl Cohort {
     }
 }
 
+/// The approval criteria block a cohort's prompt carries, from the one resolution the read-back also
+/// prints ([`Profile::judged_by`]): the owner's text when the workspace set one, the shipped list
+/// when the slot runs its shipped role, and the role's own instructions when a custom role staffs
+/// it. The round's scoring band names this section, so it is never empty; the heading and the
+/// section's shape live in one asset (`criteria_section.md`) that every source fills, and the
+/// round's work prompt carries the blank line that follows it.
+fn criteria_block(profile: &Profile, cohort: Cohort, staffed: &Staffed) -> String {
+    let body = profile.judged_by(cohort.slot, staffed).map_or_else(
+        || {
+            load_prompt("criteria_own_instructions.md")
+                .trim()
+                .to_string()
+        },
+        |judged| judged.text().to_string(),
+    );
+    substitute(
+        &load_prompt("criteria_section.md"),
+        &[("{{criteria}}", &body)],
+    )
+}
+
 /// The latest engineer comment on the ticket — the change under verification.
 fn engineer_response(ticket: &Ticket) -> &str {
     ticket
@@ -131,11 +165,10 @@ fn engineer_response(ticket: &Ticket) -> &str {
         .map_or("(no output)", |c| c.content.as_str())
 }
 
-/// The profile a fresh round runs on, recorded on the job row so a resume finishes on the settings
-/// it began with. Best-effort: a failed write is logged and the round runs on the profile anyway.
-async fn record_round_profile(ws: &Workspace, ticket: &Ticket, job_id: &str) -> Profile {
-    let live = crate::workspace_profile::read(ws).profile;
-    if let Err(e) = crate::jobs::set_round_profile(job_id, &live.to_json()).await {
+/// Record the profile a fresh round runs on, on its job row, so a resume finishes on the settings it
+/// began with. Best-effort: a failed write is logged and the round runs on the profile anyway.
+async fn record_round_profile(ticket: &Ticket, job_id: &str, profile: &Profile) {
+    if let Err(e) = crate::jobs::set_round_profile(job_id, &profile.to_json()).await {
         warn!(
             ticket = %ticket.id,
             job = %job_id,
@@ -143,7 +176,17 @@ async fn record_round_profile(ws: &Workspace, ticket: &Ticket, job_id: &str) -> 
             "Failed to record the round's profile — the round runs on it anyway",
         );
     }
-    live
+}
+
+/// The profile the round runs on: a resumed round finishes on the one it recorded when it started,
+/// and a fresh one reads the live profile — which [`record_round_profile`] writes once the round's
+/// staffing has resolved.
+async fn round_profile(ws: &Workspace, ticket: &Ticket, job_id: &str, resume: bool) -> Profile {
+    if resume {
+        resumed_round_profile(ws, ticket, job_id).await
+    } else {
+        crate::workspace_profile::read(ws).profile
+    }
 }
 
 /// The profile a resumed round finishes on: the one it recorded when it started. Best-effort: a
@@ -212,12 +255,35 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
         return;
     };
     let resume = !roster.is_empty();
-    let profile = if resume {
-        resumed_round_profile(&ws, &ticket, &job_id).await
-    } else {
-        record_round_profile(&ws, &ticket, &job_id).await
+    let profile = round_profile(&ws, &ticket, &job_id, resume).await;
+    // An assignment that could not be read, or one that edits a folder another editor holds, waits a
+    // tick — resolved before the round's prologue records anything.
+    let Some(staffing) = round_staffing(&profile, &ws, &ticket.id).await else {
+        return;
     };
+    if !resume {
+        record_round_profile(&ticket, &job_id, &profile).await;
+    }
     let plan = if resume {
+        let reviewer_name = staffing
+            .reviewer
+            .as_ref()
+            .and_then(|staffed| staffed.name());
+        let reviewers = roster
+            .iter()
+            .filter(|row| row.kind == REVIEWER.kind.as_str());
+        let testers = roster.iter().filter(|row| row.kind == TESTER.kind.as_str());
+        if !super::roster_matches_staffing(reviewers, reviewer_name)
+            || !super::roster_matches_staffing(testers, staffing.tester.name())
+        {
+            warn!(
+                ticket = %ticket.id,
+                job = %job_id,
+                "Roster written by another staffing — re-driving the round from scratch",
+            );
+            let _ = crate::jobs::terminalize_job(&crate::session::store().conn, &job_id).await;
+            return;
+        }
         let Some(plan) = RoundPlan::from_roster(&roster) else {
             // A roster that is not a verification round is never resumed as one: dropping the
             // job makes the poller re-create it, so the round re-runs whole — with the
@@ -237,13 +303,51 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
     } else {
         // A roster write failure leaves the job with no plan: bail and let the poller re-drive
         // it rather than run a round the resume path could misread.
-        let Some(plan) = RoundPlan::fresh(&ticket, &ws, &job_id, commands.as_ref(), &profile).await
+        let Some(plan) = RoundPlan::fresh(
+            &ticket,
+            &ws,
+            &job_id,
+            commands.as_ref(),
+            &profile,
+            &staffing,
+        )
+        .await
         else {
             return;
         };
         plan
     };
-    execute_round(ticket, ws, job_id, plan, resume, commands, profile).await;
+    execute_round(ticket, ws, job_id, plan, resume, commands, staffing).await;
+}
+
+/// Who staffs a verification round's two cohorts: the reviewer when the profile keeps one, and the
+/// always-present tester. The pair travels as one value so the two cohorts can never be swapped.
+struct RoundStaffing {
+    reviewer: Option<Staffed>,
+    tester: Staffed,
+}
+
+/// Who staffs the round's two cohorts, or `None` when the round must wait for a later tick: the
+/// reviewer may be dropped and the tester may not, a named role the role store could not be read for
+/// is neither, and a cohort that edits the tree waits while another editor holds the folder.
+async fn round_staffing(
+    profile: &Profile,
+    ws: &Workspace,
+    ticket_id: &str,
+) -> Option<RoundStaffing> {
+    // An unreadable reviewer is not a dropped one: the round waits rather than silently drop the
+    // review the owner asked for.
+    let reviewer = match profile.staffed(Slot::Reviewer).await {
+        SlotRole::Run(staffed) => Some(staffed),
+        SlotRole::Dropped => None,
+        SlotRole::Waiting(_) => return None,
+    };
+    let tester = profile.staffed(Slot::Tester).await.run()?;
+    let edits = reviewer.as_ref().is_some_and(Staffed::edits_tree) || tester.edits_tree();
+    if super::waits_for_folder(ws, ticket_id, edits) {
+        return None;
+    }
+    Some(RoundStaffing { reviewer, tester })
 }
 
 /// One verification round's dispatch plan: the two participant cohorts. The reviewer cohort
@@ -254,51 +358,64 @@ struct RoundPlan {
 }
 
 impl RoundPlan {
-    /// Build a fresh round: calibrated reviewers (none when the content is already checked)
-    /// plus the always-present functional tester.
+    /// Build a fresh round: calibrated reviewers (none when the profile drops them, or when the
+    /// content is already checked) plus the always-present functional tester.
     async fn fresh(
         ticket: &Ticket,
         ws: &Workspace,
         job_id: &str,
         commands: Option<&DiagnosticsCommands>,
         profile: &Profile,
+        staffing: &RoundStaffing,
     ) -> Option<Self> {
         let commands_brief = commands_brief(commands);
-        let tester_prompt = TESTER.prompt(ticket, &commands_brief);
+        let tester_prompt = TESTER.prompt(
+            ticket,
+            &commands_brief,
+            &criteria_block(profile, TESTER, &staffing.tester),
+        );
         // The profile decides whether reviewers staff the stage; the identical-content rule
         // decides whether they run this round. Neither ever skips the tester.
-        let (reviewer_prompt, reviewers) = if !profile
-            .includes(TicketPhase::Verification, Participant::Reviewer)
-        {
-            info!(
-                ticket = %ticket.id,
-                "The workspace profile staffs verification without reviewers — dispatching the \
-                 functional tester only",
-            );
-            (None, Vec::new())
-        } else if skip_review_for_identical_content(ticket, ws).await {
-            info!(
-                ticket = %ticket.id,
-                "Content identical to the reviewed base — dispatching the functional tester only",
-            );
-            (None, Vec::new())
-        } else {
-            let prompt = REVIEWER.prompt(ticket, &commands_brief);
-            let slots = build_agent_slots(
-                &ticket.id,
-                REVIEWER.role,
-                &prompt,
-                &REVIEWER.angles(),
-                0,
-                compute_reviewer_count(ticket, ws.as_path()).await,
-            );
-            (Some(prompt), slots)
+        let (reviewer_prompt, reviewers) = match &staffing.reviewer {
+            None => {
+                info!(
+                    ticket = %ticket.id,
+                    "The workspace profile staffs verification without reviewers — dispatching \
+                     the functional tester only",
+                );
+                (None, Vec::new())
+            }
+            Some(reviewer) => {
+                if skip_review_for_identical_content(ticket, ws).await {
+                    info!(
+                        ticket = %ticket.id,
+                        "Content identical to the reviewed base — dispatching the functional \
+                         tester only",
+                    );
+                    (None, Vec::new())
+                } else {
+                    let prompt = REVIEWER.prompt(
+                        ticket,
+                        &commands_brief,
+                        &criteria_block(profile, REVIEWER, reviewer),
+                    );
+                    let slots = build_agent_slots(
+                        &ticket.id,
+                        &reviewer.pin_role(),
+                        &prompt,
+                        &REVIEWER.angles(),
+                        0,
+                        compute_reviewer_count(ticket, ws.as_path()).await,
+                    );
+                    (Some(prompt), slots)
+                }
+            }
         };
         // The tester's idx continues the reviewer pack — its value only orders the roster and
         // the Running Agents view; cohorts are identified by roster kind.
         let testers = build_agent_slots(
             &ticket.id,
-            TESTER.role,
+            &staffing.tester.pin_role(),
             &tester_prompt,
             &TESTER.angles(),
             i64::try_from(reviewers.len()).unwrap_or(i64::MAX),
@@ -310,8 +427,15 @@ impl RoundPlan {
         let task = reviewer_prompt.as_deref().unwrap_or(&tester_prompt);
         sync_phase_job_task(&crate::session::store().conn, &ticket.id, job_id, task).await;
         let cohorts = [
-            (REVIEWER.kind, reviewers.as_slice()),
-            (TESTER.kind, testers.as_slice()),
+            (
+                REVIEWER.kind,
+                staffing
+                    .reviewer
+                    .as_ref()
+                    .and_then(|staffed| staffed.name()),
+                reviewers.as_slice(),
+            ),
+            (TESTER.kind, staffing.tester.name(), testers.as_slice()),
         ];
         if let Err(e) = insert_round_slots(job_id, &cohorts).await {
             warn!(
@@ -502,6 +626,10 @@ fn write_failed(
     );
 }
 
+/// Run one verification round: the two participant cohorts and the project commands together, then
+/// the round's one verdict. `staffing`'s reviewer is absent when the profile drops the code review;
+/// its tester is always resolved, because the functional check is never dropped.
+#[expect(clippy::too_many_lines)]
 async fn execute_round(
     ticket: Arc<Ticket>,
     ws: Workspace,
@@ -509,7 +637,7 @@ async fn execute_round(
     plan: RoundPlan,
     resume: bool,
     commands: Option<DiagnosticsCommands>,
-    profile: Profile,
+    staffing: RoundStaffing,
 ) {
     if resume {
         // A fresh round's slots are already launched — re-arming them would only stamp the
@@ -528,38 +656,66 @@ async fn execute_round(
     );
 
     // A skipped code review was never dispatched, so it has neither content to record nor slots
-    // to write. The identity is read BEFORE either cohort runs: the round records the content
-    // the code review was handed, never the tree the tester may have touched by the end. A
-    // repository the reading cannot read leaves no base, which only means a later round reviews
-    // the same content again.
-    let review_note = plan.reviewers.is_empty().then(|| {
-        if profile.includes(TicketPhase::Verification, Participant::Reviewer) {
+    // to write. Whether it ran is one answer for both the record and the dispatch: the profile
+    // staffs the cohort and the round built slots for it. A resumed round can carry roster rows the
+    // live profile no longer staffs, so the two halves must not be decided apart — a round can
+    // never record reviewed content nobody reviewed. The identity is read BEFORE either cohort
+    // runs: the round records the content the code review was handed, never the tree the tester may
+    // have touched by the end. A repository the reading cannot read leaves no base, which only
+    // means a later round reviews the same content again.
+    let review_ran = staffing.reviewer.is_some() && !plan.reviewers.is_empty();
+    let review = if review_ran {
+        CodeReview::Ran {
+            base: match crate::git::commands::run_git_worktree_identity(ws.as_path()).await {
+                Ok((head, tree)) => Some(ReviewBase { head, tree }),
+                Err(e) => {
+                    debug!(
+                        ticket = %ticket.id,
+                        error = %e,
+                        "Could not read the reviewed content identity",
+                    );
+                    None
+                }
+            },
+        }
+    } else {
+        CodeReview::Skipped(if staffing.reviewer.is_some() {
             SKIPPED_REVIEW_NOTE
         } else {
             PROFILE_NO_REVIEW_NOTE
-        }
-    });
-    let base = if review_note.is_some() {
-        None
-    } else {
-        match crate::git::commands::run_git_worktree_identity(ws.as_path()).await {
-            Ok((head, tree)) => Some(ReviewBase { head, tree }),
-            Err(e) => {
-                debug!(
-                    ticket = %ticket.id,
-                    error = %e,
-                    "Could not read the reviewed content identity",
-                );
-                None
-            }
-        }
+        })
     };
 
     // One round: the two participant cohorts and the project commands, all started at the same
-    // time on the same phase job.
+    // time on the same phase job. A dropped reviewer cohort has no staffing to dispatch under.
+    let reviewers = async {
+        match &staffing.reviewer {
+            Some(staffed) if review_ran => {
+                dispatch_cohort(
+                    &ticket,
+                    &ws,
+                    REVIEWER,
+                    staffed,
+                    &plan.reviewers,
+                    &job_id,
+                    resume,
+                )
+                .await
+            }
+            _ => (Vec::new(), false),
+        }
+    };
     let ((reviewer_results, reviewer_paused), (tester_results, tester_paused), commands) = tokio::join!(
-        dispatch_cohort(&ticket, &ws, REVIEWER, &plan.reviewers, &job_id, resume),
-        dispatch_cohort(&ticket, &ws, TESTER, &plan.testers, &job_id, resume),
+        reviewers,
+        dispatch_cohort(
+            &ticket,
+            &ws,
+            TESTER,
+            &staffing.tester,
+            &plan.testers,
+            &job_id,
+            resume
+        ),
         run_project_commands(commands.as_ref(), &ws),
     );
 
@@ -590,16 +746,39 @@ async fn execute_round(
             return;
         }
     };
+    // The custom role the consolidated comment is written beside: the one name both staffed
+    // cohorts share, or none when two different roles judged the round.
+    let reviewer_name = staffing
+        .reviewer
+        .as_ref()
+        .and_then(|staffed| staffed.name());
+    let tester_name = staffing.tester.name();
+    let (role_name, staff_line) = match (reviewer_name, tester_name) {
+        (Some(reviewed), Some(tested)) if reviewed != tested => (
+            None,
+            Some(format!(
+                "Reviewed by `{reviewed}` · Tested by `{tested}`\n\n"
+            )),
+        ),
+        (reviewed, tested) => (reviewed.or(tested), None),
+    };
+    let results: Vec<Labelled> = reviewer_results
+        .iter()
+        .chain(&tester_results)
+        .cloned()
+        .collect();
     finalize_round(
         &ws,
         &ticket,
-        &reviewer_results,
-        &tester_results,
-        base,
-        review_note,
+        &results,
+        review,
         &job_id,
         &commands,
-        &profile,
+        &RoundRoles {
+            role_name,
+            staff_line: staff_line.as_deref(),
+            grouping_role: staffing.tester.role(),
+        },
     )
     .await;
 }
@@ -609,11 +788,12 @@ async fn execute_round(
 type Labelled = (String, MemberOutcome);
 
 /// Dispatch one participant cohort on the shared phase job, named per slot. A cohort with no slot
-/// (a skipped code review) loads nothing and dispatches nothing.
+/// (a skipped code review) loads nothing and dispatches nothing. `staffed` is who runs it.
 async fn dispatch_cohort(
     ticket: &Arc<Ticket>,
     ws: &Workspace,
     cohort: Cohort,
+    staffed: &Staffed,
     slots: &[AgentSlot],
     job_id: &str,
     resume: bool,
@@ -624,7 +804,7 @@ async fn dispatch_cohort(
     let (outcomes, paused) = run_parallel_agents(
         ticket,
         ws,
-        cohort.role,
+        staffed,
         &cohort.extraction_prompt(),
         ExtractionMode::ScoreVerdict,
         job_id,
@@ -642,26 +822,44 @@ async fn dispatch_cohort(
     (named, paused)
 }
 
-#[expect(clippy::too_many_arguments)]
+/// The custom role(s) a verification round's record is written beside: the one name both staffed
+/// cohorts share, the line naming two different roles ahead of the comment, and the role the
+/// consolidated record is grouped under — the tester's.
+struct RoundRoles<'a> {
+    role_name: Option<&'a str>,
+    staff_line: Option<&'a str>,
+    grouping_role: Role,
+}
+
+/// The code review a round ran: the content identity it was handed, or the note a skipped cohort
+/// leaves ahead of the consolidated comment instead. Never both.
+enum CodeReview {
+    Ran { base: Option<ReviewBase> },
+    Skipped(&'static str),
+}
+
+impl CodeReview {
+    /// The note a skipped cohort leaves, or `None` when the review ran.
+    fn note(&self) -> Option<&'static str> {
+        match self {
+            Self::Ran { .. } => None,
+            Self::Skipped(note) => Some(note),
+        }
+    }
+}
+
 async fn finalize_round(
     ws: &Workspace,
     ticket: &Ticket,
-    reviewer_results: &[Labelled],
-    tester_results: &[Labelled],
-    base: Option<ReviewBase>,
-    review_note: Option<&'static str>,
+    results: &[Labelled],
+    review: CodeReview,
     job_id: &str,
     commands: &ProjectCommands,
-    profile: &Profile,
+    roles: &RoundRoles<'_>,
 ) {
-    let results: Vec<Labelled> = reviewer_results
-        .iter()
-        .chain(tester_results)
-        .cloned()
-        .collect();
     let transitioned =
-        process_round_verdicts(ws, ticket, &results, review_note, job_id, commands, profile).await;
-    if review_note.is_none() {
+        process_round_verdicts(ws, ticket, results, &review, job_id, commands, roles).await;
+    if let CodeReview::Ran { base } = review {
         // Tied to the code review having actually run: the recording is what makes the
         // identical-content rule fire later, and the tester's verdict must never stand in for
         // it. A round that did not move the ticket on stages nothing.
@@ -675,10 +873,10 @@ async fn process_round_verdicts(
     ws: &Workspace,
     ticket: &Ticket,
     results: &[Labelled],
-    review_note: Option<&'static str>,
+    review: &CodeReview,
     job_id: &str,
     commands: &ProjectCommands,
-    profile: &Profile,
+    roles: &RoundRoles<'_>,
 ) -> bool {
     // Two failure classes: a participant that did NOT complete (NoResponse/ParseFailed) is a
     // HARD TECHNICAL failure — reset the attempt (delete job + pause; no bounce budget). One
@@ -692,7 +890,7 @@ async fn process_round_verdicts(
         .map(|(_, outcome)| outcome.verdict.clone())
         .collect();
     // The rework condition is the participants' verdicts OR the project commands.
-    let rework_failure = !technical_failure && round_fails(commands.passed, &verdicts, profile);
+    let rework_failure = !technical_failure && round_fails(commands.passed, &verdicts);
 
     if crate::shutdown::aborting() {
         info!(
@@ -726,11 +924,11 @@ async fn process_round_verdicts(
     let (round, outcome) = build_round_grouping(
         STAGE,
         &verdicts,
-        // `stage_role(STAGE)` resolves the comment to the tester's badge and icon, so the
-        // grouping pass runs and is labelled under the same role.
-        Role::Qa,
+        // The consolidated record is labelled under the tester's badge, so the grouping pass runs
+        // as the role that staffs the tester — the shipped tester, or the custom role in its place.
+        roles.grouping_role,
         // A skipped code review leaves the tester as the round's only participant.
-        review_note.is_some(),
+        review.note().is_some(),
         ws,
         &ticket.id,
         &ticket.title,
@@ -741,22 +939,30 @@ async fn process_round_verdicts(
         &outcome,
         &crate::consensus::ItemTable::new(&round.issues),
     );
-    if let Some(note) = review_note {
+    if let Some(note) = review.note() {
         verdict.insert_str(0, note);
     }
     // The round's ONE comment, both halves of its result: the project commands, then the
-    // participants' verdict.
-    let comment = format!("{}\n\n---\n\n{verdict}", commands.section);
+    // participants' verdict. Two different custom roles judging the round are named on a line of
+    // their own, ahead of it.
+    let comment = format!(
+        "{}{}\n\n---\n\n{verdict}",
+        roles.staff_line.unwrap_or(""),
+        commands.section
+    );
 
     if !rework_failure {
-        return apply_clean_round(ticket, &comment, job_id, profile).await;
+        return apply_clean_round(ticket, &comment, job_id, roles.role_name).await;
     }
 
     let outcome = bounce_to_development(
         ticket,
         ACTIVE_PHASE,
         STAGE,
-        STAGE,
+        super::Author {
+            role: STAGE,
+            name: roles.role_name,
+        },
         ACTIVE_PHASE.as_ref(),
         &comment,
         job_id,
@@ -771,7 +977,7 @@ async fn apply_clean_round(
     ticket: &Ticket,
     comment: &str,
     job_id: &str,
-    profile: &Profile,
+    role_name: Option<&str>,
 ) -> bool {
     if !matches!(
         comment_and_transition(
@@ -783,6 +989,7 @@ async fn apply_clean_round(
                 ACTIVE_PHASE.as_ref(),
             ),
             STAGE,
+            role_name,
             comment,
         )
         .await,
@@ -790,24 +997,19 @@ async fn apply_clean_round(
     ) {
         return false;
     }
-    info!(
-        ticket = %ticket.id,
-        threshold = profile.pass_threshold,
-        every_check = profile.require_all_checks,
-        "{STAGE}: passed",
-    );
+    info!(ticket = %ticket.id, "{STAGE}: passed");
     // Delete the phase job; the puller creates the next phase job.
     let _ = crate::jobs::terminalize_job(&crate::session::store().conn, job_id).await;
     true
 }
 
-/// Whether the round must bounce: a project command that failed where the profile requires every
-/// check to pass, or a participant scoring under the profile's threshold.
-fn round_fails(commands_passed: bool, verdicts: &[ParallelVerdict], profile: &Profile) -> bool {
-    (profile.require_all_checks && !commands_passed)
-        || verdicts.iter().any(|verdict| {
-            matches!(verdict, ParallelVerdict::Verdict(v) if v.score < profile.pass_threshold)
-        })
+/// Whether the round must bounce: a project command that failed, or a participant that scored under
+/// [`PASS_SCORE`].
+fn round_fails(commands_passed: bool, verdicts: &[ParallelVerdict]) -> bool {
+    !commands_passed
+        || verdicts
+            .iter()
+            .any(|verdict| matches!(verdict, ParallelVerdict::Verdict(v) if v.score < PASS_SCORE))
 }
 
 /// Whether git is usable for the reviewer cohort; the tester never consults it.
@@ -1175,50 +1377,129 @@ mod tests {
         assert!(!marker.exists(), "and nothing was written to the folder");
     }
 
-    /// The profile's `require_all_checks` decides whether a failed project command bounces the
-    /// round: the default requires it, a profile that pins `false` does not.
+    /// The round's bar: a failed project command bounces it, and so does any participant scoring
+    /// under [`PASS_SCORE`].
     #[test]
-    fn a_failed_command_bounces_only_when_the_profile_requires_every_check() {
-        let lenient = Profile::resolve(Some(r#"{"require_all_checks":false}"#)).unwrap();
-        assert!(
-            !round_fails(false, &[], &lenient),
-            "a profile that does not require every check lets a failed command pass the round"
-        );
-        assert!(
-            round_fails(false, &[], &Profile::default()),
-            "the default profile bounces a round whose project command failed"
-        );
-    }
-
-    /// The profile's `pass_threshold` is the round's bar: a participant at it passes, one under it
-    /// bounces the round.
-    #[test]
-    fn a_verdict_at_the_profiles_threshold_passes_and_one_below_it_fails() {
-        let profile = Profile::resolve(Some(r#"{"pass_threshold":7}"#)).unwrap();
-        let at_threshold = ParallelVerdict::Verdict(crate::Verdict {
-            score: 7,
+    fn a_failed_command_or_a_low_verdict_bounces_the_round() {
+        let at_bar = ParallelVerdict::Verdict(crate::Verdict {
+            score: PASS_SCORE,
             issues_detected: Vec::new(),
         });
         let below = ParallelVerdict::Verdict(crate::Verdict {
-            score: 6,
+            score: PASS_SCORE - 1,
             issues_detected: Vec::new(),
         });
 
-        assert!(!round_fails(true, &[at_threshold], &profile));
-        assert!(round_fails(true, &[below], &profile));
+        assert!(
+            round_fails(false, &[]),
+            "a failed project command bounces the round"
+        );
+        assert!(
+            !round_fails(true, &[at_bar]),
+            "a participant at the bar passes the round"
+        );
+        assert!(
+            round_fails(true, &[below]),
+            "a participant under the bar bounces the round"
+        );
     }
 
-    /// A profile may staff verification without reviewers: the round then runs the functional
-    /// tester alone, which the stage reads off the profile rather than off a missing roster.
+    /// A profile may drop the reviewer: the round then runs the functional tester alone, which the
+    /// stage reads off the profile rather than off a missing roster. The tester is never dropped.
+    #[tokio::test]
+    async fn a_dropped_reviewer_leaves_the_tester_running() {
+        let profile = Profile::resolve(Some(r#"{"roles":{"reviewer":"none"}}"#)).unwrap();
+        assert!(
+            profile.staffed(Slot::Reviewer).await.run().is_none(),
+            "the reviewer slot is staffed by nobody"
+        );
+        assert!(
+            profile.staffed(Slot::Tester).await.run().is_some(),
+            "the tester always has a role"
+        );
+    }
+
+    /// Every prompt a cohort names is embedded, so a typo in one of its fields fails here rather
+    /// than at the round's first render — the asset tripwire in `prompt` sees string literals only.
     #[test]
-    fn a_profile_can_staff_verification_without_reviewers() {
-        let profile = Profile::resolve(Some(r#"{"stages":{"verification":["tester"]}}"#)).unwrap();
-        assert!(!profile.includes(TicketPhase::Verification, Participant::Reviewer));
-        assert!(profile.includes(TicketPhase::Verification, Participant::Tester));
+    fn every_cohort_prompt_asset_is_embedded() {
+        for cohort in [REVIEWER, TESTER] {
+            for asset in [
+                cohort.prompt_template,
+                cohort.angles_path,
+                cohort.extraction_prompt_path,
+                cohort
+                    .slot
+                    .criteria_asset()
+                    .expect("a verification slot has a shipped approval list"),
+            ] {
+                assert!(
+                    crate::prompt::prompt_asset(asset).is_some(),
+                    "{asset} is not an embedded prompt asset"
+                );
+            }
+        }
+    }
+
+    /// The criteria a cohort's prompt carries: the owner's text wins, the shipped list fills a slot
+    /// running its shipped role, and a custom role gets none — it judges by its own instructions.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn approval_criteria_follow_the_owner_and_the_staffing() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+
+        let owned = Profile::resolve(Some(r#"{"criteria":{"reviewer":"no dead code"}}"#)).unwrap();
+        assert_eq!(
+            criteria_block(&owned, REVIEWER, &Staffed::builtin(Slot::Reviewer)),
+            "## Approval criteria\n\nno dead code",
+            "the owner's list replaces the shipped one and keeps the section's heading"
+        );
+
+        let shipped = criteria_block(&Profile::default(), TESTER, &Staffed::builtin(Slot::Tester));
+        assert!(
+            shipped.starts_with("## Approval criteria\n")
+                && shipped.contains("fulfill the ticket's requested behavior"),
+            "a shipped slot carries the shipped list: {shipped}"
+        );
+        let shipped_review = criteria_block(
+            &Profile::default(),
+            REVIEWER,
+            &Staffed::builtin(Slot::Reviewer),
+        );
+        assert!(
+            shipped_review.contains("structural regression"),
+            "the reviewer's shipped list is its own: {shipped_review}"
+        );
+
+        let name = format!("criteria_judge_{}", crate::generate_suffix());
+        crate::custom_role::create(
+            &name,
+            "judge it yourself",
+            &[],
+            crate::custom_role::CustomRoleBehavior::OneOff,
+        )
+        .await
+        .expect("create the custom role");
+        let profile = Profile::resolve(Some(&format!(r#"{{"roles":{{"reviewer":"{name}"}}}}"#)))
+            .expect("a legal profile");
+        let staffed = profile
+            .staffed(Slot::Reviewer)
+            .await
+            .run()
+            .expect("the custom role staffs the reviewer");
+        let own = criteria_block(&profile, REVIEWER, &staffed);
+        assert!(
+            own.starts_with("## Approval criteria\n")
+                && own.contains("the instructions you were given")
+                && !own.contains("structural regression"),
+            "a custom role judges by its own instructions, and the section the scoring band names \
+             is still there: {own}"
+        );
     }
 
     /// A resumed round finishes on the profile it started with: the record on its job row wins over
-    /// whatever the workspace carries now, so a mid-round edit cannot change its pass conditions.
+    /// whatever the workspace carries now, so a mid-round edit cannot change the criteria it judges by.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_resumed_round_reads_the_profile_it_recorded() {
@@ -1249,16 +1530,13 @@ mod tests {
         .expect("seed the round's job row");
 
         // The round starts under one profile and the workspace is edited to another mid-round.
-        let started = Profile::resolve(Some(r#"{"pass_threshold":6,"require_all_checks":false}"#))
+        let started = Profile::resolve(Some(r#"{"criteria":{"tester":"be kind"}}"#))
             .expect("a legal profile");
         crate::jobs::set_round_profile(job_id, &started.to_json())
             .await
             .expect("record the round's profile");
         crate::workspace::store()
-            .set_profile(
-                &ws.name,
-                Some(r#"{"pass_threshold":10,"require_all_checks":true}"#),
-            )
+            .set_profile(&ws.name, Some(r#"{"criteria":{"tester":"be strict"}}"#))
             .await
             .expect("edit the workspace's profile mid-round");
         let edited = crate::workspace::store()
@@ -1270,12 +1548,17 @@ mod tests {
         assert_eq!(
             resumed_round_profile(&edited, &ticket, job_id).await,
             started,
-            "the resumed round finishes on the pass conditions it began with"
+            "the resumed round finishes on the criteria it began with"
         );
+        let live = Profile::resolve(edited.profile.as_deref()).expect("the live profile");
+        record_round_profile(&ticket, job_id, &live).await;
         assert_eq!(
-            record_round_profile(&edited, &ticket, job_id).await,
-            Profile::resolve(edited.profile.as_deref()).expect("the live profile"),
-            "a fresh round reads the live profile"
+            crate::jobs::round_profile(job_id)
+                .await
+                .expect("read the round's profile")
+                .map(|json| Profile::from_json(&json).expect("a readable record")),
+            Some(live),
+            "a fresh round records the live profile"
         );
     }
 
@@ -1309,10 +1592,14 @@ mod tests {
         .insert()
         .await
         .expect("seed the round's job row");
-        let profile = Profile::resolve(Some(r#"{"stages":{"verification":["tester"]}}"#))
+        let profile = Profile::resolve(Some(r#"{"roles":{"reviewer":"none"}}"#))
             .expect("a tester-only profile");
+        let staffing = RoundStaffing {
+            reviewer: None,
+            tester: Staffed::builtin(Slot::Tester),
+        };
 
-        let plan = RoundPlan::fresh(&ticket, &ws, job_id, None, &profile)
+        let plan = RoundPlan::fresh(&ticket, &ws, job_id, None, &profile, &staffing)
             .await
             .expect("the round is planned");
 

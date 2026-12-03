@@ -117,6 +117,9 @@ impl RunningTool {
 pub struct AgentHandle {
     pub agent_id: String,
     pub role: String,
+    /// The custom role's name when this run is one, snapshotted at registration — the role token
+    /// alone is the generic `custom`, which tells the owner nothing about who is running.
+    pub role_name: Option<String>,
     pub ticket_id: Option<String>,
     /// Filesystem path of the workspace (not the name) — distinct from `workspace_name`, and
     /// not used for display: the only reader is
@@ -142,6 +145,9 @@ pub struct AgentHandle {
     /// frozen agent stops at its next LLM round boundary, so it is not working: the Sessions
     /// page keeps its row in place instead of pinning it to the top.
     pub paused: bool,
+    /// Whether this run takes the workspace folder's single-writer hold, decided at registration:
+    /// a staffed stage's own tools decide, which its role name cannot say.
+    pub holds_folder: bool,
 }
 
 impl AgentHandle {
@@ -212,24 +218,29 @@ impl AgentRegistry {
     /// Register an agent entry and return the generation counter.
     ///
     /// Used by [`crate::Agent::new`], where deregistration is handled by [`crate::Agent::drop`]
-    /// instead of a guard. `parent_label` is the parent invocation's human-readable label, and
+    /// instead of a guard. `role_name` is the custom role behind a `custom` token, for display.
+    /// `parent_label` is the parent invocation's human-readable label, and
     /// `stop` the run's own stop, stored so a sweep can fire it by agent id without knowing the
-    /// run.
+    /// run. `holds_folder` is the run's own folder-hold verdict, computed by the caller from what
+    /// the role actually is — see [`crate::Agent::new`].
     #[expect(clippy::too_many_arguments)] // one positional arg per handle field; callers use literals
     pub(crate) fn register(
         &self,
         agent_id: String,
         role: String,
+        role_name: Option<String>,
         ticket_id: Option<String>,
         ws: &crate::Workspace,
         stop: Arc<crate::stop::Stop>,
         parent_key: Option<ParentKey>,
         parent_label: Option<String>,
+        holds_folder: bool,
     ) -> u64 {
         let generation = NEXT_ENTRY_GENERATION.fetch_add(1, Ordering::Relaxed);
         let handle = AgentHandle {
             agent_id: agent_id.clone(),
             role,
+            role_name,
             ticket_id,
             workspace_path: ws.path.clone(),
             workspace_name: ws.name.clone(),
@@ -239,6 +250,7 @@ impl AgentRegistry {
             generation,
             activity: None,
             paused: false,
+            holds_folder,
         };
         let mut map = self.inner.lock().unwrap_poison();
         // Replacing an old agent cancels the old token — the new agent is a replacement.
@@ -452,7 +464,7 @@ impl AgentRegistry {
     ) -> Option<AgentHandle> {
         let now = Utc::now();
         agents.into_iter().find(|agent| {
-            holds_folder(agent)
+            agent.holds_folder
                 && Path::new(&agent.workspace_path) == folder
                 && (excluded_groups.is_empty()
                     || !excluded_groups.contains(&agent.group().as_str()))
@@ -508,22 +520,17 @@ impl Drop for ActivityGuard {
 /// The group key of one run, from its parent invocation: the one identity folder occupancy and
 /// group cancellation share. A run with no parent invocation — a direct chat, a discovery or
 /// maintenance pass, a command-line dispatch — is its own group. Whether that group holds the
-/// workspace folder is not decided here: [`crate::work_unit::holds_folder`] asks it of the run's
-/// work and role, so a parentless reader — the discovery pass, the maintainer, the Manager's own
-/// triage — holds nothing, and so does a reading round under a ticket. A synchronous round inside a
-/// stage round inherits its caller's key through
+/// workspace folder is not decided here: the run records its own verdict at registration
+/// ([`AgentHandle::holds_folder`]), asking [`crate::work_unit::holds_folder_for`] of its work and
+/// role — with [`crate::work_unit::role_edits_tree`], or the custom role's own tools when a stage is
+/// staffed — so a parentless reader — the discovery pass, the maintainer, the Manager's own triage —
+/// holds nothing, and so does a reading round under a ticket. A synchronous round inside a stage
+/// round inherits its caller's key through
 /// [`CURRENT_TOOL_PARENT_KEY`](crate::agent::CURRENT_TOOL_PARENT_KEY), so it is part of that work
 /// rather than a second writer; a *launched* worker or custom branch registers as
 /// [`ParentKey::Launch`] and is therefore its own group — the second writer the launch rule refuses.
 pub(crate) fn group_key(parent: Option<&ParentKey>, agent_id: &str) -> String {
     parent.map_or_else(|| format!("agent:{agent_id}"), ParentKey::group)
-}
-
-/// Whether a role takes the workspace folder's single-writer hold —
-/// [`crate::work_unit::holds_folder`] asked of a registry entry, which is where the same rule is
-/// applied to live runs. Only a run that edits the tree holds; a reader holds nothing.
-fn holds_folder(agent: &AgentHandle) -> bool {
-    crate::work_unit::holds_folder(agent.parent_key.as_ref(), &agent.role)
 }
 
 /// Whether a workspace freeze stops this run — [`crate::work_unit::stops_on_pause`] asked of a
@@ -684,15 +691,7 @@ mod tests {
             path: ws_path.to_string(),
             ..Default::default()
         };
-        AGENT_REGISTRY.register(
-            agent_id.to_string(),
-            "analyst".to_string(),
-            None,
-            &ws,
-            std::sync::Arc::new(crate::stop::Stop::default()),
-            None,
-            None,
-        )
+        crate::util::test::register_running_agent(agent_id, crate::Role::Analyst, &ws, None, None)
     }
 
     /// A call kind the product registers has a label of its own: the answer's transformation is not
@@ -764,14 +763,12 @@ mod tests {
             ..Default::default()
         };
         let register_with_parent = |agent_id: &str, parent: ParentKey| {
-            AGENT_REGISTRY.register(
-                agent_id.to_string(),
-                "analyst".to_string(),
-                None,
+            crate::util::test::register_running_agent(
+                agent_id,
+                crate::Role::Analyst,
                 &ws,
-                std::sync::Arc::new(crate::stop::Stop::default()),
-                Some(parent),
                 None,
+                Some(parent),
             )
         };
         let gen_a1 = register_with_parent(&a1, ParentKey::Research("runA".to_string()));
@@ -811,6 +808,7 @@ mod tests {
         let handle = |started_at| AgentHandle {
             agent_id: "stale_holder".to_string(),
             role: crate::Role::Engineer.as_str().to_string(),
+            role_name: None,
             ticket_id: None,
             workspace_path: folder.to_string_lossy().to_string(),
             workspace_name: "ws_stale_hold".to_string(),
@@ -820,6 +818,7 @@ mod tests {
             generation: 1,
             activity: None,
             paused: false,
+            holds_folder: true,
         };
         assert!(
             AgentRegistry::holder_among(vec![handle(Utc::now())], folder, &[]).is_some(),
@@ -851,10 +850,12 @@ mod tests {
             agent_id.clone(),
             "assistant".to_string(),
             None,
+            None,
             &ws,
             std::sync::Arc::clone(&stop),
             None,
             None,
+            false,
         );
 
         AGENT_REGISTRY.interrupt(&agent_id);
@@ -921,7 +922,7 @@ mod tests {
     /// Register one agent for the folder-hold and freeze tests, returning its generation.
     fn register_role(
         agent_id: &str,
-        role: &str,
+        role: crate::Role,
         ws_name: &str,
         ws_path: &str,
         ticket: Option<&str>,
@@ -932,15 +933,7 @@ mod tests {
             path: ws_path.to_string(),
             ..Default::default()
         };
-        AGENT_REGISTRY.register(
-            agent_id.to_string(),
-            role.to_string(),
-            ticket.map(str::to_string),
-            &ws,
-            std::sync::Arc::new(crate::stop::Stop::default()),
-            parent,
-            None,
-        )
+        crate::util::test::register_running_agent(agent_id, role, &ws, ticket, parent)
     }
 
     /// One folder, one writer: every role that writes holds it, a round the holder dispatched is
@@ -955,7 +948,7 @@ mod tests {
         let branch = format!("branch_{suffix}");
         let engineer_gen = register_role(
             &engineer,
-            "engineer",
+            crate::Role::Engineer,
             &ws_name,
             &folder,
             Some("t1"),
@@ -965,7 +958,7 @@ mod tests {
         // task-locals, so it registers with the same parent key and the same ticket id.
         let round_gen = register_role(
             &round,
-            "worker",
+            crate::Role::Worker,
             &ws_name,
             &folder,
             Some("t1"),
@@ -1004,7 +997,7 @@ mod tests {
         );
         let branch_gen = register_role(
             &branch,
-            "custom",
+            crate::Role::Custom,
             &ws_name,
             &folder,
             None,
@@ -1039,40 +1032,29 @@ mod tests {
         let maintainer = format!("maintainer_{suffix}");
         let stage_analyst = format!("stage_analyst_{suffix}");
         let reviewer = format!("reviewer_{suffix}");
-        let branch_gen = register_role(
+        let register =
+            |id: &str, role, parent| register_role(id, role, &ws_name, &folder, None, parent);
+        let branch_gen = register(
             &branch,
-            "custom",
-            &ws_name,
-            &folder,
-            None,
+            crate::Role::Custom,
             Some(ParentKey::Launch(branch.clone())),
         );
-        let manager_gen = register_role(&manager, "manager", &ws_name, &folder, None, None);
-        let discovery_gen = register_role(&discovery, "discovery", &ws_name, &folder, None, None);
-        let maintainer_gen =
-            register_role(&maintainer, "maintainer", &ws_name, &folder, None, None);
-        let analyst_gen = register_role(
+        let manager_gen = register(&manager, crate::Role::Manager, None);
+        let discovery_gen = register(&discovery, crate::Role::Discovery, None);
+        let maintainer_gen = register(&maintainer, crate::Role::Maintainer, None);
+        let analyst_gen = register(
             &analyst,
-            "analyst",
-            &ws_name,
-            &folder,
-            None,
+            crate::Role::Analyst,
             Some(ParentKey::AnalyzeRound("freeze_round".to_string())),
         );
-        let stage_analyst_gen = register_role(
+        let stage_analyst_gen = register(
             &stage_analyst,
-            "analyst",
-            &ws_name,
-            &folder,
-            None,
+            crate::Role::Analyst,
             Some(ParentKey::Ticket("freeze_ticket".to_string())),
         );
-        let reviewer_gen = register_role(
+        let reviewer_gen = register(
             &reviewer,
-            "reviewer",
-            &ws_name,
-            &folder,
-            None,
+            crate::Role::Reviewer,
             Some(ParentKey::Ticket("freeze_ticket".to_string())),
         );
 

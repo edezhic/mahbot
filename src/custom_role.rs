@@ -25,6 +25,13 @@ crate::columns! {
 /// Upper bound on a custom role's name, in characters.
 pub(crate) const MAX_ROLE_NAME_CHARS: usize = 32;
 
+/// The profile's staffing tokens. A role so named could never be staffed, because the profile
+/// reads the name as its shipped role or a dropped slot; [`crate::workspace_profile`] pins this
+/// list to its own constants, so the two can never drift apart. A role created before the
+/// reservation stays usable for a branch launch, but staffing a stage with it needs a role under
+/// another name.
+pub(crate) const PROFILE_TOKENS: [&str; 2] = ["builtin", "none"];
+
 /// Upper bound on a custom role branch identifier, in characters.
 pub(crate) const MAX_ROLE_IDENTIFIER_CHARS: usize = 32;
 
@@ -174,12 +181,13 @@ pub(crate) async fn update(
 
 /// Delete a custom role: confirm it exists, drop its record, remove the automations addressed
 /// to it, stop every branch of the role (so a running one is cancelled and never resumed), then
-/// tell the owner through his Assistant.
+/// tell the owner through his Assistant. `stage_notice` is the caller's sentence naming the
+/// pipeline stages that staffed the role — the profile knows them, this module does not.
 ///
 /// The record goes FIRST: everything after it is best-effort, so a failure leaves the role fully
 /// deleted and reported rather than half-removed — and a record whose automation removal failed
 /// still gets them removed when they fire.
-pub(crate) async fn delete(name: &str) -> Result<()> {
+pub(crate) async fn delete(name: &str, stage_notice: &str) -> Result<()> {
     // Check existence FIRST: a nonexistent role must never mutate its automations.
     anyhow::ensure!(get(name).await?.is_some(), "no custom role named '{name}'");
     let deleted = store()
@@ -230,7 +238,7 @@ pub(crate) async fn delete(name: &str) -> Result<()> {
     }
     let content = crate::prompt::substitute(
         &crate::prompt::load_prompt("custom_role_deleted.md"),
-        &[("{{role}}", name)],
+        &[("{{role}}", name), ("{{stages}}", stage_notice)],
     );
     if let Err(e) = crate::agent::message_router::deliver_assistant_notice(
         &crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id(),
@@ -250,8 +258,10 @@ pub(crate) async fn delete(name: &str) -> Result<()> {
 }
 
 /// Validate a custom role's name: non-empty, within [`MAX_ROLE_NAME_CHARS`], every char ASCII
-/// alphanumeric / `_` / `-`, the first an ASCII letter, and not colliding with a built-in agent
-/// namespace ([`crate::session::custom_role_name_is_reserved`]).
+/// alphanumeric / `_` / `-`, the first an ASCII letter, not colliding with a built-in agent
+/// namespace ([`crate::session::custom_role_name_is_reserved`]), and not one of the profile's
+/// staffing tokens — the profile would read such a name as the shipped role or a dropped slot, so
+/// the role could never be staffed.
 pub(crate) fn validate_name(name: &str) -> Result<()> {
     validate_segment(name, MAX_ROLE_NAME_CHARS, "a custom role name")?;
     anyhow::ensure!(
@@ -266,6 +276,12 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
             .map(|prefix| prefix.trim_end_matches('_'))
             .collect::<Vec<_>>()
             .join(", ")
+    );
+    anyhow::ensure!(
+        !PROFILE_TOKENS.contains(&name),
+        "a custom role name must not be a profile staffing token ({}) — the profile would read it \
+         as its shipped role or a dropped slot, never as a role",
+        PROFILE_TOKENS.join(", ")
     );
     Ok(())
 }
@@ -506,6 +522,13 @@ mod tests {
             assert!(
                 validate_name(reserved).is_err(),
                 "'{reserved}' must collide with a built-in namespace"
+            );
+        }
+        // The profile's own staffing tokens: a role under either name could never be staffed.
+        for token in PROFILE_TOKENS {
+            assert!(
+                validate_name(token).is_err(),
+                "'{token}' must not name a custom role"
             );
         }
     }

@@ -22,8 +22,9 @@
 //! confirmed profile: a freeze, a workspace whose discovery has not run or has failed and a profile
 //! the owner has not confirmed all hold every claim and job creation. The folder's single-writer
 //! hold is narrower and is asked only where an editor would start — the `Queued -> InDevelopment`
-//! claim and a writing stage's dispatch — so a ticket being analysed or verified neither keeps a
-//! writer out nor waits for one. A workspace being re-analysed is NOT held out: reading takes no
+//! claim and a writing stage's dispatch, a stage that shipped as a reader counting as writing once
+//! the role staffing it can edit — so a ticket being analysed or verified neither keeps a writer
+//! out nor waits for one. A workspace being re-analysed is NOT held out: reading takes no
 //! hold, so a pass over the folder and the pipeline run side by side. The discovery itself
 //! and the manager/maintainer/auxiliary agents are not gated by it. A workspace holding a failed
 //! ticket awaiting Manager triage skips the `Queued -> InDevelopment` claim (enforced inside the
@@ -45,7 +46,7 @@ mod tests;
 pub(crate) mod verdict;
 pub mod verification;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -62,6 +63,7 @@ use crate::outcome::Outcome;
 use crate::pipeline::board::{BoardStore, PIPELINE_ACTOR, Ticket, TicketPhase};
 use crate::prompt::{load_prompt, substitute};
 use crate::util::UnwrapPoison;
+use crate::workspace_profile::{Profile, Slot, SlotRole, Staffed};
 use crate::{Agent, Role, Workspace, WorkspaceStatus};
 
 pub(crate) use verdict::{
@@ -232,20 +234,74 @@ async fn process_single_workspace(ws: Workspace) {
         );
         return;
     }
-    // The folder's hold, read once for the round: only an agent that edits the tree holds it, so a
-    // ticket being analysed or verified is never a holder. Bounded by its holder's own run and by
+    // The folder's hold and the staffing, read once for the round and shared by the claim and the
+    // dispatch: only an agent that edits the tree holds the folder, so a ticket being analysed or
+    // verified is never a holder. The hold is bounded by its holder's own run and by
     // `FOLDER_HOLD_CEILING`, so a leaked registration cannot block a workspace for the life of the
     // process.
-    let folder_free = crate::agent::registry::AGENT_REGISTRY
-        .folder_holder(ws.as_path(), &[])
-        .is_none();
+    let folder = FolderHold::read(&ws, &read.profile).await;
 
     // 1. Pipeline claims — atomic source→target transitions.
-    run_claim_pipeline(&ws, folder_free).await;
+    run_claim_pipeline(&ws, &folder).await;
 
     // 2. Puller job-creation — every ticket in a working phase gets a phase
     // job (created once, unique indexed); the phase body runs the stage.
-    dispatch_working_phases(&ws, folder_free).await;
+    dispatch_working_phases(&ws, &folder).await;
+}
+
+/// What one poll tick decided about the workspace folder: whether another editor holds it, and who
+/// staffs each slot. The claim and the dispatch read this one decision, so a stage cannot be
+/// dispatched believing it reads while its run registers as a holder, and a stage whose staffed role
+/// cannot be read is not dispatched at all — its body would only bail, and the puller would re-drive
+/// it every tick. A stage body asks the folder rule again ([`waits_for_folder`]) because a role
+/// edited or deleted since the tick can flip the verdict.
+struct FolderHold {
+    /// Whether another editor holds the folder.
+    held: bool,
+    /// Who staffs each slot. A shipped slot costs no store read; only a custom-staffed one is looked
+    /// up.
+    slots: BTreeMap<Slot, SlotRole>,
+}
+
+impl FolderHold {
+    /// The tick's reading: the folder's holder from the registry, and every slot's staffing.
+    async fn read(ws: &Workspace, profile: &Profile) -> Self {
+        let held = crate::agent::registry::AGENT_REGISTRY
+            .folder_holder(ws.as_path(), &[])
+            .is_some();
+        Self::resolve(profile, held).await
+    }
+
+    /// Every slot's staffing, with the folder's hold as the caller read it.
+    async fn resolve(profile: &Profile, held: bool) -> Self {
+        let mut slots = BTreeMap::new();
+        for slot in Slot::ALL {
+            slots.insert(slot, profile.staffed(slot).await);
+        }
+        Self { held, slots }
+    }
+
+    /// The roles that work `phase`: verification's two, or the stage's one.
+    fn roles(&self, phase: TicketPhase) -> impl Iterator<Item = &SlotRole> + '_ {
+        self.slots
+            .iter()
+            .filter(move |(slot, _)| slot.stage() == phase)
+            .map(|(_, role)| role)
+    }
+
+    /// Whether `phase` waits for the folder: exactly while another editor holds it and the stage's
+    /// staffed role can change the tree — the tick's form of [`waits_for_folder`].
+    fn waits(&self, phase: TicketPhase) -> bool {
+        self.held && self.roles(phase).any(SlotRole::edits_tree)
+    }
+
+    /// Whether `phase` can run at all: a slot staffed with a role the store could not be read for
+    /// runs nothing, so its stage waits for a later tick instead of being dispatched.
+    fn runnable(&self, phase: TicketPhase) -> bool {
+        !self
+            .roles(phase)
+            .any(|role| matches!(role, SlotRole::Waiting(_)))
+    }
 }
 
 /// Claim a pending workspace into its first discovery, returning the fresh
@@ -325,18 +381,73 @@ async fn pickup_claim(ws: &Workspace) -> Option<(i64, bool)> {
     Some((generation, discover_diagnostics))
 }
 
-/// The stages whose phase jobs this round may create or re-drive. A writing stage (development,
-/// sanitation) waits while another editor holds the folder — two agents that edit the tree cannot
-/// work in one folder at once — and a reading stage (analysis, verification) is dispatched beside
-/// one: its agents edit nothing, so they work beside a writer.
+/// The role that staffs a stage this round, or `None` when the stage must wait for a later tick:
+/// the owner's named role could not be read, or it edits the tree while another editor holds the
+/// folder. The tick decides both from the profile it read; a role edited or deleted since can flip
+/// the tree-editing verdict, so the stage asks again before it registers as a holder. A stage that
+/// reads never asks about the folder.
+async fn stage_staffing(
+    profile: &Profile,
+    ws: &Workspace,
+    slot: Slot,
+    ticket_id: &str,
+) -> Option<Staffed> {
+    staffed_stage(profile.staffed(slot).await, ws, ticket_id)
+}
+
+/// The decision itself, split from the store read so both halves are testable: a slot that runs a
+/// role, provided no other editor holds the folder when that role edits the tree.
+fn staffed_stage(role: SlotRole, ws: &Workspace, ticket_id: &str) -> Option<Staffed> {
+    let staffed = role.run()?;
+    if waits_for_folder(ws, ticket_id, staffed.edits_tree()) {
+        return None;
+    }
+    Some(staffed)
+}
+
+/// Whether a stage that edits the tree must wait for the folder: it does exactly when another editor
+/// holds it. The one spelling of the single-writer gate — the tick's dispatch, the claim and every
+/// stage body ask it.
+fn waits_for_folder(ws: &Workspace, ticket_id: &str, edits_tree: bool) -> bool {
+    edits_tree && !folder_free_for(ws, ticket_id)
+}
+
+/// Whether no other agent edits the workspace folder. The run asking has not registered yet, so any
+/// holder is another editor.
+fn folder_free_for(ws: &Workspace, ticket_id: &str) -> bool {
+    if crate::agent::registry::AGENT_REGISTRY
+        .folder_holder(ws.as_path(), &[])
+        .is_none()
+    {
+        return true;
+    }
+    info!(
+        ticket = %ticket_id,
+        "Workspace folder held by another editor — this stage waits for a later tick"
+    );
+    false
+}
+
+/// The stages whose phase jobs this round may create or re-drive. A stage whose staffed role cannot
+/// be read runs nothing, so it waits for a later tick; a writing stage waits while another editor
+/// holds the folder — two agents that edit the tree cannot work in one folder at once — and a reading
+/// stage is dispatched beside one: its agents edit nothing, so they work beside a writer.
 fn dispatchable_stages(
     tickets: Vec<(TicketPhase, Ticket)>,
-    folder_free: bool,
+    folder: &FolderHold,
 ) -> Vec<(TicketPhase, Ticket)> {
     tickets
         .into_iter()
         .filter(|(phase, ticket)| {
-            if folder_free || !phase.edits_tree() {
+            if !folder.runnable(*phase) {
+                debug!(
+                    ticket = %ticket.id,
+                    phase = %phase,
+                    "A staffed role of this stage cannot be read — the stage waits for a later tick"
+                );
+                return false;
+            }
+            if !folder.waits(*phase) {
                 return true;
             }
             debug!(
@@ -356,7 +467,7 @@ fn dispatchable_stages(
 /// Uses a single snapshot of the working-phase tickets
 /// ([`board::list_working_tickets`]) per poll tick, then iterates them in
 /// phase-major dispatch order.
-async fn dispatch_working_phases(ws: &Workspace, folder_free: bool) {
+async fn dispatch_working_phases(ws: &Workspace, folder: &FolderHold) {
     let conn = &crate::session::store().conn;
     let tickets = match board().list_working_tickets(&ws.name).await {
         Ok(t) => t,
@@ -365,7 +476,7 @@ async fn dispatch_working_phases(ws: &Workspace, folder_free: bool) {
             return;
         }
     };
-    for (phase, ticket) in dispatchable_stages(tickets, folder_free) {
+    for (phase, ticket) in dispatchable_stages(tickets, folder) {
         match crate::jobs::find_phase_job(conn, &ticket.id, phase).await {
             Ok(Some(job)) => {
                 // Re-drive a phase job whose body is NOT running: a crash
@@ -524,10 +635,13 @@ fn spawn_phase_body(phase: TicketPhase, ticket: Arc<Ticket>, ws: Workspace, job_
 /// The single prompt-driven claim pipeline: Backlog→Analysis (5s grace) and
 /// Queued→InDevelopment (pipeline-occupancy and failed-sibling gates enforced).
 ///
-/// `folder_free` says no other agent edits the workspace folder. The Backlog→Analysis claim is
-/// reading, so a writer never holds it back — a ticket is analysed beside one. The
-/// Queued→InDevelopment claim starts an editor, so it waits for the folder to be free: that, and
-/// the single-occupancy rule the claim itself enforces, are what keep two editors out of one folder.
+/// `folder` is the tick's own reading of the workspace folder and its staffing. The Backlog→Analysis
+/// claim is reading, so a writer never holds it back — a ticket is analysed beside one. The
+/// Queued→InDevelopment claim starts an editor only when the staffed development role can change the
+/// tree, which is the same answer the dispatch got: a stage staffed by a reader is claimed and run
+/// beside a writer. A stage whose staffed role cannot be read is claimed by nobody — the ticket waits
+/// in Queued for a later tick. That, and the single-occupancy rule the claim itself enforces, are
+/// what keep two editors out of one folder.
 ///
 /// Each claim is gated on a read-only existence probe over the SAME predicate
 /// as the claim (shared `claim_candidate_where` builder, shared
@@ -537,7 +651,7 @@ fn spawn_phase_body(phase: TicketPhase, ticket: Arc<Ticket>, ws: Workspace, job_
 /// claim waits at most one 100ms tick. Probe errors MUST fail open
 /// (`unwrap_or(true)`), because a false negative would skip a real claim and
 /// stall the pipeline.
-async fn run_claim_pipeline(ws: &Workspace, folder_free: bool) {
+async fn run_claim_pipeline(ws: &Workspace, folder: &FolderHold) {
     // Compute the claim-time clock once per round and share it with the probes
     // AND the claims, so a probe and its claim can never evaluate eligibility
     // against a different instant.
@@ -554,7 +668,8 @@ async fn run_claim_pipeline(ws: &Workspace, folder_free: bool) {
     {
         info!(ticket = %ticket.id, workspace = %ws.name, "Claimed Backlog → Analysis");
     }
-    if folder_free
+    if folder.runnable(TicketPhase::InDevelopment)
+        && !folder.waits(TicketPhase::InDevelopment)
         && board()
             .queued_claim_candidate_exists(&ws.name)
             .await
@@ -563,15 +678,25 @@ async fn run_claim_pipeline(ws: &Workspace, folder_free: bool) {
     {
         info!(ticket = %ticket.id, workspace = %ws.name, "Claimed Queued → InDevelopment");
         // Best-effort and non-fatal: the pin only preserves the engineer session
-        // across bounces/resets, and the stage dispatch writes it again.
-        if let Err(e) = crate::jobs::upsert_session_pin(
-            &crate::session::store().conn,
-            &ticket.id,
-            &ticket.title,
-            crate::outcome::Outcome::Running,
-            Role::Engineer,
-        )
-        .await
+        // across bounces/resets, and the stage dispatch writes it again. A custom role in the
+        // engineer's place pins under its own token, so a changed assignment starts fresh. An
+        // assignment that could not be read pins nothing: the shipped token would protect a session
+        // the stage will not resume.
+        let development = folder
+            .slots
+            .get(&Slot::InDevelopment)
+            .and_then(|role| role.clone().run());
+        if let Some(development) = development
+            && let Err(e) = crate::jobs::upsert_session_pin(
+                &crate::session::store().conn,
+                &ticket.id,
+                &ticket.title,
+                crate::outcome::Outcome::Running,
+                crate::jobs::AgentKind::Engineer,
+                &development.pin_role(),
+                development.name(),
+            )
+            .await
         {
             warn!(
                 ticket = %ticket.id,
@@ -789,11 +914,19 @@ where
     outcome
 }
 
+/// Post `text` as the stage's comment and apply the context's transition, both in one commit.
+/// `role_name` is the custom role that staffs the stage, snapshotted beside the role token; `None`
+/// for the shipped role.
 #[must_use]
-async fn comment_and_transition(ctx: TransitionCtx<'_, '_>, role: &str, text: &str) -> Outcome {
+async fn comment_and_transition(
+    ctx: TransitionCtx<'_, '_>,
+    role: &str,
+    role_name: Option<&str>,
+    text: &str,
+) -> Outcome {
     let ticket = ctx.ticket;
     with_comment_and_transition(ctx, async |tx| {
-        BoardStore::add_comment_tx(tx, &ticket.id, role, text).await?;
+        BoardStore::add_comment_tx(tx, &ticket.id, role, role_name, text).await?;
         Ok(())
     })
     .await
@@ -802,12 +935,16 @@ async fn comment_and_transition(ctx: TransitionCtx<'_, '_>, role: &str, text: &s
 async fn comment_and_transition_or_bail(
     ctx: TransitionCtx<'_, '_>,
     role: &str,
+    role_name: Option<&str>,
     text: &str,
     message: &str,
 ) {
     let ticket_id = &ctx.ticket.id;
     let target = ctx.target;
-    if !matches!(comment_and_transition(ctx, role, text).await, Outcome::Done) {
+    if !matches!(
+        comment_and_transition(ctx, role, role_name, text).await,
+        Outcome::Done
+    ) {
         return;
     }
     info!(ticket = %ticket_id, target = %target, "{message}");
@@ -1142,12 +1279,14 @@ async fn notify_ticket(ctx: &TransitionCtx<'_, '_>) {
 }
 
 /// Register an agent in the message router and write a job-bound launched
-/// roster row so mid-run comments route to it and the re-dispatch guard blocks.
+/// roster row so mid-run comments route to it and the re-dispatch guard blocks. `role_name` names
+/// the custom role that runs the slot, `None` for the shipped role.
 async fn register_running_agent(
     ticket_id: &str,
     job_id: &str,
     agent_id: &str,
     kind: crate::jobs::AgentKind,
+    role_name: Option<&str>,
     warn_message: &str,
 ) -> tokio::sync::mpsc::UnboundedReceiver<message_router::AgentJob> {
     let incoming_rx = message_router::register_agent(agent_id);
@@ -1157,6 +1296,7 @@ async fn register_running_agent(
         job_id,
         agent_id,
         kind,
+        role_name,
         crate::outcome::Outcome::Running,
     )
     .await
@@ -1174,12 +1314,14 @@ async fn register_running_agent(
 }
 
 /// The agent id of a ticket phase roster slot: the ticket's own address with the slot's
-/// `_{idx}_{suffix}` folded into the ticket key.
+/// `_{idx}_{suffix}` folded into the ticket key. `role_token` is the shipped role's name, or
+/// `engineer~myrole` for a stage staffed by a custom role — a changed assignment is a different
+/// session.
 #[must_use]
-fn agent_id(ticket_id: &str, idx: i64, suffix: &str, role: Role) -> String {
+fn agent_id(ticket_id: &str, idx: i64, suffix: &str, role_token: &str) -> String {
     crate::address::AgentAddress::ticket(
         format!("{ticket_id}_{idx}_{suffix}"),
-        role.as_str().to_string(),
+        role_token.to_string(),
     )
     .id()
 }
@@ -1214,12 +1356,25 @@ async fn read_roster_or_bail(ticket_id: &str, job_id: &str) -> Option<Vec<crate:
     }
 }
 
+/// Whether a stored roster's rows were all written by `role_name`'s staffing. A roster naming
+/// another custom role belongs to an assignment this stage no longer runs: resuming it would
+/// continue sessions whose instructions and tools are not this round's, so the round re-runs whole
+/// instead — the same line a changed [`Staffed::pin_role`] draws for a stage's own session.
+#[must_use]
+fn roster_matches_staffing<'a>(
+    rows: impl IntoIterator<Item = &'a crate::jobs::AgentRow>,
+    role_name: Option<&str>,
+) -> bool {
+    rows.into_iter()
+        .all(|row| row.role_name.as_deref() == role_name)
+}
+
 /// Build a batch of [`AgentSlot`]s using the canonical agent-id format and the
-/// direction-dealing rule.
+/// direction-dealing rule. `role_token` is the staffing's pin role ([`Staffed::pin_role`]).
 #[must_use]
 fn build_agent_slots(
     ticket_id: &str,
-    role: Role,
+    role_token: &str,
     prompt: &str,
     angles: &[String],
     start_idx: i64,
@@ -1229,7 +1384,7 @@ fn build_agent_slots(
     let mut slots = Vec::with_capacity(count);
     for k in 0..count {
         let idx = start_idx + i64::try_from(k).unwrap_or(i64::MAX);
-        let agent_id = agent_id(ticket_id, idx, &suffix, role);
+        let agent_id = agent_id(ticket_id, idx, &suffix, role_token);
         let task = agent_slot_task(prompt, angles, count, k);
         slots.push(AgentSlot {
             idx,
@@ -1258,10 +1413,11 @@ fn agent_slot_from_roster_row(r: &crate::jobs::AgentRow) -> AgentSlot {
     }
 }
 
-/// Write a round's roster — one `(kind, slots)` cohort per dispatch group — as
+/// Write a round's roster — one `(kind, role_name, slots)` cohort per dispatch group — as
 /// launched rows (with their idx) so the re-dispatch guard blocks and mid-run
 /// comments route to the agents. The kind is the row's own cohort label, which
-/// is what the resume path reads a round's cohorts back from.
+/// is what the resume path reads a round's cohorts back from; `role_name` is the custom role that
+/// staffs the cohort, `None` for the shipped one.
 ///
 /// The whole batch is ONE transaction: the roster is the round's durable plan,
 /// so a half-written plan (a mid-batch failure or crash) must never exist — a
@@ -1269,11 +1425,11 @@ fn agent_slot_from_roster_row(r: &crate::jobs::AgentRow) -> AgentSlot {
 /// whose composition the resume path could misread.
 async fn insert_round_slots(
     job_id: &str,
-    cohorts: &[(crate::jobs::AgentKind, &[AgentSlot])],
+    cohorts: &[(crate::jobs::AgentKind, Option<&str>, &[AgentSlot])],
 ) -> anyhow::Result<()> {
     let conn = &crate::session::store().conn;
     let tx = conn.begin_tx().await?;
-    for (kind, slots) in cohorts {
+    for (kind, role_name, slots) in cohorts {
         for slot in *slots {
             tx.execute(
                 crate::jobs::AGENT_INSERT_SQL,
@@ -1283,6 +1439,7 @@ async fn insert_round_slots(
                     *kind,
                     Some(slot.idx),
                     &slot.task,
+                    *role_name,
                 ),
             )
             .await?;
@@ -1371,6 +1528,9 @@ fn assemble_parallel_results(
 /// member was cut short rather than failing, so a cancellation or a phase-gate
 /// bail is never reported as a stage death.
 ///
+/// Every member runs the cohort's staffing: its role, and — for a custom role — the launch built
+/// per agent id, so each slot is the same stage run as the role's own instructions and tools.
+///
 /// `resume` marks a slot-resume round: not-Done slots are re-run with
 /// session-continuation semantics (their stored tasks were already seeded), so
 /// the message is suppressed when the persisted session already holds the task,
@@ -1381,7 +1541,7 @@ fn assemble_parallel_results(
 async fn run_parallel_agents(
     ticket: &Arc<Ticket>,
     ws: &Workspace,
-    role: Role,
+    staffed: &Staffed,
     extraction_prompt: &str,
     extract_mode: ExtractionMode,
     job_id: &str,
@@ -1409,6 +1569,10 @@ async fn run_parallel_agents(
                 let extract_mode = extract_mode.clone();
                 let agent_id = slot.agent_id.clone();
                 let task = slot.task.clone();
+                // A custom role's run carries its own instructions, tools and stage; a shipped
+                // role has none and runs as itself.
+                let run = staffed.run_as(&agent_id).map(crate::agent::RunAs::Staffed);
+                let role = staffed.role();
                 move |round: crate::agent::RoundOpts| async move {
                     if !is_ticket_in_phase(&ticket.id, expected_phase).await {
                         if let Some(notify) = &round.first_call_notify {
@@ -1442,7 +1606,7 @@ async fn run_parallel_agents(
                         Some(rx),
                         resume,
                         Some(round),
-                        None,
+                        run,
                     )
                     .await;
 
@@ -1585,13 +1749,6 @@ enum StageRunKind {
 }
 
 impl StageRunKind {
-    fn role(self) -> Role {
-        match self {
-            Self::Engineer => Role::Engineer,
-            Self::Sanitation => Role::Sanitation,
-        }
-    }
-
     fn agent_kind(self) -> crate::jobs::AgentKind {
         match self {
             Self::Engineer => crate::jobs::AgentKind::Engineer,
@@ -1600,18 +1757,21 @@ impl StageRunKind {
     }
 }
 
+/// Run one stage's single agent in the stage's own session pin. `staffed` is who staffs the
+/// stage: its role, its launch when a custom role runs it, and the name recorded beside the stage's
+/// role on the roster row and in the stage's comment.
 async fn run_single_agent(
     agent_id: String,
-    role: Role,
     ws: &Workspace,
     ticket: &std::sync::Arc<Ticket>,
     message: &str,
     incoming_rx: tokio::sync::mpsc::UnboundedReceiver<message_router::AgentJob>,
     resume: bool,
+    staffed: &Staffed,
 ) -> (Agent, Option<String>) {
     run_agent(
-        agent_id,
-        role,
+        agent_id.clone(),
+        staffed.role(),
         ws,
         crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::clone(ticket)),
         &[message],
@@ -1621,7 +1781,7 @@ async fn run_single_agent(
         Some(incoming_rx),
         resume,
         None,
-        None,
+        staffed.run_as(&agent_id).map(crate::agent::RunAs::Staffed),
     )
     .await
 }
@@ -1654,21 +1814,25 @@ async fn guard_stage(
 }
 
 /// Run the stage-agent round tail shared by fresh dispatch. The NULL-seat
-/// pin preserves the accumulated stage session across round-job deletion.
+/// pin preserves the accumulated stage session across round-job deletion; a stage staffed by a
+/// custom role pins under the role's own token, so a changed assignment starts a fresh session.
 async fn run_stage_agent(
     ticket: &std::sync::Arc<Ticket>,
     ws: &Workspace,
     job_id: &str,
     task: &str,
     kind: StageRunKind,
+    staffed: &Staffed,
 ) {
-    let role = kind.role();
+    let pin_role = staffed.pin_role();
     if let Err(e) = crate::jobs::upsert_session_pin(
         &crate::session::store().conn,
         &ticket.id,
         task,
         crate::outcome::Outcome::Running,
-        role,
+        kind.agent_kind(),
+        &pin_role,
+        staffed.name(),
     )
     .await
     {
@@ -1677,16 +1841,17 @@ async fn run_stage_agent(
             job = %job_id,
             error = ?e,
             "Failed to upsert {} session pin — session continuity across bounces/resets degraded",
-            role,
+            kind.agent_kind().as_str(),
         );
     }
 
-    let agent_id = crate::jobs::session_pin_id(&ticket.id, role);
+    let agent_id = crate::jobs::session_pin_id(&ticket.id, &pin_role);
     let incoming_rx = register_running_agent(
         &ticket.id,
         job_id,
         &agent_id,
         kind.agent_kind(),
+        staffed.name(),
         match kind {
             StageRunKind::Engineer => {
                 "Failed to register running engineer — stale agent already cancelled at dispatch, proceeding without roster registration"
@@ -1699,16 +1864,8 @@ async fn run_stage_agent(
     .await;
 
     let message = task.to_string();
-    let (mut agent, response) = run_single_agent(
-        agent_id,
-        kind.role(),
-        ws,
-        ticket,
-        &message,
-        incoming_rx,
-        false,
-    )
-    .await;
+    let (mut agent, response) =
+        run_single_agent(agent_id, ws, ticket, &message, incoming_rx, false, staffed).await;
 
     // The typed pause-freeze is an IMMUTABLE snapshot captured at the agent's
     // LLM-boundary bail (`is_paused_frozen`), so a workspace unpause racing in
@@ -1718,11 +1875,27 @@ async fn run_stage_agent(
 
     match kind {
         StageRunKind::Engineer => {
-            finalize_engineer_stage(ticket, &mut agent, response.as_deref(), job_id, paused).await;
+            finalize_engineer_stage(
+                ticket,
+                &mut agent,
+                response.as_deref(),
+                job_id,
+                staffed.name(),
+                paused,
+            )
+            .await;
         }
         StageRunKind::Sanitation => {
-            finalize_sanitation_stage(ticket, &mut agent, response.as_deref(), job_id, ws, paused)
-                .await;
+            finalize_sanitation_stage(
+                ticket,
+                &mut agent,
+                response.as_deref(),
+                job_id,
+                ws,
+                staffed.name(),
+                paused,
+            )
+            .await;
         }
     }
 }
@@ -1821,6 +1994,14 @@ async fn drain_queued_siblings(ticket: &Ticket) {
     }
 }
 
+/// Who authors a stage's failure comment: the stage's own role token, and the custom role that
+/// staffs it when one does.
+#[derive(Clone, Copy)]
+struct Author<'a> {
+    role: &'a str,
+    name: Option<&'a str>,
+}
+
 /// Unified bounce for a non-success in either post-development stage.
 /// Increments the shared bounce budget for EVERY such outcome. On exhaustion
 /// the ticket trips to Failed (terminal); the phase job is deleted and the
@@ -1829,14 +2010,15 @@ async fn drain_queued_siblings(ticket: &Ticket) {
 /// phase job is deleted so the puller creates a fresh engineer attempt.
 ///
 /// `log_label` is the stage phrase used in tracing (e.g. `"verification
-/// failure"`); `failure_role` authors the failure comment; `actor` is kept
+/// failure"`); `author` authors the failure comment — the stage's role token and the custom role
+/// that staffs it; `actor` is kept
 /// separate as the transition's recorded identity (the stage's own token, e.g.
 /// `"verification"`).
 async fn bounce_to_development(
     ticket: &Ticket,
     source: TicketPhase,
     log_label: &str,
-    failure_role: &str,
+    author: Author<'_>,
     actor: &str,
     failure_comment: &str,
     job_id: &str,
@@ -1862,10 +2044,11 @@ async fn bounce_to_development(
 
     let outcome = with_comment_and_transition(ctx, async |tx| {
         if let Some(comment) = &trip_comment {
-            BoardStore::add_comment_tx(tx, &ticket.id, SYSTEM_ROLE, comment).await?;
+            BoardStore::add_comment_tx(tx, &ticket.id, SYSTEM_ROLE, None, comment).await?;
         }
         if !failure_comment.is_empty() {
-            BoardStore::add_comment_tx(tx, &ticket.id, failure_role, failure_comment).await?;
+            BoardStore::add_comment_tx(tx, &ticket.id, author.role, author.name, failure_comment)
+                .await?;
         }
         if !trip {
             BoardStore::increment_bounce_count_tx(tx, &ticket.id).await?;

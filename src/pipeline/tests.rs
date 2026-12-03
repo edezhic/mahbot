@@ -13,10 +13,22 @@ use crate::util::test::{
     STORE_LOCK, create_test_workspace, expect_ticket, expect_ticket_phase,
     init_management_test_stores, make_ticket,
 };
+use crate::workspace_profile::{Profile, Slot, Staffed};
 use crate::{Workspace, WorkspaceStatus};
 
 fn ws_named(name: &str) -> Workspace {
     crate::workspace::test_ws_named("/tmp/ws", name)
+}
+
+/// The tick's reading of a folder another editor holds, for a profile.
+async fn held_folder(profile: &Profile) -> super::FolderHold {
+    super::FolderHold::resolve(profile, true).await
+}
+
+/// The tick's reading of a free folder: nothing waits, but the staffing is still resolved, so a
+/// stage whose role cannot be read is known to run nothing.
+async fn free_folder(profile: &Profile) -> super::FolderHold {
+    super::FolderHold::resolve(profile, false).await
 }
 
 /// Claim Backlog → Analysis must wait out the claim grace; a ticket aged past it is claimed
@@ -573,7 +585,7 @@ async fn run_claim_pipeline_claims_new_work() {
     let backlog_id = make_ticket(store, &ws, "Backlog", TicketPhase::Backlog).await;
     let queued_id = make_ticket(store, &ws, "Queued", TicketPhase::Queued).await;
 
-    super::run_claim_pipeline(&ws, true).await;
+    super::run_claim_pipeline(&ws, &free_folder(&Profile::default()).await).await;
 
     assert_eq!(
         crate::util::test::expect_ticket_phase(store, &backlog_id).await,
@@ -755,7 +767,10 @@ async fn bounce_once(ws: &Workspace, bounce_count: i64) -> Ticket {
         &expect_ticket(store, &id).await,
         TicketPhase::Verification,
         "Verification",
-        "Verification",
+        super::Author {
+            role: "Verification",
+            name: None,
+        },
         "verification",
         "failed",
         &job_id,
@@ -800,7 +815,10 @@ async fn bounce_to_development_returns_ticket_without_tripping() {
         &expect_ticket(store, &id).await,
         TicketPhase::Verification,
         "Verification",
-        "Verification",
+        super::Author {
+            role: "Verification",
+            name: None,
+        },
         "verification",
         "failed",
         &job_id,
@@ -868,7 +886,10 @@ async fn bounce_breaker_trips_to_failed() {
         &expect_ticket(store, &id).await,
         TicketPhase::Verification,
         "Verification",
-        "Verification",
+        super::Author {
+            role: "Verification",
+            name: None,
+        },
         "verification",
         "failed",
         &job_id,
@@ -1071,9 +1092,12 @@ async fn first_request_failure_discards_only_empty_round_sessions() {
             outcome: None,
         },
     ];
-    super::insert_round_slots(&job_id, &[(crate::jobs::AgentKind::Analyst, &slots[..])])
-        .await
-        .unwrap();
+    super::insert_round_slots(
+        &job_id,
+        &[(crate::jobs::AgentKind::Analyst, None, &slots[..])],
+    )
+    .await
+    .unwrap();
 
     let conn = &crate::session::store().conn;
     crate::util::test::seed_session_row(conn, &resumed_id, "assistant", "earlier work").await;
@@ -1090,7 +1114,7 @@ async fn first_request_failure_discards_only_empty_round_sessions() {
     let (results, paused) = super::run_parallel_agents(
         &std::sync::Arc::new(expect_ticket(store, &id).await),
         &ws,
-        crate::Role::Analyst,
+        &Staffed::builtin(Slot::Analysis),
         "extract the verdict",
         super::ExtractionMode::ScorelessVerdict,
         &job_id,
@@ -1196,7 +1220,7 @@ async fn engineer_provider_failure_leaves_no_comment_and_keeps_the_session() {
         "implement",
     )
     .await;
-    let pin = crate::jobs::session_pin_id(&id, crate::Role::Engineer);
+    let pin = crate::jobs::session_pin_id(&id, crate::Role::Engineer.as_str());
 
     {
         let mut fake = crate::util::test::FakeProvider::new();
@@ -1455,7 +1479,7 @@ async fn full_pipeline_lifecycle_backlog_to_done_with_skip_review_and_dirty_comm
         &crate::address::AgentAddress::manager(&ws.name).id(),
     );
 
-    super::run_claim_pipeline(&ws, true).await;
+    super::run_claim_pipeline(&ws, &free_folder(&Profile::default()).await).await;
     assert_eq!(
         expect_ticket_phase(store, &id).await,
         TicketPhase::Analysis,
@@ -1503,7 +1527,7 @@ async fn full_pipeline_lifecycle_backlog_to_done_with_skip_review_and_dirty_comm
         )
         .await
         .unwrap();
-    super::run_claim_pipeline(&ws, true).await;
+    super::run_claim_pipeline(&ws, &free_folder(&Profile::default()).await).await;
     assert_eq!(
         expect_ticket_phase(store, &id).await,
         TicketPhase::InDevelopment,
@@ -2158,6 +2182,7 @@ async fn analysis_resume_reconstructs_done_slots_and_reruns_not_done() {
                 crate::jobs::AgentKind::Analyst,
                 Some(idx),
                 &format!("resume task {idx}"),
+                None,
             ),
         )
         .await
@@ -2306,7 +2331,7 @@ async fn analysis_resume_across_escalation_reuses_done_and_reruns_not_done() {
         let agent_id = format!("ticket_{id}_{idx}_resume_escalation_analyst");
         conn.execute(
             crate::jobs::AGENT_INSERT_SQL,
-            crate::jobs::agent_params(&job_id, &agent_id, kind, Some(idx), task),
+            crate::jobs::agent_params(&job_id, &agent_id, kind, Some(idx), task, None),
         )
         .await
         .unwrap();
@@ -2400,6 +2425,7 @@ async fn legacy_wider_analysis_roster_is_never_resumed() {
                 crate::jobs::AgentKind::Analyst,
                 Some(idx),
                 &format!("legacy task {idx}"),
+                None,
             ),
         )
         .await
@@ -2608,7 +2634,7 @@ fn cohort_directions_are_all_handed_out_at_every_cohort_size() {
     );
     assert_eq!(super::agent_slot_task("PROMPT", &[], 2, 1), "PROMPT");
     let angles = crate::prompt::load_prompt_sections("analyze/ticket_angles.md");
-    let base = super::analysis::base_slots("ticket-1", "PROMPT");
+    let base = super::analysis::base_slots("ticket-1", "analyst", "PROMPT");
     assert_eq!(base.len(), 2, "the base cohort is dispatched at its width");
     for angle in &angles {
         assert!(
@@ -2770,7 +2796,7 @@ async fn reset_round_cleanup_puller_recreates_job_and_engineer_session_stable() 
     {
         let fake = fake_clean_participants(3);
         let _seam = crate::util::test::install_retry_seam(fake);
-        super::dispatch_working_phases(&ws, true).await;
+        super::dispatch_working_phases(&ws, &free_folder(&Profile::default()).await).await;
         assert!(
             expect_phase_job(store, &aid, TicketPhase::Analysis)
                 .await
@@ -2804,7 +2830,7 @@ async fn reset_round_cleanup_puller_recreates_job_and_engineer_session_stable() 
         "dev",
     )
     .await;
-    let pin_id = crate::jobs::session_pin_id(&eid, crate::Role::Engineer);
+    let pin_id = crate::jobs::session_pin_id(&eid, crate::Role::Engineer.as_str());
     // Seed the engineer's stable session anchor; a hard-failure reset must preserve it across the
     // round job's deletion.
     crate::jobs::upsert_session_pin(
@@ -2812,7 +2838,9 @@ async fn reset_round_cleanup_puller_recreates_job_and_engineer_session_stable() 
         &eid,
         "implement",
         crate::outcome::Outcome::Running,
-        crate::Role::Engineer,
+        crate::jobs::AgentKind::Engineer,
+        crate::Role::Engineer.as_str(),
+        None,
     )
     .await
     .unwrap();
@@ -2859,7 +2887,7 @@ async fn reset_round_cleanup_puller_recreates_job_and_engineer_session_stable() 
             .ok("implemented")
             .ok(r#"{"items":["done"],"summary":"ok"}"#);
         let _seam = crate::util::test::install_retry_seam(fake);
-        super::dispatch_working_phases(&ws, true).await;
+        super::dispatch_working_phases(&ws, &free_folder(&Profile::default()).await).await;
         assert!(
             expect_phase_job(store, &eid, TicketPhase::InDevelopment)
                 .await
@@ -3299,7 +3327,7 @@ async fn stage_re_drive_completes_dangling_calls_before_model_round() {
         "implement",
     )
     .await;
-    let pin = crate::jobs::session_pin_id(&id, crate::Role::Engineer);
+    let pin = crate::jobs::session_pin_id(&id, crate::Role::Engineer.as_str());
     let conn = &crate::session::store().conn;
 
     // Seed the stage pin session [user(task), assistant frame with an analyze tool call] + an owned
@@ -3754,6 +3782,7 @@ async fn unsettled_or_frozen_workspace_skips_claims_and_dispatch() {
             &job_id,
             &format!("{name}_analyst_roster"),
             crate::jobs::AgentKind::Analyst,
+            None,
             crate::outcome::Outcome::Running,
         )
         .await
@@ -3793,7 +3822,7 @@ async fn board_text_masks_model_control_tokens_on_write() {
         .await
         .unwrap();
     store
-        .add_comment(&id, "engineer", "a comment with <|image|> inside")
+        .add_comment(&id, "engineer", None, "a comment with <|image|> inside")
         .await
         .unwrap();
 
@@ -3956,6 +3985,7 @@ async fn an_unconfirmed_profile_waits_before_claiming() {
         &job_id,
         "profile_wait_ws_analyst_roster",
         crate::jobs::AgentKind::Analyst,
+        None,
         crate::outcome::Outcome::Running,
     )
     .await
@@ -4002,20 +4032,19 @@ async fn a_folder_held_by_another_writer_waits_before_claiming_development() {
         &analysis_job,
         "held_folder_ws_analyst_roster",
         crate::jobs::AgentKind::Analyst,
+        None,
         crate::outcome::Outcome::Running,
     )
     .await
     .unwrap();
 
     let branch = format!("branch_{}", crate::generate_suffix());
-    let generation = crate::agent::registry::AGENT_REGISTRY.register(
-        branch.clone(),
-        crate::Role::Custom.as_str().to_string(),
-        None,
+    let generation = crate::util::test::register_running_agent(
+        &branch,
+        crate::Role::Custom,
         &ws,
-        std::sync::Arc::new(crate::stop::Stop::default()),
-        Some(crate::agent::registry::ParentKey::Launch(branch.clone())),
         None,
+        Some(crate::agent::registry::ParentKey::Launch(branch.clone())),
     );
     poll_once(&ws.name).await;
     assert_eq!(
@@ -4036,7 +4065,7 @@ async fn a_folder_held_by_another_writer_waits_before_claiming_development() {
     assert!(
         crate::workspace::status_reason(&live, &crate::workspace_profile::read(&live)).is_some_and(
             |reason| reason.contains(
-                "a custom role is editing the folder, so development and sanitation wait"
+                "a custom role is editing the folder, so the stages that edit the folder wait"
             )
         ),
         "the workspace says what the other writer holds back"
@@ -4045,7 +4074,7 @@ async fn a_folder_held_by_another_writer_waits_before_claiming_development() {
     // Free again: the claim goes through. Claimed directly, so the round's dispatch arm does not
     // spawn a real development body.
     crate::agent::registry::AGENT_REGISTRY.deregister(&branch, generation);
-    super::run_claim_pipeline(&ws, true).await;
+    super::run_claim_pipeline(&ws, &free_folder(&Profile::default()).await).await;
     assert_eq!(
         expect_ticket_phase(store, &queued).await,
         TicketPhase::InDevelopment,
@@ -4086,6 +4115,7 @@ async fn a_ticket_being_analysed_does_not_hold_the_queue_back() {
         &analysis_job,
         "analysing_ws_analyst_roster",
         crate::jobs::AgentKind::Analyst,
+        None,
         crate::outcome::Outcome::Running,
     )
     .await
@@ -4106,6 +4136,7 @@ async fn a_ticket_being_analysed_does_not_hold_the_queue_back() {
         &development_job,
         "analysing_ws_engineer_roster",
         crate::jobs::AgentKind::Engineer,
+        None,
         crate::outcome::Outcome::Running,
     )
     .await
@@ -4113,14 +4144,12 @@ async fn a_ticket_being_analysed_does_not_hold_the_queue_back() {
 
     // The analysis stage's own agent, registered as the pipeline registers it.
     let analyst = format!("analyst_{}", crate::generate_suffix());
-    let generation = crate::agent::registry::AGENT_REGISTRY.register(
-        analyst.clone(),
-        crate::Role::Analyst.as_str().to_string(),
-        None,
+    let generation = crate::util::test::register_running_agent(
+        &analyst,
+        crate::Role::Analyst,
         &ws,
-        std::sync::Arc::new(crate::stop::Stop::default()),
-        Some(crate::agent::registry::ParentKey::Ticket(analysing.clone())),
         None,
+        Some(crate::agent::registry::ParentKey::Ticket(analysing.clone())),
     );
     assert!(
         crate::agent::registry::AGENT_REGISTRY
@@ -4171,14 +4200,12 @@ async fn a_writing_stage_is_not_dispatched_onto_a_held_folder() {
     let id = make_ticket(store, &ws, "Held dispatch", TicketPhase::InDevelopment).await;
 
     let branch = format!("branch_{}", crate::generate_suffix());
-    let generation = crate::agent::registry::AGENT_REGISTRY.register(
-        branch.clone(),
-        crate::Role::Custom.as_str().to_string(),
-        None,
+    let generation = crate::util::test::register_running_agent(
+        &branch,
+        crate::Role::Custom,
         &ws,
-        std::sync::Arc::new(crate::stop::Stop::default()),
-        Some(crate::agent::registry::ParentKey::Launch(branch.clone())),
         None,
+        Some(crate::agent::registry::ParentKey::Launch(branch.clone())),
     );
     poll_once(&ws.name).await;
     assert!(
@@ -4194,10 +4221,11 @@ async fn a_writing_stage_is_not_dispatched_onto_a_held_folder() {
 /// The reading half of the dispatch gate: while an editor holds the folder, a reading stage's phase
 /// job is still created — analysis and verification work beside the holder — and only a writing
 /// stage waits for the folder to be free.
-#[test]
-fn a_reading_stage_is_dispatched_beside_a_held_folder() {
-    let dispatched = |folder_free: bool| -> Vec<TicketPhase> {
-        super::dispatchable_stages(
+#[tokio::test]
+async fn a_reading_stage_is_dispatched_beside_a_held_folder() {
+    let held = held_folder(&Profile::default()).await;
+    let dispatched = |folder: &super::FolderHold| {
+        let dispatched: Vec<TicketPhase> = super::dispatchable_stages(
             [
                 TicketPhase::Analysis,
                 TicketPhase::Verification,
@@ -4212,19 +4240,20 @@ fn a_reading_stage_is_dispatched_beside_a_held_folder() {
                 )
             })
             .collect(),
-            folder_free,
+            folder,
         )
         .into_iter()
         .map(|(phase, _)| phase)
-        .collect()
+        .collect();
+        dispatched
     };
     assert_eq!(
-        dispatched(false),
+        dispatched(&held),
         vec![TicketPhase::Analysis, TicketPhase::Verification],
         "a reader is dispatched beside an editor; a writing stage waits for the folder"
     );
     assert_eq!(
-        dispatched(true),
+        dispatched(&free_folder(&Profile::default()).await),
         vec![
             TicketPhase::Analysis,
             TicketPhase::Verification,
@@ -4232,6 +4261,25 @@ fn a_reading_stage_is_dispatched_beside_a_held_folder() {
             TicketPhase::InSanitation,
         ],
         "a free folder dispatches every stage"
+    );
+}
+
+/// A stage whose staffed role the store could not be read for runs nothing, so the puller creates no
+/// job for it — dispatching one would only spawn a body that bails, and re-drive it every tick.
+#[tokio::test]
+async fn a_stage_whose_staffed_role_cannot_be_read_is_not_dispatched() {
+    let mut folder = free_folder(&Profile::default()).await;
+    folder.slots.insert(
+        Slot::Tester,
+        crate::workspace_profile::SlotRole::Waiting("unread".to_string()),
+    );
+    let tickets = vec![(
+        TicketPhase::Verification,
+        crate::util::test::TicketFixture::new("unread_stage", TicketPhase::Verification).build(),
+    )];
+    assert!(
+        super::dispatchable_stages(tickets, &folder).is_empty(),
+        "verification runs nothing while its tester's role cannot be read"
     );
 }
 
@@ -4244,16 +4292,14 @@ async fn the_workspaces_own_stage_work_is_not_reported_as_waiting() {
     let ws = create_test_workspace("/tmp/own_work_ws", "own_work_ws").await;
 
     let branch = format!("branch_{}", crate::generate_suffix());
-    let generation = crate::agent::registry::AGENT_REGISTRY.register(
-        branch.clone(),
-        crate::Role::Engineer.as_str().to_string(),
-        None,
+    let generation = crate::util::test::register_running_agent(
+        &branch,
+        crate::Role::Engineer,
         &ws,
-        std::sync::Arc::new(crate::stop::Stop::default()),
+        None,
         Some(crate::agent::registry::ParentKey::Ticket(
             "own_work_ticket".to_string(),
         )),
-        None,
     );
     let live = crate::workspace::store()
         .get_by_name(&ws.name)
@@ -4312,5 +4358,364 @@ async fn a_manager_notification_rides_the_durable_outbox() {
     );
     crate::agent::message_router::unregister_agent(
         &crate::address::AgentAddress::manager(&ws.name).id(),
+    );
+}
+
+/// Create a custom role for the staffing tests, with the given tool grants.
+async fn staffed_role(prompt: &str, tools: &[&str]) -> String {
+    let name = format!("staffed_{}", crate::generate_suffix());
+    let tools: Vec<String> = tools.iter().map(ToString::to_string).collect();
+    crate::custom_role::create(
+        &name,
+        prompt,
+        &tools,
+        crate::custom_role::CustomRoleBehavior::OneOff,
+    )
+    .await
+    .expect("create the custom role");
+    name
+}
+
+/// A stage staffed by a custom role runs as that role: its own instructions and tools, under a
+/// launch of its own, while the session keeps the stage it staffs for its context blocks.
+#[serial_test::serial(provider, drain)]
+#[tokio::test]
+async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
+    let _guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    let store = crate::pipeline::board::store();
+    let ws = create_test_workspace("/tmp/staffed_stage_ws", "staffed_stage_ws").await;
+    let id = make_ticket(store, &ws, "Staffed", TicketPhase::Verification).await;
+    let ticket = std::sync::Arc::new(expect_ticket(store, &id).await);
+
+    let name = staffed_role("review it your own way", &["read"]).await;
+    let profile = Profile::resolve(Some(&format!(r#"{{"roles":{{"reviewer":"{name}"}}}}"#)))
+        .expect("a legal profile");
+    let staffed = profile
+        .staffed(Slot::Reviewer)
+        .await
+        .run()
+        .expect("the role staffs the reviewer");
+    let _seam = crate::util::test::install_retry_seam(
+        crate::util::test::FakeProvider::new().ok("reviewed by the role"),
+    );
+
+    let agent_id = format!("staffed_run_{}", crate::generate_suffix());
+    let rx = crate::agent::message_router::register_agent(&agent_id);
+    let (agent, response) = super::run_single_agent(
+        agent_id.clone(),
+        &ws,
+        &ticket,
+        "review the ticket",
+        rx,
+        false,
+        &staffed,
+    )
+    .await;
+
+    let handle = crate::agent::registry::AGENT_REGISTRY
+        .list()
+        .into_iter()
+        .find(|handle| handle.agent_id == agent_id)
+        .expect("the stage run is registered");
+    assert_eq!(
+        handle.role,
+        crate::Role::Custom.as_str(),
+        "the run is made as the custom role, not as the shipped one"
+    );
+    assert_eq!(response.as_deref(), Some("reviewed by the role"));
+    let launch = agent.session.launch.as_ref().expect("the role's launch");
+    assert_eq!(launch.name, name, "the launch names the role");
+    assert_eq!(launch.prompt, "review it your own way");
+    let tools: Vec<&str> = agent
+        .tool_specs
+        .iter()
+        .map(|spec| spec.name.as_str())
+        .collect();
+    assert_eq!(
+        tools,
+        vec!["read", "reference"],
+        "the role's own tool set, nothing more"
+    );
+    assert_eq!(
+        agent.session.stage,
+        Some(Slot::Reviewer.builtin()),
+        "the session keeps the stage whose context it reads"
+    );
+    crate::agent::message_router::unregister_agent(&agent_id);
+}
+
+/// A stage staffed by a role that can edit the tree holds the workspace folder; a read-only role
+/// does not, so a reading stage still works beside a writer.
+#[tokio::test]
+async fn a_staffed_stage_holds_the_folder_only_when_its_role_edits() {
+    let _guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    let ws = create_test_workspace("/tmp/staffed_hold_ws", "staffed_hold_ws").await;
+    let ticket = std::sync::Arc::new(
+        crate::util::test::TicketFixture::new("staffed_hold", TicketPhase::Verification).build(),
+    );
+    let launch = |name: &str| crate::Launch {
+        role: crate::Role::Custom,
+        name: name.to_string(),
+        identifier: None,
+        prompt: "do the stage".to_string(),
+        tools: Vec::new(),
+        agent_id: format!("staffed_hold_{name}"),
+        reply_to: None,
+        chain: None,
+        extract: None,
+    };
+    let run = |edits_tree: bool| {
+        crate::Agent::new(
+            format!("staffed_hold_{}", crate::generate_suffix()),
+            crate::Role::Custom,
+            &ws,
+            crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::clone(&ticket)),
+            String::new(),
+            String::new(),
+            false,
+            Some(crate::agent::RunAs::Staffed(crate::agent::StaffedRun {
+                launch: launch("editor"),
+                stage: crate::agent::StaffedStage {
+                    role: Slot::Reviewer.builtin(),
+                    edits_tree,
+                },
+            })),
+        )
+    };
+
+    let writer = run(true);
+    assert!(
+        crate::agent::registry::AGENT_REGISTRY
+            .folder_holder(ws.as_path(), &[])
+            .is_some(),
+        "a stage staffed by an editing role is a writer"
+    );
+    drop(writer);
+
+    let reader = run(false);
+    assert!(
+        crate::agent::registry::AGENT_REGISTRY
+            .folder_holder(ws.as_path(), &[])
+            .is_none(),
+        "a stage staffed by a read-only role holds nothing"
+    );
+    drop(reader);
+}
+
+/// The stage gate itself: an editing role waits while another editor holds the folder, a reading
+/// role runs beside one, and a slot that runs nothing waits whatever the folder says — an
+/// unreadable assignment never falls back to the shipped role.
+#[tokio::test]
+async fn the_stage_gate_waits_only_for_an_editing_role_behind_a_writer() {
+    let _guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    let ws = create_test_workspace("/tmp/stage_gate_ws", "stage_gate_ws").await;
+    let editor = staffed_role("fix what you find", &["edit"]).await;
+    let reader = staffed_role("only look", &["read"]).await;
+    let staffing = |name: &str| {
+        Profile::resolve(Some(&format!(r#"{{"roles":{{"tester":"{name}"}}}}"#)))
+            .expect("a legal profile")
+    };
+
+    let editing = staffing(&editor).staffed(Slot::Tester).await;
+    let reading = staffing(&reader).staffed(Slot::Tester).await;
+    assert!(
+        super::staffed_stage(editing.clone(), &ws, "t1").is_some(),
+        "a free folder runs the stage"
+    );
+
+    let holder = format!("gate_holder_{}", crate::generate_suffix());
+    let generation =
+        crate::util::test::register_running_agent(&holder, crate::Role::Engineer, &ws, None, None);
+    assert!(
+        super::staffed_stage(editing, &ws, "t1").is_none(),
+        "an editing stage waits for the writer"
+    );
+    assert!(
+        super::staffed_stage(reading, &ws, "t1").is_some(),
+        "a reading stage works beside the writer"
+    );
+    assert!(
+        super::staffed_stage(
+            crate::workspace_profile::SlotRole::Waiting(editor),
+            &ws,
+            "t1",
+        )
+        .is_none(),
+        "a role that could not be read waits rather than run the shipped one"
+    );
+    crate::agent::registry::AGENT_REGISTRY.deregister(&holder, generation);
+}
+
+/// A stage that shipped as a reader waits for the folder once an editing role staffs it.
+#[tokio::test]
+async fn a_verification_stage_staffed_by_an_editing_role_waits_for_the_folder() {
+    let _guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    let editor = staffed_role("fix what you find", &["edit"]).await;
+    let reader = staffed_role("only look", &["read"]).await;
+    let tickets = || {
+        vec![(
+            TicketPhase::Verification,
+            crate::util::test::TicketFixture::new("staffed_gate", TicketPhase::Verification)
+                .build(),
+        )]
+    };
+
+    let editing = Profile::resolve(Some(&format!(r#"{{"roles":{{"tester":"{editor}"}}}}"#)))
+        .expect("a legal profile");
+    assert!(
+        super::dispatchable_stages(tickets(), &held_folder(&editing).await).is_empty(),
+        "an editing tester makes the verification stage a writer"
+    );
+
+    let reading = Profile::resolve(Some(&format!(r#"{{"roles":{{"tester":"{reader}"}}}}"#)))
+        .expect("a legal profile");
+    assert_eq!(
+        super::dispatchable_stages(tickets(), &held_folder(&reading).await).len(),
+        1,
+        "a read-only tester leaves the stage dispatched beside a writer"
+    );
+}
+
+/// The roster row and the stage's comment carry the custom role's name beside the stage's own
+/// token, so the board and the round's records know who ran the work.
+#[tokio::test]
+async fn a_staffed_stage_records_its_role_name_on_the_roster_and_the_comment() {
+    let _guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    let ws = create_test_workspace("/tmp/staffed_names_ws", "staffed_names_ws").await;
+    let board = crate::pipeline::board::store();
+    let id = make_ticket(board, &ws, "Named", TicketPhase::Verification).await;
+    let job_id = crate::generate_id();
+    spawn_phase_job(
+        &job_id,
+        &ws,
+        &id,
+        TicketPhase::Verification,
+        crate::Role::Reviewer,
+        "verify",
+    )
+    .await;
+
+    let slots = [super::AgentSlot {
+        idx: 0,
+        agent_id: "staffed_roster_agent".to_string(),
+        task: "verify".to_string(),
+        status: crate::outcome::Outcome::Running,
+        outcome: None,
+    }];
+    super::insert_round_slots(
+        &job_id,
+        &[(
+            crate::jobs::AgentKind::Reviewer,
+            Some("myreviewer"),
+            &slots[..],
+        )],
+    )
+    .await
+    .unwrap();
+    let roster = crate::jobs::list_agents_for_job(&crate::session::store().conn, &job_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        roster[0].role_name.as_deref(),
+        Some("myreviewer"),
+        "the roster row names the role that ran the slot"
+    );
+
+    board
+        .add_comment(&id, "Verification", Some("myreviewer"), "reviewed")
+        .await
+        .unwrap();
+    let comments = board.get_comments(&id).await.unwrap();
+    let comment = comments.last().expect("the comment is stored");
+    assert_eq!(
+        comment.role, "Verification",
+        "the role column stays the stage"
+    );
+    assert_eq!(
+        comment.role_name.as_deref(),
+        Some("myreviewer"),
+        "the comment names the role that judged the round"
+    );
+}
+
+/// A changed assignment is a different session pin, so the stage starts a fresh session instead of
+/// resuming one whose instructions belong to another role.
+#[tokio::test]
+async fn a_changed_staffing_pins_a_different_session() {
+    let _guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    let name = staffed_role("implement it your way", &["read"]).await;
+    let profile = Profile::resolve(Some(&format!(
+        r#"{{"roles":{{"in_development":"{name}"}}}}"#
+    )))
+    .expect("a legal profile");
+    let custom = profile
+        .staffed(Slot::InDevelopment)
+        .await
+        .run()
+        .expect("the role staffs development");
+    let builtin = Staffed::builtin(Slot::InDevelopment);
+
+    assert_eq!(builtin.pin_role(), "engineer");
+    assert_eq!(
+        custom.pin_role(),
+        format!("engineer~{}", name.replace('_', ".")),
+        "the pin names the role, its `_` escaped so the stage reads back out of the address"
+    );
+    assert_ne!(
+        crate::jobs::session_pin_id("t1", &builtin.pin_role()),
+        crate::jobs::session_pin_id("t1", &custom.pin_role()),
+        "a changed assignment resumes nothing from the previous one"
+    );
+}
+
+/// A stage staffed by a custom role is never told to use a tool it may not hold: the shipped
+/// implement prompt names `analyze` and `send`, so that stage gets the tool-free message instead.
+#[test]
+fn a_custom_staffed_development_stage_gets_the_tool_free_work_message() {
+    let ticket = crate::util::test::TicketFixture::new("t1", TicketPhase::InDevelopment).build();
+    let shipped = super::development::engineer_work_message(&ticket, false);
+    let custom = super::development::engineer_work_message(&ticket, true);
+    assert!(
+        shipped.contains("`analyze`") && shipped.contains("`send`"),
+        "the shipped engineer keeps its delegation instructions"
+    );
+    assert!(
+        !custom.contains("analyze") && !custom.contains("send"),
+        "a custom role's message names no tool: {custom}"
+    );
+}
+
+/// A roster written by another staffing is not this round's: resuming it would continue sessions
+/// whose instructions the stage no longer runs.
+#[test]
+fn a_roster_written_by_another_staffing_is_not_resumed() {
+    let row = |role_name: Option<&str>| crate::jobs::AgentRow {
+        agent_id: "roster_agent".to_string(),
+        kind: crate::jobs::AgentKind::Reviewer.as_str().to_string(),
+        idx: Some(0),
+        status: "launched".to_string(),
+        outcome: None,
+        task: "verify".to_string(),
+        role_name: role_name.map(ToString::to_string),
+    };
+
+    assert!(super::roster_matches_staffing(&[row(None)], None));
+    assert!(super::roster_matches_staffing(
+        &[row(Some("myreviewer"))],
+        Some("myreviewer")
+    ));
+    assert!(
+        !super::roster_matches_staffing(&[row(Some("myreviewer"))], None),
+        "a roster naming a custom role is not the shipped role's round"
+    );
+    assert!(
+        !super::roster_matches_staffing(&[row(Some("myreviewer"))], Some("another")),
+        "a changed assignment never resumes the previous role's slots"
     );
 }

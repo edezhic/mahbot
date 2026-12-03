@@ -1097,7 +1097,7 @@ async fn consumer_loop(
             None,
             false,
             None,
-            job.custom_role.clone(),
+            job.custom_role.clone().map(crate::agent::RunAs::Launch),
         ));
         // `interrupt` is a no-op when the run has already concluded or has not registered
         // itself yet; that message is then answered by the next turn as usual.

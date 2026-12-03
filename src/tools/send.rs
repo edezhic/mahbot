@@ -1650,12 +1650,10 @@ mod tests {
 
         // A worker working in that folder, registered the way a running one is.
         let running = format!("busy_folder_{}", crate::generate_suffix());
-        let generation = crate::agent::registry::AGENT_REGISTRY.register(
-            running.clone(),
-            Role::Worker.as_str().to_string(),
-            None,
+        let generation = crate::util::test::register_running_agent(
+            &running,
+            Role::Worker,
             &crate::Workspace::ephemeral_run(&running, dir.path()),
-            std::sync::Arc::new(crate::stop::Stop::default()),
             None,
             None,
         );
@@ -1718,12 +1716,10 @@ mod tests {
         // What is left in the folder is the CALLER's own run, which is never the other agent: a
         // custom role handing a worker its own folder is the normal delegation.
         let own = format!("busy_folder_own_{}", crate::generate_suffix());
-        let own_generation = crate::agent::registry::AGENT_REGISTRY.register(
-            own.clone(),
-            Role::Custom.as_str().to_string(),
-            None,
+        let own_generation = crate::util::test::register_running_agent(
+            &own,
+            Role::Custom,
             &crate::Workspace::ephemeral_run(&own, dir.path()),
-            std::sync::Arc::new(crate::stop::Stop::default()),
             None,
             None,
         );

@@ -148,10 +148,11 @@ pub fn build(name: &str, grant: ToolGrant) -> Option<Box<dyn Tool>> {
     Some(build(grant))
 }
 
-/// Every registered tool's name, in registration order — the registry's own consistency test is the
-/// only reader: a caller that wants a tool builds it by name.
+/// Every registered tool's name, in registration order. Test-only: a caller that wants a tool
+/// builds it by name, and the two consistency tests ([`crate::tools::grants`]' classification of
+/// which tools write the tree, and this module's own order check) are its readers.
 #[cfg(test)]
-fn names() -> Vec<&'static str> {
+pub(crate) fn names() -> Vec<&'static str> {
     init_global();
     REGISTRY
         .lock()

@@ -27,7 +27,7 @@
 //! if it can still be pending on a database that has run a 0.10.x build. The
 //! two halves select different entries, and confusing them is how a column,
 //! table or default disappears from an installation that has not yet reached
-//! the newest release. The catalog holds twelve entries:
+//! the newest release. The catalog holds thirteen entries:
 //!
 //! - `24` / `26` — the core and logs baselines. They always stay: they are what
 //!   a fresh install is built from, and the upgrade half alone would retire
@@ -66,6 +66,8 @@
 //!   predates them, the `jobs.reason` / `jobs.chain_steps` columns the command line's receipt
 //!   rides on, and the drop of the retired `send_outcomes` table (see
 //!   [`run_add_workspace_profile`]), arriving with the same release.
+//! - `89` — the custom-role snapshots `agents.role_name` and `ticket_comments.role_name` (see
+//!   [`run_add_role_snapshots`]), arriving with the same release.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -84,7 +86,9 @@
 //! - `87` — the `pause_notices` table; no shipped build records it.
 //! - `88` — the workspace profile's columns and their confirmation, the `jobs.reason` /
 //!   `jobs.chain_steps` columns and the drop of `send_outcomes`; no shipped build records it.
-//! - Next id: `89`.
+//! - `89` — the custom-role snapshots on `agents` and `ticket_comments`; no shipped build
+//!   records it.
+//! - Next id: `90`.
 //!
 //! Retired, and never to be reused:
 //!
@@ -286,6 +290,7 @@ CREATE TABLE IF NOT EXISTS ticket_comments (
     role        TEXT NOT NULL,
     content     TEXT NOT NULL,
     created_at  TEXT NOT NULL,
+    role_name   TEXT,
     FOREIGN KEY (ticket_id) REFERENCES tickets(id)
 );
 CREATE TABLE IF NOT EXISTS ticket_counters (
@@ -359,6 +364,7 @@ CREATE TABLE IF NOT EXISTS agents (
     status     TEXT NOT NULL DEFAULT 'launched',
     outcome    TEXT,
     task       TEXT NOT NULL,
+    role_name  TEXT,
     PRIMARY KEY (job_id, agent_id)
 );
 CREATE TABLE IF NOT EXISTS pending_jobs (
@@ -746,6 +752,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id)
 /// - `88` adds the workspace profile's columns, the receipt's `jobs.reason` /
 ///   `jobs.chain_steps` columns and drops the retired `send_outcomes` table (see
 ///   [`run_add_workspace_profile`]).
+/// - `89` adds the custom-role snapshots `agents.role_name` and `ticket_comments.role_name`
+///   (see [`run_add_role_snapshots`]).
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -806,6 +814,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "88",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_workspace_profile),
+    },
+    Migration {
+        id: "89",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_role_snapshots),
     },
 ];
 
@@ -1039,6 +1052,21 @@ async fn run_add_workspace_profile(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn add_role_snapshots(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_add_role_snapshots(conn))
+}
+
+/// Entry `89`: the custom role that did the work, snapshotted where the work was recorded —
+/// `agents.role_name` on the roster row a stage agent runs under, `ticket_comments.role_name` on
+/// the comment it left. NULL is the shipped role, so every row predating the columns reads exactly
+/// as before. The name is a snapshot, not a reference: a role deleted since leaves the record
+/// naming it. Fresh installs get both columns from entry `24`'s `CREATE TABLE`, so the probes make
+/// this a no-op there. Guarded by [`add_column_if_missing`], so this body is idempotent.
+async fn run_add_role_snapshots(conn: &Connection) -> anyhow::Result<()> {
+    add_column_if_missing(conn, "agents", "role_name", "TEXT").await?;
+    add_column_if_missing(conn, "ticket_comments", "role_name", "TEXT").await
+}
+
 fn add_session_metadata_provider(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(run_add_session_metadata_provider(conn))
 }
@@ -1228,7 +1256,14 @@ mod tests {
         (
             "agents",
             &[
-                "job_id", "agent_id", "kind", "idx", "status", "outcome", "task",
+                "job_id",
+                "agent_id",
+                "kind",
+                "idx",
+                "status",
+                "outcome",
+                "task",
+                "role_name",
             ],
         ),
         (
@@ -1408,7 +1443,14 @@ mod tests {
         ),
         (
             "ticket_comments",
-            &["id", "ticket_id", "role", "content", "created_at"],
+            &[
+                "id",
+                "ticket_id",
+                "role",
+                "content",
+                "created_at",
+                "role_name",
+            ],
         ),
         ("ticket_counters", &["workspace_name", "next_id"]),
         (
@@ -1691,10 +1733,10 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "24", "69", "79", "80", "81", "82", "83", "84", "85", "87", "88"
+                "24", "69", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89"
             ]
             .map(String::from),
-            "fresh core applies the baseline, the 69 seed and the eight upgrade entries exactly"
+            "fresh core applies the baseline, the 69 seed and every upgrade entry exactly"
         );
     }
 

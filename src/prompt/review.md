@@ -5,15 +5,7 @@ Review the changes made in the scope of the current ticket.
 ## Changes to review
 {{agent_response}}
 
-## Approval criteria
-- No structural regression — code doesn't become harder to change than before
-- No missed opportunity for substantial simplification
-- No spaghetti growth — no ad-hoc conditionals in unrelated flows
-- No hacky abstractions — no thin wrappers or unnecessary generic mechanisms
-- No boundary leaks — feature logic in shared paths
-- No dead code, unnecessary abstractions, duplicated logic, low-value tests 
-- No documentation files & verbose comments unless explicitly required by the task
-- As simple as possible while fulfilling the requirements
+{{criteria}}
 
 ## Scoring discipline
 

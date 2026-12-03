@@ -199,7 +199,8 @@ pub(crate) fn format_ticket_block(ticket: &crate::pipeline::board::Ticket) -> St
 
         for comment in &ticket.comments {
             let ts = format_local_timestamp(&comment.created_at);
-            let _ = writeln!(comments, "**{}** ({}):", comment.role, ts);
+            let author = comment.role_name.as_deref().unwrap_or(&comment.role);
+            let _ = writeln!(comments, "**{author}** ({ts}):");
             let _ = writeln!(comments, "{}", comment.content);
             let _ = writeln!(comments);
             let _ = writeln!(comments, "---");

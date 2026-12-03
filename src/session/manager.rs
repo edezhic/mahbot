@@ -57,6 +57,10 @@ pub(crate) struct Session {
     /// branch address, or a worker branch's address. `Some` for a branch session, `None` for
     /// built-in roles.
     pub(crate) launch: Option<crate::Launch>,
+    /// The stage a custom role staffs, as the shipped role whose context blocks the session reads;
+    /// `None` for every other run. A staffed stage is a stage, not a branch: it keeps the stage's
+    /// context and records no branch metadata.
+    pub(crate) stage: Option<Role>,
     /// The provider this conversation holds, so every model call of a run goes to the same one. It
     /// survives a restart, a resumed run and a re-dispatched agent: loaded at
     /// [`init`](Self::init) and kept in step by the caller that resolves it.
@@ -290,6 +294,7 @@ impl Session {
                     is_admin,
                     user_name,
                     self.launch.as_ref(),
+                    self.stage,
                 )
                 .await;
 
@@ -377,8 +382,11 @@ impl Session {
             // identifier it continues, or a worker branch's `None` role name and its branch name —
             // on EVERY appending turn, so the dead-session poller can resume the branch as the same
             // kind without parsing the agent ID. Outside the `is_new` branch, so one failed
-            // first-turn write cannot leave the branch permanently unrecorded.
-            if let Some(launch) = &self.launch
+            // first-turn write cannot leave the branch permanently unrecorded. A stage staffed by a
+            // custom role carries a launch too, but it is a stage: it is not a branch and records
+            // nothing here.
+            if self.stage.is_none()
+                && let Some(launch) = &self.launch
                 && let Err(e) = crate::session::store()
                     .set_branch(
                         agent_id,
@@ -434,9 +442,16 @@ impl Session {
             // Written with the block it describes, so it always fits; clamped so the slice cannot
             // panic.
             .min(self.history.len());
-        let (fresh, _) =
-            Self::build_context_messages(ws, role, work, is_admin, user_name, self.launch.as_ref())
-                .await;
+        let (fresh, _) = Self::build_context_messages(
+            ws,
+            role,
+            work,
+            is_admin,
+            user_name,
+            self.launch.as_ref(),
+            self.stage,
+        )
+        .await;
         let fresh_len = fresh.len();
         let mut rebuilt = fresh;
         rebuilt.extend_from_slice(&self.history[previous_block_len..]);
@@ -740,9 +755,16 @@ impl Session {
         turn_start: usize,
     ) {
         // Build the fresh system prompt (it may have changed since session start).
-        let (mut compacted, snapshot) =
-            Self::build_context_messages(ws, role, work, is_admin, user_name, self.launch.as_ref())
-                .await;
+        let (mut compacted, snapshot) = Self::build_context_messages(
+            ws,
+            role,
+            work,
+            is_admin,
+            user_name,
+            self.launch.as_ref(),
+            self.stage,
+        )
+        .await;
         // The leading context block is exactly `compacted` here; a launch session records its
         // length.
         let context_block_len = compacted.len();
@@ -834,23 +856,26 @@ impl Session {
     /// (`Default` when none was injected).
     ///
     /// Message order, which the cached prefix depends on: the role's opening ([`role_opening`] —
-    /// the shared identity sentence plus the role description), onboarding guide (the admin's
-    /// Assistant while onboarding), active-models opts (Assistant), workspace boilerplate
-    /// (with the per-role frame; `<workspace-context>` carries `MEMORY.md` only for the account's own
-    /// Assistant), skills, automations, personal files, workspaces, custom tools, custom roles, board
-    /// context (Manager), ticket block.
+    /// the shared identity sentence plus the role description), the universal rules
+    /// ([`rule_blocks`]), onboarding guide (the admin's Assistant while onboarding), active-models
+    /// opts (Assistant), then the stage tail ([`Self::stage_tail`]): workspace boilerplate
+    /// (`<workspace-context>` carries `MEMORY.md` only for the account's own Assistant), skills,
+    /// automations, personal files, workspaces, custom tools, custom roles, board context (Manager),
+    /// ticket block.
     ///
     /// Caching contract: called directly by [`Session::apply_summary`] when rebuilding context after
     /// compaction, and wrapped by [`Self::build_turn_messages`] to add the per-turn user message. The
     /// Assistant block is re-emitted on compaction, so long sessions never lose the capability info.
     ///
     /// Custom roles: a [`Role::Custom`] session opens with the fixed [`custom_role_block`] (under
-    /// the same identity sentence) and the launch's authorial text, and a role whose record names
-    /// custom-tool scripts then reads the same `<custom-tools>` catalogue block the admin's
-    /// Assistant gets, filtered to its own scripts. Every other built-in-role block is deliberately
-    /// absent, because the administrator's own words are the whole definition. The catalogue block
-    /// is built with the prompt, so an edited tool list shows from the next session — the accepted
-    /// staleness of the whole block.
+    /// the same identity sentence), the launch's authorial text and then the universal rules, and a
+    /// role whose record names custom-tool scripts then reads the same `<custom-tools>` catalogue
+    /// block the admin's Assistant gets, filtered to its own scripts. Every other built-in-role
+    /// block is deliberately absent, because the administrator's own words are the whole
+    /// definition — unless the role staffs a pipeline stage (`stage`), which keeps that stage's
+    /// own tail: a stage is still a stage, whoever runs it. The catalogue block is built with the
+    /// prompt, so an edited tool list shows from the next session — the accepted staleness of the
+    /// whole block.
     async fn build_context_messages(
         ws: &Workspace,
         role: &Role,
@@ -858,6 +883,7 @@ impl Session {
         is_admin: bool,
         user_name: &str,
         launch: Option<&crate::Launch>,
+        stage: Option<Role>,
     ) -> (Vec<ChatMessage>, ModelSnapshot) {
         // A `Role::Custom` session ALWAYS opens with the custom prompt. A launch without one (a
         // mis-routed envelope, an old row, a bug) renders the fixed block with an empty authorial
@@ -865,10 +891,13 @@ impl Session {
         // `load_prompt("role/custom.md")` and panic (there is no such asset). The message router
         // already refuses a launch-less custom-role job.
         if role == &Role::Custom {
-            let mut msgs = vec![
-                ChatMessage::system(role_opening(&custom_role_block(ws))),
-                ChatMessage::system(launch.map_or("", |launch| launch.prompt.as_str())),
-            ];
+            let mut msgs = vec![ChatMessage::system(role_opening(&custom_role_block(ws)))];
+            msgs.push(ChatMessage::system(
+                launch.map_or("", |launch| launch.prompt.as_str()),
+            ));
+            // The rules follow the role's own text, as they follow a built-in role's: they are
+            // additional to it, never a replacement for it.
+            msgs.extend(rule_blocks(*role, is_admin));
             // The dispatcher a role holds points at this block, so a role that names scripts always
             // gets it — the usable ones it holds, or the unavailable form when none is usable. No
             // scripts means no dispatcher and no block.
@@ -880,58 +909,18 @@ impl Session {
                     crate::tools::custom::role_context_block(&scripts).await,
                 ));
             }
+            // A custom role staffing a stage keeps that stage's own context: the workspace block
+            // is looked up under the stage, so the role sees the stage's notes, skills and ticket.
+            if let Some(stage) = stage {
+                msgs.extend(Self::stage_tail(ws, role, stage, user_name, is_admin, work).await);
+            }
             return (msgs, ModelSnapshot::default());
         }
-        let (stored_context, board_context) = tokio::join!(
-            lookup_workspace_context(ws, role),
-            build_board_context(ws, role),
-        );
-
-        let workspace_context = if let Some(ctx) = stored_context.as_deref() {
-            ctx.to_owned()
-        } else {
-            let personal_memory = carries_personal_memory(ws, *role, user_name);
-            build_workspace_context(ws.as_path(), personal_memory).await
-        };
-
-        let workspace_context = {
-            let mut ctx = String::new();
-
-            ctx.push_str(&crate::prompt::wrap_workspace_context(&workspace_context));
-
-            // User-curated manual notes block (survives rediscover). NOTE: changes to `ws.notes` do
-            // not reach an in-flight session until a compaction rebuilds the prompt — the
-            // documented caching contract.
-            if !ws.notes.trim().is_empty() {
-                let notes = truncate_workspace_notes(&ws.notes);
-                let _ = write!(ctx, "\n<user-notes>\n{notes}\n</user-notes>\n");
-            }
-
-            ctx
-        };
-
-        let workspace_boilerplate = substitute(
-            &load_prompt("context/workspace.md"),
-            &[
-                (
-                    "{{path_frame}}",
-                    &load_prompt(workspace_frame_key(*role, is_admin)),
-                ),
-                ("{{operating_system}}", std::env::consts::OS),
-                ("{{workspace}}", &ws.as_path().display().to_string()),
-                ("{{workspace_context}}", &workspace_context),
-                (
-                    "{{system_locale}}",
-                    &sys_locale::get_locale().unwrap_or_else(|| "unknown".to_string()),
-                ),
-            ],
-        );
 
         let role_description = role.role_description_for(is_admin);
-        let skills = skills::load_skills(ws).await;
-
-        let mut msgs = Vec::with_capacity(7);
+        let mut msgs = Vec::with_capacity(9);
         msgs.push(ChatMessage::system(role_opening(&role_description)));
+        msgs.extend(rule_blocks(*role, is_admin));
 
         // Onboarding guide (the admin's Assistant only, while onboarding is live): it disappears
         // once the state is `Finished`. The greeting kickoff persists `Finished` BEFORE the
@@ -962,6 +951,67 @@ impl Session {
             snapshot = rendered;
         }
 
+        msgs.extend(Self::stage_tail(ws, role, *role, user_name, is_admin, work).await);
+        (msgs, snapshot)
+    }
+
+    /// The tail every stage shares, whoever staffs it: the workspace boilerplate, the skills, the
+    /// Assistant's own snapshots (never for a custom role), the board context (the Manager's) and
+    /// the work unit's `<current-ticket>` block. `role` decides the blocks that belong to one role;
+    /// `stage` is the shipped role whose workspace context and board block are read, so a stage
+    /// staffed by a custom role still sees the stage's own context.
+    async fn stage_tail(
+        ws: &Workspace,
+        role: &Role,
+        stage: Role,
+        user_name: &str,
+        is_admin: bool,
+        work: &crate::work_unit::WorkUnit,
+    ) -> Vec<ChatMessage> {
+        let (stored_context, board_context) = tokio::join!(
+            lookup_workspace_context(ws, &stage),
+            build_board_context(ws, &stage),
+        );
+
+        let workspace_context = if let Some(ctx) = stored_context.as_deref() {
+            ctx.to_owned()
+        } else {
+            let personal_memory = carries_personal_memory(ws, *role, user_name);
+            build_workspace_context(ws.as_path(), personal_memory).await
+        };
+
+        let workspace_context = {
+            let mut ctx = String::new();
+
+            ctx.push_str(&crate::prompt::wrap_workspace_context(&workspace_context));
+
+            // User-curated manual notes block (survives rediscover). NOTE: changes to `ws.notes` do
+            // not reach an in-flight session until a compaction rebuilds the prompt — the
+            // documented caching contract.
+            if !ws.notes.trim().is_empty() {
+                let notes = truncate_workspace_notes(&ws.notes);
+                let _ = write!(ctx, "\n<user-notes>\n{notes}\n</user-notes>\n");
+            }
+
+            ctx
+        };
+
+        let workspace_boilerplate = substitute(
+            &load_prompt("context/workspace.md"),
+            &[
+                ("{{operating_system}}", std::env::consts::OS),
+                ("{{workspace}}", &ws.as_path().display().to_string()),
+                ("{{workspace_context}}", &workspace_context),
+                (
+                    "{{system_locale}}",
+                    &sys_locale::get_locale().unwrap_or_else(|| "unknown".to_string()),
+                ),
+            ],
+        );
+
+        let skills = skills::load_skills(ws).await;
+
+        let mut msgs = Vec::with_capacity(6);
         msgs.push(ChatMessage::system(&workspace_boilerplate));
         if !skills.is_empty() {
             msgs.push(ChatMessage::system(skills::skills_to_prompt(&skills, ws)));
@@ -994,7 +1044,7 @@ impl Session {
         if let Some(t) = work.ticket() {
             msgs.push(ChatMessage::system(format_ticket_block(t)));
         }
-        (msgs, snapshot)
+        msgs
     }
 
     /// Build the fresh system prompt, the work unit's ticket block and the user message: the
@@ -1014,9 +1064,10 @@ impl Session {
         is_admin: bool,
         user_name: &str,
         launch: Option<&crate::Launch>,
+        stage: Option<Role>,
     ) -> (Vec<ChatMessage>, ModelSnapshot) {
         let (mut msgs, snapshot) =
-            Self::build_context_messages(ws, role, work, is_admin, user_name, launch).await;
+            Self::build_context_messages(ws, role, work, is_admin, user_name, launch, stage).await;
         msgs.push(crate::session::user_msg_with_ts(msg, round_ts));
         (msgs, snapshot)
     }
@@ -1288,14 +1339,19 @@ fn carries_personal_memory(ws: &Workspace, role: Role, user_name: &str) -> bool 
         && crate::users::personal_user_name(&ws.name) == Some(user_name)
 }
 
-/// The workspace-frame asset for a role: the admin's Assistant is not confined to the workspace, so
-/// it gets the frame that says so (and names what stays closed); every other role keeps the
-/// workspace frame. `context/workspace.md` carries the rest of the boilerplate either way.
-fn workspace_frame_key(role: Role, is_admin: bool) -> &'static str {
+/// The rules every run carries, right after its opening: where it may write, and that the
+/// repository's git state is not its to touch. The admin's Assistant works outside the workspace on
+/// purpose, so it gets the frame that says so (and names what stays closed) instead.
+fn rule_blocks(role: Role, is_admin: bool) -> Vec<ChatMessage> {
     if matches!(role, Role::Assistant) && is_admin {
-        "context/workspace_frame_admin.md"
+        vec![ChatMessage::system(load_prompt(
+            "context/workspace_frame_admin.md",
+        ))]
     } else {
-        "context/workspace_frame.md"
+        vec![
+            ChatMessage::system(load_prompt("context/workspace_scope.md")),
+            ChatMessage::system(load_prompt("context/version_control.md")),
+        ]
     }
 }
 
@@ -2169,11 +2225,11 @@ mod tests {
         assert!(fetch_personal_files("manager_picture_user").await.is_none());
     }
 
-    /// A custom role that names no custom-tool scripts gets exactly two system parts — the fixed
-    /// folder/system block and the administrator's authorial text verbatim — in that order,
-    /// whatever folder the launch runs in.
+    /// A custom role that names no custom-tool scripts and staffs no stage gets exactly four system
+    /// parts — the fixed folder/system block, the administrator's authorial text verbatim and the
+    /// two universal rules — in that order, whatever folder the launch runs in.
     #[tokio::test]
-    async fn custom_role_prompt_is_the_fixed_block_plus_the_authorial_text() {
+    async fn custom_role_prompt_is_the_block_the_authorial_text_and_the_rules() {
         let ws = crate::workspace::test_ws_named("/data/proj", "/data/proj");
         let launch = crate::Launch {
             role: crate::Role::Custom,
@@ -2193,12 +2249,78 @@ mod tests {
             false,
             "admin",
             Some(&launch),
+            None,
         )
         .await;
 
-        assert_eq!(messages.len(), 2, "got: {messages:?}");
+        assert_eq!(messages.len(), 4, "got: {messages:?}");
         assert!(messages[0].content.ends_with(&custom_role_block(&ws)));
-        assert_eq!(messages[1].content, launch.prompt);
+        assert_eq!(
+            messages[1].content, launch.prompt,
+            "the role's own text comes first"
+        );
+        assert_eq!(
+            messages[2].content,
+            load_prompt("context/workspace_scope.md"),
+            "a custom role carries the same scope rule every other role does"
+        );
+        assert_eq!(
+            messages[3].content,
+            load_prompt("context/version_control.md"),
+            "and the version-control rule"
+        );
+    }
+
+    /// A custom role that staffs a pipeline stage keeps that stage's own context: the workspace
+    /// boilerplate (looked up under the stage) and the ticket block, after the role's own block.
+    #[tokio::test]
+    async fn a_staffed_custom_role_reads_the_stages_workspace_and_ticket() {
+        crate::util::test::init_test_stores().await;
+        let ws = crate::workspace::test_ws_named("/data/proj", "/data/proj");
+        let launch = crate::Launch {
+            role: crate::Role::Custom,
+            name: "briefer".to_string(),
+            identifier: None,
+            prompt: "You review it your own way.".to_string(),
+            tools: Vec::new(),
+            agent_id: "role_briefer".to_string(),
+            reply_to: None,
+            chain: None,
+            extract: None,
+        };
+        let ticket = std::sync::Arc::new(
+            crate::util::test::TicketFixture::new(
+                "staffed_ticket",
+                crate::pipeline::board::TicketPhase::Analysis,
+            )
+            .title("A staffed stage")
+            .build(),
+        );
+        let (messages, _) = Session::build_context_messages(
+            &ws,
+            &crate::Role::Custom,
+            &crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::clone(&ticket)),
+            false,
+            "admin",
+            Some(&launch),
+            Some(crate::Role::Analyst),
+        )
+        .await;
+
+        assert_eq!(messages[1].content, launch.prompt, "the role's own text");
+        let body = messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            body.contains("Workspace path: `/data/proj`"),
+            "the stage's workspace boilerplate is rendered: {body}"
+        );
+        assert!(
+            body.contains("<current-ticket>") && body.contains("staffed_ticket"),
+            "the stage's ticket block is rendered: {body}"
+        );
     }
 
     /// Every role the product ships — each built-in one and an owner-defined custom one — opens
@@ -2233,6 +2355,7 @@ mod tests {
                     is_admin,
                     "admin",
                     (role == crate::Role::Custom).then_some(&launch),
+                    None,
                 )
                 .await;
                 let opening = &messages[0].content;
@@ -2250,6 +2373,62 @@ mod tests {
                 assert_eq!(
                     own_text, expected,
                     "{role}'s own text must follow unchanged"
+                );
+            }
+        }
+    }
+
+    /// The two universal rules reach every role that works in a workspace or a folder — the
+    /// built-in roles and custom roles alike, whatever their own text says. Only the owner's own
+    /// Assistant is exempt: it keeps its machine-wide frame instead.
+    #[tokio::test]
+    async fn every_working_role_receives_the_two_rules() {
+        use strum::IntoEnumIterator;
+
+        crate::util::test::init_test_stores().await;
+        let ws = crate::workspace::test_ws_named("/data/proj", "/data/proj");
+        let launch = crate::Launch {
+            role: crate::Role::Custom,
+            name: "briefer".to_string(),
+            identifier: None,
+            prompt: "You write the morning brief.".to_string(),
+            tools: Vec::new(),
+            agent_id: "role_briefer".to_string(),
+            reply_to: None,
+            chain: None,
+            extract: None,
+        };
+        let scope = load_prompt("context/workspace_scope.md");
+        let version_control = load_prompt("context/version_control.md");
+        for role in crate::Role::iter() {
+            for is_admin in [false, true] {
+                let (messages, _) = Session::build_context_messages(
+                    &ws,
+                    &role,
+                    &crate::work_unit::WorkUnit::Turn,
+                    is_admin,
+                    "admin",
+                    (role == crate::Role::Custom).then_some(&launch),
+                    None,
+                )
+                .await;
+                let body = messages
+                    .iter()
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let owner_assistant = role == crate::Role::Assistant && is_admin;
+                assert_eq!(
+                    body.contains(scope.trim()),
+                    !owner_assistant,
+                    "{role} (admin: {is_admin}) must receive the workspace scope rule exactly \
+                     unless it is the owner's Assistant"
+                );
+                assert_eq!(
+                    body.contains(version_control.trim()),
+                    !owner_assistant,
+                    "{role} (admin: {is_admin}) must receive the version-control rule exactly \
+                     unless it is the owner's Assistant"
                 );
             }
         }
@@ -2291,12 +2470,13 @@ mod tests {
             false,
             "admin",
             Some(&launch),
+            None,
         )
         .await;
 
-        assert_eq!(messages.len(), 3, "got: {messages:?}");
+        assert_eq!(messages.len(), 5, "got: {messages:?}");
         assert_eq!(messages[1].content, launch.prompt);
-        let block = &messages[2].content;
+        let block = &messages[4].content;
         assert!(
             block.contains("- role_prompt_probe: Role prompt probe. Parameters: city (string, required) — the city."),
             "the entry must be the admin's own rendering: {block}"
@@ -2342,6 +2522,7 @@ mod tests {
                 false,
                 "tester",
                 Some(launch),
+                None,
             )
             .await
             .0
@@ -2503,6 +2684,7 @@ mod tests {
                 &crate::work_unit::WorkUnit::Turn,
                 false,
                 user_name,
+                None,
                 None,
             )
             .await

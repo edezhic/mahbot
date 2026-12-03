@@ -129,8 +129,9 @@ Bracketed fields are the ones the action reads.
 - `show` (`workspace`) — one workspace: path, status, pipeline, maintenance, active, rules,
   commands. The `- pipeline:` line is `running`, `paused`, `waiting for its profile to be confirmed`,
   `nothing to claim` while its first discovery has not run or has failed, or `<agent> is editing the
-  folder, so development and sanitation wait` while another agent holds it — that hold waits for the
-  development claim and the writing stages only, because analysis and verification read the folder.
+  folder, so the stages that edit the folder wait` while another agent holds it — the hold covers the
+  development claim and every stage whose staffed role can change the tree, while analysis and
+  verification read the folder unless a role that edits staffs them.
   A confirmed profile this build cannot read never stops the workspace: the line says it runs on the
   default, and the line under it names what cannot be read. A workspace being re-analysed is
   `running`: reading never holds the pipeline out.
@@ -167,26 +168,30 @@ Bracketed fields are the ones the action reads.
 - `set_rules` (`workspace`, `rules`) — write the project rules, at most 4000 characters (longer
   text is truncated). They reach a session's prompt when it is built or next compacted, not a
   running one.
-- `profile` (`workspace`) — read a workspace's profile: the participants of each stage, the pass
-  threshold and whether every project check must pass, plus the project's checks. A workspace added
+- `profile` (`workspace`) — read a workspace's profile: who staffs each stage and each verification
+  role, the criteria the reviewer and tester judge by, and the project's checks. The criteria are
+  printed in full — the owner's list, or the shipped list a slot running its shipped role falls back
+  to, or the note that a custom-staffed slot judges by its own instructions — so what a reset
+  returns is readable before it is made. A workspace added
   after the profile shipped waits until its profile is confirmed — its pipeline does not run, and it
   says so; a workspace that predates it is confirmed automatically. For an unconfirmed workspace it
-  shows what confirmation puts in force. There is no separate proposal to adopt and no revision to
-  confirm: discovery proposes the project's checks as it always has, and the profile is confirmed as
-  it stands and edited by the owner if they want to. A confirmed profile this build cannot read
-  never stops the workspace: it is reported and the default runs.
+  shows what confirmation puts in force. Reading is lenient: a removed setting, or a custom role
+  deleted since, reads as the shipped default and the rest survives; a confirmed profile this build
+  cannot read never stops the workspace — it is reported and the default runs.
 - `confirm_profile` (`workspace`) — accept the workspace's profile as it stands. It copies no value:
-  a field the owner did not edit keeps following the default, so a later change to the default
+  a slot the owner did not staff keeps following the default, so a later change to the default
   reaches it. Confirmation takes effect from the next stage round; a round already running finishes
-  on the settings it started with — its pass conditions included.
-- `set_profile` (`workspace`, `stage`, `participants`, `pass_threshold`, `require_all_checks`) —
-  change part of the profile; an omitted field is untouched. `stage` and `participants` go together:
-  naming a stage without its participants is refused, and an empty list returns that stage to the
-  default. `stage` names one of `analysis`, `planning`, `in_development`, `verification`,
-  `in_sanitation`; `participants` are `analyst`, `manager`, `engineer`, `reviewer`, `tester`,
-  `sanitation`. The tester always takes part in verification, the analyst cohort stays at two, the
-  reviewer count follows the size of the change, and a stage left with nobody to do its work is
-  refused.
+  on the settings it started with.
+- `set_profile` (`workspace`, `stage`, `role`, `criteria`) — change part of the profile; a field the
+  call does not name is untouched. `stage` names the slot: `analysis`, `in_development`, `reviewer`,
+  `tester` or `in_sanitation`, and is required whenever `role` or `criteria` is given. `role` is
+  `builtin` for the shipped role, `none` to drop the reviewer (the only slot that may be dropped), or
+  one of your custom roles by name — the slot then runs that role's own instructions and tools, and
+  a name that does not exist is refused. `criteria` is what the reviewer or tester judges by: it
+  replaces the shipped list, empty text restores it, it is refused for any other slot, and it may
+  occupy at most 2048 bytes (a longer text is refused, never truncated). A slot staffed by a custom
+  role that is later deleted runs the shipped role, and recreating a role under the same name
+  re-attaches it.
 - `reset_profile` (`workspace`) — return every profile field to the shipped default, keeping the
   confirmation.
 - `use` (`workspace`) — make a workspace the active project.

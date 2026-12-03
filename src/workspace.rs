@@ -860,9 +860,9 @@ const UNCONFIRMED_PROFILE_WAIT: &str = "waiting for its profile to be confirmed"
 /// is not reported — a second writer beside it still is. Reading never holds anything, so a pass
 /// over the folder, an analysis and a verification round are never a wait. The invalid-profile
 /// report is a report, not a wait: it never stops the pipeline, which is why the name says status
-/// rather than why. A held folder names what it holds back — development and sanitation — because
-/// the listing would otherwise read idle while analysis and verification still run; `show`'s
-/// pipeline line carries the same sentence.
+/// rather than why. A held folder names what it holds back — the stages whose staffed role edits
+/// the tree — because the listing would otherwise read idle while analysis and verification still
+/// run; `show`'s pipeline line carries the same sentence.
 #[must_use]
 pub(crate) fn status_reason(ws: &Workspace, read: &ProfileRead) -> Option<String> {
     match read.state {
@@ -877,8 +877,9 @@ pub(crate) fn status_reason(ws: &Workspace, read: &ProfileRead) -> Option<String
         }
         ProfileState::Confirmed => {}
     }
-    editing_holder(ws)
-        .map(|holder| format!("{holder} is editing the folder, so development and sanitation wait"))
+    editing_holder(ws).map(|holder| {
+        format!("{holder} is editing the folder, so the stages that edit the folder wait")
+    })
 }
 
 /// How the agent editing `ws`'s folder for a group other than the workspace's own work reads in a
@@ -3266,30 +3267,29 @@ mod tests {
             ..test_ws_named("/tmp/ws_second_writer", "ws_second_writer")
         };
         let own = format!("own_{}", crate::generate_suffix());
-        let own_generation = AGENT_REGISTRY.register(
-            own.clone(),
-            Role::Engineer.as_str().to_string(),
-            None,
+        let own_parent = ParentKey::Ticket("second_writer_ticket".to_string());
+        let own_generation = crate::util::test::register_running_agent(
+            &own,
+            Role::Engineer,
             &ws,
-            std::sync::Arc::new(crate::stop::Stop::default()),
-            Some(ParentKey::Ticket("second_writer_ticket".to_string())),
             None,
+            Some(own_parent.clone()),
         );
         let other = format!("other_{}", crate::generate_suffix());
-        let other_generation = AGENT_REGISTRY.register(
-            other.clone(),
-            Role::Worker.as_str().to_string(),
-            None,
+        let other_generation = crate::util::test::register_running_agent(
+            &other,
+            Role::Worker,
             &ws,
-            std::sync::Arc::new(crate::stop::Stop::default()),
-            Some(ParentKey::Launch(other.clone())),
             None,
+            Some(ParentKey::Launch(other.clone())),
         );
 
         let reported = status_reason(&ws, &crate::workspace_profile::read(&ws))
             .expect("the other writer is reported");
         assert!(
-            reported.contains("a worker is editing the folder, so development and sanitation wait"),
+            reported.contains(
+                "a worker is editing the folder, so the stages that edit the folder wait"
+            ),
             "the holder reads as a person, not as its role token: {reported}"
         );
 
@@ -3308,20 +3308,15 @@ mod tests {
             ..test_ws_named("/tmp/ws_parentless_writer", "ws_parentless_writer")
         };
         let round = format!("worker_{}", crate::generate_suffix());
-        let generation = AGENT_REGISTRY.register(
-            round.clone(),
-            Role::Worker.as_str().to_string(),
-            None,
-            &ws,
-            std::sync::Arc::new(crate::stop::Stop::default()),
-            None,
-            None,
-        );
+        let generation =
+            crate::util::test::register_running_agent(&round, Role::Worker, &ws, None, None);
 
         let reported = status_reason(&ws, &crate::workspace_profile::read(&ws))
             .expect("a parentless worker round is a writer, not the workspace working");
         assert!(
-            reported.contains("a worker is editing the folder, so development and sanitation wait"),
+            reported.contains(
+                "a worker is editing the folder, so the stages that edit the folder wait"
+            ),
             "the holder reads as a person, not as its role token: {reported}"
         );
 
@@ -3360,15 +3355,8 @@ mod tests {
             (Role::Qa, analysing.clone()),
         ] {
             let agent_id = format!("{}_{}", role.as_str(), crate::generate_suffix());
-            let generation = AGENT_REGISTRY.register(
-                agent_id.clone(),
-                role.as_str().to_string(),
-                None,
-                &ws,
-                std::sync::Arc::new(crate::stop::Stop::default()),
-                parent,
-                None,
-            );
+            let generation =
+                crate::util::test::register_running_agent(&agent_id, role, &ws, None, parent);
             registered.push((agent_id, generation));
             assert!(
                 AGENT_REGISTRY.folder_holder(ws.as_path(), &[]).is_none(),
@@ -3385,14 +3373,13 @@ mod tests {
 
         // A research run's cleanup deletes the run's folder: the one writer under that parent.
         let cleanup = format!("cleanup_{}", crate::generate_suffix());
-        let cleanup_generation = AGENT_REGISTRY.register(
-            cleanup.clone(),
-            Role::Sanitation.as_str().to_string(),
-            None,
+        let cleanup_parent = ParentKey::Research("reading_run".to_string());
+        let cleanup_generation = crate::util::test::register_running_agent(
+            &cleanup,
+            Role::Sanitation,
             &ws,
-            std::sync::Arc::new(crate::stop::Stop::default()),
-            Some(ParentKey::Research("reading_run".to_string())),
             None,
+            Some(cleanup_parent.clone()),
         );
         assert_eq!(
             AGENT_REGISTRY
@@ -3404,15 +3391,8 @@ mod tests {
         AGENT_REGISTRY.deregister(&cleanup, cleanup_generation);
 
         let stage = format!("ticket_{}", crate::generate_suffix());
-        let stage_generation = AGENT_REGISTRY.register(
-            stage.clone(),
-            Role::Engineer.as_str().to_string(),
-            None,
-            &ws,
-            std::sync::Arc::new(crate::stop::Stop::default()),
-            analysing,
-            None,
-        );
+        let stage_generation =
+            crate::util::test::register_running_agent(&stage, Role::Engineer, &ws, None, analysing);
         let holder = AGENT_REGISTRY
             .folder_holder(ws.as_path(), &[])
             .expect("a development round edits the folder");

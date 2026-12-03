@@ -3,7 +3,7 @@ Analyze the current maintenance/refactoring ticket and evaluate its merit.
 This ticket was created by the Maintainer and proposes a code improvement such as refactoring, cleanup, deduplication, or simplification. Your job is to critically evaluate whether the proposed change is genuinely beneficial.
 
 Investigate the claim:
-- Validate any claimed lines-of-code savings — search the actual code to confirm the numbers.
+- Validate any claimed lines-of-code savings — look at the actual code to confirm the numbers.
 - Check whether the refactoring genuinely reduces complexity (cyclomatic, structural, or cognitive).
 - Assess whether the change is actually beneficial vs. just adding bloat (more LoC, tests for already working code, redundant comments).
 - Scrutinize whether the supposed duplication is real duplication or superficial similarity (same pattern but different intent/logic).

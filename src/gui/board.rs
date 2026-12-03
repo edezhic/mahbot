@@ -1004,6 +1004,7 @@ impl BoardState {
                 if let Some(ref mut ticket) = self.selected_ticket {
                     ticket.comments.push(crate::pipeline::board::TicketComment {
                         role: role.clone(),
+                        role_name: None,
                         content: content.clone(),
                         created_at: now,
                     });
@@ -1019,7 +1020,7 @@ impl BoardState {
                     async move {
                         let board = crate::pipeline::board::store();
                         let result = board
-                            .add_comment(&ticket_id, &role, &content)
+                            .add_comment(&ticket_id, &role, None, &content)
                             .await
                             .map_err(|e| e.to_string());
                         (generation, result)
@@ -1880,6 +1881,31 @@ impl BoardState {
         .into()
     }
 
+    /// A comment's author mark: the custom role that wrote it by name, or the shipped role's icon
+    /// — and the bare name for a user comment or a label with no icon. A custom role's name is
+    /// always text: names like `engineer` or `reviewer` are legal, so an icon lookup would draw a
+    /// built-in role's badge in place of the name.
+    fn comment_author(
+        comment: &crate::pipeline::board::TicketComment,
+    ) -> Element<'_, BoardMessage> {
+        if let Some(name) = comment.role_name.as_deref() {
+            return text(name)
+                .size(theme::TEXT_11)
+                .color(theme::TEXT_SECONDARY)
+                .into();
+        }
+        if let Some((icon, color)) = theme::comment_author_icon(&comment.role) {
+            return icon.size(theme::TEXT_14).color(color).into();
+        }
+        // User comments show the bare user name; "system" and legacy labels render as plain muted
+        // text.
+        let label = comment.role.strip_prefix("user:").unwrap_or(&comment.role);
+        text(label)
+            .size(theme::TEXT_11)
+            .color(theme::TEXT_SECONDARY)
+            .into()
+    }
+
     fn render_comments<'a>(
         ticket: &'a Ticket,
         expanded: &'a HashSet<usize>,
@@ -1951,19 +1977,7 @@ impl BoardState {
                 None
             };
 
-            let author_el: Element<'_, BoardMessage> =
-                if let Some((icon, color)) = theme::comment_author_icon(&comment.role) {
-                    icon.size(theme::TEXT_14).color(color).into()
-                } else {
-                    // User comments show the bare user name; "system" and
-                    // legacy labels render as plain muted text.
-                    let label = comment.role.strip_prefix("user:").unwrap_or(&comment.role);
-                    text(label)
-                        .size(theme::TEXT_11)
-                        .color(theme::TEXT_SECONDARY)
-                        .into()
-                };
-            let mut header = row![author_el]
+            let mut header = row![Self::comment_author(comment)]
                 .align_y(Alignment::Center)
                 .spacing(theme::SPACE_6);
             let ts = theme::format_relative_time(&comment.created_at, chrono::Local::now());

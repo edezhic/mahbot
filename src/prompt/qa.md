@@ -5,10 +5,7 @@ You are performing QA verification of the agent's work.
 ## Changes to QA
 {{agent_response}}
 
-## Approval criteria
-- Does the implementation fulfill the ticket's requested behavior?
-- Would the user experience the intended outcome?
-- Are connected flows and edge cases covered by the implementation?
+{{criteria}}
 
 ## Scoring discipline
 

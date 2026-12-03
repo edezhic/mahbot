@@ -334,7 +334,11 @@ impl CustomRolesState {
                     return Task::none();
                 };
                 Task::perform(
-                    async move { custom_role::delete(&name).await.map_err(|e| e.to_string()) },
+                    async move {
+                        crate::workspace_profile::delete_role(&name)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
                     CustomRolesMessage::DeleteResult,
                 )
             }

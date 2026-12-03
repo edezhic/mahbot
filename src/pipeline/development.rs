@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::pipeline::board::Ticket;
 use crate::prompt::{load_prompt, substitute};
+use crate::workspace_profile::Slot;
 use crate::{Agent, Role, Workspace};
 
 use super::{
@@ -24,7 +25,11 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
 ///
 /// On a first dispatch there is no prior engineer comment, so pre-existing comments are
 /// baseline context already injected via the `<current-ticket>` block.
-fn engineer_work_message(ticket: &Ticket) -> String {
+///
+/// `custom_role` selects the prompt for a stage staffed by one of the owner's roles: the shipped
+/// `implement.md` names the `analyze` and `send` tools, which that role may not hold, and the stage
+/// never tells a role to use a tool it does not have.
+pub(super) fn engineer_work_message(ticket: &Ticket, custom_role: bool) -> String {
     let feedback: Vec<&str> = ticket
         .comments
         .iter()
@@ -40,7 +45,11 @@ fn engineer_work_message(ticket: &Ticket) -> String {
         .unwrap_or_default();
 
     if feedback.is_empty() {
-        load_prompt("implement.md")
+        load_prompt(if custom_role {
+            "implement_custom_role.md"
+        } else {
+            "implement.md"
+        })
     } else {
         substitute(
             &load_prompt("pipeline/bounce_feedback.md"),
@@ -50,10 +59,25 @@ fn engineer_work_message(ticket: &Ticket) -> String {
 }
 
 async fn dispatch_engineer(ticket: Arc<Ticket>, ws: Workspace, job_id: &str) {
-    let message = engineer_work_message(&ticket);
+    // Who staffs development: the shipped engineer, or a custom role in its place. Resolved before
+    // the work message, because the shipped one names tools a custom role may not hold.
+    let profile = crate::workspace_profile::read(&ws).profile;
+    let Some(staffed) = super::stage_staffing(&profile, &ws, Slot::InDevelopment, &ticket.id).await
+    else {
+        return;
+    };
+    let message = engineer_work_message(&ticket, staffed.name().is_some());
     let conn = &crate::session::store().conn;
     sync_phase_job_task(conn, &ticket.id, job_id, &message).await;
-    run_stage_agent(&ticket, &ws, job_id, &message, StageRunKind::Engineer).await;
+    run_stage_agent(
+        &ticket,
+        &ws,
+        job_id,
+        &message,
+        StageRunKind::Engineer,
+        &staffed,
+    )
+    .await;
 }
 
 async fn engineer_comment_text(agent: &mut Agent, raw: &str) -> String {
@@ -114,12 +138,14 @@ async fn engineer_comment_text(agent: &mut Agent, raw: &str) -> String {
 }
 
 /// Shared engineer post-run tail: phase/drain guards, failure handling, pause,
-/// transition, and job terminalization.
+/// transition, and job terminalization. `role_name` is the custom role that staffs the stage, which
+/// the engineer comment is written beside; `None` for the shipped engineer.
 pub(crate) async fn finalize_engineer_stage(
     ticket: &Ticket,
     agent: &mut Agent,
     response: Option<&str>,
     job_id: &str,
+    role_name: Option<&str>,
     paused: bool,
 ) {
     if guard_stage(
@@ -146,6 +172,7 @@ pub(crate) async fn finalize_engineer_stage(
                 Role::Engineer.as_str(),
             ),
             Role::Engineer.as_str(),
+            role_name,
             &comment_text,
             "Engineer finished — transitioned ticket",
         )

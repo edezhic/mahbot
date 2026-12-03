@@ -1578,12 +1578,10 @@ mod tests {
         let conn = &crate::session::store().conn;
         let job_id = seed_dangling_durable_session(&agent_id, &ws).await;
 
-        let generation = AGENT_REGISTRY.register(
-            agent_id.clone(),
-            "engineer".into(),
-            None,
+        let generation = crate::util::test::register_running_agent(
+            &agent_id,
+            crate::Role::Engineer,
             &ws,
-            std::sync::Arc::new(crate::stop::Stop::default()),
             None,
             None,
         );
