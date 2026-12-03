@@ -184,7 +184,7 @@ pub enum Page {
     Settings,
     Automations,
     /// Live view of running agents and in-flight non-agent LLM work, reached only from the
-    /// activity indicators (the footer's, or the rail's while [`Dashboard::footer_hidden`]).
+    /// running-role indicators (the footer's, or the rail's while [`Dashboard::footer_hidden`]).
     RunningAgents,
 }
 
@@ -3183,8 +3183,8 @@ fn user_channels_cdc_subscription() -> impl futures_util::Stream<Item = Message>
     )
 }
 
-/// A running indicator — a role's agent count or the in-flight call counter — ready for either
-/// place it is drawn, with the wording its tooltip carries.
+/// A running role's indicator — its icon and agent count — ready for either place it is drawn,
+/// with the wording its tooltip carries.
 struct RunningIndicator {
     content: Element<'static, Message>,
     label: String,
@@ -3500,17 +3500,14 @@ impl Dashboard {
         )
     }
 
-    /// The rail's running-agent indicators — one per role in the footer's order, then the
-    /// in-flight non-agent call counter — as a column that scrolls once the rail cannot show
-    /// them all. `None` when nothing runs, exactly as in the footer.
+    /// The rail's running-agent indicators — one per role in the footer's order — as a column
+    /// that scrolls once the rail cannot show them all. `None` when no agent runs, exactly as
+    /// in the footer.
     fn render_sidebar_agents() -> Option<Element<'static, Message>> {
-        let mut items: Vec<Element<'static, Message>> = Self::running_roles()
+        let items: Vec<Element<'static, Message>> = Self::running_roles()
             .into_iter()
             .map(|(role, count)| Self::running_role_indicator(role, count, theme::TEXT_11).rail())
             .collect();
-        if let Some(calls) = Self::non_agent_calls(theme::TEXT_11) {
-            items.push(calls.rail());
-        }
         if items.is_empty() {
             return None;
         }
@@ -3922,8 +3919,8 @@ impl Dashboard {
         )
     }
 
-    /// Roles with agents running and how many of each, in role order — the one grouping every
-    /// running-agent indicator is built from.
+    /// Roles with agents running and how many of each, ordered by role name — the one grouping
+    /// every running-agent indicator is built from.
     fn running_roles() -> Vec<(Role, usize)> {
         let handles = crate::agent::registry::AGENT_REGISTRY.list();
         let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
@@ -3958,40 +3955,7 @@ impl Dashboard {
         }
     }
 
-    /// The in-flight non-agent LLM call counter, `count_size` as in
-    /// [`Self::running_role_indicator`]; `None` when none are in flight.
-    fn non_agent_calls(count_size: f32) -> Option<RunningIndicator> {
-        let handles = crate::agent::registry::NON_AGENT_CALLS.list();
-        if handles.is_empty() {
-            return None;
-        }
-        let color = theme::ACCENT;
-        let content = row![
-            lucide::zap::<iced::Theme, iced::Renderer>()
-                .size(theme::TEXT_24)
-                .color(color),
-            text(format!("×{}", handles.len()))
-                .size(count_size)
-                .color(color),
-        ]
-        .spacing(theme::SPACE_3)
-        .align_y(Alignment::Center)
-        .into();
-        // The tooltip lists the in-flight kinds as human labels — raw snake_case never
-        // surfaces. Map to labels FIRST, then dedup: two unknown kinds share the generic
-        // fallback, so deduping raw kinds first could repeat it.
-        let mut labels: Vec<&str> = handles
-            .iter()
-            .map(|h| crate::agent::registry::call_kind_label(h.kind))
-            .collect();
-        labels.sort_unstable();
-        labels.dedup();
-        Some(RunningIndicator {
-            content,
-            label: labels.join(", "),
-        })
-    }
-
+    /// The footer's running-agent indicators; `None` when no agent runs.
     fn render_active_agents() -> Option<Element<'static, Message>> {
         let icons: Vec<Element<'static, Message>> = Self::running_roles()
             .into_iter()
@@ -4006,10 +3970,6 @@ impl Dashboard {
                 .align_y(Alignment::Center)
                 .into(),
         )
-    }
-
-    fn render_non_agent_calls() -> Option<Element<'static, Message>> {
-        Some(Self::non_agent_calls(theme::TEXT_14)?.footer())
     }
 
     /// The wording for a [`VoiceStatus`], shared by the footer's label and the rail's tooltip,
@@ -4088,14 +4048,8 @@ impl Dashboard {
         // What the microphone is doing: the pipeline's state.
         let center = Self::render_voice_status();
 
-        let right = Row::with_children(
-            [Self::render_active_agents(), Self::render_non_agent_calls()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>(),
-        )
-        .spacing(theme::SPACE_12)
-        .align_y(Alignment::Center);
+        let right: Element<'_, Message> =
+            Self::render_active_agents().unwrap_or_else(|| Space::new().width(0).into());
 
         let footer_row = row![left, center, Space::new().width(Length::Fill), right]
             .align_y(Alignment::Center)
