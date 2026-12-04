@@ -1141,19 +1141,15 @@ mod tests {
     async fn wait_for_baseline(user: &str) -> Option<String> {
         let agent_id = crate::address::AgentAddress::assistant(user).id();
         for _ in 0..200 {
-            // Waiting is all this may do while the observation is in flight: a refresh here
-            // would ask it for another walk and perturb the state under test.
-            if ESTABLISHING.lock().unwrap_poison().contains_key(user) {
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                continue;
-            }
-            if let Some(Some(json)) = crate::session::store()
-                .personal_changes_baseline(&agent_id)
-                .await
+            // Waiting is all this may do: a refresh here would start a second walk that lands
+            // after the test's next write and advances the baseline past it.
+            if !ESTABLISHING.lock().unwrap_poison().contains_key(user)
+                && let Some(Some(json)) = crate::session::store()
+                    .personal_changes_baseline(&agent_id)
+                    .await
             {
                 return Some(json);
             }
-            refresh(user).await;
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         None

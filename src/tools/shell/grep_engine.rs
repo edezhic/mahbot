@@ -4511,11 +4511,35 @@ mod parity_tests {
         assert_eq!(err.reason.to_string(), reason, "{command}");
     }
 
-    #[expect(clippy::too_many_lines)] // differential parity matrix
-    #[test]
-    fn differential_parity_matrix() {
-        let (_tmp, ws, home) = fixture();
-        let rows: &[&str] = &[
+    /// The differential parity matrix, cut into shards so its rows run in parallel. Every row still
+    /// runs — the rows are the oracle — but one test would hold a single harness thread for the
+    /// whole matrix, and the engine's serve verdict is per-thread, so the shards cannot interfere.
+    ///
+    /// The list of shard names is the only spelling: it generates both the `#[test]`s and
+    /// [`PARITY_SHARDS`], so a shard cannot exist without its test nor its test without a shard.
+    macro_rules! parity_shards {
+        ($($name:ident),+ $(,)?) => {
+            parity_shards!(@shard 0usize; $($name),+);
+        };
+        (@shard $index:expr; $name:ident $(, $rest:ident)*) => {
+            #[test]
+            fn $name() {
+                parity_shard($index);
+            }
+            parity_shards!(@shard $index + 1usize; $($rest),*);
+        };
+        (@shard $count:expr;) => {
+            const PARITY_SHARDS: usize = $count;
+        };
+    }
+
+    /// One shard of the matrix: every row it covers, with the failures of all of them reported
+    /// together — a row that panics does not hide the ones after it. The `#[test]`s
+    /// [`parity_shards`] generates are the shards; a shard that covers no rows fails rather than
+    /// passing.
+    #[expect(clippy::too_many_lines)] // the row table is the oracle
+    fn parity_shard(shard: usize) {
+        const ROWS: &[&str] = &[
             "grep -n 'foo\\|bar' a.txt",
             "grep -n '\\(foo\\)\\?bar' br.txt",
             "grep -n 'fo\\+o' br.txt",
@@ -4755,6 +4779,19 @@ mod parity_tests {
             "grep -rn needle 'sub/~'/*.txt",
         ];
 
+        let (_tmp, ws, home) = fixture();
+        // Rows are dealt round-robin, so a shard is empty only when the list above names more
+        // shards than the matrix has rows.
+        let rows: Vec<&str> = ROWS
+            .iter()
+            .skip(shard)
+            .step_by(PARITY_SHARDS)
+            .copied()
+            .collect();
+        assert!(
+            !rows.is_empty(),
+            "shard {shard} of {PARITY_SHARDS} covers no rows"
+        );
         let mut failures = Vec::new();
         for row in rows {
             let result = std::panic::catch_unwind(|| assert_parity(row, &ws, &home));
@@ -4772,6 +4809,15 @@ mod parity_tests {
             "parity failures:\n  {}",
             failures.join("\n  ")
         );
+    }
+
+    parity_shards! {
+        differential_parity_matrix_shard_0,
+        differential_parity_matrix_shard_1,
+        differential_parity_matrix_shard_2,
+        differential_parity_matrix_shard_3,
+        differential_parity_matrix_shard_4,
+        differential_parity_matrix_shard_5,
     }
 
     /// The glued spellings, observed end-to-end: the rewrite's own stream lands in the file

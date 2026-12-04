@@ -1759,14 +1759,14 @@ pub(crate) fn parse_git_status_porcelain(output: &str) -> HashMap<String, GitFil
 mod tests {
     use super::*;
     use crate::git::failure::GitFailureKind;
-    use crate::util::test::init_temp_repo;
+    use crate::util::test::{GIT_IDENTITY, init_temp_repo_unstored};
 
     /// The worktree identity is a pure reading (the repository's own index and status are left
     /// as found) that agrees with a real `git add -A` — what the reviewed-base skip check
     /// compares an index tree against.
     #[tokio::test]
     async fn worktree_identity_is_read_only_and_matches_a_real_add() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         std::fs::write(repo_path.join("tracked.txt"), b"changed\n").unwrap();
         std::fs::write(repo_path.join("untracked.txt"), b"new\n").unwrap();
 
@@ -1799,7 +1799,7 @@ mod tests {
     /// an unseeded throwaway index drops.
     #[tokio::test]
     async fn worktree_identity_seeds_a_split_index_and_ignored_tracked_paths() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let status = std::process::Command::new("git")
             .args(["update-index", "--split-index"])
             .current_dir(&repo_path)
@@ -1825,7 +1825,7 @@ mod tests {
     /// `is_dir()`) — and reports no repository outside one.
     #[test]
     fn resolve_git_top_level_cases() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let subdir = repo_path.join("src");
         std::fs::create_dir(&subdir).expect("create subdir");
         let worktree = tempfile::tempdir().expect("create temp dir");
@@ -1871,7 +1871,7 @@ mod tests {
     /// hook: the injected top-level `safe.directory` must make git operable.
     #[tokio::test]
     async fn test_safe_directory_injection_bypasses_dubious_ownership() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
 
         let mut cmd = hermetic_git_command(Some(&repo_path));
         cmd.arg("status").arg("--porcelain").current_dir(&repo_path);
@@ -1885,7 +1885,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_without_safe_directory_fails_dubious_ownership() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
 
         let mut cmd = hermetic_git_command(None);
         cmd.arg("status").arg("--porcelain").current_dir(&repo_path);
@@ -1900,7 +1900,7 @@ mod tests {
     /// git's own discovery normalizes to the top-level, so a subdir value would not match.
     #[tokio::test]
     async fn test_safe_directory_injects_top_level_for_subdir_workspace() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let subdir = repo_path.join("src");
         std::fs::create_dir(&subdir).expect("create subdir");
 
@@ -1921,7 +1921,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("create temp dir");
         let empty = dir.path().to_path_buf();
         let status = std::process::Command::new("git")
-            .args(["init"])
+            .args(["init", "-q"])
             .current_dir(&empty)
             .status()
             .expect("git init");
@@ -1932,7 +1932,7 @@ mod tests {
             "a commit-less repo has no message to read"
         );
 
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         assert!(
             git_has_commits(&repo_path).await,
             "the fixture commits once"
@@ -1957,7 +1957,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_git_worktree_snapshot_with_changes() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         std::fs::write(
             repo_path.join("test.txt"),
             b"line1\nline2 modified\nline3\nline4\n",
@@ -1992,7 +1992,7 @@ mod tests {
     async fn test_run_git_worktree_snapshot_lists_mode_only_change_without_counts() {
         use std::os::unix::fs::PermissionsExt;
 
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let path = repo_path.join("test.txt");
         let mut permissions = std::fs::metadata(&path)
             .expect("test file metadata")
@@ -2018,7 +2018,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_git_worktree_snapshot_counts_untracked_directory_files() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
 
         // Create an untracked directory with a normal file (3 lines) and a
         // binary file. `--untracked-files=all` lists both files individually.
@@ -2073,7 +2073,7 @@ mod tests {
     /// `huge_binary_file_count`, which the churn measurement reads.
     #[tokio::test]
     async fn test_run_git_worktree_snapshot_marks_binary_and_oversized_untracked_files_huge() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         std::fs::write(repo_path.join("binary.bin"), b"line1\nline2\x00\n")
             .expect("write binary file");
         let size = usize::try_from(MAX_UNTRACKED_SIZE).expect("cap fits usize") + 1;
@@ -2115,7 +2115,7 @@ mod tests {
     /// paths.
     #[tokio::test]
     async fn test_run_git_worktree_snapshot_resolves_root_relative_paths_from_subdir() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let sub = repo_path.join("sub");
         std::fs::create_dir(&sub).expect("create subdir");
         std::fs::write(sub.join("inside.txt"), b"one\ntwo\n").expect("write inside file");
@@ -2140,7 +2140,7 @@ mod tests {
     #[expect(clippy::cast_possible_wrap)] // MAX_UNTRACKED_FILES_COUNTED is a small compile-time cap
     #[tokio::test]
     async fn test_run_git_worktree_snapshot_bounded_file_count_cap() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
 
         // An untracked directory with more files than the per-refresh cap — only the first
         // `MAX_UNTRACKED_FILES_COUNTED` are counted, the rest are reported as omitted.
@@ -2176,16 +2176,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_git_worktree_snapshot_gitignore_respected_in_directory() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
 
         // .gitignore is committed (tracked) so it is not itself counted.
         std::fs::write(repo_path.join(".gitignore"), b"ignored.log\n").expect("write gitignore");
         run_git_command(&repo_path, &["add", ".gitignore"])
             .await
             .expect("git add .gitignore");
-        run_git_command(&repo_path, &["commit", "-m", "add .gitignore"])
-            .await
-            .expect("git commit .gitignore");
+        let mut commit = GIT_IDENTITY.to_vec();
+        commit.extend(["commit", "-q", "-m", "add .gitignore"]);
+        git_ok(&repo_path, &commit);
 
         // An untracked directory with a kept file and a gitignored file.
         std::fs::create_dir_all(repo_path.join("new_dir")).expect("create directory");
@@ -2213,7 +2213,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("create temp dir");
         let repo_path = dir.path().to_path_buf();
         let status = std::process::Command::new("git")
-            .args(["init"])
+            .args(["init", "-q"])
             .current_dir(&repo_path)
             .status()
             .expect("git init");
@@ -2281,7 +2281,7 @@ mod tests {
     fn add_bare_remote(root: &Path, repo_path: &Path, name: &str) -> std::path::PathBuf {
         let bare = root.join(format!("{name}.git"));
         let status = std::process::Command::new("git")
-            .args(["init", "--bare"])
+            .args(["init", "--bare", "-q", "--template="])
             .arg(&bare)
             .status()
             .expect("git init --bare");
@@ -2322,7 +2322,9 @@ mod tests {
     fn commit_file(repo_path: &Path, name: &str, message: &str) {
         std::fs::write(repo_path.join(name), b"new\n").expect("write");
         git_ok(repo_path, &["add", "-A"]);
-        git_ok(repo_path, &["commit", "-m", message]);
+        let mut commit = GIT_IDENTITY.to_vec();
+        commit.extend(["commit", "-q", "-m", message]);
+        git_ok(repo_path, &commit);
     }
 
     /// The remote git resolves `branch`'s upstream to, if it tracks one.
@@ -2345,7 +2347,7 @@ mod tests {
     /// reported as nothing to do).
     #[tokio::test]
     async fn publish_untracked_branch_to_single_pushable_remote() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         let origin = add_bare_remote(remotes.path(), &repo_path, "origin");
         let branch = run_git_current_branch(&repo_path).await.expect("branch");
@@ -2412,7 +2414,7 @@ mod tests {
     /// update source first, and the commits the fast-forward brings go to the destination too.
     #[tokio::test]
     async fn update_and_push_counts_the_commits_a_press_pushes() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         add_bare_remote(remotes.path(), &repo_path, "upstream");
         let branch = run_git_current_branch(&repo_path).await.expect("branch");
@@ -2457,7 +2459,7 @@ mod tests {
     /// even though no local ref has seen that tip.
     #[tokio::test]
     async fn destination_advanced_elsewhere_is_fetched_before_counting() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         let origin = add_bare_remote(remotes.path(), &repo_path, "origin");
         let branch = run_git_current_branch(&repo_path).await.expect("branch");
@@ -2474,9 +2476,8 @@ mod tests {
                 elsewhere.to_str().expect("elsewhere path"),
             ],
         );
-        for (key, value) in [("user.name", "Elsewhere"), ("user.email", "e@test.com")] {
-            git_ok(&elsewhere, &["config", key, value]);
-        }
+        // The clone commits with the `-c` identity `commit_file` carries, so no stored identity
+        // is needed here.
         git_ok(
             &elsewhere,
             &["checkout", "-B", &branch, &format!("origin/{branch}")],
@@ -2510,7 +2511,7 @@ mod tests {
     /// (`feature/<branch>`) is not mistaken for the branch itself.
     #[tokio::test]
     async fn nested_destination_branch_is_not_mistaken_for_ours() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         add_bare_remote(remotes.path(), &repo_path, "origin");
         let branch = run_git_current_branch(&repo_path).await.expect("branch");
@@ -2543,7 +2544,7 @@ mod tests {
     /// the control can say why, and a press reports git's own reason.
     #[tokio::test]
     async fn unreported_destination_still_offers_a_push() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         let origin = add_bare_remote(remotes.path(), &repo_path, "origin");
         std::fs::remove_dir_all(&origin).expect("remove the remote");
@@ -2599,7 +2600,7 @@ mod tests {
     /// `branch.<name>.pushRemote` wins over the tracked remote.
     #[tokio::test]
     async fn configured_push_remote_is_the_named_destination() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         add_bare_remote(remotes.path(), &repo_path, "origin");
         let backup = add_bare_remote(remotes.path(), &repo_path, "backup");
@@ -2638,7 +2639,7 @@ mod tests {
     /// tracked remote that accepts pushes.
     #[tokio::test]
     async fn fetch_only_push_remote_falls_back_to_the_tracked_remote() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         let origin = add_bare_remote(remotes.path(), &repo_path, "origin");
         let upstream = add_bare_remote(remotes.path(), &repo_path, "upstream");
@@ -2685,7 +2686,7 @@ mod tests {
     /// keeps its fetch-only tracking.
     #[tokio::test]
     async fn fetch_only_upstream_stays_tracked_while_pushing_to_origin() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         add_bare_remote(remotes.path(), &repo_path, "upstream");
         let branch = run_git_current_branch(&repo_path).await.expect("branch");
@@ -2730,7 +2731,7 @@ mod tests {
     /// overwriting the branch's tracking config.
     #[tokio::test]
     async fn missing_tracking_ref_still_resolves_and_publishes() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         let origin = add_bare_remote(remotes.path(), &repo_path, "origin");
         let branch = run_git_current_branch(&repo_path).await.expect("branch");
@@ -2766,7 +2767,7 @@ mod tests {
     /// take a push: the update step is not a guess.
     #[tokio::test]
     async fn behind_branch_still_fast_forwards_when_nowhere_to_push() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         add_bare_remote(remotes.path(), &repo_path, "upstream");
         let branch = run_git_current_branch(&repo_path).await.expect("branch");
@@ -2813,7 +2814,7 @@ mod tests {
     /// control still says why.
     #[tokio::test]
     async fn several_pushable_remotes_are_not_guessed() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         let origin = add_bare_remote(remotes.path(), &repo_path, "origin");
         let backup = add_bare_remote(remotes.path(), &repo_path, "backup");
@@ -2844,7 +2845,7 @@ mod tests {
     /// existing local path are usable.
     #[test]
     fn push_destination_accepts_pushes_distinguishes_dummy_urls() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         for url in ["no-push", "no_push", "DISABLED", "", "  "] {
             assert!(
                 !push_destination_accepts_pushes(&repo_path, url),
@@ -2878,7 +2879,7 @@ mod tests {
     /// A refused push surfaces git's own reason, not a generic failure.
     #[tokio::test]
     async fn refused_push_reports_git_reason() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let remotes = tempfile::tempdir().expect("remote dir");
         add_bare_remote(remotes.path(), &repo_path, "origin");
         let branch = run_git_current_branch(&repo_path).await.expect("branch");
@@ -3192,7 +3193,7 @@ A  \"staged\\\"file.js\"
     #[cfg(unix)]
     #[tokio::test]
     async fn git_status_rename_into_a_name_with_the_delimiter_keys_its_destination() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         run_git_command(&repo_path, &["config", "status.renames", "true"])
             .await
             .unwrap();
@@ -3276,7 +3277,7 @@ A  \"staged\\\"file.js\"
     /// directory that goes recursively.
     #[tokio::test]
     async fn test_run_git_discard_untracked_file_and_directory() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let new_path = repo_path.join("new_file.rs");
         std::fs::write(&new_path, b"fn new() {}").expect("write new file");
         let sub_dir = repo_path.join("subdir");
@@ -3305,7 +3306,7 @@ A  \"staged\\\"file.js\"
     /// target the root file, never a same-named file beneath it.
     #[tokio::test]
     async fn test_run_git_discard_from_subdirectory_targets_the_root_path() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         let sub = repo_path.join("sub");
         std::fs::create_dir(&sub).expect("create subdir");
         let nested = sub.join("test.txt");
@@ -3333,7 +3334,7 @@ A  \"staged\\\"file.js\"
     /// as a failure.
     #[tokio::test]
     async fn status_readers_pin_the_untracked_mode() {
-        let (_dir, repo_path) = init_temp_repo();
+        let (_dir, repo_path) = init_temp_repo_unstored();
         std::fs::create_dir(repo_path.join("sub")).unwrap();
         std::fs::write(repo_path.join("sub/file.txt"), b"new\n").unwrap();
         // A nested repository, which `git clean -fd` deliberately keeps (it needs `-ff`), so

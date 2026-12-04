@@ -1729,7 +1729,10 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let ws_path = dir.path().to_path_buf();
-        let (width, height) = (1536, 2048);
+        // The file's long side is one pixel past the attachment cap and its short side one pixel
+        // under it: the copy lands on the cap and is smaller than the file, which is all the
+        // assertions below read — a larger file only makes the downscale cost more.
+        let (width, height) = (1_023, 1_025);
         tokio::fs::write(
             ws_path.join("big.png"),
             crate::util::test::solid_png(width, height),

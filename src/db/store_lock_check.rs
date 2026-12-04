@@ -27,6 +27,10 @@ use anyhow::{Context, Result, ensure};
 
 use crate::db::test_support::{PROBES, probe_store, sqlite3_available};
 
+/// Bound on the settle passes [`verify`] spends emptying the change record: each takes at most a
+/// batch, and a child that just booted the real stores cannot have captured more than a few.
+const DRAIN_SETTLE_PASSES: usize = 8;
+
 /// Boot the real stores, exercise the real inspection/snapshot paths, then prove from a foreign
 /// process that every store is locked. Returns the evidence lines on success.
 async fn verify() -> Result<String> {
@@ -61,9 +65,24 @@ async fn verify() -> Result<String> {
     )
     .await?;
 
-    // Let background work settle: the log writer flushes on a 500 ms timer and the CDC drainer
-    // polls, so the probes read a store nothing is writing.
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    // Settle both background writers instead of sleeping past their timers: the log writer batches
+    // on a 500 ms timer, and the change drainer polls the store's own change record and prunes what
+    // it consumed. Either one landing inside the probe window would move a store's main file under
+    // the fingerprint the probes are checked against. The flush returns once the batch is written;
+    // the drain passes below take the drainer's own lock, so they return once no pass is in flight.
+    // Neither stops the other's timer — what they establish is the state at this moment.
+    crate::logs::flush_log_writer().await;
+    // One pass consumes at most a batch, so pass until the record is empty — up to
+    // DRAIN_SETTLE_PASSES, since a store that keeps producing changes must not hold the probe off.
+    // The fingerprint below must not be taken while the drainer still holds changes to prune.
+    for _ in 0..DRAIN_SETTLE_PASSES {
+        let consumed = crate::db::cdc::drain_once(conn)
+            .await
+            .context("the change drainer could not be settled before the foreign probes")?;
+        if consumed == 0 {
+            break;
+        }
+    }
 
     // The real inspection round — the other path that historically dropped the lock — runs last
     // on purpose: it folds the settled WAL immediately before the gate probe and fingerprint,
@@ -224,13 +243,29 @@ mod tests {
         output
     }
 
+    /// The open-lock retry policy the boot child runs under: one retry a hundredth of a second
+    /// after the first try, instead of the production ten retries half a second apart. The child
+    /// is this test binary, so `db::open_lock_retry_policy` reads these; what the test asserts is
+    /// the refusal, and the retry logic itself stays covered at the production policy by its own
+    /// unit tests (`db::the_open_lock_retry_policy_is_ten_retries_half_a_second_apart`).
+    const BOOT_CHILD_OPEN_LOCK_RETRIES: &str = "1";
+    const BOOT_CHILD_OPEN_LOCK_RETRY_MS: &str = "10";
+
     /// Run the store bring-up in a child: creates the stores on a fresh root, and must refuse a
     /// root whose store another process holds.
     fn boot_stores(home: &tempfile::TempDir) -> std::process::Output {
         let mut command = child(home);
         command
             .args(["--ignored", "--nocapture", "store_boot_child"])
-            .env(BOOT_CHILD_ENV, "1");
+            .env(BOOT_CHILD_ENV, "1")
+            .env(
+                crate::db::ENV_OPEN_LOCK_RETRIES,
+                BOOT_CHILD_OPEN_LOCK_RETRIES,
+            )
+            .env(
+                crate::db::ENV_OPEN_LOCK_RETRY_MS,
+                BOOT_CHILD_OPEN_LOCK_RETRY_MS,
+            );
         bounded_output(&mut command)
     }
 

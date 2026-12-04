@@ -493,6 +493,40 @@ const OPEN_LOCK_RETRY_ATTEMPTS: usize = 10;
 
 const OPEN_LOCK_RETRY_DELAY: Duration = Duration::from_millis(500);
 
+/// The retry policy [`Connection::open`] applies to the open-time store lock: ten retries half a
+/// second apart, i.e. five seconds of absorbing a previous process's lock.
+///
+/// A test binary may shorten it through [`ENV_OPEN_LOCK_RETRIES`] and [`ENV_OPEN_LOCK_RETRY_MS`]
+/// together, and nothing else can: the reader below is compiled only into a test binary. That is
+/// what lets the boot child of `db::store_lock_check`'s held-store test — a re-execution of the test
+/// binary, so this code is its own — prove the refusal without waiting out the production five
+/// seconds, while the retry logic itself stays exercised at its real policy by the seam's own unit
+/// test.
+fn open_lock_retry_policy() -> (usize, Duration) {
+    #[cfg(test)]
+    if let Some(policy) = test_open_lock_retry_policy() {
+        return policy;
+    }
+    (OPEN_LOCK_RETRY_ATTEMPTS, OPEN_LOCK_RETRY_DELAY)
+}
+
+/// Retries after the first try, for a test binary's child — see [`open_lock_retry_policy`].
+#[cfg(test)]
+pub(crate) const ENV_OPEN_LOCK_RETRIES: &str = "MAHBOT_OPEN_LOCK_RETRIES";
+
+/// Delay between those retries, in milliseconds — see [`open_lock_retry_policy`].
+#[cfg(test)]
+pub(crate) const ENV_OPEN_LOCK_RETRY_MS: &str = "MAHBOT_OPEN_LOCK_RETRY_MS";
+
+/// The test-binary override of [`open_lock_retry_policy`]: both halves or neither, since the one
+/// caller shortens the whole wait rather than one side of it.
+#[cfg(test)]
+fn test_open_lock_retry_policy() -> Option<(usize, Duration)> {
+    let attempts = std::env::var(ENV_OPEN_LOCK_RETRIES).ok()?.parse().ok()?;
+    let delay = std::env::var(ENV_OPEN_LOCK_RETRY_MS).ok()?.parse().ok()?;
+    Some((attempts, Duration::from_millis(delay)))
+}
+
 /// Step prefix of [turso_core]'s locking-error variant as it survives into the message: the
 /// variant's `Display` prefix (`Locking error:`) plus the failing step. It covers the two steps
 /// that take the open-time lock and excludes the variant's other uses, which take no lock.
@@ -647,7 +681,8 @@ impl Connection {
             .with_context(|| format!("database path must be UTF-8: {}", path.display()))?;
         // The store handle comes from the connection layer, which opens with the
         // string form of EXPERIMENTAL_FEATURES (see `experimental_database_opts`).
-        let db = with_open_lock_retry(OPEN_LOCK_RETRY_ATTEMPTS, OPEN_LOCK_RETRY_DELAY, || async {
+        let (attempts, delay) = open_lock_retry_policy();
+        let db = with_open_lock_retry(attempts, delay, || async {
             store::Database::open(path_str).await
         })
         .await
@@ -5550,7 +5585,7 @@ mod tests {
     /// the completed arm. The captured reason then tells it from a real failure, so the round
     /// retries instead — a deferral, not a state failure, the journal staying unfolded until a
     /// later attempt.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn a_checkpoint_blocked_by_a_reader_is_a_deferral() {
         let (_tmp, conn) = open_reader_store().await;
         conn.execute_batch("CREATE TABLE reader_probe (id INTEGER)")
@@ -5561,28 +5596,24 @@ mod tests {
                 .await
                 .expect("write a frame");
         }
-        // A reader whose statement is in flight holds its reading position for as long as it runs —
-        // that is what blocks the compaction.
+        // A reader whose statement is only partly stepped holds its reading position for as long as
+        // the cursor stays open — that is what blocks the compaction, and `LIMIT 1` over eight rows
+        // makes it a state rather than a race.
         let reader = crate::util::with_block_in_place(|| conn.readers.db.connect())
             .expect("connect a held reader");
-        let held = tokio::spawn(async move {
-            let mut rows = reader.query(
-                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
-                     WHERE x < 120000) SELECT count(*) FROM c, reader_probe",
-                (),
-            )?;
-            while rows.next().await?.is_some() {}
-            Ok::<_, turso::Error>(())
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut rows = reader
+            .query("SELECT id FROM reader_probe ORDER BY id LIMIT 1", ())
+            .expect("a held read must be admitted");
+        assert!(
+            rows.next().await.expect("step the held read").is_some(),
+            "the held read must produce a row"
+        );
         let blocked = conn.checkpoint_ungated().await;
         assert!(
             blocked.is_err(),
             "a compaction blocked by a reading position must not look like a completed one: {blocked:?}"
         );
-        held.await
-            .expect("the held read must finish")
-            .expect("the held read must succeed");
+        drop(rows);
         // The deferral is over: the next attempt folds the journal.
         let retried = conn
             .checkpoint_ungated()
@@ -5719,11 +5750,12 @@ mod tests {
         conn.execute("INSERT INTO reader_probe VALUES (1)", ())
             .await
             .expect("write");
-        // A read heavy enough that the caller's limit fires while it is running.
+        // A read heavy enough that the caller's 1 ms limit fires while it is running: the series
+        // below is tens of milliseconds of work in a debug build, far past the limit.
         let abandoned = tokio::time::timeout(
             Duration::from_millis(1),
             conn.query(
-                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 120000) \
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000) \
                  SELECT count(*) FROM c, reader_probe",
                 (),
             ),
@@ -5733,8 +5765,8 @@ mod tests {
             abandoned.is_err(),
             "the caller's own limit must end the caller's wait"
         );
-        // The store keeps serving: the next read and the next change are both served while the
-        // abandoned read is still in flight.
+        // The store keeps serving: the next read and the next change are both served even though the
+        // abandoned statement is still winding down on its own connection.
         assert_eq!(
             conn.query("SELECT count(*) FROM reader_probe", ())
                 .await
@@ -6164,6 +6196,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 1, "the source store must stay queryable");
+    }
+
+    /// The policy the product actually opens stores with: ten retries half a second apart — the
+    /// five seconds that absorb a previous process's lock during a self-update restart. The retry
+    /// logic itself is exercised by the three tests below; this is the value.
+    #[test]
+    fn the_open_lock_retry_policy_is_ten_retries_half_a_second_apart() {
+        assert_eq!(
+            OPEN_LOCK_RETRY_ATTEMPTS, 10,
+            "the boot absorbs a held store for ten retries after the first try"
+        );
+        assert_eq!(
+            OPEN_LOCK_RETRY_DELAY,
+            Duration::from_millis(500),
+            "the retries are half a second apart"
+        );
     }
 
     #[tokio::test]

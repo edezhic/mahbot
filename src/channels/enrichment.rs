@@ -1953,10 +1953,14 @@ mod tests {
     /// A one-page PDF whose page has no `/MediaBox` — the shape the text reader
     /// panics on, so every page's text is lost — but which carries a highlight
     /// with a Russian comment and author, and one filled form field whose widget
-    /// is on that page.
+    /// is on that page. Its crop box is what keeps the page's render small: the
+    /// rasterizer intersects the two, and only the missing media box matters to
+    /// the text reader.
     fn pdf_marks_with_every_page_text_lost() -> Vec<u8> {
-        use crate::document::test_fixtures::{PdfFixture, one_page_pdf, pdf_text_string};
-        const CONTENT: &[u8] = b"0.1 0.5 0.9 rg 0 0 612 792 re f";
+        use crate::document::test_fixtures::{
+            PdfFixture, SMALL_PAGE_WITHOUT_MEDIA_BOX, one_page_pdf, pdf_text_string,
+        };
+        const CONTENT: &[u8] = b"0.1 0.5 0.9 rg 0 0 122 158 re f";
         let mut fixture = PdfFixture::new();
         let highlight = fixture.push(format!(
             "<< /Subtype /Highlight /T {} /Contents {} >>",
@@ -1972,7 +1976,7 @@ mod tests {
         one_page_pdf(
             fixture,
             CONTENT,
-            &format!("/Annots [{highlight} {field}]"),
+            &format!("{SMALL_PAGE_WITHOUT_MEDIA_BOX} /Annots [{highlight} {field}]"),
             &format!(" /AcroForm {acroform}"),
         )
     }

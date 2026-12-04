@@ -33,8 +33,9 @@ const CEILING: Duration = Duration::from_secs(5);
 ///
 /// The production values are the constants above. A check shortens all three and keeps the order
 /// [`OpenGroup::due`] asserts — quiet, then the longer extended wait, then the ceiling that bounds
-/// both. What does not move with them is the observation bound the listener checks' negative cases
-/// take, which is [`QUIET_WINDOW`] twice: a production value, not this struct's.
+/// both. The bounds a check's waits take move with them: a positive wait is a window away, and the
+/// negative cases hold for twice the ceiling the collector it watches really uses, so a shortened
+/// collector is observed against its own windows rather than production's.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Windows {
     pub(crate) quiet: Duration,

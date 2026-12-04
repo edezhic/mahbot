@@ -1835,13 +1835,15 @@ mod tests {
     /// Drawing a session is the interface's most exposed path — every message the product ever
     /// stored goes through it, and a panic here ends the process. Multi-byte text (astral emoji, a
     /// ZWJ sequence, combining marks, RTL, CJK, a control character), a body with no break
-    /// opportunity and a large system block must all draw at every width, including the width
+    /// opportunity and a block of many lines must all draw at every width, including the width
     /// change that re-measures a cached entry.
     #[test]
     fn a_session_of_real_content_draws() {
-        // 320 KB of astral characters with no break opportunity, and ~130 KB over many lines.
-        let long_word = "😀".repeat(80_000);
-        let long_block = "Zeile mit Umlauten äöü ß\n".repeat(6_000);
+        // A word with no break opportunity and a block of many lines, each long enough to pass the
+        // three-line preview budget at the widest width the test measures: what the shaping path
+        // is asked to lay out is that shape, not a fixed number of characters.
+        let long_word = "😀".repeat(800);
+        let long_block = "Zeile mit Umlauten äöü ß\n".repeat(40);
         let multi_byte = concat!(
             "emoji 👩‍👩‍👧‍👦 and 𝕳𝖊𝖑𝖑𝖔, Hebrew שלום, Arabic مرحبا, CJK 漢字仮名交じり, ",
             "a zero-width \u{200b} joiner, a control \u{7}, combining e\u{301}\u{302}\u{303}",

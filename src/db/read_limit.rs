@@ -44,6 +44,82 @@ use anyhow::anyhow;
 /// at each call so a shortened limit is a deterministic outcome for a check.
 pub(crate) const ENV: &str = "MAHBOT_DEBUG_READ_LIMIT_SECS";
 
+/// The sub-second budget every test that shrinks the limit runs under: short enough
+/// that a test of the limit's verdict costs no seconds, long enough that the first
+/// channel attempt still fails and its retry follows (50 ms later) and that a
+/// saturated machine still connects and writes its frame.
+#[cfg(test)]
+pub(crate) const TEST_LIMIT_MS: u64 = 250;
+
+// The limit and the watchdog grace a test holds for itself, on its own thread. Neither can be an
+// environment knob: the environment is process-global, so a test that shrank one would shrink it
+// under every other test that started a read at that moment. A read starts on the thread that
+// calls for it, so a thread-local reaches the command under test and no other — the caller runs on
+// a current-thread runtime (or none), where the command's budget starts on the same thread.
+#[cfg(test)]
+thread_local! {
+    static HELD: std::cell::Cell<Held> = const { std::cell::Cell::new(NOT_HELD) };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct Held {
+    limit: Option<Duration>,
+    grace: Option<Duration>,
+}
+
+/// What [`HELD`] holds outside a guard.
+#[cfg(test)]
+const NOT_HELD: Held = Held {
+    limit: None,
+    grace: None,
+};
+
+/// Hold `ms` milliseconds as the limit — and, with [`Self::with_grace`], as the watchdog's grace —
+/// for as long as this guard lives (see [`HELD`]). It reaches the reads started on the thread that
+/// takes it, the command's own budget included when that budget starts there: the caller runs on a
+/// current-thread runtime (or none).
+#[cfg(test)]
+pub(crate) struct HeldLimit {
+    /// What [`HELD`] held before this guard, restored on drop so a guard taken inside another one
+    /// does not drop the outer limit.
+    previous: Held,
+}
+
+#[cfg(test)]
+impl HeldLimit {
+    #[must_use]
+    pub(crate) fn ms(ms: u64) -> Self {
+        let previous = HELD.with(|cell| {
+            let previous = cell.get();
+            cell.set(Held {
+                limit: Some(Duration::from_millis(ms)),
+                ..previous
+            });
+            previous
+        });
+        Self { previous }
+    }
+
+    /// Hold `ms` milliseconds as the watchdog's grace, beside the limit.
+    #[must_use]
+    pub(crate) fn with_grace(self, ms: u64) -> Self {
+        HELD.with(|cell| {
+            let mut held = cell.get();
+            held.grace = Some(Duration::from_millis(ms));
+            cell.set(held);
+        });
+        self
+    }
+}
+
+#[cfg(test)]
+impl Drop for HeldLimit {
+    fn drop(&mut self) {
+        HELD.with(|cell| cell.set(self.previous));
+    }
+}
+
 /// Default limit. Well past an ordinary read of the largest store the product
 /// keeps: measured here on a purpose-built store of the product's own log schema,
 /// built larger than the biggest real one — 814 MB and 1.5M rows against the real
@@ -68,6 +144,15 @@ const MAX_SECS: u64 = 86_400;
 /// closer it fires to the limit, the closer the command ends to the limit it promised.
 pub(crate) const WATCHDOG_GRACE_SECS: u64 = 1;
 
+/// [`WATCHDOG_GRACE_SECS`], or the grace a test holds for itself ([`HeldLimit::with_grace`]).
+fn watchdog_grace() -> Duration {
+    #[cfg(test)]
+    if let Some(held) = HELD.with(std::cell::Cell::get).grace {
+        return held;
+    }
+    Duration::from_secs(WATCHDOG_GRACE_SECS)
+}
+
 /// What the process the watchdog ends exits with: the command's error output and
 /// its exit status are its only surface — it opens no log (an instance holds the
 /// stores) and has nothing durable to write to — and `1` is the failure status its
@@ -75,6 +160,10 @@ pub(crate) const WATCHDOG_GRACE_SECS: u64 = 1;
 pub(crate) const WATCHDOG_EXIT_CODE: i32 = 1;
 
 fn limit() -> Duration {
+    #[cfg(test)]
+    if let Some(held) = HELD.with(std::cell::Cell::get).limit {
+        return held.min(Duration::from_secs(MAX_SECS));
+    }
     crate::util::env_duration_secs(ENV, DEFAULT_SECS).min(Duration::from_secs(MAX_SECS))
 }
 
@@ -94,6 +183,8 @@ fn limit_message(target: &str, limit: Duration, over_channel: bool) -> String {
     } else {
         "raise the limit for a slower read"
     };
+    // Whole seconds: every limit the product runs under is ([`ENV`] and
+    // [`DEFAULT_SECS`] both are).
     format!(
         "'{target}' was not read within the {}s read limit ({ENV}) — {state}",
         limit.as_secs()
@@ -104,8 +195,8 @@ fn limit_message(target: &str, limit: Duration, over_channel: bool) -> String {
 pub(crate) struct Budget {
     limit: Duration,
     deadline: Instant,
-    /// [`Self::deadline`] plus [`WATCHDOG_GRACE_SECS`]: when a read that will not
-    /// yield is cut by the process ending.
+    /// [`Self::deadline`] plus the watchdog's grace ([`watchdog_grace`]): when a
+    /// read that will not yield is cut by the process ending.
     cutoff: Instant,
 }
 
@@ -118,10 +209,11 @@ impl Budget {
         Self {
             limit,
             deadline,
-            cutoff: deadline + Duration::from_secs(WATCHDOG_GRACE_SECS),
+            cutoff: deadline + watchdog_grace(),
         }
     }
 
+    /// What is left of the limit — zero once it is spent.
     fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
@@ -278,6 +370,27 @@ mod tests {
             limit_with(Some("0")),
             Duration::ZERO,
             "zero is an immediate failure, never 'no limit'"
+        );
+    }
+
+    /// A failure names the target, the limit and the knob, and a whole second reads
+    /// as `3s`. A held sub-second budget renders as `0s`, so the tests that shrink
+    /// the limit assert on the target and the knob instead. No lane: the budget it
+    /// holds is its own thread's, never the process-global knob.
+    #[test]
+    fn a_failure_names_the_target_the_limit_and_the_knob() {
+        let message = limit_message("logs", Duration::from_secs(3), false);
+        assert!(message.contains("'logs'"), "got: {message}");
+        assert!(
+            message.contains("within the 3s read limit"),
+            "got: {message}"
+        );
+        assert!(message.contains(ENV), "got: {message}");
+        let _held = HeldLimit::ms(100);
+        assert_eq!(
+            limit(),
+            Duration::from_millis(100),
+            "a read on this thread runs under the limit the test held for it"
         );
     }
 }

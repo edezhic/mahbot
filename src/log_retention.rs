@@ -312,8 +312,12 @@ mod tests {
     async fn a_backlog_is_removed_in_bounded_batches() {
         let (store, _dir) = crate::open_test_store!(LogStore, "log");
         let at = (Utc::now() - ChronoDuration::hours(9)).to_rfc3339();
+        // Just past one batch: the boundary the assertions read is "one statement takes a whole
+        // batch and leaves the rest", which half a batch of backlog past the batch size proves as
+        // well as a batch and a half.
+        let backlog = BATCH_ROWS + 500;
         let tx = store.conn.begin_tx().await.unwrap();
-        for _ in 0..2_500 {
+        for _ in 0..backlog {
             tx.execute(
                 "INSERT INTO grep_telemetry (recorded_at, command) VALUES (?1, 'grep x')",
                 params![at.clone()],
@@ -334,7 +338,7 @@ mod tests {
         );
         assert_eq!(
             count(&store, "grep_telemetry", "1 = 1").await,
-            1_500,
+            i64::try_from(backlog - BATCH_ROWS).expect("the remainder fits i64"),
             "and leaves the rest of the backlog for the next batch"
         );
 

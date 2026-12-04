@@ -2151,9 +2151,16 @@ mod tests {
     /// The two re-analysis actions report what they started and what they touched: a full
     /// rediscovery pauses the pipeline, while a diagnostics one leaves the status, the pause and the
     /// per-role contexts alone and clears the stored commands.
+    ///
+    /// Each action spawns discovery runs on this test's runtime, which must be waited out
+    /// ([`crate::util::test::wait_for_discovery_runs`]) — and they need a provider to get as far as
+    /// their registration.
     #[tokio::test]
-    #[serial_test::serial(gui_admin_workspace)]
+    #[serial_test::serial(gui_admin_workspace, provider)] // installs the process-global fake provider
     async fn the_reanalysis_actions_report_what_they_started() {
+        // The runs build their toolset before they register, and that resolves the provider; a
+        // non-retryable refusal ends each at once, so the test only waits them out.
+        let _provider = crate::util::test::refusing_provider();
         let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_test_stores().await;
         crate::users::test_util::with_test_workspaces(
@@ -2219,6 +2226,7 @@ mod tests {
                     row.paused,
                     "a re-analysis leaves the owner's pause in force"
                 );
+                crate::util::test::wait_for_discovery_runs("ws_reanalyse").await;
             },
         )
         .await;

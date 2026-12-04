@@ -1411,7 +1411,7 @@ impl CaptureBudgets {
 pub(super) async fn run(
     plan: &Plan,
     timeout: Duration,
-    drain_limit: Duration,
+    drain_windows: super::DrainWindows,
     memory_limit: Option<u64>,
     owner: RunOwner,
 ) -> ShellRunResult {
@@ -1460,7 +1460,8 @@ pub(super) async fn run(
             }
             GroupEnd::TimedOut => {
                 end_group(&tree, &mut members, &mut kill_guard).await;
-                let (stdout, stderr) = collect_stopped(&cancel, &mut readers).await;
+                let (stdout, stderr) =
+                    collect_stopped(&cancel, &mut readers, drain_windows.cancel).await;
                 return ShellRunResult::TimedOut {
                     stdout,
                     stderr,
@@ -1470,7 +1471,8 @@ pub(super) async fn run(
             }
             GroupEnd::MemoryExceeded { used, limit } => {
                 end_group(&tree, &mut members, &mut kill_guard).await;
-                let (stdout, stderr) = collect_stopped(&cancel, &mut readers).await;
+                let (stdout, stderr) =
+                    collect_stopped(&cancel, &mut readers, drain_windows.cancel).await;
                 return ShellRunResult::MemoryExceeded {
                     stdout,
                     stderr,
@@ -1492,7 +1494,7 @@ pub(super) async fn run(
     // Every group ran or was skipped: the run ended on its own, so nothing is killed here and
     // the job is kept rather than closed.
     kill_guard.disarm();
-    let drained = readers.drain(drain_limit).await;
+    let drained = readers.drain(drain_windows.drain).await;
     // The first group of a non-empty plan always runs, and a plan is built from a non-empty
     // line: no status here means a plan nobody built — a failed run, not a panic.
     let Some(status) = reported else {
@@ -1500,7 +1502,7 @@ pub(super) async fn run(
     };
     if drained {
         tree.retain_after_completion();
-        let (stdout, stderr) = readers.collect().await;
+        let (stdout, stderr) = readers.collect(drain_windows.cancel).await;
         return ShellRunResult::Completed {
             stdout,
             stderr,
@@ -1518,9 +1520,12 @@ pub(super) async fn run(
         tree,
         &mut readers,
         &cancel,
-        status,
-        None,
-        start,
+        drain_windows,
+        super::RunEnd {
+            status,
+            scope: None,
+            start,
+        },
     )
     .await
 }
@@ -1859,9 +1864,10 @@ async fn end_group_members(tree: &Tree, members: &mut [MemberRun]) {
 async fn collect_stopped(
     cancel: &tokio_util::sync::CancellationToken,
     readers: &mut Readers,
+    cancel_grace: Duration,
 ) -> (Vec<u8>, Vec<u8>) {
     cancel.cancel();
-    readers.collect().await
+    readers.collect(cancel_grace).await
 }
 
 #[cfg(test)]
@@ -3085,7 +3091,7 @@ mod tests {
         run(
             plan,
             Duration::from_secs(20),
-            Duration::from_secs(5),
+            crate::tools::shell::DrainWindows::with_drain(Duration::from_secs(5)),
             None,
             RunOwner::Agent,
         )
@@ -3381,10 +3387,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_plan_past_its_deadline_is_stopped_and_named() {
+        // 300 ms is far past the member's own `echo`, so what it wrote is collected, and far short
+        // of the 30 s it would sleep.
         let result = run(
             &shell_plan(&[("echo started; sleep 30", Join::First)]),
-            Duration::from_secs(1),
-            Duration::from_secs(5),
+            Duration::from_millis(300),
+            crate::tools::shell::DrainWindows::with_drain(Duration::from_secs(5)),
             None,
             RunOwner::Agent,
         )
@@ -3428,7 +3436,7 @@ mod tests {
                 Join::First,
             )]),
             Duration::from_secs(30),
-            Duration::from_secs(5),
+            crate::tools::shell::DrainWindows::with_drain(Duration::from_secs(5)),
             Some(CEILING),
             RunOwner::Agent,
         )
@@ -3466,7 +3474,7 @@ mod tests {
         let result = run(
             &shell_plan(&[(command.as_str(), Join::First)]),
             Duration::from_secs(20),
-            Duration::from_millis(300),
+            crate::tools::shell::DrainWindows::with_drain(Duration::from_millis(300)),
             None,
             RunOwner::Agent,
         )
@@ -3513,12 +3521,12 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
         let target = dir.join(format!("plan-missing-{}/out.txt", std::process::id()));
         let result = run_plan(&program_plan(&[
-            // A member that would write its marker a third of a second from now: the marker's
+            // A member that would write its marker a fifth of a second from now: the marker's
             // absence is the kill having reached it.
             (
                 &[
                     "-c",
-                    &format!("sleep 0.3; echo done > {}", marker.display()),
+                    &format!("sleep 0.1; echo done > {}", marker.display()),
                 ],
                 &[],
                 Join::First,
@@ -3536,7 +3544,7 @@ mod tests {
             panic!("expected a spawn failure, got {result:?}");
         };
         // Twice the member's own delay: the marker would be there by now had it survived.
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             !marker.exists(),
             "the group's earlier member must be killed, not left running"

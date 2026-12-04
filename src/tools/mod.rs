@@ -2304,7 +2304,10 @@ mod tests {
     async fn a_downscaled_copy_is_labelled_apart_from_the_file_size() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("big.png");
-        let (width, height) = (1536, 2048);
+        // The file's long side is one pixel past the attachment cap and its short side one pixel
+        // under it: the copy lands on the cap and is smaller than the file, which is all the
+        // assertions below read — a larger file only makes the downscale cost more.
+        let (width, height) = (1_023, 1_025);
         tokio::fs::write(&path, crate::util::test::solid_png(width, height))
             .await
             .unwrap();
@@ -2880,10 +2883,12 @@ mod tests {
         ] {
             match case.scenario {
                 BudgetScenario::AggregateLadder => {
-                    const BUDGET: usize = 150_000;
+                    // Well under the fixture's own data URI: past the budget as it stands, and
+                    // reachable by the ladder's first step, which is all the assertions read.
+                    const BUDGET: usize = 40_000;
                     let tmp = TempDir::new().unwrap();
                     let path = tmp.path().join("ref.png");
-                    std::fs::write(&path, crate::util::test::noisy_png(384, 384)).unwrap();
+                    std::fs::write(&path, crate::util::test::noisy_png(192, 192)).unwrap();
                     let mut refs = vec![
                         crate::util::load_reference_image(&path, MAX_REFERENCE_IMAGE_BYTES)
                             .await
@@ -2915,12 +2920,13 @@ mod tests {
                 }
                 BudgetScenario::FallsThroughToSmallerReference => {
                     // When the largest reference's ladder is exhausted, the loop falls through to
-                    // the next-largest.
+                    // the next-largest. The two pictures only have to differ in size and to leave
+                    // the small one a ladder of its own — their pixels are never read.
                     let tmp = TempDir::new().unwrap();
                     let big = tmp.path().join("big.png");
                     let small = tmp.path().join("small.png");
-                    std::fs::write(&big, crate::util::test::noisy_png(512, 512)).unwrap();
-                    std::fs::write(&small, crate::util::test::noisy_png(128, 128)).unwrap();
+                    std::fs::write(&big, crate::util::test::noisy_png(192, 192)).unwrap();
+                    std::fs::write(&small, crate::util::test::noisy_png(64, 64)).unwrap();
                     let mut refs = vec![
                         crate::util::load_reference_image(&big, MAX_REFERENCE_IMAGE_BYTES)
                             .await

@@ -519,12 +519,14 @@ mod tests {
         );
     }
 
-    /// One statement takes at most [`TRIM_BATCH`], so a conversation far past the cap comes down
-    /// over several: what one write's own removal leaves, the sweep's rounds carry to completion.
+    /// One statement takes at most [`TRIM_BATCH`], so a conversation past the cap by more than
+    /// that comes down over several: what one write's own removal leaves, the sweep's rounds carry
+    /// to completion. The backlog is one row past a whole statement, which is all the second round
+    /// needs to be a round.
     #[tokio::test]
     async fn a_backlog_past_one_statement_goes_over_several() {
         const WS: &str = "personal:alice";
-        const OVER: usize = 1_500;
+        const OVER: usize = 1_001;
         let (store, _tmp) = test_setup().await;
 
         seed_rows(&store, WS, CHAT_HISTORY_CAP + OVER).await;

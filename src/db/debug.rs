@@ -1238,11 +1238,11 @@ fn print_usage() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::UnwrapPoison;
 
-    // Every test that lets a read start shares `serial(read_limit)`: a read takes
-    // the process-global read-limit knob, and the read-limit tests below shrink it
-    // to make a read fail at once.
+    // Every test that lets a read start under the process-global read limit shares
+    // `serial(read_limit)`: `read_limit`'s own test moves that knob. A test that holds a
+    // shortened limit for itself does not need the lane — that one is thread-local
+    // (`read_limit::HeldLimit`).
 
     /// The entry names of a store directory — the no-new-files proof for a
     /// read-only open (sorted, so the comparison is order-independent).
@@ -1574,11 +1574,11 @@ mod tests {
     /// walk reaches is counted as failed through its summary rather than silently
     /// skipped. The stack's end-of-read verdict — a read that comes back past the
     /// limit is the limit's failure — is pinned deterministically by
-    /// `run_debug_read_limit_fails_a_read_that_finished_after_it`.
-    #[serial_test::serial(read_limit)]
+    /// `run_debug_read_limit_fails_a_read_that_finished_after_it`. The budget is held for this
+    /// thread alone ([`read_limit::HeldLimit`]).
     #[tokio::test]
     async fn run_debug_read_limit_fails_every_route() {
-        let _env = crate::util::test::set_env_var(read_limit::ENV, Some("0"));
+        let _held = read_limit::HeldLimit::ms(0);
 
         // Direct: the error names the store, the limit and the knob.
         let (_store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
@@ -1649,10 +1649,9 @@ mod tests {
     /// walked table by table with the budget asked between tables, so its
     /// end-of-read verdict is the same check this test pins. `--db all` is where a
     /// spent budget across stores is pinned, by its summary.
-    #[serial_test::serial(read_limit)]
     #[tokio::test]
     async fn run_debug_read_limit_fails_a_read_that_finished_after_it() {
-        let _env = crate::util::test::set_env_var(read_limit::ENV, Some("1"));
+        let _held = read_limit::HeldLimit::ms(read_limit::TEST_LIMIT_MS);
         let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
         // The direct read-only open is a second opener of this file: close the
         // fixture's writing connection first.
@@ -1660,16 +1659,21 @@ mod tests {
         let db_path = dir.path().join("db").join("logs.db");
 
         let budget = Budget::start();
+        // The overrun is the limit plus a margin rather than a number of its own: the
+        // read has to come back past the limit, and how long that is follows from what
+        // the limit is.
+        let overrun = std::time::Duration::from_millis(read_limit::TEST_LIMIT_MS)
+            + std::time::Duration::from_millis(50);
         let read = Read::direct("logs", &budget);
         let err = open_and_run_readonly(read, &db_path, |_read, _io, _db, _path| {
-            std::thread::sleep(std::time::Duration::from_millis(1100));
+            std::thread::sleep(overrun);
             Ok("COUNT(*)\n1\n".to_string())
         })
         .expect_err("a read that finished after the limit must fail");
         let msg = format!("{err:#}");
         assert!(msg.contains("'logs'"), "error must name the store: {msg}");
         assert!(
-            msg.contains("1s read limit"),
+            msg.contains("read limit"),
             "error must name the limit: {msg}"
         );
     }
@@ -1983,17 +1987,17 @@ mod tests {
     /// the live store behind the instance's back. The probe's third state is a
     /// refusal too — a lock file that exists but cannot be opened must never be
     /// read as "no instance is running".
-    #[serial_test::serial(read_limit)]
     #[tokio::test]
     async fn run_debug_refuses_a_held_location_it_cannot_reach() {
-        // One second, not zero: a spent budget is reported as the limit's own
-        // failure without ever reaching the channel, which is a different
+        // A live budget, not a spent one: a spent budget is reported as the limit's
+        // own failure without ever reaching the channel, which is a different
         // sentence — this is about the channel that cannot be reached, so the
-        // retries must still happen, within a second instead of the default.
+        // retries must still happen, within a quarter of a second instead of the
+        // default minute.
         {
-            let _env = crate::util::test::set_env_var(read_limit::ENV, Some("1"));
+            let _held = read_limit::HeldLimit::ms(read_limit::TEST_LIMIT_MS);
             let (_store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
-            let _held = hold_location(dir.path());
+            let _location = hold_location(dir.path());
 
             let err = run_debug_with_args(
                 debug_args(&["--db", "logs", "SELECT COUNT(*) FROM logs"]),
@@ -2027,22 +2031,30 @@ mod tests {
     /// test instead of the suite's tests. Set only by the driver below.
     const WATCHDOG_CHILD_ENV: &str = "MAHBOT_DEBUG_READ_WATCHDOG_CHILD";
 
-    /// The read limit the child runs under: long enough that the timing assertions
-    /// sit nowhere near the handshake's jitter, short enough to keep the test quick.
-    const WATCHDOG_CHILD_LIMIT_SECS: u64 = 1;
+    /// The read limit the child holds for itself (see [`read_limit::HeldLimit`]), in
+    /// milliseconds: long enough that the timing assertion sits nowhere near the handshake's
+    /// jitter, short enough to keep the test quick.
+    const WATCHDOG_CHILD_LIMIT_MS: u64 = 100;
+
+    /// The grace the child's watchdog runs with, in milliseconds (see
+    /// [`read_limit::HeldLimit::with_grace`]): a twentieth of a second, so the cut lands
+    /// clear of the limit without waiting out the production second.
+    const WATCHDOG_CHILD_GRACE_MS: u64 = 50;
 
     /// The grace the watchdog promises, as this test expects it. Spelled out
     /// rather than read from [`read_limit::WATCHDOG_GRACE_SECS`], because a bound
     /// derived from that constant moves with it — a watchdog tuned to cut at
-    /// exactly the limit would still pass. Checked against it below.
+    /// exactly the limit would still pass. Checked against it below, which is what
+    /// pins the production grace: the child runs the shortened one above, so this
+    /// value assertion is the only thing holding the real number.
     const EXPECTED_WATCHDOG_GRACE_SECS: u64 = 1;
 
     /// The child's fallback — the driver's only hang guard: a watchdog that never
     /// fires leaves a child that wakes up, panics and exits 101, which fails the
     /// driver's status assertion instead of hanging the suite. Derived from the
     /// wait it stands in for, so it can never be shorter than it.
-    const WATCHDOG_CHILD_FALLBACK: std::time::Duration = std::time::Duration::from_secs(
-        WATCHDOG_CHILD_LIMIT_SECS + EXPECTED_WATCHDOG_GRACE_SECS + 24,
+    const WATCHDOG_CHILD_FALLBACK: std::time::Duration = std::time::Duration::from_millis(
+        WATCHDOG_CHILD_LIMIT_MS + WATCHDOG_CHILD_GRACE_MS + 24_000,
     );
 
     /// The watchdog is the half of the read limit that does not depend on the read yielding: a read
@@ -2056,17 +2068,17 @@ mod tests {
     /// reaches the test through the spawn itself and through a kill of the child, failing as what
     /// it is. The filter below names [`debug_read_limit_watchdog_child`]; a rename makes the child
     /// run nothing and this driver fail on the status.
+    ///
+    /// The child runs a shortened limit and grace (both are test-binary-only knobs), so the
+    /// production grace is held by the value assertion at the top instead of by waiting the
+    /// second out: what the shortened run proves is that the grace is ADDED to the limit and that
+    /// the watchdog fires at that point, not that the number is one second.
     #[test]
     fn run_debug_read_limit_watchdog_ends_a_wedged_read() {
-        // The child inherits this process's environment, so hold the env lock for
-        // the whole run: `util::test::set_env_var` callers take that same lock,
-        // and a change set at the wrong instant would reach the child.
-        let _env = crate::util::test::env_lock().lock().unwrap_poison();
         assert_eq!(
             read_limit::WATCHDOG_GRACE_SECS,
             EXPECTED_WATCHDOG_GRACE_SECS,
-            "the grace is part of what this test asserts — re-derive the lower bound \
-             before changing it"
+            "the production grace is what this value pins — re-derive it before changing it"
         );
         let exe = std::env::current_exe().expect("test binary path");
         let mut child = std::process::Command::new(exe)
@@ -2076,7 +2088,6 @@ mod tests {
                 "debug_read_limit_watchdog_child",
             ])
             .env(WATCHDOG_CHILD_ENV, "1")
-            .env(read_limit::ENV, WATCHDOG_CHILD_LIMIT_SECS.to_string())
             // `spawn` inherits stdio (only `output` pipes it): the sentence is the
             // evidence, and stdin releases the child.
             .stdin(std::process::Stdio::piped())
@@ -2102,14 +2113,10 @@ mod tests {
             "the watchdog must end the child:\n{text}"
         );
         assert!(text.contains("'logs' was not read"), "got: {text}");
-        assert!(
-            text.contains(&format!("{WATCHDOG_CHILD_LIMIT_SECS}s read limit")),
-            "got: {text}"
-        );
+        assert!(text.contains("read limit"), "got: {text}");
         assert!(text.contains(read_limit::ENV), "got: {text}");
-        let earliest_cut = std::time::Duration::from_secs(
-            WATCHDOG_CHILD_LIMIT_SECS + EXPECTED_WATCHDOG_GRACE_SECS,
-        );
+        let earliest_cut =
+            std::time::Duration::from_millis(WATCHDOG_CHILD_LIMIT_MS + WATCHDOG_CHILD_GRACE_MS);
         assert!(
             started.elapsed() >= earliest_cut,
             "the watchdog must not cut the read before the limit plus its grace \
@@ -2126,6 +2133,8 @@ mod tests {
         if std::env::var_os(WATCHDOG_CHILD_ENV).is_none() {
             return;
         }
+        let _held =
+            read_limit::HeldLimit::ms(WATCHDOG_CHILD_LIMIT_MS).with_grace(WATCHDOG_CHILD_GRACE_MS);
         // Released by the driver before its clock starts (see there). EOF — run by
         // hand — only means no clock is waiting on this process.
         let mut release = [0u8];

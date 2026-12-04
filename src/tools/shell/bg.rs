@@ -64,6 +64,10 @@ const WAITER_POLL: Duration = Duration::from_millis(50);
 /// Grace between SIGTERM and SIGKILL in the two-stage stop.
 #[cfg_attr(not(unix), expect(dead_code))] // only the Unix two-stage stop has a grace
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// The knob [`Timings::production`] reads — an operator's override of the stop grace, in whole
+/// seconds ([`crate::util::env_duration_secs`]'s rule). Named once so a rename cannot leave the
+/// override silently unread.
+const STOP_GRACE_ENV: &str = "MAHBOT_BG_STOP_GRACE_SECS";
 /// How long `stop()` waits for the waiter to append the exit annotation after the SIGKILL.
 const STOP_ANNOTATION_WAIT: Duration = Duration::from_secs(2);
 /// Output-file name attempts before giving up (create_new never overwrites).
@@ -84,13 +88,64 @@ pub(crate) enum StopResult {
 /// tool-batch context carries only an `Arc` handle.
 pub(crate) struct BackgroundSessions {
     inner: std::sync::Mutex<HashMap<PathBuf, SessionEntry>>,
+    /// The windows this registry spends.
+    timings: Timings,
+}
+
+/// The two windows a launch and a stop spend: how long a launch waits for a synchronous failure,
+/// and the grace between SIGTERM and SIGKILL. A test shortens them, so the same launch failure and
+/// the same escalation are staged without waiting out the production windows. The exit-annotation
+/// wait is not one of these: [`stop_annotation_wait`] reads it directly.
+#[derive(Clone, Copy)]
+pub(super) struct Timings {
+    /// How long [`probe_command`] waits for the command to exit with a launch-failure status.
+    pub(super) launch_probe: Duration,
+    /// Grace between SIGTERM and SIGKILL in the two-stage stop.
+    #[cfg_attr(not(unix), expect(dead_code))] // only the Unix two-stage stop has a grace
+    pub(super) stop_grace: Duration,
+}
+
+impl Timings {
+    /// What production spends: [`LAUNCH_PROBE`] and [`STOP_GRACE`], the latter still honouring the
+    /// [`STOP_GRACE_ENV`] override every build has read since the two-stage stop existed.
+    ///
+    /// Read here, once per registry, rather than per stop: the process environment does not change
+    /// under a running product, so the two are the same number.
+    pub(super) fn production() -> Timings {
+        Timings {
+            launch_probe: LAUNCH_PROBE,
+            stop_grace: crate::util::env_duration_secs(STOP_GRACE_ENV, STOP_GRACE.as_secs()),
+        }
+    }
 }
 
 impl Default for BackgroundSessions {
     fn default() -> Self {
         Self {
             inner: std::sync::Mutex::new(HashMap::new()),
+            timings: Timings::production(),
         }
+    }
+}
+
+#[cfg(test)]
+impl BackgroundSessions {
+    /// A registry spending `timings` instead of the production windows — for a test that stages a
+    /// launch failure or a two-stage stop.
+    pub(super) fn with_timings(timings: Timings) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(HashMap::new()),
+            timings,
+        }
+    }
+
+    /// A registry whose launch probe is short — what these cases do not assert. The pair that
+    /// stages the probe window itself keeps [`Timings::production`].
+    pub(super) fn with_short_probe() -> Arc<Self> {
+        Arc::new(Self::with_timings(Timings {
+            launch_probe: Duration::from_millis(50),
+            ..Timings::production()
+        }))
     }
 }
 
@@ -249,7 +304,7 @@ impl BackgroundSessions {
 
         // The 126/127 detection is Unix-shell-specific — cmd.exe exits 1 for a missing command,
         // so a failed launch there surfaces as a session whose file holds the cmd.exe error.
-        let early_status = match probe_command(&mut cmd_child).await {
+        let early_status = match probe_command(&mut cmd_child, self.timings.launch_probe).await {
             Ok(Some(status)) if matches!(status.code(), Some(126 | 127)) => {
                 let prefix = read_output_prefix(&output_path, FAILURE_OUTPUT_PREFIX_BYTES);
                 #[cfg(unix)]
@@ -318,7 +373,7 @@ impl BackgroundSessions {
                 return Ok(StopResult::AlreadyFinished);
             }
             super::kill_process_group(pgid, libc::SIGTERM);
-            tokio::time::sleep(stop_grace()).await;
+            tokio::time::sleep(self.timings.stop_grace).await;
             // Re-check `finished` before the second stage: a command that died during the grace has
             // already set it, and the watcher (whose PID is the PGID) is about to exit — its PID
             // could be recycled before the SIGKILL lands.
@@ -568,13 +623,8 @@ fn make_lifeline_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::O
     })
 }
 
-/// Grace between SIGTERM and SIGKILL in the two-stage stop. Env-overridable for tests.
-#[cfg_attr(not(unix), expect(dead_code))]
-fn stop_grace() -> Duration {
-    crate::util::env_duration_secs("MAHBOT_BG_STOP_GRACE_SECS", STOP_GRACE.as_secs())
-}
-
-/// How long `stop()` waits for the exit annotation after the kill. Env-overridable for tests.
+/// How long `stop()` waits for the exit annotation after the kill, env-overridable and pinned by
+/// value in the pin test below.
 fn stop_annotation_wait() -> Duration {
     crate::util::env_duration_secs(
         "MAHBOT_BG_ANNOTATION_WAIT_SECS",
@@ -632,12 +682,13 @@ pub(super) fn is_output_file(path: &Path) -> bool {
             .is_some_and(|dir| dir == OUTPUT_DIR_NAME)
 }
 
-/// Bounded early-exit probe: `Ok(Some(status))` = the command exited within the window (already
+/// Bounded early-exit probe: `Ok(Some(status))` = the command exited within `probe` (already
 /// reaped); `Ok(None)` = still running after it.
 async fn probe_command(
     cmd_child: &mut tokio::process::Child,
+    probe: Duration,
 ) -> Result<Option<std::process::ExitStatus>, String> {
-    let deadline = Instant::now() + LAUNCH_PROBE;
+    let deadline = Instant::now() + probe;
     loop {
         match cmd_child.try_wait() {
             Ok(Some(status)) => return Ok(Some(status)),
@@ -701,7 +752,6 @@ async fn wait_for_finished(finished: &AtomicBool, bound: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::test::set_env_var;
     use crate::workspace::test_ws;
     use tempfile::TempDir;
 
@@ -732,6 +782,19 @@ mod tests {
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
+    }
+
+    /// The windows production spends, and the knob the stop grace reads: an operator's override of
+    /// it, pinned by name so a rename cannot leave it silently unread.
+    #[test]
+    fn the_production_windows_are_the_ones_a_launch_and_a_stop_rely_on() {
+        assert_eq!(
+            Timings::production().launch_probe,
+            Duration::from_millis(250)
+        );
+        assert_eq!(Timings::production().stop_grace, Duration::from_secs(5));
+        assert_eq!(stop_annotation_wait(), Duration::from_secs(2));
+        assert_eq!(STOP_GRACE_ENV, "MAHBOT_BG_STOP_GRACE_SECS");
     }
 
     fn read_file(path: &Path) -> String {
@@ -808,7 +871,7 @@ mod tests {
         for case in cases {
             let dir = TempDir::new().expect("tempdir");
             let ws = test_ws(dir.path());
-            let sessions = Arc::new(BackgroundSessions::default());
+            let sessions = BackgroundSessions::with_short_probe();
 
             let path = launch_command(&sessions, ws.as_path(), case.command)
                 .await
@@ -841,15 +904,15 @@ mod tests {
     async fn launch_running_has_no_annotation_until_exit() {
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
-        let sessions = Arc::new(BackgroundSessions::default());
+        let sessions = BackgroundSessions::with_short_probe();
 
         let path = launch_command(&sessions, ws.as_path(), "sleep 0.7")
             .await
             .expect("launch succeeds");
 
         // Still running shortly after launch: no annotation, not finished.
-        // The 250 ms launch probe elapses first, so the 50 ms check must land
-        // before the 700 ms command exits (400 ms margin).
+        // The short launch probe elapses first, so the 50 ms check must land
+        // before the 700 ms command exits (550 ms margin).
         tokio::time::sleep(Duration::from_millis(50)).await;
         let out = read_file(&path);
         assert!(!out.contains("[exit status:"), "output before exit: {out}");
@@ -876,13 +939,14 @@ mod tests {
     // The 126/127 launch-failure probe is Unix-shell-specific (cmd.exe exits 1
     // for these cases); both tests are Unix-gated. Each is a synchronous launch
     // error naming the shell's own exit code, and no session or output file is
-    // left behind.
+    // left behind. These two are the pair that stages the production probe
+    // window itself ([`Timings::production`]).
     #[cfg(unix)]
     #[tokio::test]
     async fn launch_failure_command_not_found_errors() {
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
-        let sessions = Arc::new(BackgroundSessions::default());
+        let sessions = Arc::new(BackgroundSessions::with_timings(Timings::production()));
 
         let err = launch_command(&sessions, ws.as_path(), "definitely_not_a_command_xyz_123")
             .await
@@ -904,7 +968,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
-        let sessions = Arc::new(BackgroundSessions::default());
+        let sessions = Arc::new(BackgroundSessions::with_timings(Timings::production()));
 
         // A non-executable script invoked directly → sh exits 126.
         let script = dir.path().join("not-exec.sh");
@@ -927,11 +991,13 @@ mod tests {
     #[tokio::test]
     async fn stop_kills_running_session() {
         // Grace 0: SIGTERM and SIGKILL land back-to-back — the test does not
-        // need to wait out the default 5s grace.
-        let _env = set_env_var("MAHBOT_BG_STOP_GRACE_SECS", Some("0"));
+        // need to wait out the production grace.
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
-        let sessions = Arc::new(BackgroundSessions::default());
+        let sessions = Arc::new(BackgroundSessions::with_timings(Timings {
+            stop_grace: Duration::ZERO,
+            ..Timings::production()
+        }));
 
         let path = launch_command(&sessions, ws.as_path(), LONG_RUNNING)
             .await
@@ -965,16 +1031,21 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_grace_skips_sigkill_after_early_exit() {
-        // Short grace so the test does not wait out the default 5s; long
-        // enough (1s) that the 0.5s command exits well inside the window and
-        // well after the 250ms launch probe.
-        let _env = set_env_var("MAHBOT_BG_STOP_GRACE_SECS", Some("1"));
+        // A 50 ms launch probe, so the stop begins well before the command
+        // exits, and a 700 ms grace, so the command that exits on its own
+        // ~200 ms into it is a clean stop — the post-grace SIGKILL is skipped
+        // (via the re-checked `finished` flag), so there is no recycled-PGID
+        // risk and no misleading kill(-pgid) failure warning. The margin past
+        // the exit is the waiter's own 50 ms poll several times over.
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
-        let sessions = Arc::new(BackgroundSessions::default());
+        let sessions = Arc::new(BackgroundSessions::with_timings(Timings {
+            launch_probe: Duration::from_millis(50),
+            stop_grace: Duration::from_millis(700),
+        }));
 
-        // Traps SIGTERM (ignores it), exits 0 on its own after ~0.5s.
-        let path = launch_command(&sessions, ws.as_path(), "trap '' TERM; sleep 0.5; exit 0")
+        // Traps SIGTERM (ignores it), exits 0 on its own after ~0.2s.
+        let path = launch_command(&sessions, ws.as_path(), "trap '' TERM; sleep 0.2; exit 0")
             .await
             .expect("launch succeeds");
 
@@ -999,7 +1070,7 @@ mod tests {
     async fn stop_already_finished_is_noop() {
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
-        let sessions = Arc::new(BackgroundSessions::default());
+        let sessions = BackgroundSessions::with_short_probe();
 
         let path = launch_command(&sessions, ws.as_path(), "echo quick")
             .await
@@ -1015,7 +1086,7 @@ mod tests {
     #[tokio::test]
     async fn stop_unknown_path_errors() {
         let dir = TempDir::new().expect("tempdir");
-        let sessions = Arc::new(BackgroundSessions::default());
+        let sessions = BackgroundSessions::with_short_probe();
 
         let err = sessions
             .stop(&dir.path().join(".agent/bg_0000.out"))
@@ -1031,7 +1102,7 @@ mod tests {
     async fn terminate_all_kills_running_sessions() {
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
-        let sessions = Arc::new(BackgroundSessions::default());
+        let sessions = BackgroundSessions::with_short_probe();
 
         let p1 = launch_command(&sessions, ws.as_path(), LONG_RUNNING)
             .await
@@ -1063,7 +1134,7 @@ mod tests {
     async fn watchdog_kills_group_when_write_end_closes() {
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
-        let sessions = Arc::new(BackgroundSessions::default());
+        let sessions = BackgroundSessions::with_short_probe();
 
         let path = launch_command(&sessions, ws.as_path(), "sleep 30")
             .await
@@ -1103,7 +1174,7 @@ mod tests {
     async fn stray_grandchild_killed_when_command_exits() {
         let dir = TempDir::new().expect("tempdir");
         let ws = test_ws(dir.path());
-        let sessions = Arc::new(BackgroundSessions::default());
+        let sessions = BackgroundSessions::with_short_probe();
         let pid_file = dir.path().join("stray.pid");
         let cmd = format!("sleep 5 & echo $! > {}", pid_file.display());
 

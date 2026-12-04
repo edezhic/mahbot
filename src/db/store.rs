@@ -387,8 +387,8 @@ mod tests {
             .await
             .expect("open store");
         let conn = db
-            .connect_with(Duration::from_secs(1))
-            .expect("connect with a one-second limit");
+            .connect_with(Duration::from_millis(100))
+            .expect("connect with a short limit");
 
         conn.execute("CREATE TABLE big (x INTEGER)", ())
             .await
@@ -398,7 +398,9 @@ mod tests {
             .expect("seed a row");
 
         // A recursive count to a hundred million is a statement the engine cannot finish inside
-        // a second: the limit cuts it as it runs, and `next` is where the cut surfaces.
+        // a tenth of a second — the engine holds the limit in milliseconds, so a sub-second one is
+        // honoured as given (only the env knob clamps to a whole second) — and `next` is where the
+        // cut surfaces.
         let mut cut = conn
             .query(&format!("{HEAVY}SELECT COUNT(*) FROM c"), ())
             .expect("prepare the heavy statement");

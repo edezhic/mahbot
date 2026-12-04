@@ -159,6 +159,10 @@ const MAX_SHELL_TIMEOUT_SECS: u64 = 3600;
 /// Default bound on the post-exit output drain (seconds). Output still not at EOF past it means a
 /// leftover process holds a capture pipe — [`leftover_result`]'s case to end and report.
 const DEFAULT_OUTPUT_DRAIN_TIMEOUT_SECS: u64 = 10;
+/// The knob [`output_drain_timeout`] reads — an operator's override of the drain bound, in whole
+/// seconds ([`crate::util::env_duration_secs`]'s rule). Named once so a rename cannot leave the
+/// override silently unread.
+const DRAIN_ENV: &str = "MAHBOT_SHELL_DRAIN_TIMEOUT_SECS";
 /// Grace for pipe readers to return buffered partial output after a process-group kill, and the
 /// bound within which a stopped leftover's pipes must close ([`stop_leftover`]): past it the stop
 /// is taken not to have happened.
@@ -1095,10 +1099,11 @@ impl Readers {
     }
 
     /// The run's output: every reader's bytes, in reader order. A reader that has not finished gets
-    /// the cancellation grace ([`DRAIN_CANCEL_GRACE`]): the run's processes are gone by now, so the
-    /// bound is for whatever leftover holder still has a pipe.
-    async fn collect(&mut self) -> (Vec<u8>, Vec<u8>) {
-        futures_util::future::join_all(self.readers.iter_mut().map(Reader::finish)).await;
+    /// `grace` ([`DRAIN_CANCEL_GRACE`]): the run's processes are gone by now, so the bound is for
+    /// whatever leftover holder still has a pipe.
+    async fn collect(&mut self, grace: Duration) -> (Vec<u8>, Vec<u8>) {
+        futures_util::future::join_all(self.readers.iter_mut().map(|reader| reader.finish(grace)))
+            .await;
         self.take()
     }
 
@@ -1167,16 +1172,12 @@ impl Reader {
 
     /// Wait for whatever the reader still holds — immediately when it already finished, else the
     /// cancellation grace for one whose pipe a leftover process still keeps open.
-    async fn finish(&mut self) {
+    async fn finish(&mut self, grace: Duration) {
         match std::mem::replace(&mut self.task, ReaderTask::Done) {
             ReaderTask::Done => {}
             ReaderTask::Reading(handle) => {
-                await_pipe_reader_with_cancellation_timeout(
-                    handle,
-                    self.stream.label(),
-                    DRAIN_CANCEL_GRACE,
-                )
-                .await;
+                await_pipe_reader_with_cancellation_timeout(handle, self.stream.label(), grace)
+                    .await;
             }
         }
     }
@@ -1204,14 +1205,40 @@ async fn await_pipe_reader_with_cancellation_timeout(
     }
 }
 
+/// The two windows a run spends on a leftover: how long output must reach EOF after the command
+/// exits ([`output_drain_timeout`]), and how long a stopped leftover's capture pipes get to close
+/// ([`DRAIN_CANCEL_GRACE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainWindows {
+    drain: Duration,
+    cancel: Duration,
+}
+
+impl DrainWindows {
+    /// What production spends: the drain bound the env tunes, and the fixed cancel grace.
+    fn production() -> Self {
+        Self {
+            drain: output_drain_timeout(),
+            cancel: DRAIN_CANCEL_GRACE,
+        }
+    }
+
+    /// Production's cancel grace with a shortened drain bound — what a test staging a detected
+    /// leftover spends when the drain bound is its subject.
+    #[cfg(test)]
+    fn with_drain(drain: Duration) -> Self {
+        Self {
+            drain,
+            cancel: DRAIN_CANCEL_GRACE,
+        }
+    }
+}
+
 /// Output-drain bound for [`run_command_with_timeout`]: after the main command exits, remaining
 /// output must drain within this bound. Overridable via env for tuning; tests pass explicit
 /// durations.
 fn output_drain_timeout() -> Duration {
-    crate::util::env_duration_secs(
-        "MAHBOT_SHELL_DRAIN_TIMEOUT_SECS",
-        DEFAULT_OUTPUT_DRAIN_TIMEOUT_SECS,
-    )
+    crate::util::env_duration_secs(DRAIN_ENV, DEFAULT_OUTPUT_DRAIN_TIMEOUT_SECS)
 }
 
 /// Signal the process group of a spawned shell (PGID == the child PID after `process_group(0)` in
@@ -1391,17 +1418,51 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Wire the child's two pipes to the run's two capture readers: one budget per stream, each pipe
+/// read up to [`SHELL_PIPE_READ_CAP`] — the cap it always had, and the split a plan run gives its
+/// two streams too ([`CaptureBudget`]). `spill` keeps the complete output when the caller needs it.
+fn capture_streams(
+    child: &mut tokio::process::Child,
+    spill: Option<CompleteOutput>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Readers {
+    // The caller set `Stdio::piped()`, so the handles are always present.
+    let stdout_pipe = child.stdout.take().expect("stdout piped");
+    let stderr_pipe = child.stderr.take().expect("stderr piped");
+    let mut readers = Readers::default();
+    readers.push(
+        Captured::Stdout,
+        TeeReader {
+            pipe: stdout_pipe,
+            output: spill.clone(),
+        },
+        CaptureBudget::new(SHELL_PIPE_READ_CAP),
+        cancel.clone(),
+    );
+    readers.push(
+        Captured::Stderr,
+        TeeReader {
+            pipe: stderr_pipe,
+            output: spill,
+        },
+        CaptureBudget::new(SHELL_PIPE_READ_CAP),
+        cancel.clone(),
+    );
+    readers
+}
+
 /// Spawn `cmd`, read stdout/stderr concurrently, and enforce `timeout` when the run has one (`None`
 /// for an operation whose length is its own). After the main process exits, remaining output must
-/// drain within `drain_limit` — a leftover holding the pipes open would block EOF forever — so a
-/// leftover is abandoned work: the tree is ended at the detection and `leftovers` decides the rest
+/// drain within `drain_windows`' post-exit bound ([`DrainWindows::drain`]) — a leftover holding the
+/// pipes open would block EOF forever — so a leftover is abandoned work: the tree is ended at the
+/// detection, given [`DrainWindows::cancel`] to close its pipes, and `leftovers` decides the rest
 /// (an agent's command stopped and judged by its own status, a program run ended at once and judged
 /// by the status it had). The tree is sampled for resident memory ([`mem`]), and `spill` keeps the
 /// complete output when a caller needs it.
 async fn run_command_with_timeout(
     cmd: &mut tokio::process::Command,
     timeout: Option<Duration>,
-    drain_limit: Duration,
+    drain_windows: DrainWindows,
     memory_limit: Option<u64>,
     owner: RunOwner,
     leftovers: LeftoverPolicy,
@@ -1427,32 +1488,8 @@ async fn run_command_with_timeout(
     // orphan the run's tree. Disarmed on every path where the child is reaped or the tree is handed
     // on.
     let mut kill_guard = KillOnDrop::new(tree.clone());
-    // Stdio::piped() was set above, so the handles are always present.
-    let stdout_pipe = child.stdout.take().expect("stdout piped");
-    let stderr_pipe = child.stderr.take().expect("stderr piped");
-
     let cancel = tokio_util::sync::CancellationToken::new();
-    // One budget per stream here: each pipe is read up to `SHELL_PIPE_READ_CAP`, the cap it always
-    // had — the split a plan run gives its two streams too ([`CaptureBudget`]).
-    let mut readers = Readers::default();
-    readers.push(
-        Captured::Stdout,
-        TeeReader {
-            pipe: stdout_pipe,
-            output: spill.clone(),
-        },
-        CaptureBudget::new(SHELL_PIPE_READ_CAP),
-        cancel.clone(),
-    );
-    readers.push(
-        Captured::Stderr,
-        TeeReader {
-            pipe: stderr_pipe,
-            output: spill,
-        },
-        CaptureBudget::new(SHELL_PIPE_READ_CAP),
-        cancel.clone(),
-    );
+    let mut readers = capture_streams(&mut child, spill, &cancel);
 
     match await_run_end(&mut child, timeout, memory_limit, pid).await {
         WaitOutcome::Exited(Ok(status)) => {
@@ -1462,11 +1499,11 @@ async fn run_command_with_timeout(
             kill_guard.disarm();
             // Child exited naturally — drain the rest with a bound: a leftover that inherited the
             // pipes prevents EOF, and without the bound the drain would hang the tool forever.
-            if readers.drain(drain_limit).await {
+            if readers.drain(drain_windows.drain).await {
                 // The run ended on its own — not a stop, so nothing is killed here and the job is
                 // kept rather than closed (`tree`).
                 tree.retain_after_completion();
-                let (stdout, stderr) = readers.collect().await;
+                let (stdout, stderr) = readers.collect(drain_windows.cancel).await;
                 ShellRunResult::Completed {
                     stdout,
                     stderr,
@@ -1474,13 +1511,32 @@ async fn run_command_with_timeout(
                     elapsed: start.elapsed(),
                 }
             } else {
-                leftover_result(leftovers, tree, &mut readers, &cancel, status, pid, start).await
+                leftover_result(
+                    leftovers,
+                    tree,
+                    &mut readers,
+                    &cancel,
+                    drain_windows,
+                    RunEnd {
+                        status,
+                        scope: pid,
+                        start,
+                    },
+                )
+                .await
             }
         }
         WaitOutcome::Exited(Err(e)) => ShellRunResult::SpawnFailed(e),
         WaitOutcome::TimedOut => {
-            let (stdout, stderr) =
-                stop_and_collect(&mut child, &tree, &mut kill_guard, &cancel, &mut readers).await;
+            let (stdout, stderr) = stop_and_collect(
+                &mut child,
+                &tree,
+                &mut kill_guard,
+                &cancel,
+                &mut readers,
+                drain_windows.cancel,
+            )
+            .await;
             ShellRunResult::TimedOut {
                 stdout,
                 stderr,
@@ -1489,8 +1545,15 @@ async fn run_command_with_timeout(
             }
         }
         WaitOutcome::MemoryExceeded { used, limit } => {
-            let (stdout, stderr) =
-                stop_and_collect(&mut child, &tree, &mut kill_guard, &cancel, &mut readers).await;
+            let (stdout, stderr) = stop_and_collect(
+                &mut child,
+                &tree,
+                &mut kill_guard,
+                &cancel,
+                &mut readers,
+                drain_windows.cancel,
+            )
+            .await;
             ShellRunResult::MemoryExceeded {
                 stdout,
                 stderr,
@@ -1547,6 +1610,7 @@ async fn stop_and_collect(
     kill_guard: &mut KillOnDrop,
     cancel: &tokio_util::sync::CancellationToken,
     readers: &mut Readers,
+    cancel_grace: Duration,
 ) -> (Vec<u8>, Vec<u8>) {
     let _ = child.start_kill();
     tree.terminate();
@@ -1557,7 +1621,7 @@ async fn stop_and_collect(
 
     // Give readers the grace window to notice cancellation and return their buffers; a reader that
     // misses it (a grandchild keeping the pipe open) still reports what it had buffered.
-    readers.collect().await
+    readers.collect(cancel_grace).await
 }
 
 /// End the process a finished run left holding its output channel, and say whether that took.
@@ -1579,6 +1643,15 @@ async fn stop_leftover(tree: Tree, readers: &mut Readers, grace: Duration) -> bo
     false
 }
 
+/// What a run had already produced when a leftover was detected: the status it exited with, the
+/// process-group id a residual report names (`None` for a plan run, whose members are one group
+/// each), and when the run started.
+struct RunEnd {
+    status: std::process::ExitStatus,
+    scope: Option<u32>,
+    start: std::time::Instant,
+}
+
 /// What a finished run reports when a leftover held a capture pipe past the drain bound
 /// ([`LeftoverPolicy`]) — the single shaping both runners (the single-child one and [`plan`]) end
 /// on, so the two cannot drift apart.
@@ -1588,49 +1661,48 @@ async fn stop_leftover(tree: Tree, readers: &mut Readers, grace: Duration) -> bo
 /// residual case keeps its note and log-store record. A program run ends its tree, cancels its
 /// readers and carries the partial output (finished readers keep theirs — a completed JoinHandle
 /// must not be re-awaited) with the status the run had already produced — never a verdict the
-/// leftover invented.
+/// leftover invented. `windows.cancel` is what a stopped command's pipes get to close.
 async fn leftover_result(
     leftovers: LeftoverPolicy,
     tree: Tree,
     readers: &mut Readers,
     cancel: &tokio_util::sync::CancellationToken,
-    status: std::process::ExitStatus,
-    scope: Option<u32>,
-    start: std::time::Instant,
+    windows: DrainWindows,
+    end: RunEnd,
 ) -> ShellRunResult {
     match leftovers {
         LeftoverPolicy::Command => {
             let (stdout, stderr) = readers.take();
-            if stop_leftover(tree, readers, DRAIN_CANCEL_GRACE).await {
+            if stop_leftover(tree, readers, windows.cancel).await {
                 tracing::debug!(
-                    ?scope,
+                    ?end.scope,
                     "stopped a process the command left holding its output channel"
                 );
                 ShellRunResult::Completed {
                     stdout,
                     stderr,
-                    status,
-                    elapsed: start.elapsed(),
+                    status: end.status,
+                    elapsed: end.start.elapsed(),
                 }
             } else {
                 ShellRunResult::ExitedWithLeftovers {
                     stdout,
                     stderr,
-                    status,
-                    scope,
-                    elapsed: start.elapsed(),
+                    status: end.status,
+                    scope: end.scope,
+                    elapsed: end.start.elapsed(),
                 }
             }
         }
         LeftoverPolicy::Program => {
             tree.terminate();
             cancel.cancel();
-            let (stdout, stderr) = readers.collect().await;
+            let (stdout, stderr) = readers.collect(windows.cancel).await;
             ShellRunResult::EndedWithLeftovers {
                 stdout,
                 stderr,
-                status,
-                elapsed: start.elapsed(),
+                status: end.status,
+                elapsed: end.start.elapsed(),
             }
         }
     }
@@ -1773,7 +1845,7 @@ async fn run_bounded_within(
     run_command_with_timeout(
         &mut cmd,
         timeout,
-        output_drain_timeout(),
+        DrainWindows::production(),
         mem::default_limit(),
         owner,
         LeftoverPolicy::Program,
@@ -2227,6 +2299,10 @@ pub struct ShellTool {
     /// Return the command's own output instead of the profile-formatted reading — see
     /// [`Self::unfiltered`].
     unfiltered: bool,
+    /// A test's short stand-in for the two windows a run spends on a leftover
+    /// ([`DrainWindows::production`] otherwise) — [`Self::with_windows`] is the only way to set
+    /// one, so production always spends the real windows.
+    windows: Option<DrainWindows>,
 }
 
 impl ShellTool {
@@ -2235,7 +2311,23 @@ impl ShellTool {
         Self {
             mode,
             unfiltered: false,
+            windows: None,
         }
+    }
+
+    /// This instance with both leftover windows shortened — a test that stages a leftover the run
+    /// detects and stops, without waiting out the production bounds.
+    #[cfg(test)]
+    #[must_use]
+    fn with_windows(mut self, windows: DrainWindows) -> Self {
+        self.windows = Some(windows);
+        self
+    }
+
+    /// The two windows a run of this instance spends on a leftover — production's unless a test
+    /// shortened them.
+    fn leftover_windows(&self) -> DrainWindows {
+        self.windows.unwrap_or_else(DrainWindows::production)
     }
 
     /// Return the command's own output instead of the profile's formatted, budget-bounded reading:
@@ -2482,7 +2574,7 @@ impl ShellTool {
                 s.min(MAX_SHELL_TIMEOUT_SECS)
             });
         let timeout = Duration::from_secs(timeout_secs);
-        let drain_limit = output_drain_timeout();
+        let drain_windows = self.leftover_windows();
 
         // A produced rewrite is executed by the plan its analysis was rendered with, because a call
         // of this service's own image is the runner's to make ([`plan`]): the members it spawns are
@@ -2531,7 +2623,7 @@ impl ShellTool {
             plan::run(
                 plan_run,
                 timeout,
-                drain_limit,
+                drain_windows,
                 mem::default_limit(),
                 RunOwner::Agent,
             )
@@ -2541,7 +2633,7 @@ impl ShellTool {
             run_command_with_timeout(
                 &mut cmd,
                 Some(timeout),
-                drain_limit,
+                drain_windows,
                 mem::default_limit(),
                 RunOwner::Agent,
                 LeftoverPolicy::Command,
@@ -2610,7 +2702,7 @@ impl ShellTool {
                 run_command_with_timeout(
                     &mut original,
                     Some(timeout),
-                    drain_limit,
+                    drain_windows,
                     mem::default_limit(),
                     RunOwner::Agent,
                     LeftoverPolicy::Command,
@@ -4657,6 +4749,31 @@ mod tests {
     use crate::util::test::wait_for_death;
     use crate::util::test::{assert_contains_not_contains, set_env_var};
 
+    /// The leftover windows a tool-level case stages a detected-and-stopped leftover under: long
+    /// enough for the readers to take what the command wrote and for a stopped tree's pipes to
+    /// close, short enough that the case costs milliseconds rather than the production bounds.
+    #[cfg(unix)]
+    fn short_leftover_windows() -> DrainWindows {
+        DrainWindows {
+            drain: Duration::from_millis(250),
+            cancel: Duration::from_millis(250),
+        }
+    }
+
+    /// The two windows production spends on a leftover, and the knob the drain bound reads: an
+    /// operator's override of it, pinned by name so a rename cannot leave it silently unread.
+    #[test]
+    fn the_leftover_windows_are_the_ones_production_spends() {
+        assert_eq!(
+            DrainWindows::production(),
+            DrainWindows {
+                drain: Duration::from_secs(10),
+                cancel: Duration::from_secs(2),
+            }
+        );
+        assert_eq!(DRAIN_ENV, "MAHBOT_SHELL_DRAIN_TIMEOUT_SECS");
+    }
+
     // Table-driven helper: a case carries its own assertions (contains, not_contains, eq) and a
     // descriptive name, so a failure shows exactly which scenario broke.
 
@@ -5789,7 +5906,7 @@ mod tests {
     async fn background_launch_via_tool_registers_session_and_read_tool_reads_output() {
         let tmp = TempDir::new().expect("tempdir");
         let ws = test_ws(tmp.path());
-        let sessions = std::sync::Arc::new(BackgroundSessions::default());
+        let sessions = BackgroundSessions::with_short_probe();
 
         let output = execute_with_bg_registry(
             &ShellTool::new(ShellMode::Full),
@@ -5837,10 +5954,14 @@ mod tests {
 
     #[tokio::test]
     async fn background_stop_via_tool() {
-        let _env = set_env_var("MAHBOT_BG_STOP_GRACE_SECS", Some("0"));
         let tmp = TempDir::new().expect("tempdir");
         let ws = test_ws(tmp.path());
-        let sessions = std::sync::Arc::new(BackgroundSessions::default());
+        // Grace 0: SIGTERM and SIGKILL land back-to-back — the tool's stop is what is under test,
+        // not the grace it spends.
+        let sessions = std::sync::Arc::new(BackgroundSessions::with_timings(bg::Timings {
+            launch_probe: Duration::from_millis(50),
+            stop_grace: Duration::ZERO,
+        }));
         let tool = ShellTool::new(ShellMode::Full);
 
         let launch_out = execute_with_bg_registry(
@@ -5958,7 +6079,7 @@ mod tests {
         let result = run_command_with_timeout(
             &mut cmd,
             Some(Duration::from_secs(30)),
-            Duration::from_secs(5),
+            DrainWindows::with_drain(Duration::from_secs(5)),
             Some(CEILING),
             RunOwner::Agent,
             LeftoverPolicy::Command,
@@ -6013,8 +6134,8 @@ mod tests {
 
         let result = run_command_with_timeout(
             &mut cmd,
-            Some(Duration::from_secs(1)),
-            Duration::from_secs(5),
+            Some(Duration::from_millis(500)),
+            DrainWindows::with_drain(Duration::from_secs(5)),
             mem::default_limit(),
             RunOwner::Agent,
             LeftoverPolicy::Command,
@@ -6037,13 +6158,14 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let (pid_path, mut cmd) = run_with_backgrounded_sleep(&dir);
 
-        // The timeout drops the run's future, exactly as an aborted task does.
+        // The timeout drops the run's future, exactly as an aborted task does. The run cannot have
+        // ended by then: its drain bound is 5 s and a backgrounded sleep holds the pipe.
         let dropped = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_millis(300),
             run_command_with_timeout(
                 &mut cmd,
                 Some(Duration::from_secs(30)),
-                Duration::from_secs(5),
+                DrainWindows::with_drain(Duration::from_secs(5)),
                 mem::default_limit(),
                 RunOwner::Agent,
                 LeftoverPolicy::Command,
@@ -6077,7 +6199,7 @@ mod tests {
         let result = run_command_with_timeout(
             &mut cmd,
             Some(Duration::from_secs(30)),
-            Duration::from_millis(150),
+            DrainWindows::with_drain(Duration::from_millis(150)),
             mem::default_limit(),
             RunOwner::Agent,
             LeftoverPolicy::Command,
@@ -6117,7 +6239,7 @@ mod tests {
         let result = run_command_with_timeout(
             &mut cmd,
             Some(Duration::from_secs(30)),
-            Duration::from_secs(5),
+            DrainWindows::with_drain(Duration::from_secs(5)),
             mem::default_limit(),
             RunOwner::Agent,
             LeftoverPolicy::Command,
@@ -6150,7 +6272,7 @@ mod tests {
         let result = run_command_with_timeout(
             &mut cmd,
             Some(Duration::from_secs(30)),
-            Duration::from_millis(150),
+            DrainWindows::with_drain(Duration::from_millis(150)),
             mem::default_limit(),
             RunOwner::Agent,
             LeftoverPolicy::Command,
@@ -6204,7 +6326,7 @@ mod tests {
         let result = run_command_with_timeout(
             &mut cmd,
             Some(Duration::from_secs(30)),
-            Duration::from_millis(150),
+            DrainWindows::with_drain(Duration::from_millis(150)),
             mem::default_limit(),
             RunOwner::Agent,
             LeftoverPolicy::Program,
@@ -6275,11 +6397,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_command_whose_leftover_was_stopped_is_a_plain_success() {
-        let _env = set_env_var("MAHBOT_SHELL_DRAIN_TIMEOUT_SECS", Some("1"));
         let tmp = TempDir::new().expect("tempdir");
         let ws = test_ws(tmp.path());
 
         let (output, code) = ShellTool::new(ShellMode::Full)
+            .with_windows(short_leftover_windows())
             .execute_with_status(&ws, json!({"command": "echo out; sleep 5 &"}))
             .await
             .expect("a completed command is not a tool error");
@@ -6303,12 +6425,12 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_leftover_that_escaped_the_tree_keeps_the_note() {
-        let _env = set_env_var("MAHBOT_SHELL_DRAIN_TIMEOUT_SECS", Some("1"));
         let tmp = TempDir::new().expect("tempdir");
         let ws = test_ws(tmp.path());
         let pid_path = tmp.path().join("leftover.pid");
 
         let result = ShellTool::new(ShellMode::Full)
+            .with_windows(short_leftover_windows())
             .execute_with_status(
                 &ws,
                 json!({"command": format!(
@@ -6366,10 +6488,10 @@ mod tests {
             "the seam records a shell row"
         );
 
-        let _env = set_env_var("MAHBOT_SHELL_DRAIN_TIMEOUT_SECS", Some("1"));
         let tmp = TempDir::new().expect("tempdir");
         let ws = test_ws(tmp.path());
         ShellTool::new(ShellMode::Full)
+            .with_windows(short_leftover_windows())
             .execute_with_status(&ws, json!({"command": "echo out; sleep 5 &"}))
             .await
             .expect("a completed command is not a tool error");
@@ -6403,8 +6525,8 @@ mod tests {
     #[tokio::test]
     async fn a_stop_takes_only_when_the_channel_closes() {
         // Both cases below pay the grace — one waiting for it to pass — and how long it is is not
-        // what either asserts.
-        let grace = Duration::from_secs(1);
+        // what either asserts: 250 ms is far past the 50 ms the closing writer needs.
+        let grace = Duration::from_millis(250);
         let cancel = tokio_util::sync::CancellationToken::new();
 
         // Nothing holds this pipe's write end past the grace: EOF arrives, so the stop took.

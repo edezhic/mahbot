@@ -379,7 +379,9 @@ pub(crate) fn spawn_drainer(conn: Connection) {
 /// deleted before it was ever processed.
 static DRAIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<()> {
+/// One drain pass: at most [`DRAIN_BATCH`] captured rows, pruned as they are delivered. The count
+/// of rows the pass took is the caller's signal that the record is not yet empty.
+pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
     let _drain_guard = DRAIN_LOCK.lock().await;
     let rows = conn
         .upkeep()
@@ -395,8 +397,9 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<()> {
         )
         .await?;
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    let consumed = rows.len();
     // Cache table_info per batch for multi-row transactions.
     let mut infos: HashMap<String, TableInfo> = HashMap::new();
     // Tables with at least one broadcast subscriber, so decode can be skipped (and the row pruned)
@@ -476,7 +479,7 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<()> {
         )
         .await?;
     }
-    Ok(())
+    Ok(consumed)
 }
 
 async fn decode_row(

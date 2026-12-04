@@ -1509,12 +1509,11 @@ mod tests {
     /// client must fail at once and must not even open an exchange. A zero wait is
     /// not an immediate failure on its own — the timer's own first poll can let a
     /// fast answer through — so the only deterministic reading of the smallest
-    /// limit is to refuse before anything is sent. `serial(read_limit)`: this
-    /// shrinks the read limit, so it must not overlap another test that reads the knob.
-    #[serial_test::serial(read_limit)]
+    /// limit is to refuse before anything is sent. The limit is held for this
+    /// thread alone ([`crate::db::read_limit::HeldLimit`]).
     #[tokio::test]
     async fn a_spent_budget_never_reaches_the_instance() {
-        let _env = crate::util::test::set_env_var(crate::db::read_limit::ENV, Some("0"));
+        let _held = crate::db::read_limit::HeldLimit::ms(0);
         let dir = tempfile::TempDir::new().expect("temp dir for the socket");
         let (server, stop, accepted) = test_listener(dir.path(), None);
 
@@ -1551,17 +1550,18 @@ mod tests {
     /// A service that is slow but alive answers inside the limit: the wait
     /// follows the command's own budget, so an instance that is merely occupied
     /// is waited out instead of being cut off as an unreachable channel — the
-    /// wrong diagnosis the fixed channel-wide bound produced. `serial(read_limit)`:
-    /// this shrinks the read limit, so it must not overlap another test that reads
-    /// the knob.
-    #[serial_test::serial(read_limit)]
+    /// wrong diagnosis the fixed channel-wide bound produced. The limit is held
+    /// for this thread alone ([`crate::db::read_limit::HeldLimit`]).
     #[tokio::test]
     async fn a_slow_but_alive_instance_answers_inside_the_read_limit() {
-        let _env = crate::util::test::set_env_var(crate::db::read_limit::ENV, Some("5"));
+        let _held = crate::db::read_limit::HeldLimit::ms(5_000);
         let dir = tempfile::TempDir::new().expect("temp dir for the socket");
+        // Occupied for a fraction of the limit: any delay proves the client waits for
+        // an answer instead of cutting the channel, and this one keeps the test
+        // quick.
         let (server, stop, _accepted) = test_listener(
             dir.path(),
-            Some((Duration::from_millis(700), counted_answer())),
+            Some((Duration::from_millis(150), counted_answer())),
         );
 
         let budget = crate::db::read_limit::Budget::start();
@@ -1589,12 +1589,12 @@ mod tests {
     /// never sent again: the instance has it, so a second copy would run the
     /// same work twice.
     ///
-    /// `serial(read_limit)`: this shrinks the read limit, so it must not overlap
-    /// another test that reads the knob.
-    #[serial_test::serial(read_limit)]
+    /// The quarter of a second it runs under is held for this thread alone
+    /// ([`crate::db::read_limit::HeldLimit`]), so it shares no lane with the tests
+    /// that move the process-global knob.
     #[tokio::test]
     async fn a_query_a_silent_instance_took_fails_with_the_read_limit_and_is_not_resent() {
-        let _env = crate::util::test::set_env_var(crate::db::read_limit::ENV, Some("1"));
+        let _held = crate::db::read_limit::HeldLimit::ms(crate::db::read_limit::TEST_LIMIT_MS);
         let dir = tempfile::TempDir::new().expect("temp dir for the socket");
         let (server, stop, accepted) = test_listener(dir.path(), None);
 
@@ -1615,7 +1615,7 @@ mod tests {
             "the failure names the target: {text}"
         );
         assert!(
-            text.contains("1s read limit"),
+            text.contains("read limit"),
             "the failure names the limit: {text}"
         );
         assert!(
@@ -1638,15 +1638,15 @@ mod tests {
 
     /// The same limit bounds the SYNCHRONOUS client `bench-openrouter` resolves its config through:
     /// a query the instance took and never answered fails with the limit's own wording — never as
-    /// an unreachable channel — and is never sent again. `serial(read_limit)`: this shrinks the
-    /// knob. Unix only: the sync client's end here is its socket timeout, and named pipes carry
-    /// none — on Windows only the read-limit watchdog would end a wedged exchange, and a test
-    /// binary disarms it, so this test could never finish there.
+    /// an unreachable channel — and is never sent again. Its shortened limit is held for this
+    /// thread alone ([`crate::db::read_limit::HeldLimit`]). Unix only: the sync client's end here
+    /// is its socket timeout, and named pipes carry none — on Windows only the read-limit watchdog
+    /// would end a wedged exchange, and a test binary disarms it, so this test could never finish
+    /// there.
     #[cfg(unix)]
-    #[serial_test::serial(read_limit)]
     #[test]
     fn a_silent_instance_fails_the_sync_config_read_with_the_read_limit() {
-        let _env = crate::util::test::set_env_var(crate::db::read_limit::ENV, Some("1"));
+        let _held = crate::db::read_limit::HeldLimit::ms(crate::db::read_limit::TEST_LIMIT_MS);
         let dir = tempfile::TempDir::new().expect("temp dir for the socket");
         let (server, stop, accepted) = test_listener(dir.path(), None);
 
@@ -1666,7 +1666,7 @@ mod tests {
             "the failure names the target: {text}"
         );
         assert!(
-            text.contains("1s read limit"),
+            text.contains("read limit"),
             "the failure names the limit: {text}"
         );
         assert!(

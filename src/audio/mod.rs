@@ -299,8 +299,8 @@ mod tests {
     /// inputs live outside the crate, and cargo never fetches the published `alsa-sys` at all — this
     /// repository patches it out — so a fresh clone skips here and the digest above is what still
     /// holds. `vendor/alsa-sys-dlopen/regenerate.sh` is the same proof by hand, anywhere the inputs
-    /// are; the two lines below mirror its invocation, so a third input is a third edit there and
-    /// here.
+    /// are; the two lines below mirror its invocation — same inputs, same edition — so a third input
+    /// is a third edit there and here.
     #[test]
     fn the_recipe_reproduces_the_frozen_surface() {
         let Some((generated, _)) = shim() else {
@@ -316,7 +316,10 @@ mod tests {
         let recipe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("vendor/alsa-sys-dlopen/regenerate.rs");
         let compiled = std::process::Command::new("rustc")
-            .args(["--edition", "2021", "-O", "-o"])
+            // `regenerate.sh` compiles the same recipe with `-O`; the optimization level cannot
+            // change the bytes a text transform writes, and without it the recipe compiles in a
+            // third of the time.
+            .args(["--edition", "2021", "-o"])
             .arg(&transform)
             .arg(&recipe)
             .output();

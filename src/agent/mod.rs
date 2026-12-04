@@ -2613,10 +2613,16 @@ pub(crate) struct RoundOpts {
 
 /// Fail-open bound on the leader-stagger wait — a safety cap, not the expected wait
 /// (first calls take ~4-6 s). Overridable via env for tuning, like
-/// [`crate::tools::analyze::round_timeout`].
+/// [`crate::tools::analyze::round_timeout`]; tests use [`crate::util::test::stagger_wait`]
+/// instead, since the pipeline tests that need it hold the store lock and must not take the
+/// env lock.
 const DEFAULT_STAGGER_WAIT_SECS: u64 = 8;
 
 fn leader_stagger_wait() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(wait) = crate::util::test::stagger_wait_override() {
+        return wait;
+    }
     crate::util::env_duration_secs("MAHBOT_STAGGER_WAIT_SECS", DEFAULT_STAGGER_WAIT_SECS)
 }
 
@@ -3695,12 +3701,27 @@ mod tests {
         );
     }
 
+    /// The stagger bound is the safety cap a leader's slow first call is held to: eight seconds,
+    /// and the env override an operator tunes it with. Every test that needs a shorter bound uses
+    /// [`crate::util::test::stagger_wait`], so nothing else exercises this value.
+    #[test]
+    #[serial_test::serial(provider, drain)] // the leader-stagger override is process-global
+    fn the_stagger_bound_is_eight_seconds_and_reads_its_env() {
+        assert!(
+            crate::util::test::stagger_wait_override().is_none(),
+            "another test's override is still installed"
+        );
+        assert_eq!(leader_stagger_wait(), std::time::Duration::from_secs(8));
+        let _env = crate::util::test::set_env_var("MAHBOT_STAGGER_WAIT_SECS", Some("3"));
+        assert_eq!(leader_stagger_wait(), std::time::Duration::from_secs(3));
+    }
+
     /// Fail-open: a leader that never fires its signal (stuck first call)
     /// still releases the followers after the bounded wait — the round never hangs.
     #[tokio::test]
+    #[serial_test::serial(provider, drain)] // the leader-stagger override is process-global
     async fn spawn_staggered_round_leader_timeout_fail_open() {
-        // 0 → immediate timeout (deliberate test seam, see env_duration_secs).
-        let _guard = crate::util::test::set_env_var("MAHBOT_STAGGER_WAIT_SECS", Some("0"));
+        let _guard = crate::util::test::stagger_wait(std::time::Duration::ZERO);
         let handles = crate::agent::spawn_staggered_round(
             (0..2)
                 .map(|i| {

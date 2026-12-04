@@ -2386,12 +2386,15 @@ mod tests {
             ws.as_path(),
             std::path::Path::new("/bin/sh"),
             &["-c".to_string(), "echo started; sleep 30".to_string()],
-            Duration::from_secs(1),
+            // A fifth of a second against a thirty-second program: the ceiling is what stops the
+            // run either way, and the assertion below only needs the run to still be alive when it
+            // fires.
+            Duration::from_millis(200),
         )
         .await;
         assert!(
             stopped.timed_out(),
-            "the one-second ceiling must stop the run"
+            "the fifth-of-a-second ceiling must stop the run"
         );
         settle_trigger_attempt(
             &automation,

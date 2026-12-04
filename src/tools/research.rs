@@ -4323,6 +4323,7 @@ mod tests {
     /// `ResearchExit::Cancelled` (distinct from Aborted) — before synthesis, no LLM calls, no
     /// answer. The durable lifecycle is covered by research_cancel.rs tests.
     #[tokio::test]
+    #[serial_test::serial(drain)] // the drain flag is process-global, and an active drain outranks a cancel
     async fn cancelled_run_exits_cancelled_at_stage_boundary() {
         crate::util::test::init_management_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/test_ws_research_cancel_boundary");
@@ -5561,6 +5562,7 @@ mod tests {
     /// The answer is never empty: a run whose allowance was spent before round 1 still names what
     /// it could not settle — the plan's unsettled directions — and refers to the detail file.
     #[tokio::test]
+    #[serial_test::serial(provider, drain)] // the fake provider and the drain flag are process-global
     async fn exhausted_run_still_delivers_an_answer_naming_the_unsettled_directions() {
         crate::util::test::init_management_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/test_ws_research_exhausted");

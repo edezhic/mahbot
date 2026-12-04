@@ -4,10 +4,9 @@
 //! a listener is built over the fake Bot API.
 
 use super::NAME;
-use super::group::QUIET_WINDOW;
 use super::tests::{
-    FakeTelegram, OBSERVABLE_TIMEOUT, channel, next_message, test_store, test_text_update,
-    test_update, until,
+    FakeTelegram, OBSERVABLE_TIMEOUT, channel, next_message, no_release_bound, test_store,
+    test_text_update, test_update, until,
 };
 use crate::channels::lifecycle::{hand_over_listener, retire_listener, stop_listeners};
 use crate::channels::{Channel, ChannelMessage};
@@ -52,7 +51,7 @@ async fn a_token_change_hands_over_what_the_replaced_listener_held_once() {
     })
     .await;
     assert!(
-        tokio::time::timeout(QUIET_WINDOW * 2, rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "a recovered event must be handed on exactly once"
@@ -272,7 +271,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
     // the negative wait is the shape the property takes: `probe` must not come true.
     let save_listeners = [&first_channel, &second_channel, &third_channel];
     assert!(
-        tokio::time::timeout(QUIET_WINDOW * 2, async {
+        tokio::time::timeout(no_release_bound(), async {
             while !save_listeners.iter().any(|listener| listener.running()) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -319,7 +318,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         !carried.contains(&"hello"),
         "the event the replaced frame handed on must not reach the listener that came last: {carried:?}"
     );
-    let handed_on_twice = tokio::time::timeout(QUIET_WINDOW * 2, rx_third.recv()).await;
+    let handed_on_twice = tokio::time::timeout(no_release_bound(), rx_third.recv()).await;
     assert!(
         handed_on_twice.is_err(),
         "the event the replaced frame handed on was handled a second time"
@@ -329,7 +328,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         (&mut rx_first, "the first save's channel"),
         (&mut rx_second, "the second save's channel"),
     ] {
-        while let Ok(Some(msg)) = tokio::time::timeout(QUIET_WINDOW * 2, rx.recv()).await {
+        while let Ok(Some(msg)) = tokio::time::timeout(no_release_bound(), rx.recv()).await {
             let carried: Vec<&str> = std::iter::once(msg.content.as_str())
                 .chain(msg.parts.iter().map(|part| part.content.as_str()))
                 .collect();

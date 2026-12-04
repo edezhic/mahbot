@@ -289,8 +289,17 @@ fn build_argv(
 /// declared chrome-side deadline and the recovery policy, the caller's args with the global
 /// flags folded in, pipe stdout and stderr per the flags, and kill-on-drop. A bounded call that
 /// hits its deadline reports [`CliRun::TimedOut`]; a spawn IO error becomes
-/// [`CliRun::SpawnFailure`].
+/// [`CliRun::SpawnFailure`]. The post-exit collection runs under [`PIPE_DRAIN_GRACE`] — see
+/// [`spawn_cli_with_drain_grace`].
 pub(crate) async fn spawn_cli(spec: CliSpawn<'_>) -> CliRun {
+    spawn_cli_with_drain_grace(spec, PIPE_DRAIN_GRACE).await
+}
+
+/// [`spawn_cli`] with the post-exit drain grace as a parameter, so the test that waits one out
+/// runs it in a fraction of a second instead of two. Every production call site goes through
+/// [`spawn_cli`] and therefore the constant; nothing else may choose the grace, because it is what
+/// bounds how long a leftover holder can hold a call.
+async fn spawn_cli_with_drain_grace(spec: CliSpawn<'_>, drain_grace: Duration) -> CliRun {
     let mut cmd = Command::new(spec.path);
     #[cfg(windows)]
     cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
@@ -321,14 +330,15 @@ pub(crate) async fn spawn_cli(spec: CliSpawn<'_>) -> CliRun {
     }
     cmd.kill_on_drop(spec.cancel_kills);
 
-    run_child(&mut cmd, spec.input, spec.timeout).await
+    run_child(&mut cmd, spec.input, spec.timeout, drain_grace).await
 }
 
 /// Spawn `cmd`, wait for its exit under `timeout`, and collect its output. The child's EXIT
 /// decides the call, not pipe EOF (see the module doc): two reader tasks drain the pipes, the
 /// child is waited concurrently, and once it has exited — with both readers already running,
-/// so the grace measures a genuinely pending pipe — each reader is given
-/// [`PIPE_DRAIN_GRACE`], renewed while bytes keep arriving and capped by [`PIPE_DRAIN_MAX`].
+/// so the grace measures a genuinely pending pipe — each reader is given `drain_grace`
+/// ([`PIPE_DRAIN_GRACE`] on every production call), renewed while bytes keep arriving and capped
+/// by [`PIPE_DRAIN_MAX`].
 /// Both streams share ONE window, so a leftover holding both pipes costs one bounded window.
 ///
 /// Each reader is handed to the bounded retained-channel set
@@ -336,7 +346,12 @@ pub(crate) async fn spawn_cli(spec: CliSpawn<'_>) -> CliRun {
 /// reader always belongs to a call that has already returned: the leftover is never blocked
 /// by a full pipe nor faulted by a closed read end, so the call is reported with a leftover
 /// holder rather than turned into a timeout.
-async fn run_child(cmd: &mut Command, input: Option<Vec<u8>>, deadline: Duration) -> CliRun {
+async fn run_child(
+    cmd: &mut Command,
+    input: Option<Vec<u8>>,
+    deadline: Duration,
+    drain_grace: Duration,
+) -> CliRun {
     let Ok(mut child) = cmd.spawn() else {
         return CliRun::SpawnFailure;
     };
@@ -354,10 +369,10 @@ async fn run_child(cmd: &mut Command, input: Option<Vec<u8>>, deadline: Duration
     // The post-exit grace must measure a genuinely pending pipe, never a reader the runtime
     // has not polled yet — that would report a leftover with a truncated envelope.
     if let Some(drain) = stdout.as_ref() {
-        drain.started().await;
+        drain.started(drain_grace).await;
     }
     if let Some(drain) = stderr.as_ref() {
-        drain.started().await;
+        drain.started(drain_grace).await;
     }
 
     // The deadline bounds the CHILD's lifetime only. Collecting the bytes is a separate step:
@@ -374,8 +389,8 @@ async fn run_child(cmd: &mut Command, input: Option<Vec<u8>>, deadline: Duration
     // the last bytes of a closing pipe, and a pipe a leftover keeps open is reported rather
     // than waited for. Both streams share ONE window ([`tokio::join!`]).
     let (stdout_held, stderr_held) = tokio::join!(
-        held_after_exit(stdout.as_ref()),
-        held_after_exit(stderr.as_ref())
+        held_after_exit(stdout.as_ref(), drain_grace),
+        held_after_exit(stderr.as_ref(), drain_grace)
     );
     let leftover_pipes = stdout_held || stderr_held;
     let truncated = [stdout.as_ref(), stderr.as_ref()]
@@ -401,16 +416,16 @@ async fn run_child(cmd: &mut Command, input: Option<Vec<u8>>, deadline: Duration
 /// Whether the pipe of `drain` is still held after the child exited; `false` for a stream that
 /// was nulled. A free function so both streams can be awaited together in one
 /// [`tokio::join!`], which bounds the whole post-exit collection by one [`PIPE_DRAIN_MAX`].
-async fn held_after_exit(drain: Option<&PipeDrain>) -> bool {
+async fn held_after_exit(drain: Option<&PipeDrain>, drain_grace: Duration) -> bool {
     match drain {
-        Some(drain) => drain.held_after_exit().await,
+        Some(drain) => drain.held_after_exit(drain_grace).await,
         None => false,
     }
 }
 
 /// How long a finished call's output pipes are given to deliver their last bytes before a
 /// leftover holder is reported — and the bound on waiting for a freshly spawned reader to be
-/// polled at all.
+/// polled at all. This is the grace every production call runs under ([`spawn_cli`]).
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Ceiling on the post-exit collection: ONE window covering BOTH pipes, renewed while bytes
@@ -504,11 +519,11 @@ impl PipeDrain {
     }
 
     /// Wait until the reader task has actually been polled: a grace measured before that would
-    /// count a reader the runtime had not reached as a pending pipe. Bounded by
-    /// [`PIPE_DRAIN_GRACE`]; when it expires the pipe is treated as pending, so the call is
-    /// reported with a leftover holder rather than hanging on a reader never reached.
-    async fn started(&self) {
-        let _ = tokio::time::timeout(PIPE_DRAIN_GRACE, self.started.notified()).await;
+    /// count a reader the runtime had not reached as a pending pipe. Bounded by `drain_grace`;
+    /// when it expires the pipe is treated as pending, so the call is reported with a leftover
+    /// holder rather than hanging on a reader never reached.
+    async fn started(&self, drain_grace: Duration) {
+        let _ = tokio::time::timeout(drain_grace, self.started.notified()).await;
     }
 
     /// Wait out the post-exit grace and report whether a thing that OUTLIVED the command still
@@ -520,17 +535,17 @@ impl PipeDrain {
     /// while bytes keep arriving, capped by [`PIPE_DRAIN_MAX`]; when that cap ends the
     /// collection while bytes were still arriving the buffer may be cut mid-envelope, so the
     /// cap case is also reported as the product's own cut-off ([`PipeDrain::truncated`]).
-    async fn held_after_exit(&self) -> bool {
+    async fn held_after_exit(&self, drain_grace: Duration) -> bool {
         let mut last = self.bytes();
         let mut waited = Duration::ZERO;
         loop {
-            if tokio::time::timeout(PIPE_DRAIN_GRACE, self.finished.notified())
+            if tokio::time::timeout(drain_grace, self.finished.notified())
                 .await
                 .is_ok()
             {
                 return false;
             }
-            waited = waited.saturating_add(PIPE_DRAIN_GRACE);
+            waited = waited.saturating_add(drain_grace);
             let now = self.bytes();
             if now == last {
                 return true;
@@ -607,6 +622,13 @@ mod tests {
         cmd.as_std()
             .get_envs()
             .any(|(k, v)| v.is_none() && k == std::ffi::OsStr::new(key))
+    }
+
+    /// The post-exit windows production spends.
+    #[test]
+    fn the_production_drain_windows_are_the_ones_a_call_spends() {
+        assert_eq!(PIPE_DRAIN_GRACE, Duration::from_secs(2));
+        assert_eq!(PIPE_DRAIN_MAX, Duration::from_secs(10));
     }
 
     /// Whether the command says nothing about `key`, leaving whatever the parent has inherited.
@@ -821,35 +843,60 @@ mod tests {
     }
 
     /// The child's exit decides the call: a process it leaves behind holding the output channel
-    /// must not turn a finished command into a timeout.
+    /// must not turn a finished command into a timeout. The grace for the leftover half is a
+    /// fraction of the production [`PIPE_DRAIN_GRACE`] — what the test proves is that a holder
+    /// still open when the grace expires is reported and the exit still decides, not that the grace
+    /// is two seconds.
     #[cfg(unix)]
     #[tokio::test]
     async fn child_exit_decides_the_call_when_a_leftover_holds_the_pipe() {
-        // `sh` exits as soon as the script ends; the background `sleep` inherits stdout and
-        // keeps the pipe open past the drain grace.
-        let run = spawn_cli(CliSpawn {
-            path: Path::new("/bin/sh"),
-            args: &["-c", "sleep 5 & echo answered"],
-            session: None,
-            browser: None,
-            profile_window: ProfileWindow::Internal,
-            json: true,
-            capture_stderr: true,
-            cancel_kills: true,
-            input: None,
-            timeout: Duration::from_secs(10),
-            chrome_side: Duration::from_secs(8),
-            recovery: CliRecovery::Suppressed,
-        })
+        const GRACE: Duration = Duration::from_millis(100);
+        // `sh` exits as soon as the script ends; the background `sleep` inherits stdout and keeps
+        // the pipe open past the drain grace. It outlives the call by far, so its pid comes back on
+        // stderr and the test kills it — a test must not leave a process of its own behind.
+        let run = spawn_cli_with_drain_grace(
+            CliSpawn {
+                path: Path::new("/bin/sh"),
+                args: &["-c", "sleep 30 & echo \"leftover=$!\" >&2; echo answered"],
+                session: None,
+                browser: None,
+                profile_window: ProfileWindow::Internal,
+                json: true,
+                capture_stderr: true,
+                cancel_kills: true,
+                input: None,
+                timeout: Duration::from_secs(10),
+                chrome_side: Duration::from_secs(8),
+                recovery: CliRecovery::Suppressed,
+            },
+            GRACE,
+        )
         .await;
         let CliRun::Output(out) = run else {
             panic!("expected output");
         };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let leftover = stderr
+            .trim()
+            .strip_prefix("leftover=")
+            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+            .unwrap_or_else(|| panic!("the leftover's pid must come back on stderr: {stderr}"));
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "answered");
         assert!(out.leftover_pipes, "the background sleep holds the channel");
+        // SAFETY: a plain signal to a child of this process that the call left behind, still
+        // inside the thirty seconds it was started for.
+        let killed = unsafe { libc::kill(leftover, libc::SIGKILL) };
+        assert_eq!(
+            killed,
+            0,
+            "the leftover holder must be cleaned up: {}",
+            std::io::Error::last_os_error()
+        );
 
-        // With no leftover the grace is not consumed and nothing is reported.
+        // With no leftover the pipe closes and the grace is never consumed, so this half runs
+        // under the production grace: a short one would only make a slow reader look like a
+        // leftover.
         let run = spawn_cli(CliSpawn {
             path: Path::new("/bin/sh"),
             args: &["-c", "echo answered"],

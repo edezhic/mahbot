@@ -3136,6 +3136,9 @@ async fn cancel_requested_engineer_goes_to_cancelled() {
 #[tokio::test]
 async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
     let _guard = STORE_LOCK.lock().await;
+    // The pause lands while the leader's first call is in flight, so the followers would wait
+    // out the whole production stagger bound. A short one keeps the round's shape.
+    let _stagger = crate::util::test::stagger_wait(std::time::Duration::from_millis(50));
     init_management_test_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/pause_resume_ws", "pause_resume_ws").await;
@@ -3237,6 +3240,9 @@ async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
 #[tokio::test]
 async fn a_round_dispatched_onto_a_paused_workspace_stops_before_it_runs() {
     let _guard = STORE_LOCK.lock().await;
+    // The freeze is read at the round's own start, so the followers would wait out the whole
+    // production stagger bound before it could reach them. A short one keeps the round's shape.
+    let _stagger = crate::util::test::stagger_wait(std::time::Duration::from_millis(50));
     init_management_test_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/freeze_while_paused_ws", "freeze_while_paused_ws").await;
@@ -3700,7 +3706,7 @@ async fn a_paused_pending_workspace_is_still_picked_up_for_its_first_discovery()
 ///
 /// The pending pickup runs ahead of that gate (it starts the discovery itself), and no provider is
 /// configured in tests, so a `Pending` row here keeps its status.
-#[serial_test::serial(provider, drain)]
+#[serial_test::serial(provider, drain, config_persist)] // reads the process-global provider configuration
 #[tokio::test]
 async fn unsettled_or_frozen_workspace_skips_claims_and_dispatch() {
     let _guard = STORE_LOCK.lock().await;

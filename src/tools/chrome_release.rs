@@ -2099,6 +2099,16 @@ mod tests {
         swap_release_settings(settings);
     }
 
+    /// Age every queued record's eligibility past now: what a pass sees once a hold or a boot grace
+    /// has elapsed, reached the way this module reaches every other elapse — by back-dating the
+    /// stored instant rather than sleeping the window out.
+    fn spend_eligibility() {
+        let now = Instant::now();
+        for record in pending_releases().lock().unwrap_poison().iter_mut() {
+            record.next_attempt_at = now;
+        }
+    }
+
     fn record_file_names(path: &Path) -> Vec<String> {
         let json = fs::read_to_string(path).expect("record file");
         let mut names: Vec<String> = serde_json::from_str::<Vec<PersistedRunRelease>>(&json)
@@ -2151,22 +2161,28 @@ mod tests {
                 .enumerate()
                 .map(|(i, (name, _))| format!("group {} {name}", 10 + index(i))),
         );
-        fs::write(path, lines.join("\n")).expect("write browser state");
+        // A trailing newline matters: the stub reads this file with `read` loops, and `read`
+        // reports EOF without setting the last line when the file does not end in one.
+        fs::write(path, format!("{}\n", lines.join("\n"))).expect("write browser state");
     }
 
-    /// The stub `chrome-use` itself: answers the extension protocol from `state`, records argv to
-    /// `log`, and takes its behaviour from `mode`: `refuse` (structured error, never the
-    /// extension's own refusal sentence), `remove-sentence` (`tabs.remove` fails with that
-    /// sentence), `remove-transient` (the same, never reaching the browser), `silent`, `keep`
-    /// (answers and leaves its tabs open), `amnesia-once`, `garbled-answer`, `stop-refused`,
-    /// `no-extension`, `disabled-extension`, and `ledger-unreadable` (a crafted shape whose status
-    /// reads as no extension while the group query still answers, reaching the door-less fallback;
-    /// its `session stop` refuses one name).
-    #[expect(clippy::too_many_lines)] // one shell script, one stub: the modes are read against each other
-    fn stub_script(log: &Path, mode: &Path, state: &Path, mark: &Path) -> String {
+    /// The stub `chrome-use` itself: answers the extension protocol from the `state.json` beside
+    /// it, records argv to the `log` beside it, and takes its behaviour from the `mode` beside it:
+    /// `refuse` (structured error, never the extension's own refusal sentence), `remove-sentence`
+    /// (`tabs.remove` fails with that sentence), `remove-transient` (the same, never reaching the
+    /// browser), `silent`, `keep` (answers and leaves its tabs open), `amnesia-once`,
+    /// `garbled-answer`, `stop-refused`, `no-extension`, `disabled-extension`, and
+    /// `ledger-unreadable` (a crafted shape whose status reads as no extension while the group
+    /// query still answers, reaching the door-less fallback; its `session stop` refuses one name).
+    ///
+    /// It finds those files through its own `$0`, so its text is the same for every guard — see
+    /// [`stub_template`] for why that text is written once and linked.
+    fn stub_script() -> &'static str {
         r#"#!/bin/sh
-printf '%s\n' "$*" >> __LOG__
-mode="$(cat __MODE__)"
+dir=${0%/*}
+printf '%s\n' "$*" >> "$dir/log"
+mode=""
+IFS= read -r mode < "$dir/mode"
 case "$mode" in
   refuse) printf '%s' '{"success":false,"error":"the browser extension refused"}'; exit 1 ;;
   silent) exec sleep 5 ;;
@@ -2217,17 +2233,40 @@ case "$mode" in
 esac
 case "$*" in
   "extension call tabGroups.query"*)
-    printf '{"success":true,"data":{"result":[%s]}}' "$(sed -n 's/^group \([0-9]*\) \(.*\)$/{"id":\1,"title":"\2"}/p' __STATE__ | paste -sd, -)" ;;
+    # The group list, built by a `read` loop rather than `sed | paste`: a fork is a few
+    # milliseconds here and this branch runs on every close pass.
+    printf '{"success":true,"data":{"result":['
+    sep=""
+    while read -r kind id title; do
+      [ "$kind" = group ] || continue
+      printf '%s{"id":%s,"title":"%s"}' "$sep" "$id" "$title"
+      sep=","
+    done < "$dir/state.json"
+    printf ']}}' ;;
   "extension call tabs.query"*)
-    printf '{"success":true,"data":{"result":[%s]}}' "$(sed -n 's/^tab \([0-9]*\) \([0-9-]*\) .*/{"id":\1,"groupId":\2}/p' __STATE__ | paste -sd, -)" ;;
+    printf '{"success":true,"data":{"result":['
+    sep=""
+    while read -r kind id group owned; do
+      [ "$kind" = tab ] && [ -n "$owned" ] || continue
+      printf '%s{"id":%s,"groupId":%s}' "$sep" "$id" "$group"
+      sep=","
+    done < "$dir/state.json"
+    printf ']}}' ;;
   "extension state"*)
     # `amnesia-once` answers the first ledger read with an empty one — the shape a
     # swallowed storage read takes, which reads exactly like a ledger that lost its tabs.
-    if [ "$mode" = amnesia-once ] && [ ! -e __MARK__ ]; then
-      : > __MARK__
+    if [ "$mode" = amnesia-once ] && [ ! -e "$dir/mark" ]; then
+      : > "$dir/mark"
       printf '%s' '{"success":true,"data":{"ownedTabs":[]}}'
     else
-      printf '{"success":true,"data":{"ownedTabs":[%s]}}' "$(awk '$1=="tab" && $4=="1"{printf "%s%s", (o?",":""), $2; o=1}' __STATE__)"
+      printf '{"success":true,"data":{"ownedTabs":['
+      sep=""
+      while read -r kind id group owned; do
+        [ "$kind" = tab ] && [ "$owned" = 1 ] || continue
+        printf '%s%s' "$sep" "$id"
+        sep=","
+      done < "$dir/state.json"
+      printf ']}}'
     fi ;;
   "extension status"*)
     printf '%s' '{"success":true,"data":{"installed":true,"liveExtensionVersion":"0.5.25","chromeExtension":{"version":"0.5.25"}}}' ;;
@@ -2253,22 +2292,42 @@ case "$*" in
       printf '%s' "{\"success\":false,\"error\":\"relay isn't connected\"}"
       exit 1
     fi
-    ids="$(printf '%s' "$4" | tr -d '[]' | tr ',' ' ')"
+    # The ids arrive as a JSON array; the brackets go and the commas become field separators.
+    ids=$(printf '%s' "$4" | tr -d '[]' | tr ',' ' ')
     # The real door refuses the WHOLE call unless every id is one it holds, so a
     # wrong or foreign id must fail the call here too.
     for id in $ids; do
-      awk -v id="$id" '$1=="tab" && $2==id && $4=="1"{found=1} END{exit !found}' __STATE__ \
-        || { printf '%s' '{"success":false,"error":"tab '"$id"' is not owned by this relay"}'; exit 1; }
+      found=""
+      while read -r kind tid _tgroup towned; do
+        [ "$kind" = tab ] && [ "$tid" = "$id" ] && [ "$towned" = 1 ] && found=1
+      done < "$dir/state.json"
+      [ -n "$found" ] || { printf '%s' '{"success":false,"error":"tab '"$id"' is not owned by this relay"}'; exit 1; }
     done
     # `keep` is the browser that answers and leaves its own tabs open anyway. Otherwise
     # exactly the tabs asked for go, and nothing else: a close that asks for too few — or
     # for a held tab of another session's group — must leave the browser changed
     # accordingly, so a test can catch it. A group whose last tab went no longer exists.
+    # One rewrite of the state file, not a `sed` per id plus an `awk`: the surviving groups
+    # are collected first, then every line is reprinted except the dropped tabs and the
+    # groups left without one.
     if [ "$mode" != keep ]; then
-      for id in $ids; do
-        sed "/^tab $id /d" __STATE__ > __STATE__.new && mv __STATE__.new __STATE__
-      done
-      awk 'NR==FNR{if ($1=="tab") live[$3]=1; next} $1=="group" && !($2 in live){next} {print}' __STATE__ __STATE__ > __STATE__.new && mv __STATE__.new __STATE__
+      live=" "
+      while read -r kind tid tgroup _towned; do
+        [ "$kind" = tab ] || continue
+        case " $ids " in *" $tid "*) continue ;; esac
+        live="$live$tgroup "
+      done < "$dir/state.json"
+      while IFS= read -r line; do
+        kind=${line%% *}
+        rest=${line#* }
+        id=${rest%% *}
+        case "$kind" in
+          tab) case " $ids " in *" $id "*) continue ;; esac ;;
+          group) case "$live" in *" $id "*) ;; *) continue ;; esac ;;
+        esac
+        printf '%s\n' "$line"
+      done < "$dir/state.json" > "$dir/state.new"
+      mv "$dir/state.new" "$dir/state.json"
     fi
     printf '%s' '{"success":true}' ;;
   *)
@@ -2276,10 +2335,25 @@ case "$*" in
 esac
 exit 0
 "#
-        .replace("__LOG__", &log.display().to_string())
-        .replace("__MODE__", &mode.display().to_string())
-        .replace("__STATE__", &state.display().to_string())
-        .replace("__MARK__", &mark.display().to_string())
+    }
+
+    /// The one copy of [`stub_script`] this test process writes, in the shared test root.
+    ///
+    /// Each guard hard-links it into its own directory instead of writing a fresh executable:
+    /// macOS runs a first-exec assessment on a new executable inode (~0.3 s, cached per inode
+    /// afterwards), and a hard link keeps the inode — so the lane pays that once per test process
+    /// rather than once per guard. The script reads its per-guard `mode`, `log`, `state.json` and
+    /// `mark` from its own `$0`, so the same text serves every guard.
+    fn stub_template() -> &'static Path {
+        static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
+        TEMPLATE.get_or_init(|| {
+            let dir = crate::util::test::test_root().join("chrome-release-stub");
+            fs::create_dir_all(&dir).expect("release stub template dir");
+            let path = dir.join("chrome-use");
+            fs::write(&path, stub_script()).expect("write release stub template");
+            crate::util::test::make_executable(&path);
+            path
+        })
     }
 
     /// A stub `chrome-use`, the [`ReleaseSettings`] pointing at it, a private record file and a
@@ -2309,9 +2383,11 @@ exit 0
             let mode = dir.path().join("mode");
             let log = dir.path().join("log");
             let state = dir.path().join("state.json");
-            let script = stub_script(&log, &mode, &state, &dir.path().join("mark"));
-            fs::write(&cli, script).expect("write release stub");
-            crate::util::test::make_executable(&cli);
+            // A filesystem that refuses the link (a temp dir on another volume) takes a copy.
+            if fs::hard_link(stub_template(), &cli).is_err() {
+                fs::copy(stub_template(), &cli).expect("copy release stub");
+                crate::util::test::make_executable(&cli);
+            }
             Self::write_mode(&mode, "ok");
             write_browser_state(&state, &[], true);
             let issues = Arc::new(Mutex::new(Vec::new()));
@@ -4104,8 +4180,14 @@ exit 0
             let case = "an overflow eviction drops the oldest unheld record";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
             clear_pending_releases();
-            for i in 0..MAX_PENDING_RELEASES {
-                queue_names(&format!("run-evict-{i}"), &["agent-tab-e-default"]);
+            // A full queue has to be seeded to prove the cap, and every seed writes the whole queue
+            // back to the record file — O(n²) in a way this case asserts nothing about, since the
+            // file itself is what `overlapping_passes_keep_each_others_records_in_the_file` covers.
+            {
+                let _off = no_release_store();
+                for i in 0..MAX_PENDING_RELEASES {
+                    queue_names(&format!("run-evict-{i}"), &["agent-tab-e-default"]);
+                }
             }
             guard.clear_issues();
 
@@ -4153,8 +4235,12 @@ exit 0
             let case = "an evicted records run is named by the sweeps report";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
             clear_pending_releases();
-            for i in 0..MAX_PENDING_RELEASES {
-                queue_names(&format!("run-evict-{i}"), &["agent-tab-e-default"]);
+            // As above: the full queue is the fixture, not the record file.
+            {
+                let _off = no_release_store();
+                for i in 0..MAX_PENDING_RELEASES {
+                    queue_names(&format!("run-evict-{i}"), &["agent-tab-e-default"]);
+                }
             }
             queue_names("run-evict-overflow", &["agent-tab-e-overflow"]);
             // The evicted record's group is live, and the browser answers the sweep's close by
@@ -4548,7 +4634,9 @@ exit 0
                 guard.log_lines()
             );
 
-            tokio::time::sleep(grace * 2).await;
+            // The grace has elapsed: the stored eligibility is back-dated, the way this module
+            // ages every other instant, instead of sleeping it out.
+            spend_eligibility();
             release_due().await;
             assert!(
                 pending_releases_snapshot().is_empty(),
@@ -4580,7 +4668,8 @@ exit 0
                 guard.log_lines()
             );
 
-            tokio::time::sleep(hold * 2).await;
+            // The hold has elapsed — back-dated, not slept out.
+            spend_eligibility();
             release_due().await;
             assert!(
                 pending_releases_snapshot().is_empty(),
@@ -4729,7 +4818,7 @@ exit 0
     /// a local token): a queued record is closed, and a record whose run is live again waits — not
     /// on a poll interval, on the wake that run's own tracker sends when it goes away.
     #[tokio::test]
-    #[serial_test::serial(chrome_release)]
+    #[serial_test::serial(chrome_release, chrome_tabs)] // the driver's boot prune drops unclaimed tab records
     async fn the_driver_releases_a_queued_record_and_waits_for_a_live_run_to_go() {
         let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
         // A retry gap far longer than this test: a release that still lands promptly can only be

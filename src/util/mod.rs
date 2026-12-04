@@ -220,11 +220,42 @@ pub(crate) fn millis_i64(elapsed: std::time::Duration) -> i64 {
 /// `0` produces an immediate timeout — deliberate for tests.
 #[must_use]
 pub(crate) fn env_duration_secs(name: &str, default_secs: u64) -> std::time::Duration {
-    let secs = std::env::var(name)
-        .ok()
+    duration_secs(std::env::var(name).ok().as_deref(), default_secs)
+}
+
+/// [`env_duration_secs`]'s rule without the environment read: what a knob's raw value means. Its
+/// own test drives it directly, so a pin on a bound needs no process-global move.
+#[must_use]
+pub(crate) fn duration_secs(raw: Option<&str>, default_secs: u64) -> std::time::Duration {
+    let secs = raw
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(default_secs);
     std::time::Duration::from_secs(secs)
+}
+
+#[cfg(test)]
+mod duration_secs_tests {
+    use super::*;
+
+    /// The rule every `MAHBOT_*_SECS` bound shares: unset or unreadable is the default, a value is
+    /// taken as whole seconds, and zero is an immediate timeout rather than "no bound".
+    #[test]
+    fn a_knob_is_whole_seconds_with_the_default_for_anything_unreadable() {
+        assert_eq!(duration_secs(None, 7), std::time::Duration::from_secs(7));
+        assert_eq!(
+            duration_secs(Some("3"), 7),
+            std::time::Duration::from_secs(3)
+        );
+        assert_eq!(duration_secs(Some("0"), 7), std::time::Duration::ZERO);
+        assert_eq!(
+            duration_secs(Some("soon"), 7),
+            std::time::Duration::from_secs(7)
+        );
+        assert_eq!(
+            duration_secs(Some("-1"), 7),
+            std::time::Duration::from_secs(7)
+        );
+    }
 }
 
 #[must_use]

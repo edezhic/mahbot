@@ -1790,15 +1790,26 @@ pub(crate) mod test_fixtures {
         assemble_pdf(&objects)
     }
 
+    /// Page entries for a fixture page that is rasterized but whose pixels no assertion reads:
+    /// at 122x158 pt [`RASTER_MAX_SCALE`] caps the render at 366x474 px, a twelfth of a letter
+    /// page's pixels and of its JPEG encode. A fixture that asserts on the raster's own size keeps
+    /// its letter geometry instead (see `document::tests::pdf_page_without_text_layer_is_rasterized`).
+    pub(crate) const SMALL_PAGE: &str = "/MediaBox [0 0 122 158]";
+
+    /// [`SMALL_PAGE`] for a page the text reader must fail on: leaving the `/MediaBox` out is what
+    /// makes it panic, and the `/CropBox` — which the rasterizer intersects with the default page —
+    /// bounds the render the same way.
+    pub(crate) const SMALL_PAGE_WITHOUT_MEDIA_BOX: &str = "/CropBox [0 0 122 158]";
+
     /// One page's text that ends where the reader gives up: it panics on an operand it cannot
     /// show, keeping what it showed before.
     pub(crate) const PAGE_THAT_FAILS_MIDWAY: &[u8] =
-        b"BT /F1 24 Tf 72 700 Td (Kept page text long enough) Tj ET BT /F1 24 Tf 72 600 Td 42 Tj ET";
+        b"BT /F1 24 Tf 12 100 Td (Kept page text long enough) Tj ET BT /F1 24 Tf 12 40 Td 42 Tj ET";
 
     /// A two-page PDF whose every page yields text and then fails the reader part-way: no page
     /// reads to the end, yet no text is lost.
     pub(crate) fn pdf_with_all_pages_failing_midway() -> Vec<u8> {
-        let page = ("/MediaBox [0 0 612 792]", PAGE_THAT_FAILS_MIDWAY);
+        let page = (SMALL_PAGE, PAGE_THAT_FAILS_MIDWAY);
         multi_page_pdf(&[page, page])
     }
 
@@ -2396,20 +2407,22 @@ mod tests {
     fn pdf_keeps_what_the_reader_could_read_and_names_what_it_could_not() {
         // Page 2 has no MediaBox at all, so the reader panics before it reads
         // anything from that page; page 4 gives text and then fails mid-page.
+        // Every page here is rasterized but none of its pixels is read, so the
+        // pages are SMALL_PAGE — page 2's crop box is what keeps its render small.
         let bytes = multi_page_pdf(&[
             (
-                "/MediaBox [0 0 612 792]",
-                b"BT /F1 24 Tf 72 700 Td (Page one text long enough) Tj ET",
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Page one text long enough) Tj ET",
             ),
             (
-                "",
-                b"BT /F1 24 Tf 72 700 Td (Page two text long enough) Tj ET",
+                SMALL_PAGE_WITHOUT_MEDIA_BOX,
+                b"BT /F1 24 Tf 12 100 Td (Page two text long enough) Tj ET",
             ),
             (
-                "/MediaBox [0 0 612 792]",
-                b"BT /F1 24 Tf 72 700 Td (Page three text long enough) Tj ET",
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Page three text long enough) Tj ET",
             ),
-            ("/MediaBox [0 0 612 792]", PAGE_THAT_FAILS_MIDWAY),
+            (SMALL_PAGE, PAGE_THAT_FAILS_MIDWAY),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
         let outcome = convert_document(&bytes, "report.pdf", dir.path());
@@ -2493,7 +2506,10 @@ mod tests {
 
         // The reader's page table cannot be followed at all while the pages parse: every page's
         // text is lost, which the note says.
-        let mut bytes = text_pdf(&[]);
+        let mut bytes = multi_page_pdf(&[(
+            SMALL_PAGE,
+            b"BT /F1 24 Tf 12 100 Td (Hello PDF text layer) Tj ET",
+        )]);
         // One byte inserted after the header: every xref offset is one short, so the reader cannot
         // find a page (hayro's structure scan still finds the one the document has).
         bytes.insert(b"%PDF-1.4\n".len(), b' ');
@@ -2520,13 +2536,10 @@ mod tests {
         // A text-free page beside one the reader could not read: only the second is named, and the
         // document is not one whose text failed.
         let bytes = multi_page_pdf(&[
+            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
             (
-                "/MediaBox [0 0 612 792]",
-                b"0.1 0.5 0.9 rg 0 0 612 792 re f",
-            ),
-            (
-                "",
-                b"BT /F1 24 Tf 72 700 Td (Page two text long enough) Tj ET",
+                SMALL_PAGE_WITHOUT_MEDIA_BOX,
+                b"BT /F1 24 Tf 12 100 Td (Page two text long enough) Tj ET",
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2740,8 +2753,8 @@ mod tests {
     /// reading says so through `page_text`, and a form with no filled value still names its field.
     #[test]
     fn pdf_delivers_its_marks_and_description_beside_the_page_text() {
-        const CONTENT: &[u8] = b"0.1 0.5 0.9 rg 0 0 612 792 re f";
-        const PAGE: &[u8] = b"BT /F1 24 Tf 72 700 Td (Page one text long enough) Tj ET";
+        const CONTENT: &[u8] = b"0.1 0.5 0.9 rg 0 0 122 158 re f";
+        const PAGE: &[u8] = b"BT /F1 24 Tf 12 100 Td (Page one text long enough) Tj ET";
         let mut fixture = PdfFixture::new();
         let field = fixture.push(
             "<< /Subtype /Widget /FT /Tx /T (Name) /V (value) /Rect [0 0 0 0] >>".to_string(),
@@ -2750,7 +2763,7 @@ mod tests {
         let bytes = one_page_pdf(
             fixture,
             CONTENT,
-            &format!("/MediaBox [0 0 612 792] /Annots [{field}]"),
+            &format!("{SMALL_PAGE} /Annots [{field}]"),
             &format!(" /AcroForm {acroform}"),
         );
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2798,7 +2811,7 @@ mod tests {
         fixture.set(
             &page,
             format!(
-                "<< /Type /Page /Parent {pages} /MediaBox [0 0 612 792] /Resources \
+                "<< /Type /Page /Parent {pages} {SMALL_PAGE} /Resources \
                  << /Font << /F1 {font} >> >> /Contents {contents} /Annots [{field}] >>"
             ),
         );

@@ -1825,20 +1825,22 @@ async fn an_unreadable_update_leaves_one_warning_naming_its_parts() {
         assert!(take_one(&ch, &store, &update).await.is_none());
     }
 
-    let warnings: Vec<CapturedEvent> = recorder
-        .events()
-        .into_iter()
+    let events = recorder.events();
+    let warnings: Vec<&CapturedEvent> = events
+        .iter()
         .filter(|event| {
             event.level == tracing::Level::WARN
                 && event.message.contains("closed without a message")
         })
         .collect();
+    // Every event on failure, not just the matching ones: when this breaks it is usually because
+    // the one that was emitted says something else.
     assert_eq!(
         warnings.len(),
         1,
-        "one warning per closed update: {warnings:?}"
+        "one warning per closed update: {warnings:?} of {events:?}"
     );
-    let warning = &warnings[0];
+    let warning = warnings[0];
     assert!(
         warning.message.contains("nothing the product can read"),
         "{warning:?}"
@@ -4024,14 +4026,11 @@ async fn the_model_pickers_carry_model_buttons_only() {
 /// delays failure reporting, while a short one fails a stalled machine.
 pub(crate) const OBSERVABLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a check waits for a poll that only arrives after the intake's own pause on an
-/// unrecordable batch. Deliberately loose: that pause is seconds long by design and its length is
-/// not what the check asserts, so the bound only has to be past the pause, not equal to it.
-const BACKOFF_OBSERVABLE_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// How long the injected fetch of a forwarded attachment takes: past the group's own ceiling, so a
-/// pair reaching the assistant as one turn can only have been held across the fetch.
-const FETCH_DELAY: Duration = Duration::from_secs(2);
+/// How long the injected fetch of a forwarded attachment takes: past the group's own ceiling, and
+/// far enough past it that the pair's gap — asserted with 200 ms of slack — still lands above
+/// [`check_windows`]'s ceiling, so a pair reaching the assistant as one turn can only have been
+/// held across the fetch.
+const FETCH_DELAY: Duration = Duration::from_millis(500);
 
 const AT_MOST_ONE_TURN: Duration = Duration::from_secs(20);
 
@@ -4049,6 +4048,8 @@ struct FakeState {
     sent_texts: Mutex<Vec<String>>,
     sent_targets: Mutex<Vec<String>>,
     files: Mutex<HashMap<String, FakeFile>>,
+    /// How many file transfers were started, and how many had answered: `(started, finished)`.
+    transfers: Mutex<(usize, usize)>,
 }
 
 struct ServedRequest {
@@ -4056,6 +4057,9 @@ struct ServedRequest {
     offset: Option<i64>,
     at: std::time::Instant,
     body: Vec<u8>,
+    /// How many file transfers had finished when this request was served — recorded under the
+    /// request log, so "this poll landed mid-transfer" is one observation rather than two.
+    finished_transfers: usize,
 }
 
 /// A file the fake serves over a transfer of its own: the bytes, and how long the answer takes. A
@@ -4094,6 +4098,7 @@ impl FakeTelegram {
             sent_texts: Mutex::new(Vec::new()),
             sent_targets: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
+            transfers: Mutex::new((0, 0)),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let accept = std::thread::spawn({
@@ -4152,6 +4157,23 @@ impl FakeTelegram {
                 delay,
             },
         );
+    }
+
+    /// How many file transfers were started and how many had answered: `(started, finished)`.
+    fn transfers(&self) -> (usize, usize) {
+        *self.state.transfers.lock().expect("fake transfers lock")
+    }
+
+    /// How many transfers had finished when the `n`-th `getUpdates` was served.
+    fn transfers_finished_at_poll(&self, n: usize) -> Option<usize> {
+        self.state
+            .requests
+            .lock()
+            .expect("fake request log")
+            .iter()
+            .filter(|request| request.method == "getUpdates")
+            .nth(n)
+            .map(|request| request.finished_transfers)
     }
 
     fn poll_offsets(&self) -> Vec<i64> {
@@ -4245,7 +4267,10 @@ fn serve(mut stream: TcpStream, state: &FakeState) {
     } else {
         None
     };
-    // Recorded as the request arrives, before its answer: the log is the durable evidence.
+    // Recorded as the request arrives, before its answer: the log is the durable evidence. The
+    // transfer count is read here, so a check that must prove a poll landed mid-transfer reads it
+    // with the poll instead of sampling it separately afterwards.
+    let finished_transfers = state.transfers.lock().expect("fake transfers lock").1;
     state
         .requests
         .lock()
@@ -4255,6 +4280,7 @@ fn serve(mut stream: TcpStream, state: &FakeState) {
             offset,
             at: std::time::Instant::now(),
             body: request.body.clone(),
+            finished_transfers,
         });
 
     if target == "/redirect"
@@ -4356,6 +4382,7 @@ fn serve_file(stream: &mut TcpStream, state: &FakeState, token: &str, file_path:
         respond(stream, &not_found());
         return;
     };
+    state.transfers.lock().expect("fake transfers lock").0 += 1;
     std::thread::sleep(delay);
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -4363,6 +4390,7 @@ fn serve_file(stream: &mut TcpStream, state: &FakeState, token: &str, file_path:
     );
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&bytes);
+    state.transfers.lock().expect("fake transfers lock").1 += 1;
 }
 
 /// The `getUpdates` answer: the oldest queued batch, an immediate empty result for the handshake's
@@ -4576,6 +4604,7 @@ async fn next_message_within(
 /// An article-formatted update walks the whole listener: recorded, parsed, collected and handed to
 /// the pipeline as ordinary text.
 #[tokio::test]
+#[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn an_article_reaches_the_pipeline_through_the_listener() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
     fake.push_batch(
@@ -4836,21 +4865,45 @@ fn local_channel(incoming: std::path::PathBuf) -> TelegramChannel {
 }
 
 /// The burst windows a check's listener runs with: all three shortened, keeping the order
-/// production keeps — a short quiet window, the longer extended wait, and a ceiling above both. The
-/// observation bound the negative cases here take is the production [`QUIET_WINDOW`] twice, so it
-/// stays where production has it.
+/// production keeps — a short quiet window, the longer extended wait, and a ceiling above both.
+/// [`no_release_bound`] is derived from them, and [`FETCH_DELAY`] is a constant of its own, long
+/// enough to outlast every one of them: a check keeps its shape while the module costs a fraction
+/// of the production windows, and nothing here measures production's own durations.
 fn check_windows() -> crate::channels::telegram::group::Windows {
     crate::channels::telegram::group::Windows {
-        quiet: Duration::from_millis(300),
-        extended: Duration::from_millis(600),
-        ceiling: Duration::from_millis(1500),
+        quiet: Duration::from_millis(100),
+        extended: Duration::from_millis(200),
+        ceiling: Duration::from_millis(250),
     }
 }
 
-/// How long a check's listener pauses after a poll whose record could not be written for: the
-/// pause is real and its length has its own check, so every other check that trips it only has to
-/// see the pause hold the position back. It is also the window a check has to mutate the store the
-/// write fails on, so it is far longer than the write it covers.
+/// How long a check waits to observe that nothing arrived: twice the longest a check's collector
+/// can hold a burst for — its ceiling — so the absence covers every release that collector could
+/// still make, with the margin a stalled machine needs.
+pub(crate) fn no_release_bound() -> Duration {
+    check_windows().ceiling * 2
+}
+
+/// The windows the check whose turn spans two polls runs with: [`check_windows`] with a longer
+/// extended wait and ceiling.
+///
+/// A burst's parts are joined by the window that starts when the last of them is handed over, and
+/// between two polls that moment is a parse away from the next part — a parse that resolves the
+/// sender against the process-global account store. Under a saturated suite that read can outlast
+/// the shortened window, so this check waits one no stall in the suite reaches: the join it pins is
+/// the one production makes, only given room to happen.
+fn merge_windows() -> crate::channels::telegram::group::Windows {
+    crate::channels::telegram::group::Windows {
+        extended: Duration::from_secs(1),
+        ceiling: Duration::from_millis(1500),
+        ..check_windows()
+    }
+}
+
+/// How long a check's listener pauses after a poll whose record could not be written for: long
+/// enough to be the window a check mutates the failing store in, and to see the pause hold the
+/// position back. That production's own pause is real has its own check
+/// (`the_record_failure_backoff_is_a_real_pause`).
 const CHECK_RECORD_FAILURE_BACKOFF: Duration = Duration::from_millis(400);
 
 /// A listener pointed at `fake`, recording and claiming through `store`. Its claim is its own, as
@@ -4867,6 +4920,18 @@ pub(crate) fn channel(
         test_services(store, &fake.base, None),
     )
     .with_windows(check_windows())
+}
+
+/// Every check that trips the intake's pause injects [`CHECK_RECORD_FAILURE_BACKOFF`], so the
+/// production pause has no listener-driven check left to hold it: a store that failed to record
+/// would otherwise become a tight loop against the platform's API.
+#[test]
+fn the_record_failure_backoff_is_a_real_pause() {
+    assert_eq!(
+        super::RECORD_FAILURE_BACKOFF,
+        std::time::Duration::from_secs(5),
+        "a poll whose record could not be written for must back off for seconds, not milliseconds"
+    );
 }
 
 /// An event recorded but not handed on when the process died is taken up by the next run; otherwise
@@ -4957,7 +5022,7 @@ async fn an_album_is_taken_up_and_settled_as_one_event() {
     .await;
 
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "an album's member was handled as an unrelated message"
@@ -4996,7 +5061,7 @@ async fn a_recovered_album_is_taken_up_as_one_event() {
     })
     .await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "a recovered album's member was handled as an unrelated message"
@@ -5029,7 +5094,7 @@ async fn a_token_change_to_another_account_takes_its_own_backlog() {
     assert_eq!(msg.content, "b-only");
 
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "the previous account's event was taken up under the new account"
@@ -5101,7 +5166,7 @@ async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on
 
     telegram.cancel_own();
     assert!(
-        tokio::time::timeout(Duration::from_millis(500), telegram.wait_stopped())
+        tokio::time::timeout(no_release_bound(), telegram.wait_stopped())
             .await
             .is_err(),
         "the frame ended while the burst it held was still unhanded"
@@ -5126,19 +5191,17 @@ async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on
 
     // The replacement a cancel-and-wait makes room for: since the frame ended only once what it
     // held was handed on and settled, nothing is left to take up and the event reaches the pipeline
-    // once. The wait below is the collector's quiet window with room to spare.
+    // once. The wait below is [`no_release_bound`]: nothing the replacement's collector could still
+    // release arrives within it.
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let replacement = channel("token-a", &fake, &store);
     let listener = tokio::spawn(async move {
         let _ = replacement.listen(tx).await;
     });
     assert!(
-        tokio::time::timeout(
-            crate::channels::telegram::group::QUIET_WINDOW * 2,
-            rx.recv()
-        )
-        .await
-        .is_err(),
+        tokio::time::timeout(no_release_bound(), rx.recv())
+            .await
+            .is_err(),
         "the replacement must not hand on what the cancelled frame already settled"
     );
     listener.abort();
@@ -5173,7 +5236,8 @@ async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on()
     // neither is a poll count (the startup handshake polls too): the intake took the event on —
     // the record says so — and the collector has taken the part into its burst, which is what the
     // wait past its own quiet window guarantees. A full pipeline then blocks the hand-over, so the
-    // frame cannot end under the abort.
+    // frame cannot end under the abort. The collector's own state is not observable to wait on
+    // instead: the burst row is written only after the hand-over that the full pipeline blocks.
     until("the intake took the event on", || async {
         !store.held_ids("700").await.is_empty()
     })
@@ -5187,7 +5251,7 @@ async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on()
         "the frame must be the collector's, not the listening future's"
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(500), telegram.wait_stopped())
+        tokio::time::timeout(no_release_bound(), telegram.wait_stopped())
             .await
             .is_err(),
         "the frame ended while the burst it held was still unhanded"
@@ -5303,20 +5367,19 @@ async fn an_event_the_record_already_holds_is_not_taken_up_again() {
     let msg = next_message(&mut rx, "the event, exactly once").await;
     assert_eq!(msg.content, "hello");
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "an event the record already held was taken up again"
     );
 
     // The position must move past what the record holds: the platform re-offers a batch until it
-    // does, so a stalled position would re-offer the event forever. A stalled position pauses
-    // before its next poll, hence the widened bound — the cheap one would time out on timing luck.
-    until_within(
-        BACKOFF_OBSERVABLE_TIMEOUT,
-        "the fake has logged three polls",
-        || async { fake.count("getUpdates") >= 3 },
-    )
+    // does, so a stalled position would re-offer the event forever. A duplicate costs the intake no
+    // pause — its record accepted the event, it simply held it already — so the ordinary bound is
+    // the one this wait needs.
+    until("the fake has logged three polls", || async {
+        fake.count("getUpdates") >= 3
+    })
     .await;
     // The handshake's poll is the first, at offset 0; every poll after it must ask for an offset
     // past the event the record holds (the fake serves `update_id` 1), or it is offered forever.
@@ -5366,7 +5429,7 @@ async fn recovered_control_input_is_not_executed_out_of_context() {
         "the user must be told the recovered command was not carried out"
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "a recovered command must not be executed out of context"
@@ -5413,7 +5476,7 @@ async fn control_input_anywhere_in_a_backlog_is_not_executed() {
     .await;
 
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "control input anywhere in a backlog must not be executed"
@@ -5478,14 +5541,13 @@ async fn control_input_in_a_reoffered_batch_is_not_executed() {
         let _ = telegram.listen(tx).await;
     });
 
-    until_within(BACKOFF_OBSERVABLE_TIMEOUT, "the loop's poll", || async {
+    until("the loop's poll", || async {
         fake.count("getUpdates") >= 2
     })
     .await;
     store.restore_events().await;
 
-    until_within(
-        BACKOFF_OBSERVABLE_TIMEOUT,
+    until(
         "the user is told the re-offered command was not carried out",
         || async {
             fake.sent_texts()
@@ -5494,14 +5556,12 @@ async fn control_input_in_a_reoffered_batch_is_not_executed() {
         },
     )
     .await;
-    until_within(
-        BACKOFF_OBSERVABLE_TIMEOUT,
-        "the re-offered command is settled",
-        || async { store.held_ids("700").await.is_empty() },
-    )
+    until("the re-offered command is settled", || async {
+        store.held_ids("700").await.is_empty()
+    })
     .await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "control input in a batch this run already fetched once must not be executed"
@@ -5510,7 +5570,9 @@ async fn control_input_in_a_reoffered_batch_is_not_executed() {
 }
 
 /// An event whose record cannot be written for is neither acknowledged nor confirmed: nothing is
-/// answered before its fate is durable, and the intake backs off instead of re-polling.
+/// answered before its fate is durable, and the intake backs off instead of re-polling. The pause
+/// is the check's own ([`CHECK_RECORD_FAILURE_BACKOFF`]) so the wait is the claim, not a production
+/// delay reproduced.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_confirmed() {
@@ -5521,7 +5583,8 @@ async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_c
     fake.push_batch("token-a", vec![test_update(&[])]);
     let (store, _dir) = test_store().await;
     store.drop_events().await;
-    let telegram = channel("token-a", &fake, &store);
+    let telegram =
+        channel("token-a", &fake, &store).with_record_failure_backoff(CHECK_RECORD_FAILURE_BACKOFF);
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let listener = tokio::spawn(async move {
@@ -5530,10 +5593,8 @@ async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_c
 
     // The handshake consumed the first batch and the loop's first poll the second, whose record
     // could not be written for. The poll after it is the one the backoff holds off, and it hangs
-    // with nothing to serve (still logged on arrival). Waiting needs a bound past a pause — and
-    // past two, the handshake pausing on the same batch — hence the widened one.
-    until_within(
-        BACKOFF_OBSERVABLE_TIMEOUT,
+    // with nothing to serve (still logged on arrival).
+    until(
         "the intake retries the unrecordable batch after its backoff",
         || async { fake.count("getUpdates") >= 3 },
     )
@@ -5541,7 +5602,7 @@ async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_c
 
     // The pause belongs to the intake's own loop, and the handshake's poll is the one asking for
     // offset 0, so the loop's polls are those above 0. The gap between the first two is the real
-    // claim: a tight retry would put them milliseconds apart, not a second apart.
+    // claim: a tight retry would put them milliseconds apart, not the pause apart.
     let loop_polls: Vec<std::time::Instant> = {
         let requests = fake.state.requests.lock().expect("fake request log");
         requests
@@ -5554,7 +5615,7 @@ async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_c
     };
     let gap = loop_polls[1] - loop_polls[0];
     assert!(
-        gap >= Duration::from_secs(1),
+        gap >= CHECK_RECORD_FAILURE_BACKOFF,
         "the intake re-polled an unrecordable batch after {gap:?}; it must back off"
     );
 
@@ -5572,7 +5633,7 @@ async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_c
         "an event must not be acknowledged before its fate is durable"
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "an event the record could not be written for must not be handed on"
@@ -5584,7 +5645,7 @@ async fn an_event_the_record_cannot_be_written_for_is_neither_acknowledged_nor_c
 /// poll with the comment first, so the group would be released after its quiet window while the
 /// attachment is still fetched: the collector holds it on the preparation instead, past the group's
 /// own ceiling since the fetch takes longer.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_comment_and_a_slow_forwarded_attachment_reach_the_assistant_as_one_turn() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
@@ -5627,7 +5688,7 @@ async fn a_comment_and_a_slow_forwarded_attachment_reach_the_assistant_as_one_tu
 
     // The pair is not also answered as its own turn.
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "the comment and its forwarded photo must be one turn, not two"
@@ -5675,7 +5736,7 @@ async fn a_comment_and_a_slow_forwarded_attachment_reach_the_assistant_as_one_tu
     listener.abort();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_slow_forwarded_attachment_and_its_comment_reach_the_assistant_as_one_turn() {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
@@ -5687,7 +5748,7 @@ async fn a_slow_forwarded_attachment_and_its_comment_reach_the_assistant_as_one_
     fake.push_batch("token-a", vec![test_text_update(2, "my comment")]);
     fake.push_file("photo-2", b"jpeg-bytes", FETCH_DELAY);
     let (store, _dir) = test_store().await;
-    let telegram = channel("token-a", &fake, &store);
+    let telegram = channel("token-a", &fake, &store).with_windows(merge_windows());
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let listener = tokio::spawn(async move {
@@ -5747,12 +5808,26 @@ async fn the_poll_loop_keeps_polling_while_a_batch_is_parsed() {
         let _ = telegram.listen(tx).await;
     });
 
+    // The fetch must be running before the poll's bound starts: the window only means anything if
+    // the transfer had begun, and under a saturated machine the spawn, the handshake and the first
+    // poll can consume the transfer's whole length.
+    until_within(AT_MOST_ONE_TURN, "the photo's transfer starts", || async {
+        fake.transfers().0 >= 1
+    })
+    .await;
     until_within(
-        Duration::from_millis(1500),
+        FETCH_DELAY,
         "a third getUpdates arrives while the photo is still being fetched",
         || async { fake.poll_offsets().len() >= 3 },
     )
     .await;
+    // The count is the one recorded when that poll was served, so the fetch cannot complete
+    // between the observation and the assertion.
+    assert_eq!(
+        fake.transfers_finished_at_poll(2),
+        Some(0),
+        "the third poll must arrive while the transfer is still in flight"
+    );
     listener.abort();
 }
 
@@ -5831,7 +5906,7 @@ async fn a_command_in_a_burst_leaves_the_group_ahead_of_itself() {
     assert_eq!(command.content, "/clear");
 
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+        tokio::time::timeout(no_release_bound(), rx.recv())
             .await
             .is_err(),
         "nothing may follow the group and the command"

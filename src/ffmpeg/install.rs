@@ -580,16 +580,36 @@ mod tests {
         }
     }
 
-    /// A tag directory holding two executable files, as an install leaves it.
-    fn install_fake(root: &Path, tag: &str) -> PathBuf {
+    /// A tag directory holding the pair, both files `content` and both executable — as an install
+    /// leaves it, placed without the download, the extraction and the two staged probes an install
+    /// pays for. A check whose subject is what a *later* start does with a copy in place seeds it
+    /// here instead of installing it first.
+    fn install_pair(root: &Path, tag: &str, content: &[u8]) -> PathBuf {
         let bin = root.join(tag).join("bin");
         fs::create_dir_all(&bin).expect("create tag directory");
         for tool in [ffmpeg_file(), ffprobe_file()] {
             let path = bin.join(tool);
-            fs::write(&path, b"BIN").expect("write binary");
+            fs::write(&path, content).expect("write binary");
             managed_bin::set_executable(&path).expect("make executable");
         }
         root.join(tag)
+    }
+
+    /// The same directory with one binary no longer the build — what a truncation or a
+    /// quarantine leaves: the name parses, both files are executable, and the pair does not
+    /// prove itself. Written straight in, so the check pays for the one replacement it is about
+    /// rather than for the install that would place a good pair first.
+    #[cfg(unix)]
+    fn install_damaged(root: &Path, tag: &str) -> PathBuf {
+        let dir = install_pair(root, tag, &stand_in_script(tag));
+        fs::write(
+            dir.join("bin").join(ffmpeg_file()),
+            b"#!/bin/sh\necho 'ffmpeg version 0.0.0 damaged'\n",
+        )
+        .expect("damage the copy");
+        managed_bin::set_executable(&dir.join("bin").join(ffmpeg_file()))
+            .expect("keep it executable");
+        dir
     }
 
     /// The build a tag names, for the checks that drive [`install`] and the banner.
@@ -635,9 +655,9 @@ mod tests {
     fn the_newest_copy_on_disk_is_the_one_in_use() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
-        install_fake(root, "ffmpeg-v6.0-mahbot.1");
-        install_fake(root, "ffmpeg-v7.1-mahbot.0");
-        install_fake(root, "ffmpeg-v7.2-mahbot.1");
+        install_pair(root, "ffmpeg-v6.0-mahbot.1", b"BIN");
+        install_pair(root, "ffmpeg-v7.1-mahbot.0", b"BIN");
+        install_pair(root, "ffmpeg-v7.2-mahbot.1", b"BIN");
         fs::create_dir_all(root.join(".staging-Kd7x2p")).expect("create staging");
         fs::create_dir(root.join("not-a-tag")).expect("create junk directory");
 
@@ -653,7 +673,7 @@ mod tests {
         );
 
         // A newer revision of the same upstream wins.
-        install_fake(root, "ffmpeg-v7.2-mahbot.2");
+        install_pair(root, "ffmpeg-v7.2-mahbot.2", b"BIN");
         assert_eq!(
             chosen(root).expect("a copy is in use").0.tag,
             "ffmpeg-v7.2-mahbot.2"
@@ -684,7 +704,7 @@ mod tests {
             "ffmpeg-v7.1-mahbot.0",
             "ffmpeg-v7.1-mahbot.2",
         ] {
-            install_fake(root, tag);
+            install_pair(root, tag, b"BIN");
         }
         fs::create_dir_all(root.join(".staging-Kd7x2p")).expect("create staging");
         fs::create_dir_all(root.join("downloads")).expect("create downloads");
@@ -734,13 +754,19 @@ mod tests {
         assert_eq!(banner_version(b""), None);
     }
 
+    /// The stand-in binary a release archive carries, and that [`install_pair`] writes: a
+    /// shell script printing the banner the tag names, so the pair is provable the way a real
+    /// build is.
+    fn stand_in_script(tag: &str) -> Vec<u8> {
+        let upstream = parse_tag(tag).expect("a parsable tag").0;
+        format!("#!/bin/sh\necho 'ffmpeg version {upstream} stand-in build'\n").into_bytes()
+    }
+
     /// The entries a release archive carries: the pair under `bin/` inside a vendor
     /// directory, the licence material at the root. The stand-in binaries print the
     /// upstream version the tag names, so the pair is provable the way a real build is.
     fn release_entries(tag: &str) -> Vec<(String, Vec<u8>)> {
-        let upstream = parse_tag(tag).expect("a parsable tag").0;
-        let script =
-            format!("#!/bin/sh\necho 'ffmpeg version {upstream} stand-in build'\n").into_bytes();
+        let script = stand_in_script(tag);
         vec![
             (format!("pkg/bin/{}", ffmpeg_file()), script.clone()),
             (format!("pkg/bin/{}", ffprobe_file()), script),
@@ -1149,7 +1175,13 @@ mod tests {
             "ffmpeg-v7.1-mahbot.1",
         ] {
             let asset = host_asset(tag);
-            let archive = archive_bytes(files.path(), tag);
+            // Only the newest is ever downloaded: the older two need a release that carries this
+            // host's archive name in the listing, and nothing more.
+            let archive = if tag == "ffmpeg-v7.1-mahbot.2" {
+                archive_bytes(files.path(), tag)
+            } else {
+                Vec::new()
+            };
             let sums = checksum_line(&sha256_hex(&archive), &asset);
             host.offer(tag, &asset, &sums, &archive);
         }
@@ -1221,27 +1253,23 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(ffmpeg_releases)]
     async fn an_unkept_copy_is_replaced_once() {
+        // Both scenarios offer the same build, so one host and one archive serve them: a
+        // second host, a second tarball and a second digest would prove nothing the first did
+        // not.
+        let files = tempfile::tempdir().expect("stand-in release files");
+        let tag = "ffmpeg-v7.1-mahbot.2";
+        let asset = host_asset(tag);
+        let archive = archive_bytes(files.path(), tag);
+        let sums = checksum_line(&sha256_hex(&archive), &asset);
+        let host = FakeRelease::start();
+        host.offer(tag, &asset, &sums, &archive);
+
         // A truncation or a quarantine leaves exactly this: the directory parses and the
         // files are executable, but one is no longer the build.
         {
-            let files = tempfile::tempdir().expect("stand-in release files");
             let (_home, _lock, root) = temp_root();
-            let host = FakeRelease::start();
-            let tag = "ffmpeg-v7.1-mahbot.2";
-            let asset = host_asset(tag);
-            let archive = archive_bytes(files.path(), tag);
-            let sums = checksum_line(&sha256_hex(&archive), &asset);
-            host.offer(tag, &asset, &sums, &archive);
             let _hook = ReleasesHook::at(host.base());
-            update().await.expect("the build installs");
-
-            let damaged = root.join(tag).join("bin").join(ffmpeg_file());
-            fs::write(
-                &damaged,
-                b"#!/bin/sh\necho 'ffmpeg version 0.0.0 damaged'\n",
-            )
-            .expect("damage the copy");
-            managed_bin::set_executable(&damaged).expect("keep it executable");
+            install_damaged(&root, tag);
 
             assert_eq!(
                 update()
@@ -1261,17 +1289,10 @@ mod tests {
         // A copy whose tag outranks the stream's newest is replaced by the build the stream offers,
         // and removed.
         {
-            let files = tempfile::tempdir().expect("stand-in release files");
             let (_home, _lock, root) = temp_root();
-            let host = FakeRelease::start();
-            let tag = "ffmpeg-v7.1-mahbot.2";
-            let asset = host_asset(tag);
-            let archive = archive_bytes(files.path(), tag);
-            let sums = checksum_line(&sha256_hex(&archive), &asset);
-            host.offer(tag, &asset, &sums, &archive);
             let _hook = ReleasesHook::at(host.base());
 
-            install_fake(&root, "ffmpeg-v7.1-mahbot.9");
+            install_pair(&root, "ffmpeg-v7.1-mahbot.9", b"BIN");
 
             assert_eq!(
                 update()
@@ -1306,20 +1327,11 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(ffmpeg_releases)]
     async fn an_unreadable_stream_leaves_a_proven_copy_alone() {
-        let files = tempfile::tempdir().expect("stand-in release files");
-        let (_home, _lock, root) = temp_root();
-        let host = FakeRelease::start();
         let tag = "ffmpeg-v7.1-mahbot.2";
-        let asset = host_asset(tag);
-        let archive = archive_bytes(files.path(), tag);
-        let sums = checksum_line(&sha256_hex(&archive), &asset);
-        host.offer(tag, &asset, &sums, &archive);
-        {
-            let _hook = ReleasesHook::at(host.base());
-            update().await.expect("the build installs");
-        }
-
+        let (_home, _lock, root) = temp_root();
         let _hook = ReleasesHook::at("http://127.0.0.1:1");
+        install_pair(&root, tag, &stand_in_script(tag));
+
         assert_eq!(
             update()
                 .await
@@ -1335,7 +1347,7 @@ mod tests {
     #[serial_test::serial(ffmpeg_releases)]
     async fn a_copy_in_place_is_used_without_asking_the_stream() {
         let (_home, _lock, root) = temp_root();
-        install_fake(&root, "ffmpeg-v7.1-mahbot.1");
+        install_pair(&root, "ffmpeg-v7.1-mahbot.1", b"BIN");
         let _hook = ReleasesHook::at("http://127.0.0.1:1");
 
         let binaries = ensure_installed().await.expect("the copy in place is used");

@@ -535,7 +535,9 @@ async fn spill_text(dir: &Path, display: &str, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::test_fixtures::multi_page_pdf;
+    use crate::document::test_fixtures::{
+        SMALL_PAGE, SMALL_PAGE_WITHOUT_MEDIA_BOX, multi_page_pdf,
+    };
     // The `.doc` package recipe lives with the legacy reader.
     use crate::legacy::test_fixtures::doc_fixture;
     use crate::ooxml::test_fixtures::{DOCX_BODY, zip_fixture};
@@ -649,19 +651,21 @@ mod tests {
     }
 
     /// A one-page PDF with a painted rectangle and no text layer: the page has
-    /// to be rasterized, so the read comes back as an image and no text.
+    /// to be rasterized, so the read comes back as an image and no text. Nothing
+    /// reads its pixels, so it is a [`SMALL_PAGE`].
     fn raster_only_pdf() -> Vec<u8> {
-        multi_page_pdf(&[(
-            "/MediaBox [0 0 612 792]",
-            b"0.1 0.5 0.9 rg 0 0 612 792 re f",
-        )])
+        multi_page_pdf(&[(SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f")])
     }
 
     /// A one-page PDF whose page has no MediaBox: the reader panics on it, so its
-    /// text is lost while the page itself still parses and renders.
+    /// text is lost while the page itself still parses and renders. The crop box
+    /// is what keeps that render small — the rasterizer intersects the two, and
+    /// only the missing media box matters to the text reader.
     fn pdf_with_no_media_box() -> Vec<u8> {
-        // An empty entry list is what leaves the page without a `/MediaBox`.
-        multi_page_pdf(&[("", b"BT /F1 24 Tf 72 700 Td (Page text long enough) Tj ET")])
+        multi_page_pdf(&[(
+            SMALL_PAGE_WITHOUT_MEDIA_BOX,
+            b"BT /F1 24 Tf 12 100 Td (Page text long enough) Tj ET",
+        )])
     }
 
     /// The path a spilled-text line points at.

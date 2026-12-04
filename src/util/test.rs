@@ -19,7 +19,9 @@ use crate::pipeline::board::{
 use crate::util::UnwrapPoison;
 use crate::workspace::test_ws_named;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// Shared test root directory, created once per process and removed at exit on unix via
 /// [`register_test_root_cleanup`]. Per-test temp dirs keep their own lifecycle.
@@ -35,6 +37,44 @@ static TEST_ROOT_CREATOR_PID: OnceLock<libc::pid_t> = OnceLock::new();
 pub fn env_lock() -> &'static std::sync::Mutex<()> {
     static ENV_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
     ENV_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Test-only override of the leader-stagger bound ([`crate::agent::spawn_staggered_round`]).
+///
+/// A process-global with a guard rather than the `MAHBOT_STAGGER_WAIT_SECS` knob, because the
+/// pipeline tests that need it hold [`STORE_LOCK`] and so must not take the env lock. Every test
+/// that sets or depends on the bound holds the `provider` and `drain` keys, which is what keeps
+/// them apart.
+static STAGGER_WAIT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// RAII guard restoring the previous leader-stagger override on drop, on panic included.
+#[must_use]
+pub(crate) struct StaggerWaitGuard(Option<Duration>);
+
+impl Drop for StaggerWaitGuard {
+    fn drop(&mut self) {
+        STAGGER_WAIT_MS.store(self.0.map_or(u64::MAX, millis), Ordering::Relaxed);
+    }
+}
+
+/// Shorten the leader-stagger bound to `wait` until the returned guard drops.
+pub(crate) fn stagger_wait(wait: Duration) -> StaggerWaitGuard {
+    let previous = stagger_wait_override();
+    STAGGER_WAIT_MS.store(millis(wait), Ordering::Relaxed);
+    StaggerWaitGuard(previous)
+}
+
+/// The bound a test installed, or `None` while the production one applies.
+pub(crate) fn stagger_wait_override() -> Option<Duration> {
+    match STAGGER_WAIT_MS.load(Ordering::Relaxed) {
+        u64::MAX => None,
+        millis => Some(Duration::from_millis(millis)),
+    }
+}
+
+/// `wait` in whole milliseconds, saturating rather than wrapping.
+fn millis(wait: Duration) -> u64 {
+    u64::try_from(wait.as_millis()).unwrap_or(u64::MAX - 1)
 }
 
 /// A probe file that removes itself on drop.
@@ -131,6 +171,8 @@ pub(crate) struct FakeProvider {
     /// One scripted call that waits for its gate before answering, so a test can land a stop while
     /// that call is in flight: the 1-based number of the request, and its gate.
     gate: std::sync::Mutex<Option<(usize, std::sync::Arc<tokio::sync::Notify>)>>,
+    /// Every call refused with this class, whatever the script holds — see [`Self::refusing`].
+    refusal: std::sync::Mutex<Option<(crate::retry::FailureClass, String)>>,
 }
 
 impl FakeProvider {
@@ -142,7 +184,18 @@ impl FakeProvider {
             request_messages: std::sync::Mutex::new(Vec::new()),
             sent: std::sync::Mutex::new(Vec::new()),
             gate: std::sync::Mutex::new(None),
+            refusal: std::sync::Mutex::new(None),
         }
+    }
+
+    /// A provider that refuses every call with `class`. Unlike [`Self::err`], whose failure the
+    /// script runs out of — the next call then gets the unscripted default — this never answers, so
+    /// a test that only needs the turn to end keeps it ended whatever the retry budget is.
+    #[must_use]
+    pub(crate) fn refusing(class: crate::retry::FailureClass, msg: &str) -> Self {
+        let fake = Self::new();
+        *fake.refusal.lock().unwrap() = Some((class, msg.to_string()));
+        fake
     }
 
     /// Hold the `call`-th request (1-based) until `gate` is notified, so a test can land a stop
@@ -357,6 +410,11 @@ impl crate::Provider for FakeProvider {
         {
             gate.notified().await;
         }
+        if let Some((class, msg)) = self.refusal.lock().unwrap().clone() {
+            let inner = anyhow::anyhow!("{msg}");
+            let record = crate::retry::RetryFailureRecord::new_simple(class, &inner, None);
+            return Err(crate::providers::ScopedCallError::new(inner, record, class));
+        }
         self.script.lock().unwrap().pop_front().unwrap_or_else(|| {
             Ok(crate::ChatResponse {
                 text: Some("unscripted default".to_string()),
@@ -393,6 +451,17 @@ pub(crate) fn install_fake_provider(provider: Arc<dyn crate::Provider>) -> FakeP
         previous,
         installed: provider,
     }
+}
+
+/// A provider that refuses every call, for a test that spawns a discovery run and only needs it to
+/// end: a run resolves the provider while building its toolset, so without one it panics before it
+/// registers. The caller holds `serial(provider)`, and the global stores must be initialized — a run
+/// opens its own session before its first call.
+pub(crate) fn refusing_provider() -> FakeProviderGuard {
+    install_fake_provider(Arc::new(FakeProvider::refusing(
+        crate::retry::FailureClass::InvalidRequest,
+        "refused",
+    )))
 }
 
 /// RAII guard for a test that rebuilds the process-global provider through a production path
@@ -1085,6 +1154,81 @@ pub async fn init_management_test_stores() {
     let _ = crate::agent::message_router::init_global();
 }
 
+/// How many discovery tasks a workspace has spawned, and how many of them have finished — the pair
+/// [`wait_for_discovery_runs`] waits on. Keyed by workspace name because a run is only ever spawned
+/// for the workspace under test, and a concurrent test's runs must not be waited for.
+static DISCOVERY_TASKS: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, u64)>>> =
+    std::sync::Mutex::new(None);
+
+/// Count one discovery task spawned for `workspace`, handing back the guard that counts its finish.
+pub(crate) fn record_discovery_spawn(workspace: &str) -> DiscoveryFinished {
+    let mut counts = DISCOVERY_TASKS.lock().unwrap_poison();
+    let counts = counts.get_or_insert_with(std::collections::HashMap::new);
+    counts.entry(workspace.to_string()).or_default().0 += 1;
+    DiscoveryFinished(workspace.to_string())
+}
+
+/// Counts its discovery task as finished when dropped, so a body that panics — or a task dropped
+/// before its first poll — still settles the count.
+pub(crate) struct DiscoveryFinished(String);
+
+impl Drop for DiscoveryFinished {
+    fn drop(&mut self) {
+        let mut counts = DISCOVERY_TASKS.lock().unwrap_poison();
+        if let Some(counts) = counts.as_mut()
+            && let Some(entry) = counts.get_mut(&self.0)
+        {
+            entry.1 += 1;
+        }
+    }
+}
+
+/// Wait out every discovery task `WorkspaceStore::rediscover*()` had spawned for `workspace` when
+/// this is called — a re-analysis starts one task, which runs the per-role, general and diagnostics
+/// discovery bodies.
+///
+/// A task that outlives the test is dropped mid-statement, and that is what must not happen: a
+/// statement dropped on this runtime leaves the writing connection's pager in a state nothing wakes
+/// (see `db::Connection`'s `run_detached`), and every later global-store access in the process then
+/// hangs. The spawn/finish pair is what the wait reads rather than the agent registry: a task reads
+/// the workspace's generation counters from the store before any of its runs registers, so a task
+/// that has not registered may still be mid-statement.
+///
+/// The caller installs a provider ([`refusing_provider`]) and holds `serial(provider)`: a run
+/// resolves the provider while building its toolset.
+pub(crate) async fn wait_for_discovery_runs(workspace: &str) {
+    let target = {
+        let mut counts = DISCOVERY_TASKS.lock().unwrap_poison();
+        counts
+            .get_or_insert_with(std::collections::HashMap::new)
+            .get(workspace)
+            .map_or(0, |entry| entry.0)
+    };
+    assert!(
+        target > 0,
+        "no discovery task was spawned for {workspace} — there is nothing to wait for"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let finished = {
+                let mut counts = DISCOVERY_TASKS.lock().unwrap_poison();
+                counts
+                    .get_or_insert_with(std::collections::HashMap::new)
+                    .get(workspace)
+                    .map_or(0, |entry| entry.1)
+            };
+            if finished >= target {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("every discovery task spawned for {workspace} must finish within ten seconds")
+    });
+}
+
 /// Create a test workspace by inserting it into the test DB and returning
 /// a [`Workspace`](crate::Workspace) struct with the given `path` and `name`.
 ///
@@ -1204,9 +1348,16 @@ pub(crate) fn init_git_repo(dir: &Path) {
     assert!(status.success());
 }
 
+/// The commit identity every fixture repository commits with, as `-c` flags: a repository that
+/// stores none ([`init_temp_repo_unstored`]) still commits with these, at no extra `git` process.
+pub(crate) const GIT_IDENTITY: [&str; 4] =
+    ["-c", "user.name=Test", "-c", "user.email=test@test.com"];
+
 /// Create a temporary directory initialized as a git repository with a
 /// committed file named `test.txt` (containing `"line1\nline2\nline3\n"`)
-/// and a single commit titled `"Initial commit"`.
+/// and a single commit titled `"Initial commit"`, with the commit identity stored in the
+/// repository — for a caller that commits without flags ([`crate::git::commands`]'s
+/// `run_git_commit`).
 ///
 /// The returned [`TempDir`](tempfile::TempDir) MUST be kept alive (bound to
 /// `_dir` or similar) for the returned [`PathBuf`] to remain valid.
@@ -1215,11 +1366,7 @@ pub(crate) fn init_git_repo(dir: &Path) {
 ///
 /// Panics if `git` is not available, or if any git command fails.
 pub(crate) fn init_temp_repo() -> (tempfile::TempDir, std::path::PathBuf) {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let repo_path = dir.path().to_path_buf();
-    init_git_repo(&repo_path);
-
-    // Set user config (required for commit)
+    let (dir, repo_path) = init_repo_staged();
     for (key, value) in [("user.name", "Test"), ("user.email", "test@test.com")] {
         let status = std::process::Command::new("git")
             .args(["config", key, value])
@@ -1228,8 +1375,28 @@ pub(crate) fn init_temp_repo() -> (tempfile::TempDir, std::path::PathBuf) {
             .expect("git config");
         assert!(status.success());
     }
+    commit_initial(&repo_path, &[]);
+    (dir, repo_path)
+}
 
-    // Create a file and make initial commit
+/// [`init_temp_repo`] with no identity stored in the repository: each commit passes
+/// [`GIT_IDENTITY`], which is two `git` processes cheaper — git processes are the whole cost of a
+/// fixture here.
+///
+/// # Panics
+///
+/// Panics if `git` is not available, or if any git command fails.
+pub(crate) fn init_temp_repo_unstored() -> (tempfile::TempDir, std::path::PathBuf) {
+    let (dir, repo_path) = init_repo_staged();
+    commit_initial(&repo_path, &GIT_IDENTITY);
+    (dir, repo_path)
+}
+
+/// A fresh repository with the fixture file written and staged.
+fn init_repo_staged() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let repo_path = dir.path().to_path_buf();
+    init_git_repo(&repo_path);
     std::fs::write(repo_path.join("test.txt"), b"line1\nline2\nline3\n").expect("write test file");
     let status = std::process::Command::new("git")
         .args(["add", "-A"])
@@ -1237,14 +1404,18 @@ pub(crate) fn init_temp_repo() -> (tempfile::TempDir, std::path::PathBuf) {
         .status()
         .expect("git add");
     assert!(status.success());
+    (dir, repo_path)
+}
+
+/// Commit the staged fixture, `identity` as leading `git -c` flags.
+fn commit_initial(repo_path: &Path, identity: &[&str]) {
     let status = std::process::Command::new("git")
-        .args(["commit", "-m", "Initial commit"])
-        .current_dir(&repo_path)
+        .args(identity)
+        .args(["commit", "-q", "-m", "Initial commit"])
+        .current_dir(repo_path)
         .status()
         .expect("git commit");
     assert!(status.success());
-
-    (dir, repo_path)
 }
 
 /// Every `.rs` file under `dir`, recursively, in directory-walk order — the file

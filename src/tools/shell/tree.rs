@@ -696,7 +696,6 @@ mod tests {
     const INVENTORIED_SITES: [&str; 21] = [
         "reported_version_at",
         "spawn",
-        "spawn_cli",
         "run_tool",
         "reveal_in_file_manager",
         "host_probe",
@@ -708,6 +707,7 @@ mod tests {
         "cli_version",
         "register_native_host",
         "run_cli",
+        "spawn_cli_with_drain_grace",
         "spawn_chrome_detached",
         "tasklist_has",
         "command_lines",

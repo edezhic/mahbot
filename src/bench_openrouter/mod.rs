@@ -1199,11 +1199,11 @@ mod tests {
     /// The verdict covers a step that yields NOTHING as well as one that yields a
     /// row: with the budget spent, a lookup of an absent key is the limit's failure,
     /// never "no key configured". The budget is spent rather than reached because this
-    /// probe cannot be made to cross a limit by waiting.
+    /// probe cannot be made to cross a limit by waiting, and it is held for this thread
+    /// alone ([`crate::db::read_limit::HeldLimit`]).
     #[tokio::test]
-    #[serial_test::serial(read_limit)]
     async fn a_spent_budget_fails_the_config_reads_no_row_path() {
-        let _env = crate::util::test::set_env_var(crate::db::read_limit::ENV, Some("0"));
+        let _held = crate::db::read_limit::HeldLimit::ms(0);
         let (store, dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
         // The read-only open below is a second opener of this file, so the fixture's
         // own connection closes first. No key is set, so the lookup ends on the no-row path.
@@ -1230,11 +1230,11 @@ mod tests {
     }
 
     /// With the budget spent it must not even open the store, so a path holding no
-    /// store fails with the limit's failure rather than an open error.
+    /// store fails with the limit's failure rather than an open error. The budget is
+    /// held for this thread alone ([`crate::db::read_limit::HeldLimit`]).
     #[test]
-    #[serial_test::serial(read_limit)]
     fn the_direct_config_read_is_bounded_by_the_read_limit() {
-        let _env = crate::util::test::set_env_var(crate::db::read_limit::ENV, Some("0"));
+        let _held = crate::db::read_limit::HeldLimit::ms(0);
         let dir = tempfile::TempDir::new().expect("temp dir for the config store");
         let budget = crate::db::read_limit::Budget::start();
         let err = read_config_kv_file(&dir.path().join("core.db"), &budget, "worker_model")

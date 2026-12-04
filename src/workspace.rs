@@ -648,8 +648,12 @@ pub fn spawn_workspace_discovery(
     discovery_generation: i64,
     discover_diagnostics: bool,
 ) {
+    #[cfg(test)]
+    let finished = crate::util::test::record_discovery_spawn(&ws.name);
     let ws = ws.clone();
     tokio::spawn(async move {
+        #[cfg(test)]
+        let _finished = finished;
         let ws_name = ws.name.clone();
         let inner_ws_name = ws_name.clone();
         let inner_ws_path = ws.path.clone();
@@ -731,8 +735,12 @@ pub fn spawn_workspace_discovery(
 /// discovery. Used by the GUI's "Re-discover diagnostics"; `diagnostics_generation`
 /// guards against stale writes via [`check_generation`].
 fn spawn_diagnostics_discovery(ws: &Workspace, diagnostics_generation: i64) {
+    #[cfg(test)]
+    let finished = crate::util::test::record_discovery_spawn(&ws.name);
     let ws = ws.clone();
     tokio::spawn(async move {
+        #[cfg(test)]
+        let _finished = finished;
         let ws_name = ws.name.clone();
 
         let inner = async move {
@@ -2019,6 +2027,7 @@ pub fn test_ws_named(path: &str, name: &str) -> Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::test::{refusing_provider, wait_for_discovery_runs};
     use tempfile::TempDir;
 
     /// Open a temporary workspace store for testing.
@@ -2423,8 +2432,16 @@ mod tests {
 
     /// A re-analysis changes the status only: the pause column is the owner's, so a workspace that
     /// was running stays unpaused and one the owner stopped stays stopped.
+    ///
+    /// The runs it spawns reach the global stores, so this holds [`crate::util::test::STORE_LOCK`]
+    /// and waits them out ([`wait_for_discovery_runs`]), which needs the provider
+    /// [`refusing_provider`] installs.
     #[tokio::test]
+    #[serial_test::serial(provider)] // installs the process-global fake provider
     async fn a_reanalysis_leaves_the_pause_state_alone() {
+        let _store_lock = crate::util::test::STORE_LOCK.lock().await;
+        let _provider = refusing_provider();
+        crate::util::test::init_test_stores().await;
         let (store, _tmp) = test_store().await;
         insert_direct(
             &store,
@@ -2472,6 +2489,7 @@ mod tests {
             WorkspaceStatus::Analyzing,
             "rediscover() still takes the workspace into 'analyzing'"
         );
+        wait_for_discovery_runs("rediscover_test").await;
     }
 
     #[tokio::test]
@@ -2899,8 +2917,14 @@ mod tests {
         );
     }
 
+    /// The diagnostics run is waited out for the reason
+    /// [`a_reanalysis_leaves_the_pause_state_alone`] waits its own.
     #[tokio::test]
+    #[serial_test::serial(provider)] // installs the process-global fake provider
     async fn rediscover_diagnostics_clears_and_bumps() {
+        let _store_lock = crate::util::test::STORE_LOCK.lock().await;
+        let _provider = refusing_provider();
+        crate::util::test::init_test_stores().await;
         let (store, _tmp) = test_store().await;
         insert_direct(&store, "redia_test", "/tmp/redia_test", false, false, 0, 0).await;
 
@@ -2957,6 +2981,7 @@ mod tests {
             discovery_gen_val, 0,
             "rediscover_diagnostics should NOT affect discovery_generation"
         );
+        wait_for_discovery_runs("redia_test").await;
     }
 
     #[tokio::test]

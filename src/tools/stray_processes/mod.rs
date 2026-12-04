@@ -50,6 +50,26 @@ const FORCE_GRACE: Duration = Duration::from_secs(2);
 /// a large tree look hung, and whatever was not asked in time is ended forcibly.
 const ASK_BUDGET: Duration = Duration::from_secs(10);
 
+/// How long a stop gives each of its two phases. Production spends the two constants above
+/// unchanged ([`Graces::PRODUCTION`]); a test passes shorter ones, so the escalation it asserts is
+/// still the real one — a process that ignores the ask is still ended forcibly — without spending
+/// the production grace.
+#[derive(Clone, Copy)]
+struct Graces {
+    /// How long the tree is given after the ask ([`STOP_GRACE`]).
+    ask: Duration,
+    /// How long the forced end is given to be observed ([`FORCE_GRACE`]).
+    force: Duration,
+}
+
+impl Graces {
+    /// What production spends: [`STOP_GRACE`] and [`FORCE_GRACE`].
+    const PRODUCTION: Graces = Graces {
+        ask: STOP_GRACE,
+        force: FORCE_GRACE,
+    };
+}
+
 /// One live process as the platform layer reports it.
 #[derive(Clone)]
 struct Proc {
@@ -235,7 +255,7 @@ impl Tool for StrayProcessesTool {
                             .into(),
                     );
                 };
-                stop(&target, pid, started).await
+                stop(&target, pid, started, Graces::PRODUCTION).await
             }
             other => Ok(format!(
                 "Nothing was done: `{other}` is not an action — use `list` or `stop`."
@@ -306,7 +326,7 @@ async fn list(target: &Target) -> Result<String> {
     ))
 }
 
-async fn stop(target: &Target, pid: u32, started: u64) -> Result<String> {
+async fn stop(target: &Target, pid: u32, started: u64, graces: Graces) -> Result<String> {
     let Table {
         mut procs,
         mut probes,
@@ -359,13 +379,13 @@ async fn stop(target: &Target, pid: u32, started: u64) -> Result<String> {
             platform::signal(proc.pid, false).await;
         }
     }
-    let after_ask = wait_gone(&tree, STOP_GRACE).await;
+    let after_ask = wait_gone(&tree, graces.ask).await;
     for proc in &tree {
         if !after_ask.contains(&proc.pid) && still_ours(proc) {
             platform::signal(proc.pid, true).await;
         }
     }
-    let after_force = wait_gone(&tree, FORCE_GRACE).await;
+    let after_force = wait_gone(&tree, graces.force).await;
 
     Ok(render_stop(
         &target.name,
@@ -1125,6 +1145,14 @@ mod tests {
         assert_eq!(items[0].proc.pid, 10);
     }
 
+    /// The graces production spends, and the budget that bounds the ask phase.
+    #[test]
+    fn the_production_graces_are_the_ones_a_stop_spends() {
+        assert_eq!(Graces::PRODUCTION.ask, Duration::from_secs(5));
+        assert_eq!(Graces::PRODUCTION.force, Duration::from_secs(2));
+        assert_eq!(ASK_BUDGET, Duration::from_secs(10));
+    }
+
     #[test]
     fn a_child_that_started_before_the_process_naming_its_parent_is_an_orphan() {
         let target = Path::new("/tmp/mahbot/old");
@@ -1170,6 +1198,34 @@ mod tests {
                 .expect("spawn sleep")
         }
 
+        /// The graces a stop in these cases spends: long enough for a real ask to land and a real
+        /// escalation to be observed, short enough that neither costs the production wait.
+        fn short_graces() -> Graces {
+            Graces {
+                ask: Duration::from_millis(300),
+                force: Duration::from_millis(500),
+            }
+        }
+
+        /// Wait until the tool's own listing names `pid` with `expected` — the observable the case
+        /// below asserts — rather than sleeping a fixed time for the child to have exec'd. Bounded
+        /// well past any real start; the assertion that follows is what fails if it never appears.
+        async fn wait_listed(pid: u32, dir: &Path, expected: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let listed = list(&target(dir)).await.expect("list");
+                if listed.contains(&format!("pid {pid}")) && listed.contains(expected) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "pid {pid} never appeared as `{expected}` for {}: {listed}",
+                    dir.display()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
         #[tokio::test]
         async fn a_process_that_only_holds_the_artifacts_file_is_listed() {
             // The holder runs elsewhere and names nothing in the artifact: only the open file ties
@@ -1186,7 +1242,7 @@ mod tests {
                 .spawn()
                 .expect("spawn a holder");
             let pid = child.id().expect("pid");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_listed(pid, dir.path(), "holds the garbage's own files open").await;
 
             let listed = list(&target(dir.path())).await.expect("list");
             assert!(listed.contains(&format!("pid {pid}")), "{listed}");
@@ -1202,7 +1258,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("temp dir");
             let mut child = spawn_in(dir.path());
             let pid = child.id().expect("pid");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_listed(pid, dir.path(), "runs from the garbage").await;
             std::fs::remove_dir_all(dir.path()).expect("the artifact is deleted");
 
             let listed = list(&target(dir.path())).await.expect("list");
@@ -1226,14 +1282,16 @@ mod tests {
             let dir = tempfile::tempdir().expect("temp dir");
             let mut child = spawn_in(dir.path());
             let pid = child.id().expect("pid");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_listed(pid, dir.path(), "runs from the garbage").await;
 
             let listed = list(&target(dir.path())).await.expect("list");
             assert!(listed.contains(&format!("pid {pid}")), "{listed}");
             assert!(listed.contains("runs from the garbage"), "{listed}");
 
             let start = platform::identity(pid).expect("start time");
-            let answer = stop(&target(dir.path()), pid, start).await.expect("stop");
+            let answer = stop(&target(dir.path()), pid, start, short_graces())
+                .await
+                .expect("stop");
             assert!(
                 answer.contains("ended after the ask") || answer.contains("already gone"),
                 "{answer}"
@@ -1247,7 +1305,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("temp dir");
             let mut child = spawn_in(dir.path());
             let pid = child.id().expect("pid");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_listed(pid, dir.path(), "runs from the garbage").await;
 
             let ws = crate::workspace::test_ws("test");
             let listed = StrayProcessesTool
@@ -1280,10 +1338,12 @@ mod tests {
                 .spawn()
                 .expect("spawn a process that ignores TERM");
             let pid = child.id().expect("pid");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_listed(pid, dir.path(), "runs from the garbage").await;
 
             let start = platform::identity(pid).expect("start time");
-            let answer = stop(&target(dir.path()), pid, start).await.expect("stop");
+            let answer = stop(&target(dir.path()), pid, start, short_graces())
+                .await
+                .expect("stop");
             assert!(answer.contains("ended forcibly"), "{answer}");
             assert!(platform::identity(pid).is_none(), "{answer}");
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
@@ -1294,12 +1354,17 @@ mod tests {
             let dir = tempfile::tempdir().expect("temp dir");
             let mut child = spawn_in(dir.path());
             let pid = child.id().expect("pid");
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_listed(pid, dir.path(), "runs from the garbage").await;
 
             let start = platform::identity(pid).expect("start time");
-            let answer = stop(&target(dir.path()), pid, start.saturating_add(1))
-                .await
-                .expect("stop");
+            let answer = stop(
+                &target(dir.path()),
+                pid,
+                start.saturating_add(1),
+                short_graces(),
+            )
+            .await
+            .expect("stop");
             assert!(answer.contains("different process"), "{answer}");
             assert!(platform::identity(pid).is_some(), "{answer}");
             child.kill().await.expect("kill");
@@ -1310,7 +1375,9 @@ mod tests {
             let dir = tempfile::tempdir().expect("temp dir");
             let pid = std::process::id();
             let start = platform::identity(pid).expect("start time");
-            let answer = stop(&target(dir.path()), pid, start).await.expect("stop");
+            let answer = stop(&target(dir.path()), pid, start, short_graces())
+                .await
+                .expect("stop");
             assert!(answer.contains("service this tool runs in"), "{answer}");
         }
     }
