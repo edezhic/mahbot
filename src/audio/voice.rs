@@ -7,8 +7,8 @@
 //! The wake word is on every platform too: Earshot VAD → the trailing [`WINDOW_SAMPLES`] (0.76 s)
 //! of VAD-gated speech → two consecutive windows embedded in one pass by the inference crate's
 //! listener → the engine's rolling decision → command recording → the same recognition → the
-//! composer message. It needs transcription enabled (`audio_transcription_use_local != "false"`);
-//! the pipeline runs unconditionally as a boot background task, with no agent loop.
+//! composer message. It follows its own stored switch; the pipeline runs unconditionally as a boot
+//! background task, with no agent loop.
 //!
 //! One scoring step covers one window per [`SCORE_STRIDE_SAMPLES`] (2560 ≈ 160 ms) of speech; two
 //! windows are batched per encoder pass, which resolves a fire up to one stride later. The raw
@@ -165,27 +165,14 @@ const ENROLLMENT_VAD_CONSECUTIVE_REQUIRED: usize = 1;
 /// context) must stay in sync with the stream.  Created once in [`init_global`].
 static VAD_DETECTOR: OnceLock<std::sync::Mutex<earshot::Detector>> = OnceLock::new();
 
-/// Whether local transcription is disabled by config (`audio_transcription_use_local == "false"`).
-/// Nothing a recording is *for* loads the recogniser while it is disabled, so no recording can be
-/// transcribed — callers must surface the configuration, not a loading state that cannot complete.
-/// A media read is the one exception: the sound labels come from the same engine, so it runs and
-/// the timeline leaves its words out ([`crate::media`]).
-#[must_use]
-pub fn is_transcription_disabled() -> bool {
-    crate::config::CONFIG
-        .audio_transcription_use_local()
-        .as_deref()
-        == Some("false")
-}
-
-/// Whether the wake word should be running: the same three conditions [`handle_start_listening`]
-/// checks — transcription on, the pipeline's switch on (which carries an unusable enrolment's
-/// forced-off), and a stored enrolment the engine can score — as one answer for callers that do
-/// not need to report which one failed. The idle release keeps the listening tier resident only
-/// while this is true, and the wake-word cues want the output device only while it is.
+/// Whether the wake word should be running: the two conditions [`handle_start_listening`] checks —
+/// the pipeline's switch on (which carries an unusable enrolment's forced-off) and a stored
+/// enrolment the engine can score — as one answer for callers that do not need to report which one
+/// failed. The idle release keeps the listening tier resident only while this is true, and the
+/// wake-word cues want the output device only while it is.
 #[must_use]
 pub(crate) fn wake_word_enabled() -> bool {
-    !is_transcription_disabled() && is_enabled() && !enrollment_unusable()
+    is_enabled() && !enrollment_unusable()
 }
 
 /// What the wake word and an enrolment need from the listening tier. The tier is the wake word's
@@ -437,10 +424,6 @@ pub enum VoiceCommand {
     StopRecordingSend,
     /// Stop the recording in progress and discard the captured audio.
     StopRecordingDiscard,
-    /// Voice-relevant config changed (e.g. the Settings transcription toggle): wakes the loop when
-    /// the periodic timer is parked because transcription is disabled, so it re-reads config and
-    /// re-resolves status / auto-start.
-    ConfigChanged,
 }
 
 fn voice_state() -> &'static RwLock<VoicePipelineState> {
@@ -561,15 +544,9 @@ pub(crate) const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Best-effort reason a recording cannot start (None = allowed), mirroring the field guards in
 /// [`PipelineCtx::handle_start_button_recording`] for the GUI pre-flight toast; the pipeline stays
-/// authoritative and this can drift on transient transitions.  The transcription-disabled
-/// configuration is permanent, so it is checked here directly.
+/// authoritative and this can drift on transient transitions.
 #[must_use]
 pub fn recording_blocked_reason() -> Option<&'static str> {
-    // Local transcription disabled ⇒ the shared recogniser never loads ⇒ no recording can start:
-    // surface the configuration, not a loading state that can never complete.
-    if is_transcription_disabled() {
-        return Some("Voice recording unavailable — local transcription is disabled");
-    }
     match get_status() {
         VoiceStatus::Transcribing | VoiceStatus::RecordingWakeWord => {
             Some("A voice message is already being processed")
@@ -1622,14 +1599,6 @@ impl PipelineCtx {
             info!("Voice pipeline: start_listening deferred until the recording ends");
             return;
         }
-        // Wake word shares the recogniser's model set: with transcription disabled it never loads.
-        if is_transcription_disabled() {
-            self.auto_start_pending = false;
-            warn!(
-                "Ignoring start_listening — local transcription disabled (wake word requires ASR)"
-            );
-            return;
-        }
         // Defense in depth: voice may have been disabled between sending and processing the
         // command, as the guard in handle_start_enrollment.
         if !is_enabled() {
@@ -1834,12 +1803,6 @@ impl PipelineCtx {
     /// demanded here when it is not loaded yet — the re-enrolment path has the wake toggle off, so
     /// no listening start has asked for it — and the enrollment begins as soon as it is ready.
     fn handle_start_enrollment(&mut self) {
-        // The wake word shares the recogniser, and nothing loads it while transcription is off.
-        if is_transcription_disabled() {
-            set_enrollment_start_pending(false);
-            warn!("Cannot start enrollment — local transcription disabled");
-            return;
-        }
         // A listening session already implies a loaded listening tier; only the re-enrolment path
         // (toggle off, no listening session) has to demand and wait for it.
         if !crate::speech::is_listening_loaded() && !self.is_listening {
@@ -1994,16 +1957,6 @@ impl PipelineCtx {
         if self.enrollment_mode || self.collecting_negatives || enrollment_start_pending() {
             warn!("Cannot start a voice recording during enrollment");
             return StartAttempt::Refused(None);
-        }
-        // With local transcription disabled the shared recogniser never loads (or is gone after a
-        // restart): surface the configuration, not a loading state that can never complete. The
-        // guard is unconditional, mirroring [`recording_blocked_reason`], so a still-loaded
-        // in-memory model cannot contradict it.
-        if is_transcription_disabled() {
-            warn!("Cannot start a voice recording — local transcription disabled");
-            return StartAttempt::Refused(Some(
-                "Voice recording unavailable — local transcription is disabled",
-            ));
         }
         // A recogniser that failed to load is the one case a recording cannot end well: start the
         // load again and say that. The full engine is what transcribes the recording, so its state
@@ -2300,15 +2253,14 @@ impl PipelineCtx {
         // the pending start fires once. Failed-state recovery has two paths:
         // handle_start_listening() retries immediately on an explicit start, and the post-select
         // block in run_voice_pipeline retries every iteration, debounced to 30 s. Once the
-        // listening tier is Ready this picks it up through the pending flag; nothing loads while
-        // transcription is disabled, and past `Uninit`/`Released` the demand is a cheap no-op.
+        // listening tier is Ready this picks it up through the pending flag, and past
+        // `Uninit`/`Released` the demand is a cheap no-op.
         //
         // A listening session keeps its tier too: one released for being idle (or a load that
         // failed) is requested again here, so the wake word can never score against nothing. A
         // lost microphone's ladder needs it for the same reason: its re-open waits for the tier.
         if (self.auto_start_pending || self.is_listening || self.mic_recovery_armed())
             && !crate::speech::is_listening_loaded()
-            && !is_transcription_disabled()
         {
             self.demand_encoder();
         }
@@ -2513,21 +2465,14 @@ pub async fn run_voice_pipeline() {
     }
 
     // The status resolves from the recogniser's state via [`resolved_model_status`], re-resolved by
-    // the periodic wake-up so the UI cannot hang on LoadingModels. Transcription disabled ⇒ the
-    // wake word is disabled too, since nothing it encodes with ever loads: surface Disabled
-    // (not LoadingModels, which would hang) and skip auto-start.
-    let transcription_disabled = is_transcription_disabled();
-    if transcription_disabled {
-        set_status(VoiceStatus::Disabled);
-    } else {
-        set_status(current_model_status());
-    }
+    // the periodic wake-up so the UI cannot hang on LoadingModels.
+    set_status(current_model_status());
 
     let mut ctx = PipelineCtx::new();
     ctx.wake.rebuild_detector();
     // A wake-word auto-start is the wake word's own: it waits for the recogniser. An unusable
     // enrolment never auto-starts.
-    if ctx.auto_start_pending && !transcription_disabled && !enrollment_unusable() {
+    if ctx.auto_start_pending && !enrollment_unusable() {
         set_enabled(true);
         info!("Voice assistant enabled in config — will auto-start when models are ready");
     }
@@ -2568,29 +2513,6 @@ pub async fn run_voice_pipeline() {
                     }
                     Some(VoiceCommand::StopRecordingDiscard) => {
                         ctx.handle_stop_recording(false).await;
-                    }
-                    Some(VoiceCommand::ConfigChanged) => {
-                        // A runtime re-enable must re-resolve the status and re-arm auto-start
-                        // here: the periodic timer is parked while transcription is disabled, so
-                        // this wake replaces the 1s tick.
-                        if !is_transcription_disabled()
-                            && matches!(get_status(), VoiceStatus::Disabled)
-                        {
-                            // Auto-start was deferred at boot; re-arm so voice reaches Listening
-                            // once the recogniser loads.
-                            if ctx.auto_start_pending {
-                                set_enabled(true);
-                            }
-                            // Voice enabled while transcription was disabled: the rejected
-                            // StartListening cleared the pending start, so re-arm it.
-                            if is_enabled() && !ctx.is_listening && !enrollment_unusable() {
-                                ctx.auto_start_pending = true;
-                            }
-                            set_status(current_model_status());
-                            // Fire StartListening now if models are ready; the pending flag keeps
-                            // it armed otherwise.
-                            ctx.check_auto_start();
-                        }
                     }
                     None => break,
                 }
@@ -2646,15 +2568,8 @@ pub async fn run_voice_pipeline() {
 
             // Periodic wake-up, so auto-recovery fires when a loader finishes loading or turns
             // Ready/Failed after the initial `select!` entry (check_auto_start runs post-select,
-            // not here). While transcription is disabled the timer pends instead of ticking;
-            // select! rebuilds it on any loop wake (e.g. `VoiceCommand::ConfigChanged`).
-            () = async {
-                if is_transcription_disabled() {
-                    std::future::pending::<()>().await;
-                } else {
-                    tokio::time::sleep(crate::audio::TICK).await;
-                }
-            } => ctx.resolve_model_status_tick(),
+            // not here).
+            () = tokio::time::sleep(crate::audio::TICK) => ctx.resolve_model_status_tick(),
 
         }
 
@@ -2689,9 +2604,6 @@ pub async fn run_voice_pipeline() {
 /// per tick through the listener.
 async fn run_enrollment_phases(ctx: &mut PipelineCtx) {
     // An enrollment requested while the recogniser was loading starts now.
-    if enrollment_start_pending() && is_transcription_disabled() {
-        set_enrollment_start_pending(false);
-    }
     if enrollment_start_pending() && crate::speech::is_listening_loaded() {
         // Cleared after the attempt begins, so the tier stays needed through the enrolment's own
         // status write.

@@ -218,6 +218,9 @@ pub use chrome::cli::run_cli as run_chrome_cli;
 /// The speech model integrity check, run once per start as a background task.
 pub use speech::verify_models_once as verify_speech_models_once;
 
+/// The recognition model set's background fetch, run at every start as a background task.
+pub use speech::prefetch_recognition as prefetch_speech_models;
+
 /// The speech engine idle release, run as a background task.
 pub use speech::run_idle_release as run_speech_idle_release;
 

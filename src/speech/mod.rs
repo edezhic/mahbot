@@ -2,10 +2,12 @@
 //!
 //! Recognition ([`engine`]) turns a recording into words; synthesis ([`synth`]) turns text into
 //! a spoken waveform. Both run on every platform, both read the same machine-wide model folder
-//! ([`models`], provisioned by the installer and never created here), and both load lazily
-//! through the one lifecycle in [`load`] — nothing at boot, and only the set the operation
+//! ([`models`], created by the product when the installer never made it), and both load lazily
+//! through the one lifecycle in [`load`] — nothing loads at boot, and only the set the operation
 //! needs is fetched. The model files are hashed once per start, in the background
-//! ([`verify_models_once`]), and no load re-hashes them.
+//! ([`verify_models_once`]), and no load re-hashes them. The recognition set a fresh install lacks
+//! is fetched in the background at every start ([`prefetch_recognition`]) — a fetch only, so the
+//! engine still opens on first use.
 //!
 //! Nothing stays resident while idle: [`run_idle_release`] drops an engine that has had no use
 //! for five minutes, and once the whole process is cold hands its memory back with the one
@@ -23,7 +25,8 @@
 //! loads a second copy. Synthesis is the admin Assistant's `say` tool and `mahbot audio speak`;
 //! nothing is ever spoken on its own.
 
-use tracing::warn;
+use anyhow::Result;
+use tracing::{info, warn};
 
 pub(crate) mod decode;
 pub(crate) mod engine;
@@ -38,11 +41,33 @@ pub(crate) use engine::{
     is_listening_loaded, is_listening_loading, is_silence_label, is_speech_label,
     is_transcriber_failed, listening_state, retry_listening, retry_transcription,
     spawn_listening_init, spawn_transcriber_init, transcribe_file_async, transcribe_pieces,
-    transcribe_samples, transcriber_state,
+    transcribe_samples,
 };
 
 /// Hash every model file that is present, once per process start, off the request path.
 pub use models::check_once as verify_models_once;
+
+/// Fetch the recognition set in the background when it is not on disk, so a fresh install can
+/// transcribe its first voice note without waiting for a download. Runs at every start, and only
+/// ever fetches: the engine still opens on first use. One attempt — a failure is logged and left to
+/// the next start or the next use, both of which start the chain again.
+pub async fn prefetch_recognition() {
+    if let Err(e) = fetch_recognition().await {
+        warn!("The speech recognition set was not fetched: {e:#}");
+    }
+}
+
+async fn fetch_recognition() -> Result<()> {
+    let dir = models::root()?;
+    let client = models::download_client()?;
+    models::ensure_in(
+        &dir,
+        models::Purpose::Recognition,
+        &client,
+        &mut |dir| info!(dir = %dir.display(), "Fetching the speech recognition set"),
+    )
+    .await
+}
 
 /// What the wake word and an enrolment need from the listening tier.
 #[derive(Clone, Copy, PartialEq, Eq)]

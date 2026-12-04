@@ -439,9 +439,9 @@ fn recovery_wanted() -> bool {
 }
 
 /// Whether the owner has asked for sound at all: spoken replies, or the wake word whose recording
-/// cues share this device. The wake word's own answer decides — transcription off, the pipeline's
-/// switch off, or an enrolment this build cannot score all mean it plays no cue, so its wish alone
-/// must not keep re-opening a device nobody plays through.
+/// cues share this device. The wake word's own answer decides — the pipeline's switch off or an
+/// enrolment this build cannot score both mean it plays no cue, so its wish alone must not keep
+/// re-opening a device nobody plays through.
 fn sound_wanted() -> bool {
     crate::speech::synth::is_config_enabled() || crate::audio::voice::wake_word_enabled()
 }
@@ -759,25 +759,24 @@ mod tests {
         let _ = crate::audio::voice::init_global();
         let _config = crate::util::test::ConfigFixture::snapshot();
         let _voice = VoiceSwitch(crate::audio::voice::is_enabled());
-        let set = |tts: &str, voice: &str, transcription: &str| {
+        let set = |tts: &str, voice: &str| {
             assert!(CONFIG.set_string_field("tts_enabled", tts));
             assert!(CONFIG.set_string_field("voice_enabled", voice));
-            assert!(CONFIG.set_string_field("audio_transcription_use_local", transcription));
         };
         crate::audio::voice::set_enabled(false);
-        set("", "", "");
+        set("", "");
         assert!(!sound_wanted(), "every switch off retries nothing");
-        set("true", "", "");
+        set("true", "");
         assert!(sound_wanted(), "spoken replies want the device");
         crate::audio::voice::set_enabled(true);
-        set("", "true", "");
+        set("", "true");
         assert!(sound_wanted(), "the wake-word cues want it too");
-        set("", "true", "false");
+        crate::audio::voice::set_enabled(false);
         assert!(
             !sound_wanted(),
-            "a wake word that cannot record plays no cue"
+            "a wake word the pipeline has turned off plays no cue"
         );
-        set("true", "true", "false");
+        set("true", "true");
         assert!(sound_wanted(), "spoken replies still want it");
     }
 }

@@ -2,13 +2,14 @@
 //!
 //! The root is the inference crate's own ([`mahbot_inference::paths::root`]) — one
 //! location per operating system, no environment variable, no home-relative
-//! fallback, no search anywhere else. The installer creates it; the product only
-//! ever reports its absence, naming the path.
+//! fallback, no search anywhere else. The installer provisions it; the product creates it
+//! when it is missing, so an install whose installer never ran can still fetch its set, and
+//! a path that cannot be created is an error naming it.
 //!
 //! Inside it the product knows exactly the file names of the sets it fetches, taken from the
 //! engine's published table rather than restated here. A purpose fetches its own set and
-//! nothing else — the wake word's listening tier takes the pair alone, and the tagger arrives
-//! with the first transcription — so spoken replies never make recognition require, verify or
+//! nothing else — the wake word's listening tier takes the pair alone, and the tagger comes with
+//! the recognition set — so spoken replies never make recognition require, verify or
 //! download their weights, and the other way round. The folder is never enumerated for model
 //! files, so anything else in it — the other consumer's corpus folders above all — is never read,
 //! written, overwritten or removed; the one other name touched is a part file of the
@@ -22,7 +23,8 @@
 //! The digest is checked once per process start, in the background ([`check_once`]), and the
 //! result is remembered: a load only stats the files, so the first use of an engine never pays
 //! a multi-gigabyte hash. A file the check finds wrong is recorded, and the next load fetches
-//! it again; a missing file is left to the on-demand fetch, so a start never downloads.
+//! it again. A set that is missing is fetched in the background at start
+//! ([`super::prefetch_recognition`]) — a fetch only, never a load.
 
 use crate::util::UnwrapPoison;
 use anyhow::{Context as _, Result, bail};
@@ -33,11 +35,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-/// The root, or the error naming it. Missing is the installer's fault to fix, not
-/// something the product repairs by creating a substitute location.
+/// The root, created when it is missing, or the error naming a path that cannot be created.
 #[cfg(not(test))]
 pub(crate) fn root() -> Result<PathBuf> {
-    loader::models_dir()
+    let dir = mahbot_inference::paths::root();
+    ensure_root(&dir)?;
+    Ok(dir)
 }
 
 /// No test resolves the live root: the set there is the owner's, and a test that reached it
@@ -46,6 +49,12 @@ pub(crate) fn root() -> Result<PathBuf> {
 #[cfg(test)]
 pub(crate) fn root() -> Result<PathBuf> {
     bail!("speech does not run under test")
+}
+
+/// `dir`, created when it is missing. A path that cannot be created is an error naming it.
+fn ensure_root(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating the model directory {}", dir.display()))
 }
 
 /// Which engine a fetch is for. A purpose is a set: its own files, its own presence check and
@@ -207,9 +216,9 @@ pub(crate) fn usable(dir: &Path, purpose: Purpose) -> bool {
 }
 
 /// Hash every model file that is present, once per process start, off the request path. Nothing
-/// is fetched: a missing file is the on-demand fetch's business, and a file that does not match
-/// its pin is recorded so the next load fetches it again. A set needed before this finishes
-/// still loads on its size alone, so the check never delays a request.
+/// is fetched: a missing file is the start prefetch's or the next load's business, and a file
+/// that does not match its pin is recorded so the next load fetches it again. A set needed
+/// before this finishes still loads on its size alone, so the check never delays a request.
 pub async fn check_once() {
     let Ok(dir) = root() else { return };
     let started = std::time::Instant::now();
@@ -240,9 +249,9 @@ pub async fn check_once() {
 }
 
 /// Make one purpose's set usable under `dir`: a file at its pinned size and not known to be the
-/// wrong bytes is kept, and the ones missing, mis-sized or known wrong are fetched.
-/// `fetch_starting` is called with `dir` before the first byte of a fetch that really begins, so
-/// a caller binds its notice to a real download.
+/// wrong bytes is kept, and the ones missing, mis-sized or known wrong are fetched. `dir` is
+/// created when it is missing. `fetch_starting` is called with `dir` before the first byte of a
+/// fetch that really begins, so a caller binds its notice to a real download.
 ///
 /// Nothing here hashes: the digest is [`check_once`]'s once-per-start business, and a download
 /// verifies as it streams. A file that cannot be fetched is an error naming its path.
@@ -264,12 +273,7 @@ pub(crate) async fn ensure_in(
         Purpose::Listening | Purpose::Recognition => RECOGNITION_FETCH.lock().await,
         Purpose::Synthesis => SYNTHESIS_FETCH.lock().await,
     };
-    if !dir.is_dir() {
-        bail!(
-            "the model directory {} does not exist — the installer creates it",
-            dir.display()
-        );
-    }
+    ensure_root(dir)?;
     remove_retired(dir);
 
     let files = model_files(purpose)?;
@@ -448,20 +452,46 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_missing_root_is_reported_by_its_path() {
+    /// The installer provisions the root, but an install whose installer never ran must still be
+    /// able to fetch its set: the first resolution creates it.
+    #[test]
+    fn a_missing_root_is_created() {
         let dir = scratch();
         let missing = dir.path().join("models");
+        ensure_root(&missing).expect("a missing root is created");
+        assert!(missing.is_dir());
+        ensure_root(&missing).expect("creating an existing root is a no-op");
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_created_is_reported_by_its_path() {
+        let dir = scratch();
+        // A regular file where the root should be: nothing can be created under it.
+        let blocked = dir.path().join("models");
+        std::fs::write(&blocked, b"not a directory").expect("a file");
+        let err = ensure_root(&blocked).expect_err("a path that cannot be created is an error");
+        assert!(
+            err.to_string().contains(&blocked.display().to_string()),
+            "the failure names the path: {err}"
+        );
+    }
+
+    /// The background fetch at start skips what is already on disk: a present set costs a stat per
+    /// file and no download at all.
+    #[tokio::test]
+    async fn a_present_set_is_not_fetched_again() {
+        let dir = scratch();
+        write_sparse_set(dir.path(), Purpose::Recognition);
         // The client is only built here; nothing is fetched.
         crate::util::http::install_ring_provider();
         let client = reqwest::Client::new();
-        let err = ensure_in(&missing, Purpose::Recognition, &client, &mut |_| {})
-            .await
-            .expect_err("a missing root is an error");
-        assert!(
-            err.to_string().contains(&missing.display().to_string()),
-            "the failure names the path: {err}"
-        );
+        let mut started = false;
+        ensure_in(dir.path(), Purpose::Recognition, &client, &mut |_| {
+            started = true;
+        })
+        .await
+        .expect("a present set needs no fetch");
+        assert!(!started, "nothing was downloaded");
     }
 
     #[tokio::test]

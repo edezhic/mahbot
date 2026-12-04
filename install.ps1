@@ -452,19 +452,20 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
 
     # ── 9. Give the speech models their machine-wide home ─────────────────────
 
-    # Both speech engines read one fixed folder and never create it: a missing one is
-    # an error naming the path, never a substitute location. A standard user may create
-    # a folder under ProgramData and write inside it, so no elevation is needed here;
-    # write access follows whoever created it, which is this account.
+    # Both speech engines read one fixed folder. The product creates it when it is
+    # missing, but a standard user may create a folder under ProgramData and write
+    # inside it, so doing it here means a first launch never meets a permission
+    # failure; write access follows whoever created it, which is this account.
     #
-    # A failure is said plainly and does not fail the install: the product still runs,
-    # and only speech is refused (naming the path) until the folder exists.
+    # A failure is said plainly and does not fail the install: the product still runs
+    # and tries again on its own, and only speech is refused (naming the path) if it
+    # cannot create the folder either.
     $ModelsDir = Join-Path $env:ProgramData 'MahBot\models'
     if (-not (Test-Path -LiteralPath $ModelsDir -PathType Container)) {
         try {
             New-Item -ItemType Directory -Path $ModelsDir -Force | Out-Null
         } catch {
-            Write-Host "the speech model folder $ModelsDir could not be created; speech will refuse to run until it exists."
+            Write-Host "the speech model folder $ModelsDir could not be created; MahBot will try again at start, and speech is unavailable until it can."
         }
     }
 

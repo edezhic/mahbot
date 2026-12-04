@@ -27,17 +27,11 @@
 //! if it can still be pending on a database that has run a 0.10.x build. The
 //! two halves select different entries, and confusing them is how a column,
 //! table or default disappears from an installation that has not yet reached
-//! the newest release. The catalog holds thirteen entries:
+//! the newest release. The catalog holds twelve entries:
 //!
 //! - `24` / `26` — the core and logs baselines. They always stay: they are what
 //!   a fresh install is built from, and the upgrade half alone would retire
 //!   them.
-//! - `69` — writes `audio_transcription_use_local = "false"` wherever the row is
-//!   absent, which on a supported store is only a brand-new database, since
-//!   every 0.10.x store recorded the entry (see
-//!   [`seed_audio_transcription_disabled`]). It is the only automatic writer of
-//!   that row, and absence of the row means "enabled", so retiring it would turn
-//!   on a multi-gigabyte recogniser download for a fresh install.
 //! - `79` — the `guest_reports` table, which arrived in 0.10.4 and is therefore
 //!   still pending on a store created by 0.10.0–0.10.3 (see
 //!   [`GUEST_REPORTS_TABLE`]).
@@ -110,7 +104,10 @@
 //!   `36`, `37`, `38`, `39`, `40`, `41`, `42`, `43`, `44`, `45`, `46`, `47`, `48`,
 //!   `49`, `50`, `51`, `52`, `53`, `54`, `55`, `56`, `57`, `58`, `59`, `60`, `61`,
 //!   `62`, `63`, `64`, `65`, `66`, `67`, `68`, `70`, `71`, `72`, `73`, `74`, `75`,
-//!   `76`, `77`, `78`.
+//!   `76`, `77`, `78`;
+//! - `69` — the seed that wrote `audio_transcription_use_local = "false"`. Local transcription
+//!   is no longer a setting, so the row it wrote is an orphan the config reload purges and a
+//!   fresh install must not carry. **Never reuse this id** — every 0.10.x store recorded it.
 //!
 //! None of them is still needed on a supported store: a store a 0.10.0 release
 //! created is built by the baselines, and a store that ran the chain recorded
@@ -723,17 +720,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id)
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// Twelve entries, split by the module header's rule: the fresh-install half is
-/// `24`, `26` and `69`; the upgrade half is `79`, `80`, `81`, `82`, `83`, `84`,
-/// `85`, `87` and `88` — the entries that can still be pending on a store that has run
-/// a 0.10.x build. `86` is retired (see the module header) and is never reused. The
-/// header also carries the id → release record and the retired ids.
+/// `24` and `26`; the upgrade half is `79`–`85` and `87`–`89` — the entries that can still be
+/// pending on a store that has run a 0.10.x build. `69` and `86` are retired (see the module
+/// header) and are never reused. The header also carries the id → release record and the retired
+/// ids.
 ///
 /// - `24` builds the full core schema; on an existing store every statement is
 ///   `IF NOT EXISTS`, so it is a strict no-op.
 /// - `26` builds the full logs schema, likewise a strict no-op on an existing
 ///   logs store.
-/// - `69` seeds the transcription-off flag a brand-new core store needs (see
-///   [`seed_audio_transcription_disabled`]).
 /// - `79` creates `guest_reports` on an existing core store (see
 ///   [`GUEST_REPORTS_TABLE`]).
 /// - `80` adds the two conversation-pin columns (see
@@ -764,11 +759,6 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "26",
         target: TargetDb::Logs,
         body: MigrationBody::Sql(BASELINE_LOGS_SCHEMA),
-    },
-    Migration {
-        id: "69",
-        target: TargetDb::Core,
-        body: MigrationBody::Rust(seed_audio_transcription_disabled),
     },
     Migration {
         id: "79",
@@ -1083,30 +1073,6 @@ fn add_session_metadata_provider(conn: &Connection) -> BoxFuture<'_, anyhow::Res
 async fn run_add_session_metadata_provider(conn: &Connection) -> anyhow::Result<()> {
     add_column_if_missing(conn, "session_metadata", "provider", "TEXT").await?;
     add_column_if_missing(conn, "session_metadata", "provider_model", "TEXT").await
-}
-
-fn seed_audio_transcription_disabled(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
-    Box::pin(run_seed_audio_transcription_disabled(conn))
-}
-
-/// Entry `69`: persist the transcription-off flag wherever the row is absent, so
-/// an owner who never chose a value is not treated as having local speech
-/// enabled — the ~2 GB Qwen3-ASR recogniser is not loaded, and the voice stack
-/// (wake word, microphone recording, transcription) stays off until the owner
-/// turns it on. The row keeps its meaning afterwards: absence still means
-/// enabled, which is what enabling the setting writes.
-///
-/// `DO NOTHING` makes this an insert-if-absent: an existing row (the user's
-/// `"false"` or anything else they wrote) is never overwritten, and a row the
-/// user deletes by enabling is not re-written later because the catalog's id
-/// check makes the body run once.
-async fn run_seed_audio_transcription_disabled(conn: &Connection) -> anyhow::Result<()> {
-    conn.execute(
-        "INSERT INTO config_kv (key, value) VALUES (?1, 'false') ON CONFLICT (key) DO NOTHING",
-        params![crate::config::CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL],
-    )
-    .await?;
-    Ok(())
 }
 
 /// Entries `82` and `83`: bring every installation to the shipped image/video model lists,
@@ -1733,10 +1699,11 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "24", "69", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89"
+                "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89"
             ]
             .map(String::from),
-            "fresh core applies the baseline, the 69 seed and every upgrade entry exactly"
+            "fresh core applies the baseline and every upgrade entry exactly, with the retired \
+             transcription seed absent"
         );
     }
 
@@ -2389,10 +2356,9 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 
     /// The upgrade half of the reduced catalog: a database at the 0.10.0 shape
     /// reaches a fresh install's schema and the same catalog-written rows once
-    /// the survivors run. The two rows are seeded because a v0.10.0 store
-    /// already carries them — the transcription default entry `69` wrote, and
-    /// the routing row entry `81` deletes; without them that half of the
-    /// comparison would be vacuous for exactly the entries it protects.
+    /// the survivors run. The routing row is seeded because a v0.10.0 store
+    /// already carries it — the one entry `81` deletes; without it that half of
+    /// the comparison would be vacuous for exactly the entry it protects.
     #[tokio::test]
     async fn v0_10_0_store_upgrades_to_the_fresh_shape() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2402,12 +2368,6 @@ CREATE TABLE IF NOT EXISTS llm_failures (
             V0_10_0_CORE_IDS,
         )
         .await;
-        conn.execute(
-            "INSERT INTO config_kv (key, value) VALUES (?1, 'false')",
-            params![crate::config::CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL],
-        )
-        .await
-        .expect("seed entry 69's row as 0.10.0 left it");
         conn.execute(
             "INSERT INTO config_model_routing (model, provider_order) \
              VALUES ('deepseek/deepseek-v4.1-flash-1017', 'deepinfra/fp8/flex')",
@@ -2588,41 +2548,20 @@ CREATE TABLE IF NOT EXISTS llm_failures (
         assert_same_schema(&conn, &fresh, "v0.10.0 logs upgrade vs fresh logs").await;
     }
 
-    /// Entry `69` is the only automatic writer of the transcription-off row: a
-    /// fresh install ships disabled, and a value the owner wrote is never
-    /// overwritten, which is what keeps the row's absence meaning "enabled".
+    /// The retired entry `69`'s row is absent from a fresh install: local transcription is not a
+    /// setting any more, and a row no field owns is an orphan the config reload purges.
     #[tokio::test]
-    async fn seed_audio_transcription_disabled_writes_the_off_default_once() {
-        let key = crate::config::CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL;
+    async fn a_fresh_install_carries_no_transcription_row() {
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = crate::db::open_consolidated_store(tmp.path())
             .await
             .expect("fresh store");
-        // Rows other catalog entries write are not this entry's business.
-        let transcription = |rows: Vec<(String, String)>| {
-            rows.into_iter()
-                .filter(|(stored, _)| stored == key)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            transcription(config_kv_rows(&conn).await),
-            vec![(key.to_string(), "false".to_string())],
-            "a fresh install ships transcription off"
-        );
-
-        conn.execute(
-            "UPDATE config_kv SET value = 'true' WHERE key = ?1",
-            params![key],
-        )
-        .await
-        .unwrap();
-        run_seed_audio_transcription_disabled(&conn)
-            .await
-            .expect("re-run entry 69");
-        assert_eq!(
-            transcription(config_kv_rows(&conn).await),
-            vec![(key.to_string(), "true".to_string())],
-            "an owner's value is never overwritten"
+        assert!(
+            !config_kv_rows(&conn)
+                .await
+                .iter()
+                .any(|(key, _)| key == "audio_transcription_use_local"),
+            "a fresh install seeds no transcription row"
         );
     }
 

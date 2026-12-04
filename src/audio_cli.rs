@@ -9,8 +9,8 @@
 //! this machine has no decoder of its own for is converted by the product's own copy of its media
 //! toolchain — the copy already installed, never one fetched here.
 //!
-//! The product's speech switches are not this command's: they govern what the app says aloud
-//! and transcribes, while these operations are explicit requests carrying their own
+//! The product's spoken-replies switch is not this command's: it governs what the app says
+//! aloud, while these operations are explicit requests carrying their own
 //! destination — nothing is read from the settings and nothing changed there. `speak` renders
 //! through the very path the app speaks a phrase through, so a file made here sounds like the
 //! product speaking; the whole text is spoken, and a text the engine cannot speak to its end
@@ -234,9 +234,9 @@ const ENGINE_HELP: &str = "\nA frontend onto the product's own speech engines: e
      product's own copy of its media toolchain first. That copy is used only where it is already \
      installed: this command installs nothing, and a machine without it refuses such a format \
      rather than fetching anything.\n\
-     \nBoth operations run on every platform. The product's speech switches govern what the app \
-     itself speaks and transcribes; these operations are explicit requests with their own \
-     destination — they neither need those switches nor change them.\n";
+     \nBoth operations run on every platform. The product's spoken-replies switch governs what \
+     the app itself says aloud; these operations are explicit requests with their own \
+     destination — they neither need that switch nor change it.\n";
 
 /// The exit classes, word for word the numbering a script reads (see [`Exit`]).
 const EXIT_CLASS_HELP: &str = "\nExit codes:\n  0  the operation was carried out\n  1  the engine \

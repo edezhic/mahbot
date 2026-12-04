@@ -3,7 +3,6 @@
 //! per-model provider order.
 
 use crate::config::ModelRouting;
-use crate::config::{CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL, CONFIG_KEY_VOICE_ENABLED};
 use crate::db::{self};
 use anyhow::Result;
 
@@ -118,26 +117,6 @@ impl ConfigStore {
             )
             .await?;
         Ok(changed)
-    }
-
-    /// Persist the transcription toggle and its wake-word cascade atomically. Enabling
-    /// deletes the `audio_transcription_use_local` row (absence = enabled), disabling writes
-    /// `"false"`; turning transcription OFF while the wake word was on deletes
-    /// `voice_enabled` in the same transaction, so a failure rolls back both keys and the
-    /// settings UI can never diverge from the DB.
-    pub async fn set_transcription_toggle(
-        &self,
-        transcription_enabled: bool,
-        cascade_voice_off: bool,
-    ) -> Result<()> {
-        let mut rows = vec![(
-            CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL,
-            if transcription_enabled { "" } else { "false" },
-        )];
-        if cascade_voice_off {
-            rows.push((CONFIG_KEY_VOICE_ENABLED, ""));
-        }
-        self.set_kv_rows(&rows).await
     }
 
     pub async fn get_kv(&self, key: &str) -> Result<Option<String>> {

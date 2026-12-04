@@ -275,28 +275,19 @@ fn mic_control(voice_status: &crate::audio::voice::VoiceStatus) -> Element<'stat
     // must not look active when a new recording would be rejected. (A composer-owned recording
     // renders the dot, not this button.)
     let mic_busy = voice_status.mic_busy();
-    // With local transcription disabled the shared ASR model never loads, so a button recording
-    // can never start — present the control as unavailable, not as a loading state.
-    let transcription_disabled = crate::audio::voice::is_transcription_disabled();
-    let recording_unavailable = mic_busy || transcription_disabled;
 
-    let mic_tooltip = if transcription_disabled {
-        "voice recording unavailable — local transcription is disabled"
-    } else {
-        "record voice message"
-    };
     super::widgets::icon_tooltip_button(
         lucide::mic::<iced::Theme, iced::Renderer>()
             .size(theme::composer_icon(theme::TEXT_14))
-            .color(if recording_unavailable {
+            .color(if mic_busy {
                 theme::TEXT_MUTED
             } else {
                 theme::TEXT_SECONDARY
             }),
-        mic_tooltip,
-        (!recording_unavailable).then_some(HomeMessage::StartVoiceRecording),
+        "record voice message",
+        (!mic_busy).then_some(HomeMessage::StartVoiceRecording),
         theme::PAD_3,
-        theme::icon_button_style(recording_unavailable),
+        theme::icon_button_style(mic_busy),
         tooltip::Position::Top,
     )
 }

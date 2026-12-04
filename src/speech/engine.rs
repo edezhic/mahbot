@@ -175,11 +175,6 @@ pub(crate) fn spawn_listening_init() {
     ENCODER.spawn_background_init();
 }
 
-/// The full engine's lifecycle state: what a transcription surface reports.
-pub(crate) fn transcriber_state() -> ModelState {
-    TRANSCRIBER.state()
-}
-
 pub(crate) fn is_transcriber_failed() -> bool {
     TRANSCRIBER.is_failed()
 }
@@ -300,8 +295,8 @@ static PASS: LazyLock<Arc<tokio::sync::Mutex<()>>> =
 /// finished piece and resumes from there, while a caller with nowhere to resume from allows none,
 /// so its bound is its wall bound.
 async fn read_pieces(pieces: Vec<Piece>, deadline: Instant, grace: Duration) -> Result<Read> {
-    // The machine-wide root before anything else: a missing one is a failure naming the
-    // path, never a substitute location.
+    // The machine-wide root before anything else, created when it is missing: a path that cannot
+    // be created is a failure naming it, never a substitute location.
     let dir = models::root()?;
     // Nothing preloads the engine: the first operation that needs it loads it here (the
     // ordinary case is the set on disk) or waits out the load a voice press started.

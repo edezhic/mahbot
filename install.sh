@@ -1066,18 +1066,20 @@ fi
 
 # ── 9. Give the speech models their machine-wide home ─────────────────────
 
-# Both speech engines read one fixed folder per system and never create it: a
-# missing one is an error naming the path, never a substitute location. The folder
-# is outside what an ordinary user may create on Linux, so that one is created with
-# elevation, once, and handed to the account the product runs under; on macOS
-# `/Users/Shared` is world-writable and the folder is created as the owner.
+# Both speech engines read one fixed folder per system. The product creates it when
+# it is missing, but the folder is outside what an ordinary user may create on Linux,
+# so that one is created here with elevation, once, and handed to the account the
+# product runs under; on macOS `/Users/Shared` is world-writable and the folder is
+# created as the owner. Creating it here is what lets a first launch fetch its models
+# without a permission failure.
 #
 # A failure here is said plainly and does not fail the install: the product still
-# runs, and only speech is refused (naming the path) until the folder exists.
+# runs and tries again on its own, and only speech is refused (naming the path) if it
+# cannot create the folder either.
 if [ "$OS" = macos ]; then
     MODELS_DIR='/Users/Shared/MahBot/models'
     if [ ! -d "$MODELS_DIR" ] && ! mkdir -p "$MODELS_DIR" 2>/dev/null; then
-        warn "the speech model folder $MODELS_DIR could not be created; speech will refuse to run until it exists."
+        warn "the speech model folder $MODELS_DIR could not be created; MahBot will try again at start, and speech is unavailable until it can."
     fi
 else
     MODELS_DIR='/var/lib/mahbot/models'
@@ -1086,14 +1088,14 @@ else
     if [ -d "$MODELS_DIR" ] && [ -w "$MODELS_DIR" ]; then
         :
     elif [ -z "$PRIVILEGED" ]; then
-        warn "$MODELS_DIR could not be created without root ($NO_ROOT_WHY); speech will refuse to run until it exists."
+        warn "$MODELS_DIR could not be created without root ($NO_ROOT_WHY); MahBot will try again at start, and speech is unavailable until it can."
     else
         if [ -n "$AS_ROOT" ]; then
             say "Creating $MODELS_DIR (your administrator password is needed once)."
         fi
         if ! as_root mkdir -p "$MODELS_DIR" 2>/dev/null ||
             ! as_root chown "$(id -u):$(id -g)" "$MODELS_DIR" 2>/dev/null; then
-            warn "$MODELS_DIR could not be created and given to this account; speech will refuse to run until it exists."
+            warn "$MODELS_DIR could not be created and given to this account; MahBot will try again at start, and speech is unavailable until it can."
         fi
     fi
 fi

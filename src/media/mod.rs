@@ -378,9 +378,6 @@ pub(crate) async fn read(path: &Path, window: Window) -> Result<Reading, MediaEr
         frames: strip.as_ref().map_or(&[], ffmpeg::Frames::frames),
         frame_failure: frame_failure.as_ref(),
         sound: &sound,
-        // With transcription off the recogniser still runs — the sound labels come from the same
-        // pass — and its words are what the timeline leaves out.
-        words: !crate::audio::voice::is_transcription_disabled(),
     });
     Ok(Reading {
         path: path.to_path_buf(),
@@ -561,9 +558,6 @@ struct Timeline<'a> {
     /// Why the pictures could not be taken, when they could not: the transcript is still shown.
     frame_failure: Option<&'a MediaError>,
     sound: &'a Sound,
-    /// Whether the recogniser's words are shown. With transcription off a speech region keeps its
-    /// place as a sound label, and the labels fill in around it.
-    words: bool,
 }
 
 /// The timeline's first line: what the file is, how long, and how many frames this read names.
@@ -710,9 +704,6 @@ impl Timeline<'_> {
                 continue;
             }
             let text = match (&region.text, region.label.as_deref()) {
-                // The words are read but not shown: the region keeps its place as the sound it
-                // is, so a stretch of speech neither looks silent nor claims it went unread.
-                (Some(_), _) if !self.words => "(Speech)".to_string(),
                 (Some(text), _) => text.trim().to_string(),
                 (None, Some(label)) if crate::speech::is_speech_label(label) => {
                     crate::speech::UNTRANSCRIBED.to_string()
@@ -929,7 +920,6 @@ mod tests {
             Window::Overview,
             &[],
             &Sound::Failed(MediaError::Undecodable),
-            true,
         );
         assert!(
             undecodable.ends_with(
@@ -942,7 +932,6 @@ mod tests {
             Window::Overview,
             &[],
             &Sound::Failed(MediaError::SoundTrack("timed out".to_string())),
-            true,
         );
         assert!(
             unrecognised.ends_with("The sound track could not be recognised: timed out."),
@@ -984,7 +973,6 @@ mod tests {
         window: Window,
         strip: &[(PathBuf, f64)],
         sound: &Sound,
-        words: bool,
     ) -> String {
         let span = window.span(clip.duration.as_secs_f64());
         render(&Timeline {
@@ -996,7 +984,6 @@ mod tests {
             frames: strip,
             frame_failure: None,
             sound,
-            words,
         })
     }
 
@@ -1016,7 +1003,7 @@ mod tests {
             reached: 60.0,
         };
         assert_eq!(
-            rendered(&clip, Window::Overview, &strip, &sound, true),
+            rendered(&clip, Window::Overview, &strip, &sound),
             "Video /clip.mp4 — 1:00, 640x360, 2 frames\n\
              0:00 [frame 1]\n\
              0:00–0:05 Hello there.\n\
@@ -1024,30 +1011,6 @@ mod tests {
              0:12–0:20 [untranscribed speech]\n\
              0:30 [frame 2]"
         );
-    }
-
-    #[test]
-    fn with_transcription_off_speech_keeps_its_place_and_the_labels_fill_in() {
-        // The recogniser read these words; the setting hides them. The stretch must not read as
-        // silence, and the labels around it must still show.
-        let clip = info(60, Some((640, 360)), true);
-        let sound = Sound::Heard {
-            regions: vec![
-                heard(0.0, 5.0, Some("Hello there."), None),
-                heard(5.0, 12.0, None, Some("Music")),
-            ],
-            stopped: None,
-            reached: 60.0,
-        };
-        let text = rendered(&clip, Window::Overview, &frame_strip(&[0.0]), &sound, false);
-        assert!(text.contains("\n0:00 [frame 1]\n"), "{text}");
-        assert!(text.contains("\n0:00–0:05 (Speech)\n"), "{text}");
-        assert!(text.contains("\n0:05–0:12 (Music)"), "{text}");
-        assert!(
-            !text.contains("Nothing was heard in this stretch."),
-            "{text}"
-        );
-        assert!(!text.contains("Hello there."), "{text}");
     }
 
     #[test]
@@ -1062,7 +1025,7 @@ mod tests {
             stopped: None,
             reached: 2530.0,
         };
-        let text = rendered(&clip, Window::Overview, &strip, &sound, true);
+        let text = rendered(&clip, Window::Overview, &strip, &sound);
         assert!(
             text.ends_with(
                 "The transcript covers 0:00–10:00 of 42:10 — read further with offset/limit."
@@ -1070,7 +1033,7 @@ mod tests {
             "{text}"
         );
 
-        let text = rendered(&clip, Window::Overview, &strip, &Sound::Absent, true);
+        let text = rendered(&clip, Window::Overview, &strip, &Sound::Absent);
         assert!(text.contains("\nThis video has no sound track."), "{text}");
     }
 
@@ -1083,7 +1046,7 @@ mod tests {
             stopped: None,
             reached: 10.0,
         };
-        let text = rendered(&clip, Window::Overview, &strip, &sound, true);
+        let text = rendered(&clip, Window::Overview, &strip, &sound);
         assert!(
             text.ends_with(
                 "The transcript covers 0:00–0:10 of 1:00 — read further with offset/limit."
@@ -1105,7 +1068,6 @@ mod tests {
             Window::Overview,
             &frame_strip(&[0.0]),
             &stopped_short,
-            true,
         );
         assert!(
             !text.contains("Nothing was heard in this stretch."),
@@ -1118,7 +1080,7 @@ mod tests {
             stopped: None,
             reached: 60.0,
         };
-        let text = rendered(&clip, Window::Overview, &frame_strip(&[0.0]), &silent, true);
+        let text = rendered(&clip, Window::Overview, &frame_strip(&[0.0]), &silent);
         assert!(
             text.contains("Nothing was heard in this stretch."),
             "{text}"
@@ -1135,7 +1097,7 @@ mod tests {
             )),
             reached: 300.0,
         };
-        let text = rendered(&clip, Window::Overview, &frame_strip(&[0.0]), &sound, true);
+        let text = rendered(&clip, Window::Overview, &frame_strip(&[0.0]), &sound);
         assert!(text.contains("\n0:00–5:00 Hi."), "{text}");
         // One statement of where the pass stopped and how much of the track that is: reading
         // further cannot get past that piece, so no coverage note advises it.
@@ -1164,7 +1126,7 @@ mod tests {
             stopped: None,
             reached: 20.0,
         };
-        let text = rendered(&clip, Window::Overview, &frame_strip(&[0.0]), &sound, true);
+        let text = rendered(&clip, Window::Overview, &frame_strip(&[0.0]), &sound);
         assert!(!text.contains("The transcript covers"), "{text}");
     }
 

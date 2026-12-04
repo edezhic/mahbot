@@ -197,21 +197,6 @@ pub struct ConfigData {
     /// is in progress or blocked, so its presence is what makes a crashed
     /// switch resumable.
     pub telegram_local_migration: Option<String>,
-    /// Enable local audio transcription (every platform).
-    ///
-    /// Absence of the row means enabled; catalog `69` writes `"false"` into
-    /// every install that never wrote it, so an untouched installation ships
-    /// disabled. When enabled and the model set is on disk or can be fetched,
-    /// audio transcription runs fully locally on the inference crate's
-    /// recognition pair (`crate::speech`). Audio never leaves the machine.
-    ///
-    /// Set to `"false"` to keep the recogniser's words out of what the model reads:
-    /// an audio marker is replaced with just the icon combo and its temp file is
-    /// deleted, so a voice message is not recoverable. The recogniser itself still
-    /// runs where its output is not words — a video's or a recording's sound
-    /// labels come from the same pass, and a media timeline keeps its frames and
-    /// its labels while leaving the speech lines out.
-    pub audio_transcription_use_local: Option<String>,
     /// Voice assistant (wake word detection and commands); `"true"` enables voice mode.
     pub voice_enabled: Option<String>,
     /// Enable speech output for the admin's Assistant (default: `"false"`). Set to
@@ -407,7 +392,6 @@ string_config_fields! {
     telegram_api_id [non_empty],
     telegram_api_hash [non_empty],
     telegram_local_migration [non_empty],
-    audio_transcription_use_local [non_empty],
     voice_enabled [non_empty],
     tts_enabled [non_empty],
     wake_word_templates [non_empty],
@@ -881,8 +865,7 @@ async fn seed_default_routing_row(
 /// default-resolving `list_or` accessors) and, for a default slot whose model has
 /// no built-in list of its own, its routing row. The active selection is
 /// per-user (`crate::users`), so no singular key is seeded.
-/// The transcription-off flag belongs to catalog `69`, the single owner of that
-/// initial value; catalog `82`/`83` write the same two model lists here from the same
+/// Catalog `82`/`83` write the same two model lists here from the same
 /// constants, so fresh and upgraded installs agree. `fresh` is the pre-open
 /// discriminator from [`load_or_init`] — the seed writes nothing to existing
 /// databases.
@@ -964,8 +947,7 @@ pub async fn reload_from_db() -> Result<()> {
     let store = crate::config_db::store();
     let mut config = ConfigData::STRUCT_FIELDS_DEFAULT;
 
-    // The config store open above already ran catalog 69, which owns the
-    // transcription-off flag.
+    // The config store open above already ran the catalog's fresh-install seed.
     seed_fresh_install_defaults_from_flag(store).await?;
 
     // Rewrite persisted old-default manager/worker rows to the new default
@@ -1828,16 +1810,12 @@ mod tests {
             fresh_store.get_all_kv().await.unwrap(),
             vec![
                 (
-                    "audio_transcription_use_local".to_string(),
-                    "false".to_string()
-                ),
-                (
                     "image_gen_models".to_string(),
                     SHIPPED_IMAGE_GEN_MODELS.to_string()
                 ),
                 ("video_models".to_string(), SHIPPED_VIDEO_MODELS.to_string()),
             ],
-            "a fresh config database must hold catalog 69's transcription row plus the shipped model lists"
+            "a fresh config database must hold the shipped model lists and no transcription row"
         );
         // The only routable default has a built-in list of its own, so the seed
         // writes no routing row at all: a row would freeze that list at install
@@ -1872,10 +1850,6 @@ mod tests {
         assert_eq!(
             existing_store.get_all_kv().await.unwrap(),
             vec![
-                (
-                    "audio_transcription_use_local".to_string(),
-                    "false".to_string()
-                ),
                 ("image_gen_models".to_string(), "hand/pick".to_string()),
                 ("video_models".to_string(), SHIPPED_VIDEO_MODELS.to_string()),
             ],
@@ -2021,103 +1995,53 @@ mod tests {
         );
     }
 
-    /// Regression for the retired `video_transcription_model` slot: the orphan
-    /// purge must delete a pre-hardcode row so a stale value cannot resurface if
-    /// the key returns. Known keys and shared namespaces survive.
+    /// Regression for retired slots: the orphan purge must delete a pre-hardcode row so a stale
+    /// value cannot resurface if the key returns. Known keys and shared namespaces survive.
     #[tokio::test]
-    async fn purge_unknown_kv_orphans_deletes_stale_video_transcription_row() {
+    async fn purge_unknown_kv_orphans_deletes_retired_rows() {
         let (store, _dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
-        store
-            .set_kv("video_transcription_model", "qwen/qwen3.7-flash")
-            .await
-            .unwrap();
-        store
-            .set_kv(CONFIG_KEY_PROVIDER_KEY, "sk-example")
-            .await
-            .unwrap();
-        store
-            .set_kv(
+        // The video slot, and the row an earlier install carries for the removed transcription
+        // switch: both must stop having any effect and go away at the next start.
+        for (key, value) in [
+            ("video_transcription_model", "qwen/qwen3.7-flash"),
+            ("audio_transcription_use_local", "false"),
+        ] {
+            store.set_kv(key, value).await.unwrap();
+        }
+        let kept = [
+            (CONFIG_KEY_PROVIDER_KEY, "sk-example"),
+            (
                 crate::workspace::NIGHTLY_DISCOVERY_LAST_PASS_KV_KEY,
                 "2026-08-29",
-            )
-            .await
-            .unwrap();
-        store
-            .set_kv(
+            ),
+            (
                 crate::temp::TEMP_CLEANUP_LAST_RUN_KV_KEY,
                 "2026-08-29T00:00:00Z",
-            )
-            .await
-            .unwrap();
-        store
-            .set_kv(crate::temp::TEMP_CLEANUP_MODE_KV_KEY, "daily")
-            .await
-            .unwrap();
-        store
-            .set_kv(crate::self_update::UPDATE_LAST_RUN_VERSION_KV_KEY, "1.2.3")
-            .await
-            .unwrap();
-        store
-            .set_kv(crate::self_update::UPDATE_PENDING_CHANGELOG_KV_KEY, "{}")
-            .await
-            .unwrap();
-        store
-            .set_kv(crate::disk_notice::LADDER_KV_KEY, "2@2026-10-28T00:00:00Z")
-            .await
-            .unwrap();
+            ),
+            (crate::temp::TEMP_CLEANUP_MODE_KV_KEY, "daily"),
+            (crate::self_update::UPDATE_LAST_RUN_VERSION_KV_KEY, "1.2.3"),
+            (crate::self_update::UPDATE_PENDING_CHANGELOG_KV_KEY, "{}"),
+            (crate::disk_notice::LADDER_KV_KEY, "2@2026-10-28T00:00:00Z"),
+        ];
+        for (key, value) in kept {
+            store.set_kv(key, value).await.unwrap();
+        }
 
         let kvs = store.get_all_kv().await.unwrap();
         purge_unknown_kv_orphans(&store, &kvs).await;
 
-        assert_eq!(
-            store.get_kv("video_transcription_model").await.unwrap(),
-            None,
-            "the stale video-transcription row must be purged"
-        );
-        assert_eq!(
-            store
-                .get_kv(CONFIG_KEY_PROVIDER_KEY)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("sk-example"),
-            "known config keys must survive the purge"
-        );
-        assert_eq!(
-            store
-                .get_kv(crate::workspace::NIGHTLY_DISCOVERY_LAST_PASS_KV_KEY)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("2026-08-29"),
-            "preserved shared namespaces must survive the purge"
-        );
-        assert_eq!(
-            store
-                .get_kv(crate::temp::TEMP_CLEANUP_LAST_RUN_KV_KEY)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("2026-08-29T00:00:00Z"),
-            "temp-cleanup cadence state must survive the purge"
-        );
-        assert_eq!(
-            store
-                .get_kv(crate::temp::TEMP_CLEANUP_MODE_KV_KEY)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("daily"),
-            "temp-cleanup mode must survive the purge"
-        );
-        for key in [
-            crate::self_update::UPDATE_LAST_RUN_VERSION_KV_KEY,
-            crate::self_update::UPDATE_PENDING_CHANGELOG_KV_KEY,
-            crate::disk_notice::LADDER_KV_KEY,
-        ] {
-            assert!(
-                store.get_kv(key).await.unwrap().is_some(),
-                "state shared with another subsystem must survive the purge: {key}"
+        for key in ["video_transcription_model", "audio_transcription_use_local"] {
+            assert_eq!(
+                store.get_kv(key).await.unwrap(),
+                None,
+                "a retired setting's row must be purged: {key}"
+            );
+        }
+        for (key, value) in kept {
+            assert_eq!(
+                store.get_kv(key).await.unwrap().as_deref(),
+                Some(value),
+                "a known key or shared namespace must survive the purge: {key}"
             );
         }
     }

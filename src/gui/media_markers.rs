@@ -275,8 +275,9 @@ fn media_label(kind: MediaMarkerKind, target: &str) -> String {
 /// `[Saved image: path]` is stripped entirely: the image already renders from its `[IMAGE:data:…]`
 /// marker. `[Saved video: path]` becomes `🎬 Video: filename` and `[Saved audio: path]`
 /// `🎵 filename`, the same labels their own markers show: there is **no** separate video or audio
-/// renderer, so stripping them would hide the file. A recording's line is model-facing only (the
-/// owner's bubble carries the transcript), while a clip's reaches the bubble in the body.
+/// renderer, so stripping them would hide the file. A recording's line is model-facing when a
+/// transcript is under it (the owner's bubble carries the transcript), and reaches the bubble
+/// when it is the whole annotation — a recording that could not be transcribed.
 fn replace_saved_annotations(s: &str) -> String {
     // `\n*` eats the blank-line separator enrichment inserts before the trailing image annotation
     // so no stray whitespace remains.

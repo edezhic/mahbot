@@ -47,9 +47,14 @@ static URL_RE: LazyLock<Regex> =
 /// suffixes keep concurrent [`enrich_links`] runs from sharing a chrome session.
 static LINK_ENRICHER_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// What a recording reads as when it could not be transcribed: the icon combo alone, which is also
-/// the annotation for out-of-scope `[AUDIO:...]` markers that must never be read or deleted.
+/// The icon combo a transcribed message opens with. The assistant's role prompts read it as "was
+/// transcribed from the user's voice", so it never appears on a message that carries no transcript.
 const AUDIO_ICON: &str = "🔊✍️";
+
+/// What a recording reads as when it could not be transcribed and no copy of it was kept: the
+/// assistant role prompts key "transcribed" off [`AUDIO_ICON`], so the failure says so in words.
+/// It carries no `[AUDIO:…]` shape — that grammar is the media markers' own.
+const AUDIO_UNTRANSCRIBED: &str = "[Audio could not be transcribed]";
 
 /// A transcribed message as presented: the icon combo, one space, then the text. The one
 /// definition of that form — an inbound audio attachment and a voice recording both go
@@ -59,24 +64,22 @@ pub(crate) fn marked_transcript(text: &str) -> String {
     format!("{AUDIO_ICON} {text}")
 }
 
-/// One recording into words: the transcript, or `None` when transcription is switched off, fails,
-/// or reads nothing. Saving the file is the caller's business — the recording outlives the words
-/// either way, so this never deletes or renames it.
+/// One recording into words: the transcript, or `None` when transcription fails or reads nothing.
+/// Saving the file is the caller's business — the recording outlives the words either way, so this
+/// never deletes or renames it.
 async fn transcribe_audio_marker(path: &std::path::Path) -> Option<String> {
-    if !crate::audio::voice::is_transcription_disabled() {
-        // The 10-minute engine bound: attached audio can be arbitrarily long (voice memos,
-        // meeting recordings, etc.).
-        match crate::speech::transcribe_file_async(path, crate::speech::INFERENCE_TIMEOUT).await {
-            Ok(text) => {
-                tracing::debug!("Local audio transcription succeeded");
-                let text = text.trim();
-                if !text.is_empty() {
-                    return Some(marked_transcript(text));
-                }
+    // The 10-minute engine bound: attached audio can be arbitrarily long (voice memos,
+    // meeting recordings, etc.).
+    match crate::speech::transcribe_file_async(path, crate::speech::INFERENCE_TIMEOUT).await {
+        Ok(text) => {
+            tracing::debug!("Local audio transcription succeeded");
+            let text = text.trim();
+            if !text.is_empty() {
+                return Some(marked_transcript(text));
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "Local audio transcription failed");
-            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Local audio transcription failed");
         }
     }
 
@@ -407,7 +410,7 @@ async fn video_timeline(path: &std::path::Path) -> Annotation {
 /// A recording that is this message's own inbound attachment is copied into the workspace before
 /// anything reads it, and lives there by the same rule as every other saved media. Saving does not
 /// depend on the transcript: a format the recogniser cannot read, a failed or empty transcription
-/// and transcription switched off all leave the file saved. A recording above the
+/// and one still waiting for its model all leave the file saved. A recording above the
 /// automatic-processing bound is saved and never read (only the local Bot API server could have
 /// delivered it, and receiving it means keeping it). A marker naming anything else — one
 /// typed by the user, another message's attachment — is annotated without a transcript, never
@@ -424,7 +427,7 @@ async fn handle_audio(
             %path,
             "Audio marker is not an inbound attachment file — annotating without transcription"
         );
-        return (Annotation::shared(AUDIO_ICON.to_string()), false);
+        return (Annotation::shared(AUDIO_UNTRANSCRIBED.to_string()), false);
     }
 
     // Above the bound the recording is kept but not read: the recogniser reads the whole file into
@@ -434,8 +437,8 @@ async fn handle_audio(
         None => false,
     };
 
-    // Save first: the recording outlives the words, so a transcription that fails, reads nothing
-    // or is switched off must not take the file with it.
+    // Save first: the recording outlives the words, so a transcription that fails or reads
+    // nothing must not take the file with it.
     let saved = save_media_to_workspace(path_obj, uploads_dir, "audio", None).await;
     let transcript = if too_large {
         None
@@ -449,31 +452,30 @@ async fn handle_audio(
     // Without a workspace copy the temp file stays for the OS sweep rather than being deleted:
     // losing it is the outcome this path exists to prevent.
     (
-        audio_annotation(saved.as_ref(), transcript, too_large),
+        audio_annotation(saved.as_ref(), transcript),
         saved.is_some(),
     )
 }
 
 /// What a recording reads as. The model gets the transcript with the saved location on the line
 /// under it; the owner's bubble keeps the transcript alone, because the location is a filesystem
-/// path the user's own message never shows. A recording that produced no words reads as the icon
-/// combo. Above the processing bound it was never read at all, so both forms are the saved
-/// location, as they have always been for a recording kept this way.
-fn audio_annotation(
-    saved: Option<&SavedMedia>,
-    transcript: Option<String>,
-    above_bound: bool,
-) -> Annotation {
-    let display = transcript.unwrap_or_else(|| AUDIO_ICON.to_string());
-    let Some(saved) = saved else {
-        return Annotation::shared(display);
+/// path the user's own message never shows. A recording that produced no words — one above the
+/// processing bound, one whose recognition failed, or one that read nothing — reads as its saved
+/// location in both forms: the icon combo means "transcribed", so it is never shown without a
+/// transcript.
+fn audio_annotation(saved: Option<&SavedMedia>, transcript: Option<String>) -> Annotation {
+    let Some(transcript) = transcript else {
+        return Annotation::shared(saved.map_or_else(
+            || AUDIO_UNTRANSCRIBED.to_string(),
+            |saved| saved.annotation.clone(),
+        ));
     };
-    if above_bound {
-        return Annotation::shared(saved.annotation.clone());
-    }
+    let Some(saved) = saved else {
+        return Annotation::shared(transcript);
+    };
     Annotation {
-        model: format!("{display}\n{}", saved.annotation),
-        display: Some(display),
+        model: format!("{transcript}\n{}", saved.annotation),
+        display: Some(transcript),
     }
 }
 
@@ -930,7 +932,7 @@ pub async fn enrich_message(msg: &mut ChannelMessage, workspace_path: Option<&st
             }
             MediaMarkerKind::Audio => {
                 // Containment applies: only this message's own inbound attachment is saved,
-                // transcribed or deleted; an out-of-scope marker degrades to the icon only.
+                // transcribed or deleted; an out-of-scope marker is annotated as untranscribed.
                 let (annotation, delete_temp) = handle_audio(
                     path,
                     path_obj,
@@ -1291,18 +1293,19 @@ mod tests {
         );
     }
 
-    /// A user-typed marker is out of scope, so it degrades to the icon combo (no engine in tests).
+    /// A user-typed marker is out of scope, so it degrades to the not-transcribed form (no engine
+    /// in tests).
     #[tokio::test]
     async fn enrich_audio_annotation_and_strip() {
         let mut msg = test_msg("Listen [AUDIO:/tmp/audio_xyz.mp3] to this");
         enrich_message(&mut msg, None).await;
         assert!(
-            msg.content.contains(AUDIO_ICON),
+            msg.content.contains(AUDIO_UNTRANSCRIBED),
             "Audio annotation must be present, got: {}",
             msg.content
         );
         assert!(
-            !msg.content.contains("[AUDIO:"),
+            !crate::channels::MEDIA_MARKER_RE.is_match(&msg.content),
             "AUDIO marker must be stripped"
         );
         assert!(
@@ -1625,16 +1628,14 @@ mod tests {
         assert!(!tmp.exists(), "Temp file is deleted once the copy exists");
         assert!(!msg_dir.exists(), "Per-message directory must be deleted");
 
-        // The model reads the icon (no transcript) with the saved location under it, and the temp
-        // path the marker carried is gone; the owner's bubble shows the icon alone.
+        // Nothing was transcribed, so both forms are the saved location: the bubble labels it as a
+        // file row, and the icon that means "transcribed" is not shown. The temp path the marker
+        // carried is gone.
         assert_eq!(
             msg.content,
-            format!(
-                "{AUDIO_ICON}\n[Saved audio: {}]\n\nAudio:",
-                saved[0].display()
-            )
+            format!("[Saved audio: {}]\n\nAudio:", saved[0].display())
         );
-        assert_eq!(msg.display_content, Some(format!("{AUDIO_ICON}\n\nAudio:")));
+        assert_eq!(msg.display_content, None);
 
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
@@ -1656,8 +1657,8 @@ mod tests {
         );
         assert_eq!(
             msg.content,
-            format!("{AUDIO_ICON}\n\nAudio:"),
-            "Nothing was saved, so nothing is named"
+            format!("{AUDIO_UNTRANSCRIBED}\n\nAudio:"),
+            "Nothing was saved, so nothing is named — and nothing claims a transcript"
         );
         let _ = tokio::fs::remove_file(&tmp).await;
         let _ = tokio::fs::remove_dir_all(&msg_dir).await;
@@ -1677,8 +1678,8 @@ mod tests {
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
 
         assert!(
-            msg.content.contains(AUDIO_ICON),
-            "Out-of-scope audio degrades to the icon, got: {}",
+            msg.content.contains(AUDIO_UNTRANSCRIBED),
+            "Out-of-scope audio says it was not transcribed, got: {}",
             msg.content
         );
         assert!(!msg.content.contains("[Saved audio:"), "{}", msg.content);
@@ -1748,25 +1749,17 @@ mod tests {
         let transcript = Some(marked_transcript("hello there"));
 
         // The words, then the location for the model; the bubble keeps the words alone.
-        let annotation = audio_annotation(Some(&saved), transcript.clone(), false);
+        let annotation = audio_annotation(Some(&saved), transcript.clone());
         assert_eq!(
             annotation.model(),
             "🔊✍️ hello there\n[Saved audio: /ws/uploads/upload_1.oga]"
         );
         assert_eq!(annotation.display(), "🔊✍️ hello there");
 
-        // Saved with no transcript: the icon still opens the model's form, as it always has, and
-        // the bubble shows the icon rather than a path.
-        let annotation = audio_annotation(Some(&saved), None, false);
-        assert_eq!(
-            annotation.model(),
-            "🔊✍️\n[Saved audio: /ws/uploads/upload_1.oga]"
-        );
-        assert_eq!(annotation.display(), AUDIO_ICON);
-
-        // Above the bound the recording was never read, so both forms are the saved location — what
-        // the message carried before the recording was kept at all.
-        let annotation = audio_annotation(Some(&saved), None, true);
+        // Saved with no transcript — above the bound, a failed recognition, or one still waiting
+        // for its model: both forms are the saved location, and the icon that means "transcribed"
+        // is not shown.
+        let annotation = audio_annotation(Some(&saved), None);
         assert_eq!(
             annotation.model(),
             "[Saved audio: /ws/uploads/upload_1.oga]"
@@ -1776,12 +1769,17 @@ mod tests {
             "[Saved audio: /ws/uploads/upload_1.oga]"
         );
 
-        // No copy: one line both forms read the same, the transcript or the icon.
-        let annotation = audio_annotation(None, transcript, false);
+        // No copy: one line both forms read the same, the transcript or the failure.
+        let annotation = audio_annotation(None, transcript);
         assert_eq!(annotation.model(), "🔊✍️ hello there");
         assert_eq!(annotation.display(), "🔊✍️ hello there");
-        let annotation = audio_annotation(None, None, false);
-        assert_eq!(annotation.display(), AUDIO_ICON);
+        let annotation = audio_annotation(None, None);
+        assert_eq!(annotation.model(), AUDIO_UNTRANSCRIBED);
+        assert_eq!(annotation.display(), AUDIO_UNTRANSCRIBED);
+        assert!(
+            !crate::channels::MEDIA_MARKER_RE.is_match(AUDIO_UNTRANSCRIBED),
+            "the product's own note must not read as a media marker: {AUDIO_UNTRANSCRIBED}"
+        );
     }
 
     #[tokio::test]

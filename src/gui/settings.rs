@@ -7,7 +7,6 @@
 use crate::Role;
 use crate::Workspace;
 use crate::audio::output::Unplayable;
-use crate::config::CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL;
 use crate::config::CONFIG_KEY_VOICE_ENABLED;
 use crate::config::{
     CONFIG, CONFIG_KEY_AUTOUPDATE, CONFIG_KEY_DEEPSEEK_KEY, CONFIG_KEY_EXA_KEY,
@@ -399,18 +398,6 @@ pub enum SettingsMessage {
         model: String,
         ok: Result<(), String>,
     },
-    /// Toggle local transcription. OFF also turns Wake Word Detection off (both share the loaded
-    /// recogniser); ON kicks the model load/download in the background.
-    TranscriptionToggle(bool),
-    /// The toggle persist's result: `Ok` says whether voice was turned off with it, so the
-    /// mirror follows the cascade the shared helper really threw; `generation` drops results from
-    /// a superseded toggle.
-    TranscriptionToggleResult {
-        generation: u64,
-        result: Result<bool, String>,
-    },
-    /// Retry the recogniser's model load after a failure — re-toggling alone cannot recover.
-    RetryTranscription,
     /// Toggle voice assistant on/off (immediately activates/deactivates the pipeline).
     VoiceToggle(bool),
     /// The persist's result: the `u64` generation drops results from superseded toggles
@@ -445,8 +432,6 @@ const TEXT_INPUT_KEYS: &[&str] = &[
 ];
 
 /// Config keys rendered as discrete controls, persisted at once on change.
-/// `audio_transcription_use_local` is not one of them: it has its own transactional
-/// [`SettingsMessage::TranscriptionToggle`] persist path.
 const IMMEDIATE_KEYS: &[&str] = &[CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_AUTOUPDATE];
 
 const CONFIG_FIELD_PROVIDER_ENDPOINT: &str = "config:provider_endpoint";
@@ -548,9 +533,6 @@ pub struct SettingsState {
 
     /// Generation counter for voice toggles: bumped before each one, so stale results drop.
     voice_toggle_gen: u64,
-    /// Generation counter for transcription toggles: bumped before each one, so stale
-    /// results drop.
-    transcription_toggle_gen: u64,
 
     /// Generation counter for speech-output toggles: bumped before each one, so stale results
     /// drop.
@@ -612,7 +594,6 @@ impl SettingsState {
             custom_roles_state: custom_roles::CustomRolesState::new(),
             model_picker_inputs: std::array::from_fn(|_| SingleLineEditorState::new("")),
             voice_toggle_gen: 0,
-            transcription_toggle_gen: 0,
             tts_toggle_gen: 0,
         };
         state.resync_field_editors();
@@ -1334,56 +1315,8 @@ impl SettingsState {
                 Task::none()
             }
 
-            SettingsMessage::TranscriptionToggle(enabled) => {
-                self.transcription_toggle_gen += 1;
-                let generation = self.transcription_toggle_gen;
-                // enabled → "" = absent row; disabled → "false": the persisted row semantics.
-                let transcription_value = if enabled { "" } else { "false" };
-                self.set_both(
-                    CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL,
-                    transcription_value,
-                );
-                // The shared helper decides the wake-word cascade under the switch lock, moves it,
-                // wakes the pipeline's `ConfigChanged` (the one place the load decision is made)
-                // and persists the row; the answer says whether voice went off with it.
-                Task::perform(
-                    crate::settings::apply_transcription_toggle(enabled),
-                    move |result| SettingsMessage::TranscriptionToggleResult { generation, result },
-                )
-            }
-            SettingsMessage::TranscriptionToggleResult { generation, result } => {
-                // Ignore results from a superseded toggle (rapid re-toggle).
-                if generation != self.transcription_toggle_gen {
-                    return Task::none();
-                }
-                match result {
-                    Ok(cascaded) => {
-                        // The helper cleared the wake-word row when it cascaded; mirror that so a
-                        // refresh does not resurrect the switch it turned off.
-                        if cascaded {
-                            self.set_toggle(CONFIG_KEY_VOICE_ENABLED, false);
-                        }
-                        Task::none()
-                    }
-                    Err(e) => {
-                        self.error = Some(e);
-                        // Nothing was written, so only the optimistic transcription mirror is
-                        // reverted — the wake-word row was never touched.
-                        let currently_off =
-                            self.config.audio_transcription_use_local.as_deref() == Some("false");
-                        let restore = if currently_off { "" } else { "false" };
-                        self.set_both(CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL, restore);
-                        Task::none()
-                    }
-                }
-            }
-            SettingsMessage::RetryTranscription => {
-                crate::speech::retry_transcription();
-                Task::none()
-            }
-
-            // The gate (transcription off, an unscoreable enrolment) lives in the shared side
-            // effect, so the refusal reaches the same error surface the revert already handles.
+            // The gate (an unscoreable enrolment) lives in the shared side effect, so the refusal
+            // reaches the same error surface the revert already handles.
             SettingsMessage::VoiceToggle(enabled) => self.run_toggle(
                 CONFIG_KEY_VOICE_ENABLED,
                 enabled,
@@ -1708,7 +1641,7 @@ impl SettingsState {
             .push(Space::new().height(16))
             .push(self.integrations_section())
             .push(Space::new().height(16));
-        // Audio section: transcription, wake word and speech output.
+        // Audio section: wake word and speech output.
         let config_sections = config_sections
             .push(self.audio_section())
             .push(Space::new().height(16));
@@ -3616,49 +3549,17 @@ impl SettingsState {
         .into()
     }
 
-    // One 'Audio' section: Transcription, Wake Word Detection with its enrollment controls, and
-    // Text to Speech. Each row carries its toggle, an inline status and a hover hint.
+    // One 'Audio' section: Wake Word Detection with its enrollment controls, and Text to Speech.
+    // Each row carries its toggle, an inline status and a hover hint.
 
     fn audio_section(&self) -> Element<'_, SettingsMessage> {
-        let transcription_enabled =
-            self.config.audio_transcription_use_local.as_deref() != Some("false");
-
-        let transcription_status: Element<'_, SettingsMessage> = if !transcription_enabled {
-            disabled_status()
-        } else {
-            match crate::speech::transcriber_state() {
-                ModelState::Ready => status_label("Ready"),
-                ModelState::Failed => {
-                    retry_status_row("Model unavailable", SettingsMessage::RetryTranscription)
-                }
-                ModelState::Loading => status_label("Loading…"),
-                // Released for being idle, not switched off: the next use loads it again.
-                ModelState::Released => status_label("Released — loads on first use"),
-                ModelState::Uninit => status_label("Loads on first use"),
-            }
-        };
-        let transcription_row = row_hint(
-            field_row(
-                "Transcription",
-                toggle_status_row(
-                    toggler(transcription_enabled)
-                        .on_toggle(SettingsMessage::TranscriptionToggle)
-                        .style(theme::toggler_style),
-                    transcription_status,
-                ),
-                None,
-            ),
-            "Voice message transcription",
-        );
-
-        let column = Column::new().push(transcription_row);
-        let column = Self::wake_word_rows(column, transcription_enabled);
+        let column = Self::wake_word_rows(Column::new());
         let column = column.push(self.tts_row());
         section("Audio", column)
     }
 
-    /// The speech-output row: the toggle, and the engine's state in the same words and the same
-    /// shape the transcription row uses — ready, loading, released, or a failure with its retry.
+    /// The speech-output row: the toggle, and the engine's state — ready, loading, released, or a
+    /// failure with its retry.
     ///
     /// What the machine can actually play outranks the engine: a host with no audio at all, or a
     /// device that has gone away, is what the person can act on, and both are read whatever the
@@ -3703,10 +3604,7 @@ impl SettingsState {
     }
 
     #[expect(clippy::too_many_lines)]
-    fn wake_word_rows(
-        mut column: Column<'_, SettingsMessage>,
-        transcription_enabled: bool,
-    ) -> Column<'_, SettingsMessage> {
+    fn wake_word_rows(mut column: Column<'_, SettingsMessage>) -> Column<'_, SettingsMessage> {
         let status = crate::audio::voice::get_status();
         // A stored enrolment the engine cannot score forces the toggle off, whatever the config
         // snapshot still says, and keeps the re-enrol button offered even after a failed attempt.
@@ -3714,58 +3612,45 @@ impl SettingsState {
         let voice_enabled = crate::audio::voice::is_enabled() && !needs_reenroll;
 
         // Live status: voice status changes are broadcast as runtime-change events, so the
-        // rendered pipeline state is current after each one. With transcription off the status
-        // says why the toggle is dead — a hover hint cannot explain a disabled control.
-        let wake_status: Element<'_, SettingsMessage> = if !transcription_enabled {
-            status_label("Requires Transcription to be enabled")
-        } else {
-            match status.clone() {
-                crate::audio::voice::VoiceStatus::Disabled => disabled_status(),
-                crate::audio::voice::VoiceStatus::LoadingModels => status_label("Loading models…"),
-                crate::audio::voice::VoiceStatus::ModelError => {
-                    retry_status_row("Model error", SettingsMessage::RetryVoiceModels)
-                }
-                crate::audio::voice::VoiceStatus::Listening => {
-                    status_label("Listening for wake word")
-                }
-                crate::audio::voice::VoiceStatus::RecordingWakeWord => {
-                    status_label("Recording command")
-                }
-                crate::audio::voice::VoiceStatus::RecordingButton => {
-                    status_label("Recording voice message")
-                }
-                crate::audio::voice::VoiceStatus::Transcribing => status_label("Transcribing…"),
-                crate::audio::voice::VoiceStatus::MicPermissionDenied => {
-                    status_label("Microphone permission denied")
-                }
-                crate::audio::voice::VoiceStatus::MicDisconnected => {
-                    status_label("Microphone disconnected")
-                }
-                crate::audio::voice::VoiceStatus::Enrolling { .. }
-                | crate::audio::voice::VoiceStatus::ListeningDuringEnrollment { .. }
-                | crate::audio::voice::VoiceStatus::WaitingForSilenceDuringEnrollment { .. }
-                | crate::audio::voice::VoiceStatus::EnrollingNegatives { .. } => {
-                    status_label("Enrolling…")
-                }
-                crate::audio::voice::VoiceStatus::Enrolled => status_label("Enrolled"),
-                crate::audio::voice::VoiceStatus::ReenrollRequired => {
-                    status_label("Enrol again to use the wake word")
-                }
-                crate::audio::voice::VoiceStatus::Error(msg) => status_label(msg),
+        // rendered pipeline state is current after each one.
+        let wake_status: Element<'_, SettingsMessage> = match status.clone() {
+            crate::audio::voice::VoiceStatus::Disabled => disabled_status(),
+            crate::audio::voice::VoiceStatus::LoadingModels => status_label("Loading models…"),
+            crate::audio::voice::VoiceStatus::ModelError => {
+                retry_status_row("Model error", SettingsMessage::RetryVoiceModels)
             }
+            crate::audio::voice::VoiceStatus::Listening => status_label("Listening for wake word"),
+            crate::audio::voice::VoiceStatus::RecordingWakeWord => {
+                status_label("Recording command")
+            }
+            crate::audio::voice::VoiceStatus::RecordingButton => {
+                status_label("Recording voice message")
+            }
+            crate::audio::voice::VoiceStatus::Transcribing => status_label("Transcribing…"),
+            crate::audio::voice::VoiceStatus::MicPermissionDenied => {
+                status_label("Microphone permission denied")
+            }
+            crate::audio::voice::VoiceStatus::MicDisconnected => {
+                status_label("Microphone disconnected")
+            }
+            crate::audio::voice::VoiceStatus::Enrolling { .. }
+            | crate::audio::voice::VoiceStatus::ListeningDuringEnrollment { .. }
+            | crate::audio::voice::VoiceStatus::WaitingForSilenceDuringEnrollment { .. }
+            | crate::audio::voice::VoiceStatus::EnrollingNegatives { .. } => {
+                status_label("Enrolling…")
+            }
+            crate::audio::voice::VoiceStatus::Enrolled => status_label("Enrolled"),
+            crate::audio::voice::VoiceStatus::ReenrollRequired => {
+                status_label("Enrol again to use the wake word")
+            }
+            crate::audio::voice::VoiceStatus::Error(msg) => status_label(msg),
         };
-        // Gated: the wake word needs Transcription ON (they share the recogniser); OFF cascades it
-        // off.
         let wake_row = row_hint(
             field_row(
                 "Wake Word Detection",
                 toggle_status_row(
                     toggler(voice_enabled)
-                        .on_toggle_maybe(if transcription_enabled {
-                            Some(SettingsMessage::VoiceToggle)
-                        } else {
-                            None
-                        })
+                        .on_toggle(SettingsMessage::VoiceToggle)
                         .style(theme::toggler_style),
                     wake_status,
                 ),
@@ -3776,8 +3661,8 @@ impl SettingsState {
 
         // Re-enrolment is the only path left when the stored record cannot be used: the toggle is
         // off, so the button is offered while the status asks for it.
-        let enroll_btn: Option<Element<'_, SettingsMessage>> =
-            (transcription_enabled && (voice_enabled || needs_reenroll)).then(|| {
+        let enroll_btn: Option<Element<'_, SettingsMessage>> = (voice_enabled || needs_reenroll)
+            .then(|| {
                 container(
                     button(Text::new("Enroll Wake Word").size(theme::TEXT_13))
                         .on_press(SettingsMessage::StartVoiceEnrollment)

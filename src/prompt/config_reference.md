@@ -96,13 +96,9 @@ edited through the configuration tool as well.
   and whether a switch is in flight or blocked.
 - `telegram_api_id`, `telegram_api_hash` — the local server's credentials; the hash is a secret.
   Each is shape-checked as the window's dialog does. Set the pair before switching.
-- `audio_transcription_use_local` — `on` or `off`: local speech recognition. An absent row means on,
-  but a fresh install starts off. Turning it on loads nothing: the recogniser is fetched when first
-  needed, and turning it off turns voice off too, since they share it.
-- `voice_enabled` — wake-word voice input; off unless turned on. Refuses to turn on while
-  transcription is off (they share the recogniser) or with an enrolment the current encoder cannot
-  score. Needs a microphone: without one the pipeline reports the device failure and re-opens it by
-  itself once a device is usable again.
+- `voice_enabled` — wake-word voice input; off unless turned on. Refuses to turn on with an
+  enrolment the current encoder cannot score. Needs a microphone: without one the pipeline reports
+  the device failure and re-opens it by itself once a device is usable again.
 - `tts_enabled` — spoken replies; off unless turned on. Turning it on fetches the voice model;
   speaking needs an audio output, and says so. A device that goes away after the open is reported,
   and re-opened by itself once one is available again.

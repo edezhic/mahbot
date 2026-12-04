@@ -14,13 +14,12 @@
 //! audio switches then move the pipelines, and start-at-login applies the OS registration, which
 //! can fail on its own and says which half landed.
 use crate::config::{
-    CONFIG, CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL, CONFIG_KEY_AUTOLAUNCH, CONFIG_KEY_AUTOUPDATE,
-    CONFIG_KEY_DEEPSEEK_KEY, CONFIG_KEY_EXA_KEY, CONFIG_KEY_IMAGE_GEN_MODELS,
-    CONFIG_KEY_MANAGER_MODEL, CONFIG_KEY_PROVIDER_ENDPOINT, CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
-    CONFIG_KEY_PROVIDER_KEY, CONFIG_KEY_TELEGRAM_API_HASH, CONFIG_KEY_TELEGRAM_API_ID,
-    CONFIG_KEY_TELEGRAM_BOT_TOKEN, CONFIG_KEY_TELEGRAM_LOCAL_SERVER, CONFIG_KEY_TTS_ENABLED,
-    CONFIG_KEY_VIDEO_MODELS, CONFIG_KEY_VOICE_ENABLED, CONFIG_KEY_WEB_SEARCH_PROVIDER,
-    CONFIG_KEY_WORKER_MODEL, ConfigData,
+    CONFIG, CONFIG_KEY_AUTOLAUNCH, CONFIG_KEY_AUTOUPDATE, CONFIG_KEY_DEEPSEEK_KEY,
+    CONFIG_KEY_EXA_KEY, CONFIG_KEY_IMAGE_GEN_MODELS, CONFIG_KEY_MANAGER_MODEL,
+    CONFIG_KEY_PROVIDER_ENDPOINT, CONFIG_KEY_PROVIDER_ENDPOINT_KEY, CONFIG_KEY_PROVIDER_KEY,
+    CONFIG_KEY_TELEGRAM_API_HASH, CONFIG_KEY_TELEGRAM_API_ID, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
+    CONFIG_KEY_TELEGRAM_LOCAL_SERVER, CONFIG_KEY_TTS_ENABLED, CONFIG_KEY_VIDEO_MODELS,
+    CONFIG_KEY_VOICE_ENABLED, CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_WORKER_MODEL, ConfigData,
 };
 use anyhow::{anyhow, bail};
 
@@ -65,7 +64,6 @@ pub(crate) enum Setting {
     TelegramLocalServer,
     TelegramApiId,
     TelegramApiHash,
-    AudioTranscriptionUseLocal,
     VoiceEnabled,
     TtsEnabled,
     Autoupdate,
@@ -96,7 +94,6 @@ impl Setting {
             Self::TelegramLocalServer => CONFIG_KEY_TELEGRAM_LOCAL_SERVER,
             Self::TelegramApiId => CONFIG_KEY_TELEGRAM_API_ID,
             Self::TelegramApiHash => CONFIG_KEY_TELEGRAM_API_HASH,
-            Self::AudioTranscriptionUseLocal => CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL,
             Self::VoiceEnabled => CONFIG_KEY_VOICE_ENABLED,
             Self::TtsEnabled => CONFIG_KEY_TTS_ENABLED,
             Self::Autoupdate => CONFIG_KEY_AUTOUPDATE,
@@ -486,13 +483,9 @@ impl Setting {
             )
             .unwrap_or_else(|| "not set".to_string()),
             Self::TelegramApiHash => mask(config.telegram_api_hash.as_deref()),
-            Self::AudioTranscriptionUseLocal => on_off(crate::config::flag_on(
-                config.audio_transcription_use_local.as_deref(),
-            ))
-            .to_string(),
             Self::VoiceEnabled => switch_line(
                 crate::config::flag_opt_in(config.voice_enabled.as_deref()),
-                voice_inert_reason(config),
+                crate::audio::no_audio_on_host(),
             ),
             Self::TtsEnabled => switch_line(
                 crate::config::flag_opt_in(config.tts_enabled.as_deref()),
@@ -522,16 +515,6 @@ fn as_clause(sentence: &str) -> String {
     chars.next().map_or_else(String::new, |first| {
         first.to_lowercase().chain(chars).collect()
     })
-}
-
-/// Why the wake word cannot act here: transcription off (they share the recogniser) or no audio at
-/// all.
-fn voice_inert_reason(config: &ConfigData) -> Option<&'static str> {
-    if crate::config::flag_on(config.audio_transcription_use_local.as_deref()) {
-        crate::audio::no_audio_on_host()
-    } else {
-        Some("transcription is off")
-    }
 }
 
 /// The web-search read-back: the stored choice, or "automatic", beside the backends text and
@@ -763,7 +746,6 @@ impl Setting {
             Self::VideoModels => set_catalogue(self, value, false).await,
             Self::WebSearchProvider => set_search_provider(value).await,
             Self::TelegramLocalServer => set_local_mode(value).await,
-            Self::AudioTranscriptionUseLocal => set_transcription(value).await,
             Self::VoiceEnabled => set_switch(self, value, apply_voice_toggle).await,
             Self::TtsEnabled => set_switch(self, value, apply_speech_output_toggle).await,
             Self::Autoupdate => set_autoupdate(value).await,
@@ -918,27 +900,6 @@ async fn set_local_mode(value: &str) -> anyhow::Result<String> {
     }
 }
 
-async fn set_transcription(value: &str) -> anyhow::Result<String> {
-    let enabled = parse_switch(value)?;
-    // Turning transcription off also turns voice off: they share the loaded recogniser. The
-    // cascade is decided under the switch lock, so the answer reports the one that really fired.
-    let cascade = apply_transcription_toggle(enabled)
-        .await
-        .map_err(|e| anyhow!("{e}"))?;
-    Ok(read_back_line(
-        CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL,
-        &format!(
-            "{}{}",
-            on_off(enabled),
-            if cascade {
-                " — voice turned off too, since it shares the recogniser"
-            } else {
-                ""
-            }
-        ),
-    ))
-}
-
 /// A switch's write: apply it, then answer with the same line [`get`] reads.
 async fn set_switch<F, Fut>(setting: Setting, value: &str, apply: F) -> anyhow::Result<String>
 where
@@ -1020,7 +981,7 @@ static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Move the voice pipeline to `enabled`: its own state first (it survives a pipeline restart), then
 /// the command. Nothing reads whether a pipeline was there to take the command — one that is not
 /// running reads the stored state when it starts, so "not running" is not "off", and the read-back
-/// reports only what it can prove ([`voice_inert_reason`]).
+/// reports only what it can prove ([`crate::audio::no_audio_on_host`]).
 pub(crate) fn sync_voice_state(enabled: bool) {
     crate::audio::voice::set_enabled(enabled);
     let _ = crate::audio::voice::send_command(if enabled {
@@ -1030,41 +991,10 @@ pub(crate) fn sync_voice_state(enabled: bool) {
     });
 }
 
-/// The transcription switch: one transaction for the row (absence = enabled) and the voice
-/// cascade, then the pipeline's own `ConfigChanged` so it re-arms at once. `Ok` says whether voice
-/// was turned off with it.
-///
-/// The cascade is decided here, under [`SWITCH`]: a voice switch cannot slip in between the
-/// decision and the write, so transcription off never leaves voice on.
-pub(crate) async fn apply_transcription_toggle(enabled: bool) -> Result<bool, String> {
-    let _applied = SWITCH.lock().await;
-    let cascade = !enabled && crate::config::flag_opt_in(CONFIG.voice_enabled().as_deref());
-    crate::config_db::store()
-        .set_transcription_toggle(enabled, cascade)
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = CONFIG.set_string_field(
-        CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL,
-        if enabled { "" } else { "false" },
-    );
-    if cascade {
-        let _ = CONFIG.set_string_field(CONFIG_KEY_VOICE_ENABLED, "");
-        sync_voice_state(false);
-    }
-    // The pipeline's `ConfigChanged` wakes it, re-arms auto-start and demands the listening tier
-    // when the wake word is on — the one place the load decision is made.
-    crate::audio::voice::send_command(crate::audio::voice::VoiceCommand::ConfigChanged);
-    Ok(cascade)
-}
-
-/// The wake-word switch: two refusals — a wake word needs transcription on (they share the
-/// recogniser), and an enrolment the current encoder cannot score refuses to turn on — then the
-/// row, then the pipeline.
+/// The wake-word switch: one refusal — an enrolment the current encoder cannot score refuses to
+/// turn on — then the row, then the pipeline.
 pub(crate) async fn apply_voice_toggle(enabled: bool) -> Result<(), String> {
     let _applied = SWITCH.lock().await;
-    if enabled && !crate::config::flag_on(CONFIG.audio_transcription_use_local().as_deref()) {
-        return Err("the wake word needs transcription on — they share the recogniser".to_string());
-    }
     if enabled && crate::audio::voice::enrollment_unusable() {
         return Err(
             "the stored wake-word enrolment cannot be scored by this build's encoder, so voice \
@@ -1212,14 +1142,12 @@ mod tests {
     }
 
     /// The read-back is what the product does with the row, not whether the row exists: the two
-    /// opt-in switches are off when absent, and transcription — absent means on — is off on a
-    /// fresh install because catalog `69` records the off row.
+    /// opt-in switches are off when absent.
     #[tokio::test]
     async fn the_switches_read_back_the_way_the_product_reads_them() {
         let mut config = ConfigData {
             voice_enabled: None,
             tts_enabled: None,
-            audio_transcription_use_local: None,
             ..ConfigData::STRUCT_FIELDS_DEFAULT
         };
         assert_eq!(
@@ -1231,13 +1159,6 @@ mod tests {
         assert_eq!(
             Setting::TtsEnabled.describe(&config, Detail::SETTLED).await,
             "off"
-        );
-        assert_eq!(
-            Setting::AudioTranscriptionUseLocal
-                .describe(&config, Detail::SETTLED)
-                .await,
-            "on",
-            "an absent transcription row means enabled"
         );
 
         // What the switches write: `"true"` when on, the row gone when off. A host with no audio
@@ -1266,23 +1187,6 @@ mod tests {
         assert_eq!(
             Setting::TtsEnabled.describe(&config, Detail::SETTLED).await,
             "off"
-        );
-
-        // A fresh install: catalog 69's row.
-        config.audio_transcription_use_local = Some("false".to_string());
-        assert_eq!(
-            Setting::AudioTranscriptionUseLocal
-                .describe(&config, Detail::SETTLED)
-                .await,
-            "off"
-        );
-        // Voice on while transcription is off is inert, and says so.
-        config.voice_enabled = Some("true".to_string());
-        assert_eq!(
-            Setting::VoiceEnabled
-                .describe(&config, Detail::SETTLED)
-                .await,
-            "on (inert — transcription is off)"
         );
     }
 
@@ -1330,21 +1234,6 @@ mod tests {
         assert!(
             order.contains("inert for chat — a custom chat endpoint"),
             "got: {order}"
-        );
-    }
-
-    /// The wake-word switch needs transcription on, and refuses before touching the pipeline or the
-    /// row.
-    #[tokio::test]
-    #[serial_test::serial(config_persist)]
-    async fn a_wake_word_needs_transcription_on() {
-        let previous = CONFIG.audio_transcription_use_local();
-        let _ = CONFIG.set_string_field(CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL, "false");
-        let refused = apply_voice_toggle(true).await.unwrap_err();
-        assert!(refused.contains("needs transcription on"), "got: {refused}");
-        let _ = CONFIG.set_string_field(
-            CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL,
-            previous.as_deref().unwrap_or_default(),
         );
     }
 
@@ -1718,37 +1607,6 @@ mod tests {
         }
     }
 
-    /// A switch's description says only what the code can prove: transcription off is inertness
-    /// for the wake word, and an off switch says nothing at all about the host.
-    #[tokio::test]
-    async fn a_switch_says_only_what_it_can_prove() {
-        let mut config = ConfigData::STRUCT_FIELDS_DEFAULT;
-        // An off switch asserts nothing about the device — the off path never looked at it.
-        for setting in [Setting::VoiceEnabled, Setting::TtsEnabled] {
-            assert_eq!(setting.describe(&config, Detail::SETTLED).await, "off");
-        }
-
-        // On while transcription is off: inert, and it says why.
-        config.voice_enabled = Some("true".to_string());
-        config.audio_transcription_use_local = Some("false".to_string());
-        assert_eq!(
-            Setting::VoiceEnabled
-                .describe(&config, Detail::SETTLED)
-                .await,
-            "on (inert — transcription is off)"
-        );
-
-        // Transcription on: the wake word is no longer inert for that reason.
-        config.audio_transcription_use_local = Some(String::new());
-        let on = Setting::VoiceEnabled
-            .describe(&config, Detail::SETTLED)
-            .await;
-        assert!(
-            !on.contains("transcription is off"),
-            "transcription is on, so the wake word is not inert for that reason: {on}"
-        );
-    }
-
     /// A switch has one story: what `set` answers is what `get` reads and what `list` prints, all
     /// three from [`Setting::describe`].
     #[tokio::test]
@@ -1758,8 +1616,6 @@ mod tests {
         crate::util::test::init_test_stores().await;
         // The switch moves the voice pipeline, whose state must exist for the process.
         let _ = crate::audio::voice::init_global();
-        let previous = CONFIG.audio_transcription_use_local();
-        let _ = CONFIG.set_string_field(CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL, "");
 
         let set_line = set("voice_enabled", "on").await.unwrap();
         assert_eq!(get("voice_enabled").await.unwrap(), set_line);
@@ -1768,19 +1624,7 @@ mod tests {
             "the summary must print the line `get` reads: {set_line}"
         );
 
-        // The gate refuses to turn the wake word on while transcription is off, so an inert row is
-        // one written before that — and the three reads still agree on what it means.
-        let _ = CONFIG.set_string_field(CONFIG_KEY_VOICE_ENABLED, "true");
-        let _ = CONFIG.set_string_field(CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL, "false");
-        let line = get("voice_enabled").await.unwrap();
-        assert_eq!(line, "voice_enabled = on (inert — transcription is off)");
-        assert!(list().await.contains(&format!("{line}\n")), "got: {line}");
-
         let _ = CONFIG.set_string_field(CONFIG_KEY_VOICE_ENABLED, "");
-        let _ = CONFIG.set_string_field(
-            CONFIG_KEY_AUDIO_TRANSCRIPTION_USE_LOCAL,
-            previous.as_deref().unwrap_or_default(),
-        );
     }
 
     /// A switch reads the words a person and a model both reach for, and refuses anything else

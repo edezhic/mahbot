@@ -140,8 +140,11 @@ pub(crate) async fn say_phrase(text: &str) -> SayOutcome {
         // sink that is not there.
         return SayOutcome::NotReady(NotReady::NoOutput(unplayable));
     }
-    let Ok(dir) = models::root() else {
-        return SayOutcome::NotReady(NotReady::ModelsMissing);
+    let dir = match models::root() {
+        Ok(dir) => dir,
+        // The root is a fixed path the product creates; failing to create it is this machine's
+        // fault, not a set that is still arriving.
+        Err(e) => return SayOutcome::Failed(format!("{e:#}")),
     };
     // A load on disk is waited out, not refused: a refusal is for a set that cannot be loaded.
     let Some(engine) = ENGINE.acquire(&dir).await else {
@@ -174,8 +177,9 @@ pub(crate) async fn say_phrase(text: &str) -> SayOutcome {
 /// Render `text` to the spoken file's bytes: the product's own preparation and one engine call,
 /// written as uncompressed 16-bit mono WAV at the engine's own rate.
 pub(crate) async fn render_speech_wav(text: &str) -> Result<Vec<u8>> {
+    let dir = models::root()?;
     let engine = ENGINE
-        .acquire(&models::root()?)
+        .acquire(&dir)
         .await
         .context("the speech model set is not on this machine yet, or it failed to load")?;
     let samples = render(engine, text).await?;

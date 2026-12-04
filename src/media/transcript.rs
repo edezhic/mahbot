@@ -14,8 +14,8 @@
 //! The pass is bounded ([`TRANSCRIBE_TIMEOUT`]) and stops between pieces, so a pass that runs out of
 //! time loses nothing: what it read is cached with the second it reaches, and the next look resumes
 //! from there instead of repeating the work. The recogniser's words are always what is stored,
-//! whatever the transcription setting says, because the sound labels come from the same pass; the
-//! setting only decides what a timeline shows ([`super::read`]).
+//! because the sound labels come from the same pass and a timeline always shows them
+//! ([`super::read`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
