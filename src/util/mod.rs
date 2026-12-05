@@ -401,10 +401,11 @@ pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// delivered text, reports whether the operation was carried out, so a closed pipe must not turn it
 /// into a crash.
 /// A windowed launch may have no standard streams — the library discards a write to an absent
-/// handle (`handle_ebadf`), a lost notice and never a fatal one. A detached Unix launch writes to
-/// `daemon.log` (`crate::detach`); the update hand-off's stderr is `update.log`. `print_stderr` is
-/// also the panic hook's writer, and everything printed before tracing exists goes through
-/// `boot::timestamped_stderr`.
+/// handle (`handle_ebadf`), a lost notice and never a fatal one. A detached Unix launch, a launch
+/// given no streams at all and the update hand-off all print into the capture the service installs
+/// at start-up, which turns every line into an `output` event of `<root>/trace.log`
+/// ([`crate::trace::install_output_capture`]); the panic report the runtime prints lands in the
+/// same capture, beside the hook's own `panic` event.
 #[doc(hidden)]
 pub fn print_stdout(text: &str) {
     use std::io::Write as _;

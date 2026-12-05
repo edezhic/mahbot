@@ -62,7 +62,6 @@ const LAUNCH_PROBE: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WAITER_POLL: Duration = Duration::from_millis(50);
 /// Grace between SIGTERM and SIGKILL in the two-stage stop.
-#[cfg_attr(not(unix), expect(dead_code))] // only the Unix two-stage stop has a grace
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// The knob [`Timings::production`] reads — an operator's override of the stop grace, in whole
 /// seconds ([`crate::util::env_duration_secs`]'s rule). Named once so a rename cannot leave the
@@ -101,7 +100,7 @@ pub(super) struct Timings {
     /// How long [`probe_command`] waits for the command to exit with a launch-failure status.
     pub(super) launch_probe: Duration,
     /// Grace between SIGTERM and SIGKILL in the two-stage stop.
-    #[cfg_attr(not(unix), expect(dead_code))] // only the Unix two-stage stop has a grace
+    #[cfg_attr(not(unix), expect(dead_code))] // only the Unix two-stage stop reads it
     pub(super) stop_grace: Duration,
 }
 
@@ -792,6 +791,8 @@ mod tests {
             Timings::production().launch_probe,
             Duration::from_millis(250)
         );
+        // The grace is read only by the Unix two-stage stop, so only that build can assert it.
+        #[cfg(unix)]
         assert_eq!(Timings::production().stop_grace, Duration::from_secs(5));
         assert_eq!(stop_annotation_wait(), Duration::from_secs(2));
         assert_eq!(STOP_GRACE_ENV, "MAHBOT_BG_STOP_GRACE_SECS");

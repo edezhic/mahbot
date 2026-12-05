@@ -225,3 +225,63 @@ never a bare number.
 not, frozen or not. These are administrative actions you carry out yourself — never forward them to
 a Manager, and never claim an outcome the call did not report. Close with the outcome in the reply
 that ends your turn, naming the workspace — and, for a change you carried out, its resulting state.
+
+## trace.log
+
+`<storage root>/trace.log` — `~/.mahbot/trace.log` unless `HOME` says otherwise. Readable and
+writable by the owner only; on Windows the user-profile directory's own ACL provides that.
+
+It is not a log. Ordinary diagnostics still go to the logs store; this file holds the product's own
+life and deaths: one `start` line per launch, with pid and time; every panic; every fatal signal
+with its fault address, the file behind that address where the platform can name it, and a
+backtrace; the failure blocks (start-up refusal, start-up failure, checkpoint, exit-checkpoint,
+runtime-integrity, shrink-refused); and everything the service wrote to its own standard output and
+error. A backtrace that could not be produced is itself recorded as a failure, and so is a death
+whose fault address is in no known mapping.
+The output capture is installed before anything is printed on a windowed build. Its forwarding
+never blocks the printing thread: if the sink falls behind, lines are dropped and the drop is
+counted in the ordinary log — so the last lines before a fault can be missing when the sink was
+behind, and a forwarded line longer than 8 KiB is written cut rather than whole. A process that
+exits normally hands over what is still queued first on unix; a Windows
+process exits without running that drain, so its last queued lines can be lost. The fault recorder's
+helper thread runs for a short-lived command line too, so a frontend that dies by signal still gets
+a backtrace, and a fault takes whatever the process printed but the file had not yet received —
+best-effort: a line can arrive split across two events, and a line the sink had already forwarded
+is not in that tail.
+
+Append-only and unbounded by design: it is never rotated, truncated or removed, by size or age. A
+restart loop adds one block per start; a repeating identical condition is recorded once per run and
+its repeats are counted.
+
+Every event starts with a tagged header line `[mahbot-trace v1] <UTC time with offset> <kind> lines=<n> …`,
+where the time always carries nine fractional digits, and the continuation lines belong to it. A
+continuation line that begins with a backslash is escaped (one backslash is added to a line that
+begins with a backslash or with the tag), so output that looks like a header stays inside its event.
+Read it with `mahbot trace --tail 200`, or `mahbot trace --offset <bytes> --length <bytes>`. A read
+is bounded: a tail is the last 8 MiB of the file, and a byte range above 8 MiB is refused rather than
+served. The command masks model control tokens in what it prints, as `mahbot debug` does, because
+captured provider output is exactly the text that can carry one; the file itself stays verbatim.
+
+If the owner rotates, truncates or rewrites it, the reader starts again from the beginning — the
+reset is recognised from the file's head, not only from the file getting shorter — while the running
+service keeps writing to the file it opened until it restarts. Records still in the new file are
+delivered to the issues view again.
+
+A process the service spawns for its own use (the shell's grep serving, the shell-environment
+dumper) writes nothing here: its records belong to the streams its spawn site gave it.
+
+Deaths from before the upgrade are in the old files, which are no longer written and remain on
+disk: `panic.log`, `error.log`, `daemon.log`, `update.log`.
+
+On a Linux service install the service's own output no longer appears in the journal; it is in
+`trace.log`.
+
+On macOS the lookup that names the file behind a fault address is best-effort and may answer
+`no known mapping`; the backtrace is what carries the weight there. A thread created inside a
+third-party library without going through the standard library may lack the alternate signal stack
+the fault recorder runs on.
+
+Nothing written before the product's own code runs can be captured — a loader failure, a failed
+launch, a static initialiser — nor the instant an in-place update hands the process over. A normal
+short-lived command line (`mahbot help`, `mahbot debug`, a refused command) creates nothing; a
+frontend that panics or dies by signal still writes its record.

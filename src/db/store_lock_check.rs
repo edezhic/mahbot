@@ -420,7 +420,7 @@ mod tests {
             core_family(&store_dir).expect("fingerprint the core store"),
             "the refused store must be left completely untouched",
         );
-        let record = std::fs::read_to_string(root.join("error.log")).expect("error.log");
+        let record = std::fs::read_to_string(root.join("trace.log")).expect("trace.log");
         assert!(
             record.contains("MahBot start-up refusal")
                 && record.contains("store: core")
@@ -468,7 +468,7 @@ mod tests {
             core_family(&store_dir).expect("fingerprint the core store"),
             "the refused store must be left completely untouched",
         );
-        let record = std::fs::read_to_string(root.join("error.log")).expect("error.log written");
+        let record = std::fs::read_to_string(root.join("trace.log")).expect("trace.log written");
         assert!(
             record.contains("MahBot start-up refusal")
                 && record.contains("store: core")
@@ -502,7 +502,7 @@ mod tests {
                 "the refusal must name the {store} store:\n{text}"
             );
         }
-        let record = std::fs::read_to_string(root.join("error.log")).expect("error.log");
+        let record = std::fs::read_to_string(root.join("trace.log")).expect("trace.log");
         assert!(
             record.contains("store: core") && record.contains("store: logs"),
             "the durable record must name both damaged stores:\n{record}"

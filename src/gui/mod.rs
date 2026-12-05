@@ -4371,6 +4371,9 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
         std::process::Command::new("open")
             .arg("-R")
             .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("Could not open Finder: {e}"))?;
     }
@@ -4379,6 +4382,9 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("explorer");
         cmd.arg("/select,").arg(path);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         cmd.spawn()
             .map_err(|e| format!("Could not open Explorer: {e}"))?;
@@ -4390,6 +4396,9 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
             .ok_or_else(|| format!("No containing folder: {}", path.display()))?;
         std::process::Command::new("xdg-open")
             .arg(parent)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("Could not open the file manager: {e}"))?;
     }
@@ -4404,10 +4413,20 @@ fn open_url(url: &str) {
     shell_open(url);
 
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
+    let _ = std::process::Command::new("open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 
     #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    let _ = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 
     // No other target has a handler to reach; this keeps `url` used there.
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

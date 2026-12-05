@@ -1266,7 +1266,7 @@ registration_switch_line
 # is handed over only where there is one, and what this run created goes first: `exec` replaces this
 # shell, so the exit trap never runs for it. The product then keeps the terminal until it is up
 # (bounded by `READY_TIMEOUT`), says so, and hands the prompt back; what it prints meanwhile goes to
-# `$HOME/.mahbot/daemon.log`.
+# `$HOME/.mahbot/trace.log`.
 if [ -t 1 ]; then
     say "This install hands your terminal back to you once MahBot is up."
     cleanup

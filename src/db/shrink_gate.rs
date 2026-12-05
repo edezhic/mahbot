@@ -86,7 +86,7 @@ impl ShrinkRefusal {
 
     /// One line for the durable record and the log. The measurements live in the record's own field
     /// lines, so this is the decision, not a second copy of the numbers — and it stands alone in
-    /// `error.log`, which is why a zero answer names both of its readings there.
+    /// `trace.log`, which is why a zero answer names both of its readings there.
     fn reason(&self) -> String {
         match &self.cause {
             ShrinkRefusalCause::ZeroPagesWithData => "the store answers 0 pages while its files \
@@ -433,9 +433,13 @@ mod tests {
         for _ in 0..3 {
             record_refusal(name, &db_path, &refusal, Some(tmp.path()));
         }
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).expect("error.log");
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).expect("trace.log");
+        // Counted by line, not by text: a suppressed-count event repeats the condition's own
+        // lines in its body, so a text count would see one block twice.
         assert_eq!(
-            body.matches("MahBot store shrink refused").count(),
+            body.lines()
+                .filter(|line| line.starts_with("MahBot store shrink refused"))
+                .count(),
             1,
             "only the first refusal may file a block: {body}"
         );
@@ -481,7 +485,7 @@ mod tests {
             &environmental,
             Some(tmp.path()),
         );
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).expect("error.log");
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).expect("trace.log");
         assert!(
             body.contains(failure_record::ENVIRONMENT_CAUSE),
             "a lock-contention refusal must be marked environment-caused: {body}"
@@ -509,7 +513,7 @@ mod tests {
         .await;
 
         assert!(!allowed, "a panicking probe must refuse the shrink");
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).expect("error.log");
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).expect("trace.log");
         assert!(
             body.contains("MahBot store shrink refused"),
             "the refusal must be filed: {body}"

@@ -62,6 +62,8 @@
 //!   [`run_add_workspace_profile`]), arriving with the same release.
 //! - `89` — the custom-role snapshots `agents.role_name` and `ticket_comments.role_name` (see
 //!   [`run_add_role_snapshots`]), arriving with the same release.
+//! - `90` — the `trace_delivery` position row on the logs store (see [`TRACE_DELIVERY_TABLE`]),
+//!   arriving with the same release.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -82,7 +84,8 @@
 //!   `jobs.chain_steps` columns and the drop of `send_outcomes`; no shipped build records it.
 //! - `89` — the custom-role snapshots on `agents` and `ticket_comments`; no shipped build
 //!   records it.
-//! - Next id: `90`.
+//! - `90` — the `trace_delivery` position row on the logs store; no shipped build records it.
+//! - Next id: `91`.
 //!
 //! Retired, and never to be reused:
 //!
@@ -654,6 +657,14 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_recorded_at ON tool_calls(recorded_at)
 CREATE INDEX IF NOT EXISTS idx_tool_calls_error_message ON tool_calls(error_message);
 CREATE INDEX IF NOT EXISTS idx_llm_requests_recorded_at ON llm_requests(recorded_at);
 CREATE INDEX IF NOT EXISTS idx_grep_telemetry_recorded_at ON grep_telemetry(recorded_at);
+-- ── Trace delivery position ────────────────────────────────────────────
+-- Where delivery into the issues view has read the product's trace file to,
+-- and whether the old panic file was imported. Its own table, so clearing
+-- the issues view cannot move it (see [`TRACE_DELIVERY_TABLE`]).
+CREATE TABLE IF NOT EXISTS trace_delivery (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 -- ── Per-attempt LLM failure trail ──────────────────────────────────────
 CREATE TABLE IF NOT EXISTS llm_failures (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -717,10 +728,21 @@ const PAUSE_NOTICES_TABLE: &str = "CREATE TABLE IF NOT EXISTS pause_notices (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id);";
 
+/// The delivery position for the trace file's panic and crash records: its own rows in the logs
+/// store, so clearing the issues view (which deletes `logs` rows) cannot move them. `key` is
+/// `position`, `anchor` (the file's head, so a rewrite is recognised as a reset), or
+/// `legacy_imported:<file>` (the byte an old file was imported up to — see
+/// [`crate::trace::delivery`]). The baseline (`26`) already declares it, so on a fresh install this
+/// is an `IF NOT EXISTS` no-op.
+const TRACE_DELIVERY_TABLE: &str = "CREATE TABLE IF NOT EXISTS trace_delivery (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);";
+
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
-/// Twelve entries, split by the module header's rule: the fresh-install half is
-/// `24` and `26`; the upgrade half is `79`–`85` and `87`–`89` — the entries that can still be
+/// Thirteen entries, split by the module header's rule: the fresh-install half is
+/// `24` and `26`; the upgrade half is `79`–`85` and `87`–`90` — the entries that can still be
 /// pending on a store that has run a 0.10.x build. `69` and `86` are retired (see the module
 /// header) and are never reused. The header also carries the id → release record and the retired
 /// ids.
@@ -749,6 +771,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id)
 ///   [`run_add_workspace_profile`]).
 /// - `89` adds the custom-role snapshots `agents.role_name` and `ticket_comments.role_name`
 ///   (see [`run_add_role_snapshots`]).
+/// - `90` creates `trace_delivery` on an existing logs store (see [`TRACE_DELIVERY_TABLE`]); the
+///   baseline `26` declares it too, so a fresh install gets it there.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -809,6 +833,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "89",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_role_snapshots),
+    },
+    Migration {
+        id: "90",
+        target: TargetDb::Logs,
+        body: MigrationBody::Sql(TRACE_DELIVERY_TABLE),
     },
 ];
 
@@ -1512,6 +1541,7 @@ mod tests {
     ];
 
     const EXPECTED_LOGS_TABLE_COLUMNS: &[(&str, &[&str])] = &[
+        ("trace_delivery", &["key", "value"]),
         (
             "grep_telemetry",
             &[
@@ -1735,8 +1765,8 @@ mod tests {
         applied.sort();
         assert_eq!(
             applied,
-            vec!["26".to_string()],
-            "fresh logs applies the baseline exactly"
+            vec!["26".to_string(), "90".to_string()],
+            "fresh logs applies the baseline and every upgrade entry exactly"
         );
     }
 

@@ -20,12 +20,13 @@
 //!
 //! Also here: the readiness signal and its waiter, the execution entry point
 //! ([`instance`]), the family registry, the command table ([`entry_point`]), argv
-//! parsing, help and [`Exit`]. The flag grammar is [`grammar`], which `mahbot audio`
+//! parsing, help and [`Exit`]. The flag grammar is [`grammar`], which [`trace`] and `mahbot audio`
 //! reads too; the browser-automation command and the OpenRouter benchmark read
 //! their own flags and word their own refusals.
 
 pub(crate) mod grammar;
 pub(crate) mod instance;
+pub mod trace;
 
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -49,6 +50,8 @@ Usage:
                          into a spoken WAV file
   mahbot chrome <args>   Browser automation CLI over the shared chrome core
   mahbot debug           Read-only SQL query tool against the live stores
+  mahbot trace [flags]   Read the tail or a byte range of the product's own record
+                         (trace.log): how it started, what panicked, what faulted
   mahbot bench-openrouter <args>
                          Standalone OpenRouter provider benchmark
   mahbot config <operation> [flags]
@@ -1869,6 +1872,8 @@ pub enum EntryPoint {
     Version,
     /// `mahbot debug` — the read-only query tool ([`crate::db::debug`]).
     Debug,
+    /// `mahbot trace` — the product's own record, read by tail or byte range.
+    Trace,
     /// `mahbot __grep-engine` — the shell's own grep serving.
     GrepEngine,
     /// `mahbot __env-dump` — the shell-environment reader's child dumper.
@@ -1883,6 +1888,19 @@ pub enum EntryPoint {
     Family(Cli),
 }
 
+impl EntryPoint {
+    /// Whether this entry point is one of the hidden verbs the running service spawns to do its own
+    /// work — the shell's grep serving and the shell-environment dumper. Its records belong to the
+    /// streams its spawn site gave it, so it installs neither the death recorder nor the panic hook:
+    /// nothing the service runs as part of itself writes into the service's own record. A
+    /// command-line frontend the owner (or an agent) runs is a launch of its own, not this, and
+    /// still records a panic or a death.
+    #[must_use]
+    pub fn is_service_child(&self) -> bool {
+        matches!(self, Self::GrepEngine | Self::EnvDump)
+    }
+}
+
 /// Resolve a launch's first word — `None` when it had none — to the entry point it
 /// names, or `None` when this build has no such word. The words are compiled in, so
 /// an instance takes no part in the answer.
@@ -1895,6 +1913,7 @@ pub fn entry_point(word: Option<&str>) -> Option<EntryPoint> {
         Some("-h" | "--help") => EntryPoint::Help,
         Some("-V" | "--version") => EntryPoint::Version,
         Some("debug") => EntryPoint::Debug,
+        Some("trace") => EntryPoint::Trace,
         Some("__grep-engine") => EntryPoint::GrepEngine,
         Some("__env-dump") => EntryPoint::EnvDump,
         Some("bench-openrouter") => EntryPoint::BenchOpenRouter,
@@ -3088,6 +3107,10 @@ mod tests {
             Some(EntryPoint::Debug)
         ));
         assert!(matches!(
+            entry_point(Some("trace")),
+            Some(EntryPoint::Trace)
+        ));
+        assert!(matches!(
             entry_point(Some("__grep-engine")),
             Some(EntryPoint::GrepEngine)
         ));
@@ -3111,7 +3134,14 @@ mod tests {
             entry_point(Some("chrome")),
             Some(EntryPoint::Chrome)
         ));
-        for word in ["paused", "audio", "chrome", "debug", "bench-openrouter"] {
+        for word in [
+            "paused",
+            "audio",
+            "chrome",
+            "debug",
+            "trace",
+            "bench-openrouter",
+        ] {
             let entry = format!("  mahbot {word} ");
             assert!(
                 TOP_LEVEL_USAGE.lines().any(|line| line.starts_with(&entry)),

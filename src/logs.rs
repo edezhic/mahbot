@@ -177,6 +177,19 @@ impl LogStore {
             .begin_tx()
             .await
             .context("Failed to begin log insert transaction")?;
+        Self::insert_batch_in(&tx, entries).await?;
+        tx.commit()
+            .await
+            .context("Failed to commit log insert transaction")?;
+        Ok(())
+    }
+
+    /// [`insert_batch`]'s statements, run in a transaction the caller already holds — so a caller
+    /// can commit its own bookkeeping atomically with the rows.
+    pub(crate) async fn insert_batch_in(
+        tx: &crate::db::TxGuard<'_>,
+        entries: &[LogEntry],
+    ) -> anyhow::Result<()> {
         for entry in entries {
             tx.execute(
                 "INSERT INTO logs (timestamp, level, target, message, fields, agent_id, agent_role, workspace, ticket) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -196,9 +209,6 @@ impl LogStore {
             .await
             .context("Failed to insert log entry in batch")?;
         }
-        tx.commit()
-            .await
-            .context("Failed to commit log insert transaction")?;
         Ok(())
     }
 
@@ -887,7 +897,7 @@ async fn absorb_flush(store: &LogStore, batch: &mut Vec<LogEntry>) {
             );
             let consecutive = record_log_writer_panic(&message);
             if log_writer_stopped() {
-                crate::boot::timestamped_stderr(&format!(
+                crate::util::print_stderr(&format!(
                     "log store writer stopped after {consecutive} consecutive storage \
                      panics: {message}"
                 ));
@@ -1025,7 +1035,7 @@ impl StderrReporter {
             >= LOG_WRITE_STDERR_WARN_INTERVAL_MS
         {
             self.last_ms.store(now_ms, Ordering::SeqCst);
-            crate::boot::timestamped_stderr(&line());
+            crate::util::print_stderr(&line());
         }
     }
 }

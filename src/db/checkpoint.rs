@@ -1122,7 +1122,7 @@ mod tests {
             &anyhow::anyhow!("no space left on device"),
             Some(tmp.path()),
         );
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         for needle in [
             "MahBot exit checkpoint failure",
             "store: core",
@@ -1132,7 +1132,7 @@ mod tests {
         ] {
             assert!(
                 body.contains(needle),
-                "error.log must contain {needle:?}: {body}"
+                "trace.log must contain {needle:?}: {body}"
             );
         }
         assert!(
@@ -1169,7 +1169,7 @@ mod tests {
             Some(tmp.path()),
         );
 
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         assert!(
             body.contains(
                 "reason: engine cause: PRAGMA wal_checkpoint failed: engine-side detail: \
@@ -1192,13 +1192,17 @@ mod tests {
                 Some(tmp.path()),
             );
         }
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         assert!(
             crate::db::wal_guard::integrity_scan_owed(conn.db_path()),
             "a recorded runtime integrity failure must mark the store as owing a scan"
         );
+        // Counted by line, not by text: a suppressed-count event repeats the condition's own
+        // lines in its body, so a text count would see one block twice.
         assert_eq!(
-            body.matches("MahBot runtime integrity failure").count(),
+            body.lines()
+                .filter(|line| line.starts_with("MahBot runtime integrity failure"))
+                .count(),
             1,
             "only the first failing round may file a block: {body}"
         );
@@ -1209,7 +1213,7 @@ mod tests {
         ] {
             assert!(
                 body.contains(needle),
-                "error.log must contain {needle:?}: {body}"
+                "trace.log must contain {needle:?}: {body}"
             );
         }
     }
@@ -1262,7 +1266,7 @@ mod tests {
             "a checkpoint completed by the retry must not begin the drain"
         );
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "a checkpoint completed by the retry must not file a failure block"
         );
 
@@ -1323,7 +1327,7 @@ mod tests {
             "a persistent failure must run every attempt of every round before the window decides"
         );
 
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         assert!(
             body.contains("injected checkpoint failure"),
             "the original checkpoint error must be in the report: {body}"
@@ -1379,7 +1383,7 @@ mod tests {
             CHECKPOINT_ATTEMPTS * rounds,
             "a partially folded attempt must not cut a failing round's budget short"
         );
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         assert!(
             body.contains("checkpoint error: injected checkpoint failure"),
             "the genuine failure must still be recorded with its real cause: {body}"
@@ -1427,7 +1431,7 @@ mod tests {
             "a completed checkpoint after a failure must keep the service serving"
         );
         assert!(
-            !root.join("error.log").exists(),
+            !root.join("trace.log").exists(),
             "a round cured by its own retry must not file a failure block"
         );
     }
@@ -1478,7 +1482,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
-    async fn checkpoint_failure_without_fts_store_writes_error_log_and_drains() {
+    async fn checkpoint_failure_without_fts_store_is_recorded_and_drains() {
         crate::shutdown::drain_clear();
         let (tmp, conn) = temp_store("core").await;
 
@@ -1499,7 +1503,7 @@ mod tests {
             "every store gets every attempt of every failing round, indexed or not"
         );
 
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         assert!(
             body.contains("checkpoint error: no space left on device"),
             "the checkpoint error must be in the report: {body}"
@@ -1542,7 +1546,7 @@ mod tests {
             "an indexed store gets every attempt of every failing round too",
         );
 
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).expect("error.log");
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).expect("trace.log");
         assert!(
             body.contains("repair outcome: healthy"),
             "the report must name what the round's repair returned: {body}"
@@ -1624,7 +1628,7 @@ mod tests {
             "a partially folded journal must not begin the drain"
         );
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "a partially folded journal must not file a failure block"
         );
     }
@@ -1659,7 +1663,7 @@ mod tests {
             "a round that stayed busy must keep the service serving"
         );
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "a round that stayed busy must not file a failure block"
         );
     }
@@ -1688,7 +1692,7 @@ mod tests {
         )
         .await;
 
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         assert!(
             body.lines()
                 .any(|line| line == "checkpoint error: injected checkpoint failure"),
@@ -1736,7 +1740,7 @@ mod tests {
             "a busy attempt must not cut a genuine failure's budget short — every attempt of every \
              failing round must run"
         );
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         assert!(
             body.contains("checkpoint error: injected checkpoint failure"),
             "the round's real failure must be the report's reason: {body}"
@@ -1772,7 +1776,7 @@ mod tests {
         )
         .await;
 
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         assert!(
             body.lines()
                 .any(|line| line == "checkpoint error: injected first failure"),
@@ -1821,7 +1825,7 @@ mod tests {
             crate::shutdown::is_draining(),
             "a panic must not escape the round without beginning the drain"
         );
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         assert!(
             body.contains("checkpoint attempt panicked"),
             "the panic must be filed as the failed attempt's reason: {body}"
@@ -1872,7 +1876,7 @@ mod tests {
         .await;
 
         assert_eq!(attempts, 1, "a refusal must not be retried");
-        let body = std::fs::read_to_string(tmp.path().join("error.log"))
+        let body = std::fs::read_to_string(tmp.path().join("trace.log"))
             .expect("the refusal must be filed in the round's root");
         assert!(
             body.contains("MahBot store shrink refused"),
@@ -1907,7 +1911,7 @@ mod tests {
 
         exit_checkpoint(name, &conn, true, Some(tmp.path())).await;
 
-        let body = std::fs::read_to_string(tmp.path().join("error.log"))
+        let body = std::fs::read_to_string(tmp.path().join("trace.log"))
             .expect("the refusal must be filed in the round's root");
         assert!(
             body.contains("MahBot store shrink refused"),
@@ -1958,7 +1962,7 @@ mod tests {
             "every failing round must stop at the refusal instead of retrying forever — the total \
              is the failure and the refusal of each round"
         );
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).unwrap();
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).unwrap();
         assert!(
             body.contains("checkpoint error: injected checkpoint failure"),
             "the report's reason must be the round's real failure: {body}"
@@ -2005,7 +2009,7 @@ mod tests {
             "one failing round must open the store's failure window"
         );
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "a window that is not exhausted must file no failure block"
         );
     }
@@ -2038,7 +2042,7 @@ mod tests {
             "an exhausted window must stop the service"
         );
 
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).expect("error.log");
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).expect("trace.log");
         for needle in [
             "MahBot checkpoint failure",
             "checkpoint error: injected checkpoint failure",
@@ -2046,7 +2050,7 @@ mod tests {
         ] {
             assert!(
                 body.contains(needle),
-                "error.log must contain {needle:?}: {body}"
+                "trace.log must contain {needle:?}: {body}"
             );
         }
         assert!(
@@ -2102,14 +2106,14 @@ mod tests {
             crate::shutdown::is_draining(),
             "the exhausted window must stop the service"
         );
-        let body = std::fs::read_to_string(tmp.path().join("error.log")).expect("error.log");
+        let body = std::fs::read_to_string(tmp.path().join("trace.log")).expect("trace.log");
         for needle in [
             "checkpoint error: injected second failure",
             "window first failure error: injected first failure",
         ] {
             assert!(
                 body.contains(needle),
-                "error.log must contain {needle:?}: {body}"
+                "trace.log must contain {needle:?}: {body}"
             );
         }
         crate::shutdown::drain_clear();
@@ -2159,7 +2163,7 @@ mod tests {
             "a completion must keep the service serving"
         );
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "a completion must not file a failure block"
         );
 
@@ -2182,7 +2186,7 @@ mod tests {
             "a fresh window is one failing round, so the service must keep serving"
         );
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "a fresh, unexhausted window must file no failure block"
         );
     }
@@ -2240,7 +2244,7 @@ mod tests {
              fresh window must not stop the service"
         );
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "an unexhausted window must file no failure block"
         );
     }
@@ -2272,7 +2276,7 @@ mod tests {
             "the window must stay open until it has spanned both floors"
         );
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "a window that has not spanned both floors must file no failure block"
         );
     }
@@ -2347,7 +2351,7 @@ mod tests {
             "an interrupted round is not a failing one, so the window must stay untouched"
         );
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "a round that decided nothing must file no failure block"
         );
         crate::shutdown::drain_clear();
@@ -2356,7 +2360,7 @@ mod tests {
     /// The durable record a refused reclaiming round must leave: the refusal block, never a
     /// checkpoint failure, and no drain — a refusal is neither a failure nor an attempt.
     fn assert_refusal_recorded(root: &Path) {
-        let body = std::fs::read_to_string(root.join("error.log"))
+        let body = std::fs::read_to_string(root.join("trace.log"))
             .expect("the refusal must be filed in the round's root");
         assert!(
             body.contains("MahBot store shrink refused"),
@@ -2564,7 +2568,7 @@ mod tests {
             "a completed round must leave no failure window open",
         );
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "a healthy store's round must file no failure",
         );
     }
@@ -2622,7 +2626,7 @@ mod tests {
             .expect("open the store's maintenance connection");
         periodic_checkpoint("core", &conn, &maintenance, true, Some(tmp.path())).await;
         assert!(
-            !tmp.path().join("error.log").exists(),
+            !tmp.path().join("trace.log").exists(),
             "a round with nothing left to destroy files no refusal",
         );
     }

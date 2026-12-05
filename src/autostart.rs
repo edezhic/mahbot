@@ -490,6 +490,9 @@ mod platform {
     fn clear_system_disable() {
         let result = std::process::Command::new("/bin/launchctl")
             .args(["enable", &format!("gui/{}/{LABEL}", uid())])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         match result {
             Ok(status) if status.success() => {}

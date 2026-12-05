@@ -155,7 +155,7 @@ pub(crate) mod speech;
 // The `mahbot audio` command line: a recording into text, text into a spoken file.
 pub(crate) mod audio_cli;
 
-// Handing the terminal back, with what it would have printed going to `daemon.log`.
+// Handing the terminal back; what the service prints goes to `trace.log`.
 pub mod detach;
 // How the process comes up: one ordering for every store open.
 pub mod boot;
@@ -183,8 +183,10 @@ pub mod shell_env;
 pub mod process_guard;
 // Shutdown and drain: the token, the signal sources and the two-request protocol.
 pub mod shutdown;
-// The durable record of a panic: message, place and thread, in the log store.
+// The record of a panic: message, place and thread, as one event of the trace file.
 pub mod panic_record;
+// The record of the product's own life and deaths: one append-only file under the storage root.
+pub mod trace;
 // Ownership of the daemon's private temp directory, from creation to cleanup.
 pub mod temp;
 // Who is at the computer right now: the machine-wide active/absent state and its

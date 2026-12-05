@@ -5,3 +5,4 @@ Safety: `query` is read-only and same-user, and the tool fails closed — a muta
 Introspect table and column names first instead of guessing.
 
 An answer is a pipe-delimited header then one row per line; a large result is capped and spilled to a file with a `[view with: read <path>]` hint.
+The service's own record of its life and deaths is `<storage root>/trace.log`; it is append-only and unbounded, so read its tail with `mahbot trace --tail 200`.

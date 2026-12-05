@@ -357,9 +357,10 @@ fn square_nsimage(
 ///
 /// Both live under `$XDG_DATA_HOME` (`~/.local/share` when it is unset) and are
 /// rewritten only when their content differs, so an unchanged start touches
-/// nothing. `Exec` names the file this process is running from, and the product
-/// relocates itself when it updates — the entry follows on the next start, which
-/// is what keeps it correct without the installer ever running again.
+/// nothing. `Exec` names the file this process is running from, launched through
+/// `env` with the marker that tells the service a desktop entry started it, and the
+/// product relocates itself when it updates — the entry follows on the next start,
+/// which is what keeps it correct without the installer ever running again.
 #[cfg(target_os = "linux")]
 fn install_launcher_entry() {
     let Some(data_home) = directories::BaseDirs::new().map(|base| base.data_dir().to_path_buf())
@@ -411,12 +412,13 @@ fn launcher_entry_text(executable: &Path) -> String {
          Type=Application\n\
          Name=MahBot\n\
          Comment={description}\n\
-         Exec={exec}\n\
+         Exec=env {launch_via}=desktop {exec}\n\
          Icon={LINUX_APP_ID}\n\
          Terminal=false\n\
          Categories=Development;\n\
          StartupWMClass={LINUX_APP_ID}\n",
         description = env!("CARGO_PKG_DESCRIPTION"),
+        launch_via = crate::detach::LAUNCH_VIA_ENV,
         exec = crate::util::desktop_entry::exec_argument(executable),
     )
 }

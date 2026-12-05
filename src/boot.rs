@@ -1,17 +1,17 @@
 //! Process start-up: the store bring-up sequence ([`open_stores`]), the retirement
 //! of the superseded per-user speech model tree, and the diagnostics emitted before
-//! the tracing layer exists. A diagnostic goes to stderr at once, timestamped
-//! locally so a line kept in `daemon.log` or `update.log` is time-attributable, and
-//! is buffered for replay into the logs store (the GUI boot log) once tracing is live.
+//! the tracing layer exists. A diagnostic goes to the standard-error funnel at once
+//! and is buffered for replay into the logs store (the GUI boot log) once tracing is
+//! live.
 //!
-//! That stderr leg is best-effort: a detached launch's stderr is [`crate::detach`]'s
-//! `daemon.log`, a launch given no standard streams prints into nothing, and the
-//! update hand-off's is `update.log`. An unusable store refuses the start before
-//! either store is opened, and every bring-up failure — the refusal, the
-//! locked-store case, any other error — is appended to the storage root's durable
-//! record (`<root>/error.log`), once per condition however often the launch repeats
-//! (see [`failure_record::record`]); [`record_startup_failure`] covers the start-up
-//! steps outside this module.
+//! That funnel is the service's own standard error, which [`crate::trace`] captures
+//! line by line into `<storage root>/trace.log`: a detached launch, a launch given no
+//! standard streams and the update hand-off all end up in the same file. An unusable
+//! store refuses the start before either store is opened, and every bring-up failure —
+//! the refusal, the locked-store case, any other error — is filed in that same trace
+//! file (`<root>/trace.log`), once per condition however often the launch repeats (see
+//! [`failure_record::record`]); [`record_startup_failure`] covers the start-up steps
+//! outside this module.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -25,18 +25,9 @@ static PRE_TRACING_DIAGNOSTICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex
 static TRACING_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The daemon's single stderr funnel: boot diagnostics, the failure record's
-/// stderr fallback, log-store warnings and the panic hook all pass through here.
-/// It prints through [`crate::util::print_stderr`], so a failed write is discarded
-/// and a panic in a caller (the panic hook) cannot abort the process on its way out.
-pub(crate) fn timestamped_stderr(message: &str) {
-    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-    crate::util::print_stderr(&format!("[mahbot] [{ts}] {message}"));
-}
-
-/// Record a boot-time diagnostic: stderr now, logs store after tracing init.
+/// Record a boot-time diagnostic: the standard-error funnel now, logs store after tracing init.
 pub(crate) fn boot_diagnostic(message: String) {
-    timestamped_stderr(&message);
+    crate::util::print_stderr(&message);
     if TRACING_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
         tracing::warn!("{message}");
     } else {
@@ -48,9 +39,16 @@ pub(crate) fn mark_tracing_initialized() {
     TRACING_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Whether records written through `tracing` reach the store. The logs store is opened a moment
+/// before the subscriber is installed, so this — not the store — is what a record's destination
+/// depends on.
+pub(crate) fn tracing_initialized() -> bool {
+    TRACING_INITIALIZED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Drop the pre-tracing buffer without replaying it, for when `init_tracing` fails:
-/// the messages already went to the best-effort stderr channel, so only the (failed)
-/// logs-store replay is skipped. The failure itself is filed in `error.log` by the
+/// the messages already went to the standard-error funnel, so only the (failed)
+/// logs-store replay is skipped. The failure itself is filed in `trace.log` by the
 /// step that hit it.
 pub(crate) fn clear_boot_diagnostics() {
     PRE_TRACING_DIAGNOSTICS.lock().unwrap_poison().clear();
@@ -72,10 +70,10 @@ pub(crate) fn replay_boot_diagnostics() {
 /// and the background tasks): the file-level shape check of BOTH stores (a stat and
 /// one 18-byte header read, no engine open, so a refusal leaves both untouched),
 /// then the logs store inside `init_tracing` (which publishes the GUI log
-/// broadcast) and the panic records a previous process left
-/// ([`crate::panic_record::drain`]), then the process-global inits and the
-/// consolidated domain store. The store-lock check drives this same function, so a
-/// boot-order change cannot silently weaken it.
+/// broadcast) and the delivery of the trace records earlier runs left
+/// ([`crate::trace::delivery::deliver_after_boot`]), then the process-global inits
+/// and the consolidated domain store. The store-lock check drives this same
+/// function, so a boot-order change cannot silently weaken it.
 ///
 /// `config::load_or_init()` must have run first: the storage root comes from
 /// [`crate::config::CONFIG`], and an uninitialized root is a boot error here rather
@@ -110,8 +108,13 @@ pub async fn open_stores() -> anyhow::Result<Arc<crate::logs::LogStore>> {
         .await
         .map_err(|e| record_bring_up_failure(&root, "logs", e))?;
     let _ = crate::gui::LOG_BROADCAST.set(log_broadcast);
-    if let Err(e) = crate::panic_record::drain(&log_store, &root).await {
-        crate::panic_record::report_drain_failure(&e);
+    // A write failure reported before the log store existed is said now: it is the error surface the
+    // owner has when the launch had no stream of its own to carry it. The same is true of the count
+    // of records the sink's bound dropped before the store could receive the warning.
+    crate::trace::report_owed_failures();
+    crate::trace::report_dropped_records();
+    if let Err(e) = crate::trace::delivery::deliver_after_boot(&log_store, &root).await {
+        crate::trace::delivery::report_failure(&e);
     }
     crate::workspace_index::init_global(); // sync — no I/O
     crate::pipeline::chronicle::init_global(); // sync — no I/O
@@ -141,7 +144,7 @@ fn note_recorded(what: &str, filed: Option<failure_record::Filed>) {
 }
 
 /// The loud one-liner on the boot-diagnostic channel plus the structured block in
-/// the storage root's durable failure record (`<root>/error.log`). Filed once per
+/// the storage root's durable failure record (`<root>/trace.log`). Filed once per
 /// condition ([`failure_record::record`]).
 fn record_refusal(root: &Path, refusal: &crate::db::StoreRefusal) {
     boot_diagnostic(refusal.to_string());
@@ -201,17 +204,20 @@ fn record_bring_up_failure(root: &Path, store: &'static str, e: anyhow::Error) -
 /// shows it, while the record names `context` as the failing step. Callers needing
 /// a prefix on the screen must put it in the error they pass.
 ///
-/// The storage root is resolved best-effort; unresolved (a failure before config
-/// init) or unwritable, [`failure_record::record`] puts the full block on stderr.
+/// The storage root is resolved deterministically by [`crate::config::storage_root`] — not through
+/// `CONFIG.try_storage_root()`, which is `None` until `load_or_init` succeeds, so a failed config
+/// load would otherwise leave no record at all. Unwritable, [`failure_record::record`] puts the
+/// full block on the stream the launch originally had.
 ///
 /// Public and hidden for the binary's pre-store boot steps.
 #[must_use]
 #[doc(hidden)]
 pub fn record_startup_failure(context: &str, e: anyhow::Error) -> anyhow::Error {
     let block = start_up_block(context, &e);
+    let root = crate::config::storage_root();
     note_recorded(
         "start-up failure",
-        failure_record::record(crate::config::CONFIG.try_storage_root().as_deref(), &block),
+        failure_record::record(root.as_deref(), &block),
     );
     e
 }
@@ -260,7 +266,7 @@ pub fn startup_panic_error(message: &str) -> anyhow::Error {
 mod tests {
     use super::*;
 
-    /// A refusal lands in `error.log` with its store, path and reason, and is still
+    /// A refusal lands in `trace.log` with its store, path and reason, and is still
     /// found under `.context()` wrappers; an environment-caused refusal carries the
     /// cause line.
     #[test]
@@ -276,7 +282,7 @@ mod tests {
             "got: {err:#}"
         );
 
-        let body = std::fs::read_to_string(root.join("error.log")).expect("error.log written");
+        let body = std::fs::read_to_string(crate::trace::path(root)).expect("trace.log written");
         for needle in [
             "MahBot start-up refusal",
             "store: core",
@@ -285,7 +291,7 @@ mod tests {
         ] {
             assert!(
                 body.contains(needle),
-                "error.log must contain {needle:?}: {body}"
+                "trace.log must contain {needle:?}: {body}"
             );
         }
 
@@ -300,7 +306,7 @@ mod tests {
             format!("{err:#}").contains("refusing to start: store 'logs' is not usable"),
             "got: {err:#}"
         );
-        let body = std::fs::read_to_string(root.join("error.log")).expect("error.log written");
+        let body = std::fs::read_to_string(crate::trace::path(root)).expect("trace.log written");
         assert!(
             body.contains("store: logs") && body.contains("(4 bytes)"),
             "a wrapped refusal must still be recorded: {body}"
@@ -315,7 +321,7 @@ mod tests {
         let unreadable = crate::db::StoreRefusal::new("core", &db_path, defect.reason())
             .with_environment(defect.is_environment_caused());
         record_bring_up_failure(root, "core", anyhow::Error::new(unreadable));
-        let body = std::fs::read_to_string(root.join("error.log")).expect("error.log written");
+        let body = std::fs::read_to_string(crate::trace::path(root)).expect("trace.log written");
         assert!(
             body.contains(failure_record::ENVIRONMENT_CAUSE),
             "an environment-caused refusal must say so: {body}"
@@ -340,7 +346,7 @@ mod tests {
             format!("{passed:#}"),
             "opening the core store: permission denied"
         );
-        let body = std::fs::read_to_string(root.join("error.log")).expect("error.log written");
+        let body = std::fs::read_to_string(crate::trace::path(root)).expect("trace.log written");
         for needle in [
             "MahBot start-up failure",
             "store: core",
@@ -350,12 +356,12 @@ mod tests {
         ] {
             assert!(
                 body.contains(needle),
-                "error.log must contain {needle:?}: {body}"
+                "trace.log must contain {needle:?}: {body}"
             );
         }
 
         record_bring_up_failure(root, "logs", anyhow::anyhow!("the schema probe failed"));
-        let body = std::fs::read_to_string(root.join("error.log")).expect("error.log written");
+        let body = std::fs::read_to_string(crate::trace::path(root)).expect("trace.log written");
         assert!(
             body.contains("reason: the schema probe failed"),
             "a non-environment failure must still be recorded: {body}"
@@ -373,7 +379,7 @@ mod tests {
             anyhow::anyhow!("no provider credential"),
         );
         assert_eq!(format!("{passed:#}"), "no provider credential");
-        let body = std::fs::read_to_string(root.join("error.log")).expect("error.log written");
+        let body = std::fs::read_to_string(crate::trace::path(root)).expect("trace.log written");
         for needle in [
             "MahBot start-up failure",
             failure_record::NO_STORE,
@@ -383,7 +389,7 @@ mod tests {
         ] {
             assert!(
                 body.contains(needle),
-                "error.log must contain {needle:?}: {body}"
+                "trace.log must contain {needle:?}: {body}"
             );
         }
     }

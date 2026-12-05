@@ -2185,12 +2185,14 @@ fn handoff_args() -> Vec<std::ffi::OsString> {
 /// so the update cannot hand over to a detached child: `Type=simple` would see the unit go
 /// inactive, the replacement would run outside the unit's cgroup, and a later
 /// `systemctl start` would be refused by the lock this process just released. `exec` swaps the
-/// image under the same PID, so the unit stays up, the cgroup stays the same and stdout/stderr
-/// stay the journal — hence no `setsid` and no redirection here, unlike
-/// [`spawn_new_instance_from`].
+/// image under the same PID, so the unit stays up and the cgroup stays the same — hence no
+/// `setsid` and no redirection here, unlike [`spawn_new_instance_from`]. The launch's own streams
+/// are put back before the `exec`, so the replacement starts with them and installs its own capture;
+/// the instant of the hand-off itself is captured by neither image and is the one gap this path
+/// accepts.
 ///
 /// Returns only on failure, as the error the platform reported; the process then still runs the
-/// old image, and the new file is already in place for the next restart.
+/// old image with its capture put back, and the new file is already in place for the next restart.
 #[cfg(unix)]
 fn exec_in_place(binary_path: &Path) -> std::io::Error {
     use std::os::unix::process::CommandExt as _;
@@ -2220,7 +2222,16 @@ fn exec_in_place(binary_path: &Path) -> std::io::Error {
     // same PID, whose inherited descriptors still hold their record locks.
     #[cfg(target_os = "linux")]
     close_inherited_descriptors_on_exec();
-    cmd.exec()
+    // The standard streams are the capture pipe, whose reading end belongs to this image: the
+    // replacement must start with the streams this launch had, not a pipe nobody drains. The capture
+    // is only suspended — an `exec` that fails puts it back, so the image that keeps running still
+    // writes to its record.
+    let held = crate::trace::suspend_capture();
+    let error = cmd.exec();
+    if let Some(held) = held {
+        crate::trace::resume_capture(&held);
+    }
+    error
 }
 
 /// Mark every descriptor above stderr close-on-exec, so the replacement image starts with the
@@ -2258,9 +2269,9 @@ fn close_inherited_descriptors_on_exec() {
 /// was started paused — and never the old process's argv: a word this binary has no entry
 /// point for would be refused and the service would not come back.
 ///
-/// Both platforms get null stdin/stdout and stderr into update.log; Unix adds `setsid`, so
-/// a hangup aimed at the replaced instance's session cannot reach the replacement, and
-/// Windows adds `CREATE_NO_WINDOW`.
+/// Both platforms get null stdin/stdout/stderr — the replacement installs its own capture and
+/// writes into `<root>/trace.log`; Unix adds `setsid`, so a hangup aimed at the replaced
+/// instance's session cannot reach the replacement, and Windows adds `CREATE_NO_WINDOW`.
 ///
 /// `CREATE_NO_WINDOW` is inert here: the binary is built windowed (its crate root declares
 /// `windows_subsystem = "windows"`), so the instance owns no console and the platform
@@ -2274,9 +2285,9 @@ fn close_inherited_descriptors_on_exec() {
 /// spawn sites carry `CREATE_NO_WINDOW` for those.)
 ///
 /// A spawn failure is returned without an admin notification — the caller owns failure
-/// reporting — and the process keeps running: the null stdin/stdout and the stderr
-/// redirection to update.log matter, since update.log is a real file handle, so the
-/// replacement's printing works with no console in sight.
+/// reporting — and the process keeps running: the replacement installs the trace capture itself
+/// once it takes the lock, so its own printing works with no console and no inherited stream in
+/// sight.
 ///
 /// The caller guarantees `binary_path` is never deleted before or during the child's
 /// startup window (see [`finalize_update_and_restart`]): deleting the spawn target while
@@ -2304,17 +2315,9 @@ fn spawn_new_instance_from(binary_path: &Path) -> Result<()> {
         },
     );
 
-    let update_log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(
-            crate::config::CONFIG
-                .global_storage_root()
-                .join("update.log"),
-        )
-        .context("Failed to open update.log for child stderr")?;
-
-    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
     #[cfg(windows)]
     {
@@ -2339,8 +2342,6 @@ fn spawn_new_instance_from(binary_path: &Path) -> Result<()> {
             });
         }
     }
-
-    cmd.stderr(Stdio::from(update_log));
 
     match cmd.spawn() {
         Ok(child) => {

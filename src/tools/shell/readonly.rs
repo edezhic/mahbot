@@ -795,6 +795,9 @@ const PRODUCT_READ_ONLY_SUBCOMMANDS: &[&str] = &[
     // The documented read-only query surface ([`crate::db::debug`]): a
     // read-only store query or a schema dump.
     "debug",
+    // The product's own record, read by tail or byte range — the only way the
+    // Assistant can read an unbounded file the reading tool refuses.
+    "trace",
     // How this shell's own grep serving rewrites a search: a refused rewrite
     // silently falls back to system `grep` on unix, errors on Windows.
     "__grep-engine",
@@ -846,7 +849,7 @@ fn check_product_segment(segment: &str, second: Option<&str>) -> Result<(), Stri
              the same authority the roles holding those tools already have, so a read-only shell \
              must not be a way around them."
         ),
-        "use `mahbot debug` for read-only data, and leave anything that changes or drives the product to the assistant.",
+        "use `mahbot debug` or `mahbot trace` for read-only data, and leave anything that changes or drives the product to the assistant.",
     )
 }
 
@@ -6054,6 +6057,7 @@ mod tests {
             ("mahbot --help", true),
             ("mahbot debug", true),
             ("mahbot debug --db core \"SELECT 1\"", true),
+            ("mahbot trace --tail 20", true),
             ("mahbot __grep-engine '{\"x\":1}'", true),
             ("mahbot __env-dump", true),
             (

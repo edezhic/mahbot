@@ -1,27 +1,29 @@
-//! The service's durable failure record: `<root>/error.log`.
+//! The service's durable failure record: one `failure` event in `<root>/trace.log`.
 //!
 //! It files the failures the service *handles*, once per condition and never removed. A panic's own
-//! record is a different file, [`crate::panic_record`]'s `panic.log`: written where no runtime or
-//! store lock is available, and transient.
+//! record is a different event, [`crate::panic_record`]'s `panic`: written where no runtime or
+//! store lock is available.
 //!
 //! Every severe failure the service survives — or refuses to survive — is appended here as a
 //! block: a start-up refusal, any other store bring-up failure, a launch failure, a persistent
 //! periodic or exit-time checkpoint failure, a runtime integrity failure, and a refused
 //! reclaiming-checkpoint shrink. [`record`] is the single write entry point: with a resolvable
-//! storage root the block lands in the file, and without one (or when the write fails) the full
-//! block goes to stderr — a fallback a launch given no standard streams cannot observe.
+//! storage root the block becomes the body of one event in the trace file, and without one (or
+//! when the write fails) the full block goes to the stream the launch originally had — a fallback
+//! a launch given no standard streams cannot observe.
 //!
-//! Callers render a [`FailureReport`] and hand it to [`record`]; the raw append lives in
-//! [`append_failure_record`]. One file, one format, one place that knows how to append a block
-//! without tearing.
+//! Callers render a [`FailureReport`] and hand it to [`record`]. One file, one format, one place
+//! that knows how to append a block without tearing.
 //!
-//! That entry point is bounded: [`record`] appends only when the record does not already hold a
-//! block for the same CONDITION — the identity lines ([`condition_lines`]), what it is about
-//! rather than what it says. Two occurrences worded differently (a size in the reason, a localised
+//! That entry point is bounded: [`record`] writes a CONDITION's first block in this run and only
+//! counts the rest — the identity lines ([`condition_lines`]), what it is about rather than what it
+//! says. Two occurrences worded differently (a size in the reason, a localised
 //! engine message) are one block, and so is a second, genuinely different failure of the same kind
 //! on the same artifact — the price of a bound that does not hinge on wording — while a different
-//! store, step or cause class still files its own. Because the bound lives in the writer, no
-//! caller can bypass it.
+//! store, step or cause class still files its own. The bound is per run and in memory
+//! ([`crate::trace::record_once`]): nothing is read back from the file to decide it, and the count
+//! of suppressed repeats is appended by [`crate::trace::flush_suppressed`]. Because the bound
+//! lives in the writer, no caller can bypass it.
 //!
 //! This is the durable half of the rule the repeating in-process kinds follow ([`RoundCounter`]:
 //! file the first round, then only count). A launch that exits has no process to count in, so the
@@ -36,8 +38,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use crate::util::UnwrapPoison;
-
-const ERROR_LOG_NAME: &str = "error.log";
 
 /// The two artifact lines a block that names no store renders: a config load, a provider or another
 /// global init has no store and no db path to name, and the block says so rather than omitting
@@ -79,15 +79,15 @@ pub(crate) enum FailureKind {
 }
 
 impl FailureKind {
-    /// The block's header prefix; [`FailureReport::render`] appends the rest.
+    /// The block's title line; [`FailureReport::render`] writes it first.
     fn header(&self) -> &'static str {
         match self {
-            Self::StartUpRefusal => "MahBot start-up refusal — ",
-            Self::StartUpFailure => "MahBot start-up failure — ",
-            Self::CheckpointFailure => "MahBot checkpoint failure — ",
-            Self::ExitCheckpointFailure => "MahBot exit checkpoint failure — ",
-            Self::RuntimeIntegrityFailure => "MahBot runtime integrity failure — ",
-            Self::ShrinkRefused => "MahBot store shrink refused — ",
+            Self::StartUpRefusal => "MahBot start-up refusal",
+            Self::StartUpFailure => "MahBot start-up failure",
+            Self::CheckpointFailure => "MahBot checkpoint failure",
+            Self::ExitCheckpointFailure => "MahBot exit checkpoint failure",
+            Self::RuntimeIntegrityFailure => "MahBot runtime integrity failure",
+            Self::ShrinkRefused => "MahBot store shrink refused",
         }
     }
 }
@@ -159,12 +159,8 @@ impl FailureReport {
     pub(crate) fn render(&self) -> String {
         use std::fmt::Write;
         let mut body = String::new();
-        let _ = writeln!(
-            body,
-            "{}{}",
-            self.kind.header(),
-            chrono::Utc::now().to_rfc3339()
-        );
+        // The event's header carries the one timestamp; the block itself must not add a second.
+        let _ = writeln!(body, "{}", self.kind.header());
         match self.store {
             Some(store) => {
                 let _ = writeln!(body, "store: {store}");
@@ -189,6 +185,11 @@ impl FailureReport {
         }
         if let Some(reason) = &self.reason {
             let _ = writeln!(body, "reason: {reason}");
+        }
+        // How this process was started, so a block written before the start line — a lock refusal,
+        // an unresolvable storage root — can still say how the launch happened.
+        if let Some(launch) = crate::trace::launch_line() {
+            let _ = writeln!(body, "{launch}");
         }
         for line in &self.extra {
             let _ = writeln!(body, "{line}");
@@ -218,14 +219,8 @@ impl RoundCounter {
 fn condition_lines(block: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     for line in block.lines() {
-        if line.starts_with("MahBot ") {
-            // The header: the one field two occurrences of a condition never share.
-            let head = match line.rsplit_once(' ') {
-                Some((head, stamp)) if stamp.contains('T') => head,
-                _ => line,
-            };
-            kept.push(head);
-        } else if line.starts_with("store: ")
+        if line.starts_with("MahBot ")
+            || line.starts_with("store: ")
             || line.starts_with("db path: ")
             || line.starts_with("step: ")
             || line.starts_with("cause: ")
@@ -236,30 +231,6 @@ fn condition_lines(block: &str) -> String {
     kept.join("\n")
 }
 
-fn condition_is_recorded(path: &Path, block: &str) -> bool {
-    let Ok(existing) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let condition = condition_lines(block);
-    existing
-        .split("\n\n")
-        .any(|held| condition_lines(held) == condition)
-}
-
-/// Raw append: `report` as a block to `<root>/error.log`, creating the root when needed.
-fn append_failure_record(root: &Path, report: &str) -> std::io::Result<std::path::PathBuf> {
-    use std::io::Write;
-    // A launch failure can be the first thing that ever needs the root: the launch creates it.
-    std::fs::create_dir_all(root)?;
-    let path = root.join(ERROR_LOG_NAME);
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    file.write_all(format!("{report}\n").as_bytes())?;
-    Ok(path)
-}
-
 /// Where one [`record`] call left the caller's block: the file it is in, and whether it was new.
 #[derive(Debug)]
 pub(crate) enum Filed {
@@ -267,43 +238,44 @@ pub(crate) enum Filed {
     Held(PathBuf),
 }
 
-/// The single write entry point: file `block` in `<root>/error.log` unless the record already
-/// holds a block for its condition, else report that it was already held. Never panics — a
+/// The single write entry point: file `block` as one event in `<root>/trace.log` unless the record
+/// already holds a block for its condition, else report that it was already held. Never panics — a
 /// recorder that could fail its caller would hide the very failure it records.
 pub(crate) fn record(root: Option<&Path>, block: &str) -> Option<Filed> {
     let Some(root) = root else {
-        crate::boot::timestamped_stderr(&unfiled_block(
+        unfiled(
             block,
-            &format!(
-                "the storage root is unresolvable — this failure could not be filed in \
-                 {ERROR_LOG_NAME}"
-            ),
-        ));
+            "the storage root is unresolvable — this failure could not be filed in trace.log",
+        );
         return None;
     };
-    let path = root.join(ERROR_LOG_NAME);
-    if condition_is_recorded(&path, block) {
-        return Some(Filed::Held(path));
-    }
-    match append_failure_record(root, block) {
-        Ok(path) => Some(Filed::Appended(path)),
-        Err(e) => {
-            crate::boot::timestamped_stderr(&unfiled_block(
+    let path = crate::trace::path(root);
+    let event = crate::trace::Event::new(crate::trace::KIND_FAILURE).body(block);
+    match crate::trace::record_once(root, &condition_lines(block), event) {
+        crate::trace::Once::Written => {
+            // The count of repeats this run has been holding follows the new block, so the file
+            // says how often a condition happened even though only its first block was written.
+            crate::trace::flush_suppressed(root);
+            Some(Filed::Appended(path))
+        }
+        crate::trace::Once::Suppressed => Some(Filed::Held(path)),
+        crate::trace::Once::Failed => {
+            // The write failure itself has been reported by the trace writer; what it could not
+            // carry is the block.
+            unfiled(
                 block,
-                &format!(
-                    "the failure could not be filed in {}: {e:#}",
-                    root.join(ERROR_LOG_NAME).display(),
-                ),
-            ));
+                &format!("the failure could not be filed in {}", path.display()),
+            );
             None
         }
     }
 }
 
 /// The pointer an operator can follow to the record's block for this condition, or `None` when
-/// the write fell back to stderr (which already carried the whole block). Every recorded kind
-/// prints this one sentence on the channel it has, so the record is reachable from both. A
-/// condition the record already held says so rather than reading as this launch's own filing.
+/// the write fell back to the launch's original stream (which already carried the whole block).
+/// Every recorded kind prints this one sentence on the channel it has, so the record is reachable
+/// from both. A condition the record already held says so rather than reading as this launch's own
+/// filing.
 pub(crate) fn recorded_pointer(what: &str, filed: Option<Filed>) -> Option<String> {
     filed.map(|filed| {
         let (verb, path) = match filed {
@@ -324,12 +296,21 @@ pub(crate) fn record_and_point(root: Option<&Path>, what: &str, report: &Failure
     }
 }
 
-/// The stderr fallback's text: the whole block plus why it could not be filed —
-/// the operator gets the failure itself, never a pointer to a file that does not
-/// have it. Separated out because the record writer's only assertion surface on
-/// this path is its text (libtest captures stderr).
+/// The fallback's text: the whole block plus why it could not be filed — the operator gets the
+/// failure itself, never a pointer to a file that does not have it. Separated out because the record
+/// writer's only assertion surface on this path is its text (libtest captures the launch's original
+/// stream).
 fn unfiled_block(block: &str, reason: &str) -> String {
     format!("{block}\nnote: {reason}")
+}
+
+/// Report a block the file could not take: on the stream the launch originally had, and owed to the
+/// activity log as well, because a detached launch has no stream of its own — its standard streams
+/// are discarded, and the owner's own error surface is then the only place the report can land.
+fn unfiled(block: &str, reason: &str) {
+    let text = unfiled_block(block, reason);
+    crate::trace::fallback_write(&text);
+    crate::trace::owe_to_activity_log(&text, true);
 }
 
 /// The one start-up block shape, refusal and non-refusal alike: the store and
@@ -374,19 +355,23 @@ pub(crate) fn record_startup_refusal(
 mod tests {
     use super::*;
 
-    /// A condition that repeats across processes is filed once: the record itself
-    /// carries it, which is what bounds a failure that keeps coming back launch
-    /// after launch. The condition is the block's identity lines, so the same kind,
-    /// store/step and cause class worded differently — its reason or an extra line
-    /// included — is one block, while a different store, db path, step or cause
-    /// class is a condition of its own.
+    /// A condition that repeats is filed once: the record itself carries it, which is what bounds
+    /// a failure that keeps coming back. The condition is the block's identity lines, so the same
+    /// kind, store/step and cause class worded differently — its reason or an extra line included
+    /// — is one block, while a different store, db path, step or cause class is a condition of its
+    /// own.
     #[test]
     fn a_repeated_launch_failure_is_filed_once() {
         let tmp = tempfile::TempDir::new().expect("temp dir for test");
+        // Counted by event, not by text: a suppressed-count event repeats the condition's own
+        // lines in its body, so a text count would see one block twice.
         let blocks = || {
-            std::fs::read_to_string(tmp.path().join(ERROR_LOG_NAME))
+            std::fs::read_to_string(crate::trace::path(tmp.path()))
                 .unwrap_or_default()
-                .matches("MahBot start-up failure")
+                .lines()
+                .filter(|line| {
+                    line.starts_with(crate::trace::HEADER_PREFIX) && line.contains(" failure ")
+                })
                 .count()
         };
         // `record` answers `Some(path)` for a block it filed and for one it already
@@ -467,14 +452,14 @@ mod tests {
             ),
             "another db path of one store is a condition of its own"
         );
-        let body = std::fs::read_to_string(tmp.path().join(ERROR_LOG_NAME)).expect("error.log");
+        let body = std::fs::read_to_string(crate::trace::path(tmp.path())).expect("trace.log");
         assert_eq!(blocks(), 5, "five conditions, five blocks: {body}");
     }
 
     /// A root the process has not created yet still gets the block: a launch
     /// failure can be the first thing that ever needs the rest, so `record`
-    /// creates the directory rather than falling back to stderr (the fallback a
-    /// launch given no standard streams loses).
+    /// creates the directory rather than falling back to the launch's original
+    /// stream (the fallback a launch given no standard streams loses).
     #[test]
     fn record_creates_a_missing_root_directory() {
         let tmp = tempfile::TempDir::new().expect("temp dir for test");
@@ -484,10 +469,10 @@ mod tests {
             &format!("MahBot start-up failure — probe\n{NO_STORE}\n"),
         );
         assert!(
-            matches!(filed, Some(Filed::Appended(ref path)) if path == &root.join(ERROR_LOG_NAME)),
+            matches!(filed, Some(Filed::Appended(ref path)) if path == &crate::trace::path(&root)),
             "the block must be appended under the missing root: {filed:?}"
         );
-        let body = std::fs::read_to_string(root.join(ERROR_LOG_NAME)).expect("error.log");
+        let body = std::fs::read_to_string(crate::trace::path(&root)).expect("trace.log");
         assert!(
             body.contains("MahBot start-up failure — probe"),
             "got: {body:?}"

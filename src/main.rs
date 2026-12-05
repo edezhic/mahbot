@@ -12,12 +12,13 @@
 //! the dispatch loop that hands a message to the agent or to its channel's own control plane,
 //! and the shutdown drain. A Unix launch started from a terminal is detached from it before
 //! anything else: the launcher starts the service in a session of its own and holds the terminal
-//! only until the service reports that it is up (or says it is still starting), and what the
-//! service prints lands in `<storage root>/daemon.log` (`mahbot::detach`). Built for the GUI
-//! subsystem so a Windows launch never puts a console window on the screen — such a process gets
-//! no console, so its own prints are lost (accepted, never fatal); they go through
-//! `mahbot::util::print_stdout` / `print_stderr`, where the policy lives. Conditional so the bin's
-//! test harness stays a console program.
+//! only until the service reports that it is up (or says it is still starting). What the service
+//! prints lands in `<storage root>/trace.log`, which the service itself captures
+//! (`mahbot::trace`); the launcher only names it. Built for the GUI subsystem so a Windows launch
+//! never puts a console window on the screen — such a process gets no console, so its own prints
+//! are lost (accepted, never fatal); they go through `mahbot::util::print_stdout` /
+//! `print_stderr`, where the policy lives. Conditional so the bin's test harness stays a console
+//! program.
 #![warn(clippy::pedantic)]
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -343,12 +344,13 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
         mahbot::log_retention::run_retention_loop(log_store.clone()),
     );
 
-    // The durable record of a panic the interface contained (`mahbot::panic_record`).
+    // The trace records the service survives — a contained panic, a filed failure — reach the
+    // issues view without waiting for a restart (`mahbot::trace::delivery`).
     spawn_cancellable(
         &mut tasks,
         &shutdown_token,
-        "panic-record",
-        mahbot::panic_record::run_drain_loop(log_store.clone()),
+        "trace-delivery",
+        mahbot::trace::delivery::run_delivery_loop(log_store.clone()),
     );
 
     // A handover's record row is kept a day after it settles, then deleted in paced batches
@@ -827,6 +829,12 @@ async fn shutdown_service() {
     // start finds nothing to adopt and cannot end up with two pollers on one bot token.
     mahbot::telegram_bot_api::stop_for_exit().await;
 
+    // The counts of what was suppressed during this run, so the file never understates how often a
+    // condition happened. A graceful stop is not a death and writes no record of its own.
+    if let Some(root) = mahbot::config::storage_root() {
+        mahbot::trace::flush_suppressed(&root);
+    }
+
     // The drain's own lines are the last of a run, and the writer batches on a timer: hand them to
     // the store before the runtime that owns the writer goes with it. Only a headless run still
     // has that writer here — the windowed path's belonged to iced's runtime, already dropped.
@@ -846,6 +854,46 @@ fn command_line_args() -> Vec<String> {
     std::env::args().skip(2).collect()
 }
 
+/// Send the service's own standard output and error into the trace file, one line at a time. A
+/// capture that cannot be installed says so once, on the stream the launch originally had, and owes
+/// the line to the activity log: a detached launch's streams are discarded, so the log is then the
+/// owner's only surface. The service carries on, missing only the output half of its record.
+fn install_capture(storage_root: &std::path::Path) {
+    if let Err(e) = mahbot::trace::install_output_capture(storage_root) {
+        let line = format!("mahbot: could not capture the service's output: {e}");
+        mahbot::trace::fallback_write(&line);
+        mahbot::trace::owe_to_activity_log(&line, true);
+    }
+}
+
+/// How this launch came to exist, for the trace file's one start line. Read once, before the
+/// instance lock: a launch the lock turns away writes no start line at all.
+#[must_use]
+fn launch_provenance(
+    login_start: bool,
+    start_paused: bool,
+    marked: Option<&str>,
+) -> mahbot::trace::Launch {
+    let invocation = std::env::var("INVOCATION_ID").ok();
+    let via = match marked {
+        // The launcher's two markers: a terminal detach and the Linux desktop entry.
+        Some("desktop") => "desktop",
+        Some("terminal") => "terminal",
+        // A marker this build does not know says only that something marked the launch; naming it
+        // a terminal launch would pretend to more than is established.
+        Some(_) => "unknown",
+        None if mahbot::self_update::is_handoff() => "update-handoff",
+        None if login_start => "login",
+        None if invocation.is_some() => "service-manager",
+        None => "foreground",
+    };
+    mahbot::trace::Launch {
+        via,
+        paused: start_paused,
+        invocation,
+    }
+}
+
 // Deliberately one function: every dispatch is visible in one place. Every entry point the
 // process can be launched as is dispatched here.
 #[expect(clippy::too_many_lines)]
@@ -854,10 +902,10 @@ fn main() -> Result<()> {
     // so a shell this instance spawns cannot hand it down to a `mahbot` started from it — that one
     // is an ordinary launch and must be refused at once, not made to wait out the hand-off.
     mahbot::self_update::take_handoff_marker();
-    mahbot::shutdown::install_fatal_signal_handlers();
-    // Before anything can panic: a death in the interface leaves a record in the log store, and a
-    // launch from a terminal still prints the report it always has.
-    mahbot::panic_record::install();
+    // The launcher's own markers describe this launch alone: read and removed here, before any
+    // thread exists, so a shell this instance spawns cannot inherit them.
+    let launch_marker = mahbot::detach::take_launch_marker();
+    let ready_fd = mahbot::detach::take_ready_fd();
 
     // An argument that cannot be read as text can name no entry point and fill no value, and
     // must not be echoed — the caller may have passed a secret with a mistyped byte. Refused
@@ -877,6 +925,18 @@ fn main() -> Result<()> {
         std::process::exit(mahbot::cli::refuse_unknown_entry_point());
     };
 
+    // The death recorders exist before anything can panic or fault, and before the storage root is
+    // needed by anything else: a panic in the window layer or a crash in the first store open
+    // leaves its record behind. A process the running service spawns for its own use is not the
+    // service: its records belong to the streams its spawn site gave it, never to this file.
+    if !entry.is_service_child() {
+        mahbot::trace::crash::install(mahbot::config::storage_root());
+        // Before anything can panic: a death in the interface leaves a record in the trace file
+        // (and from there in the log store), and a launch from a terminal still prints the report
+        // it always has.
+        mahbot::panic_record::install();
+    }
+
     // Every command-line entry point runs its own frontend and exits before the daemon's
     // pre-boot steps: each must work while an instance holds the lock. What is left for the
     // daemon is a bare launch, `paused` and `__login-start`.
@@ -894,6 +954,12 @@ fn main() -> Result<()> {
             }
         }
 
+        // The product's own record, read by tail or byte range. Like `debug`, it must work while an
+        // instance holds the lock and it never opens a store.
+        EntryPoint::Trace => {
+            std::process::exit(mahbot::cli::trace::run(&command_line_args()));
+        }
+
         // Served by the shell tool's transparent grep interception, so also before lock
         // acquisition.
         EntryPoint::GrepEngine => {
@@ -902,7 +968,7 @@ fn main() -> Result<()> {
 
         // The shell-env reader spawns this as a child of the owner's own shell, so it inherits
         // exactly that environment and prints it. It must touch neither the instance lock nor
-        // `temp::init_temp_root()` — nor tracing, nor the stores.
+        // `temp::init_temp_root()` — nor tracing, nor the stores, nor the trace file.
         EntryPoint::EnvDump => {
             std::process::exit(mahbot::shell_env::dump_environment(&command_line_args()));
         }
@@ -962,24 +1028,40 @@ fn main() -> Result<()> {
         EntryPoint::Daemon => (false, false),
     };
 
+    // How this launch came to exist, read once before the lock and before anything it starts can
+    // inherit the launcher's marker. Recorded now, so a failure that happens before the start line
+    // — a lock refusal, a temp-root refusal — still says how the launch happened.
+    let launch = launch_provenance(login_start, start_paused, launch_marker.as_deref());
+    mahbot::trace::set_launch(launch.clone());
+
     // From the first instructions of the daemon's start-up — as early as the launch can tell
     // it is one — a hangup or a suspending signal must never end the service; this closes the
     // window before the signal task exists.
     mahbot::shutdown::install_ignored_signals();
 
     // Resolved before anything else: it is a pure environment read
-    // (`mahbot::config::default_config_dir`), the detach below names the log file in it, the
+    // (`mahbot::config::default_config_dir`), the detach below hands the terminal back, the
     // instance lock is acquired under it, and pre-boot steps are recorded against it. The
     // process-global root is not set yet, and a note that only ever reached a terminal is lost
-    // with it — the durable record in `<root>/error.log` keeps such a step recoverable.
+    // with it — the durable record in `<root>/trace.log` keeps such a step recoverable.
     let storage_root = mahbot::config::default_config_dir()
         .map_err(|e| mahbot::boot::record_startup_failure("config::default_config_dir", e))?;
 
-    // Started from a terminal, the service detaches here: the prompt comes back, it runs in a
-    // session of its own with none of the shell's streams, and everything it prints lands in
-    // `<root>/daemon.log`. A launch the terminal did not start — a pipe, a supervisor, the
+    // Started from a terminal, the service detaches here: the prompt comes back and it runs in a
+    // session of its own with none of the shell's streams. Everything it prints is captured into
+    // `<root>/trace.log` below. A launch the terminal did not start — a pipe, a supervisor, the
     // login registration, the update hand-off — carries on in the foreground.
-    mahbot::detach::detach_from_terminal(&storage_root)?;
+    //
+    // On Windows there is no detach, so the capture goes in before anything can print: the
+    // standard streams cache their handle on first use, and a windowed build has no console to
+    // print to.
+    #[cfg(windows)]
+    install_capture(&storage_root);
+    mahbot::detach::detach_from_terminal(&storage_root, ready_fd)?;
+    // On unix the process that survives the detach is the service; on other targets the detach is
+    // a no-op and this is the same call.
+    #[cfg(not(windows))]
+    install_capture(&storage_root);
 
     // Asked for before anything else the daemon does, so it holds for the whole life of the
     // service. Every command-line verb above is dispatched before this point on purpose, and a
@@ -1030,7 +1112,8 @@ fn main() -> Result<()> {
             return Ok(());
         }
         // A second launch of the product: bring the running instance's window forward and say how
-        // it went — a normal outcome, so nothing is filed as a failure. The updater's hand-off is
+        // it went. A window brought forward is a normal outcome, so nothing is filed; one that
+        // could not be is the launch's whole outcome and is filed below. The updater's hand-off is
         // not a second launch, and keeps the refusal below (the shell tool recognises a stale
         // self-update binary by it).
         if !mahbot::self_update::is_handoff() && mahbot::self_update::is_instance_refusal(&refusal)
@@ -1041,6 +1124,13 @@ fn main() -> Result<()> {
                     Ok(())
                 }
                 Err(sentence) => {
+                    // The lock turned this launch away and nothing answered: that refusal is the
+                    // launch's whole outcome, so it is filed as the failure record it is.
+                    let _ = mahbot::boot::record_launch_failure(
+                        &storage_root,
+                        "db::ipc::raise_window",
+                        anyhow::anyhow!("{sentence}"),
+                    );
                     mahbot::detach::report_not_raised(&sentence);
                     std::process::exit(1);
                 }
@@ -1056,6 +1146,14 @@ fn main() -> Result<()> {
         mahbot::detach::report_failure(&format!("{refusal:#}"));
         return Err(refusal);
     }
+
+    // The service owns the storage root from here, and its output was captured above. The record
+    // says how this launch started; a launcher that lost the service before this line sees it in
+    // the file and writes none of its own.
+    let _ = mahbot::trace::record_start(&storage_root, &launch);
+    // The waiting launcher's first word: the service is alive and writing its own record. Its
+    // outcome follows once the boot finishes (or fails).
+    mahbot::detach::report_started();
 
     // The service now owns the storage root and no agent work has run yet: from here an ordinary
     // attempt to end this process is refused on Windows (see `process_guard`). Applied before the

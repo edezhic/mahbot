@@ -1225,7 +1225,7 @@ impl DrainWindows {
 
     /// Production's cancel grace with a shortened drain bound — what a test staging a detected
     /// leftover spends when the drain bound is its subject.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_drain(drain: Duration) -> Self {
         Self {
             drain,
@@ -2317,7 +2317,7 @@ impl ShellTool {
 
     /// This instance with both leftover windows shortened — a test that stages a leftover the run
     /// detects and stops, without waiting out the production bounds.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     #[must_use]
     fn with_windows(mut self, windows: DrainWindows) -> Self {
         self.windows = Some(windows);
@@ -4743,11 +4743,13 @@ mod tests {
     use crate::workspace::test_ws;
     use tempfile::TempDir;
 
+    use crate::util::test::assert_contains_not_contains;
     #[cfg(unix)]
     use crate::util::test::env_lock;
     #[cfg(unix)]
+    use crate::util::test::set_env_var;
+    #[cfg(unix)]
     use crate::util::test::wait_for_death;
-    use crate::util::test::{assert_contains_not_contains, set_env_var};
 
     /// The leftover windows a tool-level case stages a detected-and-stopped leftover under: long
     /// enough for the readers to take what the command wrote and for a stopped tree's pipes to
@@ -6982,7 +6984,7 @@ mod tests {
         // launch that meets the lock files its durable record first, so the boot channel's pointer
         // line precedes it.
         let recorded = format!(
-            "start-up failure recorded in C:\\Users\\owner\\.mahbot\\error.log\n\
+            "start-up failure recorded in C:\\Users\\owner\\.mahbot\\trace.log\n\
              Error: {} (the instance lock is held)\n",
             grep_engine::STALE_BINARY_LOCK_MSG
         );

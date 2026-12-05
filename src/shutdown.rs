@@ -14,8 +14,9 @@
 //!   ([`crate::process_guard`]), while an administrator's and the system's still go through; a
 //!   plain `kill` is SIGTERM, which is handled once the signal task is installed;
 //! - the self-update tail (its own drain and `exit(0)` after its checkpoint);
-//! - the fatal-signal and abort paths ([`install_fatal_signal_handlers`], and the panic record's
-//!   hook — [`crate::panic_record::install`]);
+//! - the fatal-signal and abort paths: [`crate::trace::crash`] records the fault, then the signal
+//!   takes its default action; and a panic the process cannot survive — [`crate::panic_record`]'s
+//!   hook records it, and the runtime ends the process;
 //! - an iced `run()` that returns an error, and a window that failed once the service's boot had
 //!   begun (`main::window_failed`): that boot went with the window's runtime, so the process ends
 //!   without a drain;
@@ -1186,69 +1187,6 @@ mod macos_quit {
     fn report(what: &str) {
         crate::boot::boot_diagnostic(format!("macOS delegate hooks: {what}"));
     }
-}
-
-/// Install bare-metal signal handlers for fatal signals (SIGBUS, SIGABRT).
-///
-/// These are separate from the tokio-based [`wait_for_shutdown_signal`] — that
-/// handles graceful shutdown (SIGINT/SIGTERM). The handlers here catch
-/// *unexpected* fatal signals that would otherwise kill the process silently
-/// with no diagnostic output.
-///
-/// On first call, installs handlers via `libc::signal`. Safe to call
-/// multiple times — only the first call installs handlers.
-///
-/// The handlers write a one-line diagnostic message to stderr using the
-/// async-signal-safe `write(2)` syscall, then `_exit(1)`. No heap allocation,
-/// no locks, no stdio — safe to call from within a signal handler.
-#[cfg(unix)]
-pub fn install_fatal_signal_handlers() {
-    use std::sync::Once;
-    static INSTALLED: Once = Once::new();
-    INSTALLED.call_once(|| {
-        // SAFETY: `libc::signal` is async-signal-safe. The handler functions
-        // use STATIC string constants (no heap allocation) and call only
-        // `libc::write` (raw syscall) and `libc::_exit` — both
-        // async-signal-safe per POSIX.
-        unsafe {
-            libc::signal(
-                libc::SIGBUS,
-                fatal_signal_handler as *const () as libc::sighandler_t,
-            );
-            libc::signal(
-                libc::SIGABRT,
-                fatal_signal_handler as *const () as libc::sighandler_t,
-            );
-        }
-    });
-}
-
-#[cfg(unix)]
-const SIGBUS_MSG: &str = "mahbot: caught SIGBUS (bus error), terminating\n";
-#[cfg(unix)]
-const SIGABRT_MSG: &str = "mahbot: caught SIGABRT (abort), terminating\n";
-
-#[cfg(unix)]
-extern "C" fn fatal_signal_handler(sig: i32) {
-    let msg = match sig {
-        libc::SIGBUS => SIGBUS_MSG,
-        libc::SIGABRT => SIGABRT_MSG,
-        _ => "mahbot: caught unknown fatal signal, terminating\n",
-    };
-    // SAFETY: write(2) and _exit(2) are async-signal-safe per POSIX.
-    unsafe {
-        let _ = libc::write(
-            libc::STDERR_FILENO,
-            msg.as_ptr().cast::<libc::c_void>(),
-            msg.len(),
-        );
-        libc::_exit(1);
-    }
-}
-
-#[cfg(not(unix))]
-pub fn install_fatal_signal_handlers() {
-    // No-op on non-Unix platforms.
 }
 
 thread_local! {

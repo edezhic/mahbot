@@ -455,8 +455,8 @@ mod tests {
         Unknown,
     }
 
-    /// One leaf of a predicate. `unix` is never windows, `test` is never the
-    /// production build, and a `target_os`/`target_family` names windows or not.
+    /// One leaf of a predicate for the windows production path. `unix` is never windows, `test` is
+    /// never the production build, and a `target_os`/`target_family` names windows or not.
     fn gate_atom(predicate: &str) -> Gate {
         let p = predicate.trim();
         if p == "windows" {
@@ -473,6 +473,16 @@ mod tests {
             };
         }
         Gate::Unknown
+    }
+
+    /// One leaf for the stdio rule, which holds in every production build: only an item the test
+    /// harness alone compiles is exempt, so a unix-only or macOS-only site is swept too.
+    fn production_atom(predicate: &str) -> Gate {
+        if predicate.trim() == "test" {
+            Gate::No
+        } else {
+            Gate::Unknown
+        }
     }
 
     /// The contents of `name(...)`, when the predicate is exactly that call.
@@ -502,14 +512,15 @@ mod tests {
         args.into_iter().map(str::trim).collect()
     }
 
-    /// The verdict on a `#[cfg(...)]` predicate by [Kleene] three-valued logic,
-    /// its leaves being the ones [`gate_atom`] knows.
+    /// The verdict on a `#[cfg(...)]` predicate by [Kleene] three-valued logic, its leaves being
+    /// the ones `leaf` gives — [`gate_atom`] for the windows path, [`production_atom`] for the
+    /// stdio rule, which holds in every production build.
     ///
     /// [Kleene]: https://en.wikipedia.org/wiki/Three-valued_logic
-    fn gate(predicate: &str) -> Gate {
+    fn evaluate(predicate: &str, leaf: fn(&str) -> Gate) -> Gate {
         let p = predicate.trim();
         if let Some(inner) = gate_bound(p, "not") {
-            return match gate(inner) {
+            return match evaluate(inner, leaf) {
                 Gate::Yes => Gate::No,
                 Gate::No => Gate::Yes,
                 Gate::Unknown => Gate::Unknown,
@@ -518,7 +529,7 @@ mod tests {
         if let Some(inner) = gate_bound(p, "all") {
             let mut result = Gate::Yes;
             for arg in gate_args(inner) {
-                match gate(arg) {
+                match evaluate(arg, leaf) {
                     Gate::No => return Gate::No,
                     Gate::Unknown => result = Gate::Unknown,
                     Gate::Yes => {}
@@ -529,7 +540,7 @@ mod tests {
         if let Some(inner) = gate_bound(p, "any") {
             let mut result = Gate::No;
             for arg in gate_args(inner) {
-                match gate(arg) {
+                match evaluate(arg, leaf) {
                     Gate::Yes => return Gate::Yes,
                     Gate::Unknown => result = Gate::Unknown,
                     Gate::No => {}
@@ -537,7 +548,7 @@ mod tests {
             }
             return result;
         }
-        gate_atom(p)
+        leaf(p)
     }
 
     /// The one creation flag every covered spawn sets.
@@ -631,15 +642,15 @@ mod tests {
     }
 
     /// The lines the sweep must not read: comments (the module docs and ordinary
-    /// comments name the flags), and every `#[cfg(...)]`-gated item that cannot be
-    /// the windows production path.
-    fn skipped_lines(lines: &[&str]) -> Vec<bool> {
+    /// comments name the flags), and every `#[cfg(...)]`-gated item the given leaf rules out — the
+    /// windows path for the windowless rule, any production build for the stdio rule.
+    fn skipped_lines(lines: &[&str], leaf: fn(&str) -> Gate) -> Vec<bool> {
         let mut skipped: Vec<bool> = lines
             .iter()
             .map(|l| l.trim_start().starts_with("//"))
             .collect();
         for (i, text) in lines.iter().enumerate() {
-            if cfg_predicate(text).is_some_and(|p| gate(p) == Gate::No) {
+            if cfg_predicate(text).is_some_and(|p| evaluate(p, leaf) == Gate::No) {
                 skipped[i..gated_item_end(lines, i)].fill(true);
             }
         }
@@ -690,6 +701,32 @@ mod tests {
         false
     }
 
+    /// Sites that do not set their own streams, each for a reason. The update hand-off replaces
+    /// the image with itself and puts the launch's own streams back first; an `exec` site replaces
+    /// the image with the command whose streams the caller already decided; the two builders return
+    /// a `Command` whose caller sets the streams; and `register_native_host` hands its `Command` to
+    /// `run_install_step`, which calls `.output()` (both piped). Every other site must name stdout
+    /// and stderr itself, or a child would write into the service's captured trace output.
+    const STDIO_EXEMPT_SITES: [&str; 5] = [
+        "exec_in_place",
+        "exec_grep",
+        "program_command",
+        "program_command_with",
+        "register_native_host",
+    ];
+
+    /// Whether a spawn site gives its child streams of its own. `.output()` pipes both; otherwise
+    /// both must be named, each stream separately, so a site naming only one cannot pass.
+    fn sets_child_stdio(body: &str, name: &str) -> bool {
+        if STDIO_EXEMPT_SITES.contains(&name) {
+            return true;
+        }
+        if body.contains(".output(") {
+            return true;
+        }
+        body.contains(".stdout(") && body.contains(".stderr(")
+    }
+
     /// Every function that starts a process, named once. The sweep finds the sites
     /// and fails on one this list does not name; its length is the count of sites
     /// the tree must hold.
@@ -717,9 +754,12 @@ mod tests {
         "program_command_with",
     ];
 
-    /// Tripwire: every process the service starts must be created without a console window, and
-    /// every one of them is named in [`INVENTORIED_SITES`], whose length is the site count the tree
-    /// must hold.
+    /// Tripwire: every process the service starts must be created without a console window and
+    /// with stdout and stderr of its own, and every one of them is named in
+    /// [`INVENTORIED_SITES`], whose length is the site count the tree must hold. A child that
+    /// inherits the service's streams would write into the captured `trace.log`, and fd 1/2 cannot
+    /// be marked close-on-exec — so the stdio half is swept in every production build, the
+    /// unix-only sites included, while the windowless half and its inventory are the windows path's.
     ///
     /// It is a source scan, not a proof: it reads rustfmt-shaped code and
     /// best-effort `#[cfg]` gating, it judges per enclosing function (a second
@@ -741,9 +781,10 @@ mod tests {
             }
             let content = std::fs::read_to_string(&file).expect("read source file");
             let lines: Vec<&str> = content.lines().collect();
-            let skipped = skipped_lines(&lines);
+            let skipped = skipped_lines(&lines, gate_atom);
+            let production = skipped_lines(&lines, production_atom);
             for (i, text) in lines.iter().enumerate() {
-                if skipped[i] {
+                if skipped[i] && production[i] {
                     continue;
                 }
                 let starts_process = text.contains("Command::new");
@@ -759,21 +800,34 @@ mod tests {
                     continue;
                 };
                 if starts_process {
-                    sites += 1;
-                    if !applies_windowless_flag(&lines[i..end].join("\n")) {
+                    // The windowless rule and its inventory are the windows path's.
+                    if !skipped[i] {
+                        sites += 1;
+                        if !applies_windowless_flag(&lines[i..end].join("\n")) {
+                            violations.push(format!(
+                                "{rel}:{} `{name}` starts a process without {WINDOWLESS_FLAG}",
+                                i + 1
+                            ));
+                        } else if !inventory.iter().any(|listed| listed == &name) {
+                            violations.push(format!(
+                                "{rel}:{} `{name}` applies {WINDOWLESS_FLAG} but the covered-site \
+                                 inventory does not name it",
+                                i + 1
+                            ));
+                        }
+                    }
+                    // The stdio rule holds in every production build.
+                    if !production[i] && !sets_child_stdio(&lines[i..end].join("\n"), &name) {
                         violations.push(format!(
-                            "{rel}:{} `{name}` starts a process without {WINDOWLESS_FLAG}",
-                            i + 1
-                        ));
-                    } else if !inventory.iter().any(|listed| listed == &name) {
-                        violations.push(format!(
-                            "{rel}:{} `{name}` applies {WINDOWLESS_FLAG} but the covered-site \
-                             inventory does not name it",
+                            "{rel}:{} `{name}` starts a process without stdout and stderr of \
+                             its own — it would write into the service's captured output",
                             i + 1
                         ));
                     }
                 }
-                if let Some(flag) = reserved {
+                if let Some(flag) = reserved
+                    && !skipped[i]
+                {
                     violations.push(format!(
                         "{rel}:{} `{name}` uses {flag} — a window by construction",
                         i + 1
@@ -792,7 +846,8 @@ mod tests {
         );
         assert!(
             violations.is_empty(),
-            "the service must never put a console window on the screen:\n{violations:#?}"
+            "the service must never put a console window on the screen, and no child may inherit \
+             its streams:\n{violations:#?}"
         );
     }
 

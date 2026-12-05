@@ -743,7 +743,7 @@ pub fn default_config_dir() -> Result<PathBuf> {
 /// step, so every caller of this function resolves the same test-owned root and cannot reach the
 /// owner's `~/.mahbot`, even before the test stores are up.
 #[must_use]
-pub(crate) fn storage_root() -> Option<PathBuf> {
+pub fn storage_root() -> Option<PathBuf> {
     CONFIG.try_storage_root().or_else(|| {
         #[cfg(test)]
         {
