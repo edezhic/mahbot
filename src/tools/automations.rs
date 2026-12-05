@@ -237,7 +237,7 @@ async fn resolve_check(
     tool: &str,
     supplied: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(bool, serde_json::Map<String, serde_json::Value>)> {
-    let grant = entitlement.scripts().await?;
+    let grant = entitlement.scripts();
     if !grant.reaches(tool) {
         return builtin_arguments(entitlement, tool, supplied).map(|args| (true, args));
     }

@@ -221,6 +221,7 @@ impl Tool for ReferenceTool {
 
 #[cfg(test)]
 mod tests {
+    use crate::tools::custom::AccountTools;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -239,13 +240,9 @@ mod tests {
             if role == Role::Custom {
                 continue;
             }
-            for is_admin in [false, true] {
-                if role != Role::Assistant && is_admin {
-                    continue;
-                }
-                for tool in role.tools(&ws, is_admin, Arc::default()) {
-                    by_name.insert(tool.name(), tool);
-                }
+            // The owner's account builds the widest set; every other role ignores it.
+            for tool in role.tools(&ws, &AccountTools::admin(), Arc::default()) {
+                by_name.insert(tool.name(), tool);
             }
         }
         let web_search = WebSearchTool::from_config(

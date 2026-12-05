@@ -2064,8 +2064,8 @@ impl SettingsState {
                 if !is_admin && !user.granted_tools.is_empty() {
                     card_body = card_body.push(
                         text(format!(
-                            "Custom tools: {}",
-                            crate::users::format_grants(&user.granted_tools)
+                            "Tools: {}",
+                            crate::users::render_grants(&user.granted_tools)
                         ))
                         .size(theme::TEXT_12)
                         .color(theme::TEXT_SECONDARY),

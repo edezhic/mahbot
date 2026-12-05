@@ -22,9 +22,13 @@
 //! Availability is per caller: an Assistant's is its account — the admin may call anything, a guest
 //! only what is granted to them (`users.granted_tools`) — while a custom role holds exactly the
 //! scripts its own record names (`custom:<script>`), which is also what makes it hold this tool at
-//! all. The `<custom-tools>` context block follows the same split and is fixed when a session is
-//! built, so a grant change on an existing Assistant session is announced into it
-//! ([`notify_grant_change`]); a custom role's block is rebuilt with its prompt.
+//! all. The same list carries the gated built-in tools a guest holds ([`GRANTED_BUILTINS`]); this
+//! module owns that vocabulary and [`crate::agent::role`] applies it to the tool set.
+//! [`AccountTools`] is the pair — the admin flag and the grant list — carried as one value through
+//! the tool set, the prompt and the model surfaces. The `<custom-tools>` context block follows the
+//! same split and is fixed when a session is built, so a grant change on an existing Assistant
+//! session is announced into it ([`notify_grant_change`]); a custom role's block is rebuilt with its
+//! prompt.
 
 use crate::Workspace;
 use crate::prompt::{load_prompt, substitute};
@@ -227,6 +231,156 @@ fn parse_header(source: &str) -> Option<(String, Vec<Param>)> {
     Some((description?, params))
 }
 
+/// The gated built-in tools, by the name a grant list uses — one spelling, shared by the grant
+/// surface, the Assistant's tool set and its prompt.
+pub(crate) const GATED_ANALYZE: &str = "analyze";
+pub(crate) const GATED_IMAGE_GEN: &str = "image_gen";
+pub(crate) const GATED_VIDEO_GEN: &str = "video_gen";
+
+/// The built-in tools an account's grant list acts on. The admin's Assistant holds all three
+/// unconditionally; a guest holds one only when its account's grant list names it, so a fresh
+/// guest starts without them. Every other built-in name is refused by the grant surface: the
+/// list cannot grant it, so storing it would show the owner a permission that grants nothing.
+pub(crate) const GRANTED_BUILTINS: [&str; 3] = [GATED_ANALYZE, GATED_IMAGE_GEN, GATED_VIDEO_GEN];
+
+/// Whether `name` is one of [`GRANTED_BUILTINS`] — a name the grant list means as the built-in,
+/// never as a shared-folder script of the same name.
+#[must_use]
+fn is_granted_builtin(name: &str) -> bool {
+    GRANTED_BUILTINS.contains(&name)
+}
+
+/// Whether a grant list holds the built-in `name`.
+#[must_use]
+fn holds(grants: &[String], name: &str) -> bool {
+    grants.iter().any(|grant| grant == name)
+}
+
+/// What an account's tool set is built from: its admin flag and its grant list, read and passed as
+/// one value so no call site can pair one account's flag with another's grants. The admin holds
+/// every tool, so its list is empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AccountTools {
+    is_admin: bool,
+    granted: Vec<String>,
+}
+
+impl AccountTools {
+    /// The owner's own: every tool, and therefore no grant list.
+    #[must_use]
+    pub(crate) const fn admin() -> Self {
+        Self {
+            is_admin: true,
+            granted: Vec::new(),
+        }
+    }
+
+    /// The account's own: its admin flag and, for a guest, its grant list. A failed grant read
+    /// answers "nothing granted", the fail-closed direction for a live turn; the admin flag is the
+    /// account's name, so a store that cannot answer never demotes the owner to a guest.
+    pub(crate) async fn of(user_name: &str) -> Self {
+        Self::of_checked(user_name).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, user_name, "Failed to read the account's granted tools");
+            // Only a guest's read can fail: the owner is settled by name, before any store call.
+            Self::default()
+        })
+    }
+
+    /// [`Self::of`] with a failed read reported, for the callers that must not mistake one for "no
+    /// grants" — a check whose read fails is unfinished, never broken.
+    pub(crate) async fn of_checked(user_name: &str) -> anyhow::Result<Self> {
+        if crate::users::is_admin_name(user_name) {
+            return Ok(Self::admin());
+        }
+        let granted = crate::users::granted_tools_checked(user_name).await?;
+        Ok(Self::new(false, granted))
+    }
+
+    /// Facts already read together — an admin flag and the grant list that belongs with it.
+    #[must_use]
+    pub(crate) fn new(is_admin: bool, granted: Vec<String>) -> Self {
+        Self { is_admin, granted }
+    }
+
+    #[must_use]
+    pub(crate) fn is_admin(&self) -> bool {
+        self.is_admin
+    }
+
+    fn granted(&self) -> &[String] {
+        &self.granted
+    }
+
+    /// Whether the account holds the built-in `name`. The tool catalogue, the prompt assembly, the
+    /// model surfaces and the channel's pickers all ask this one question.
+    #[must_use]
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.is_admin || holds(&self.granted, name)
+    }
+
+    /// Whether the account reaches a script of that name in the admin's `shared` folder. The admin
+    /// reaches every script; a guest reaches one its grant list names — except that a name of a
+    /// [`GRANTED_BUILTINS`] tool, or a kind of one, means the built-in and never a script.
+    #[must_use]
+    pub(crate) fn reaches_script(&self, name: &str) -> bool {
+        self.is_admin
+            || (!is_granted_builtin(crate::tools::grants::tool_name(name))
+                && holds(&self.granted, name))
+    }
+}
+
+/// Whether a stored grant can never act: a name no script can have ([`is_tool_name`]), or a kind of
+/// one of [`GRANTED_BUILTINS`], which the dispatcher reserves for the built-in. Every other name the
+/// surface refuses — any other built-in, a script's name — may still back a shared-folder script of
+/// that name, so only these are certainly no-ops.
+#[must_use]
+pub(crate) fn grants_nothing(grant: &str) -> bool {
+    let base = crate::tools::grants::tool_name(grant);
+    !is_tool_name(grant) || (base != grant && is_granted_builtin(base))
+}
+
+/// Why `name` cannot be recorded as an account grant, or `None` when it can. A grant names one of
+/// [`GRANTED_BUILTINS`] or a script in the admin's `shared` folder. A kind is refused — a guest's
+/// `analyze` is always the narrow quick-only one — and so is any other built-in tool name, because
+/// the list does not act on it.
+pub(crate) fn grant_refusal(name: &str) -> Option<String> {
+    if !is_tool_name(name) {
+        return Some(format!(
+            "'{name}' cannot be a tool name — hint: a tool's name is a file name without the \
+             extension, with no path separators or leading dot"
+        ));
+    }
+    let base = crate::tools::grants::tool_name(name);
+    if is_granted_builtin(base) {
+        return (base != name).then(|| {
+            format!(
+                "'{name}' names a kind — hint: grant '{base}' itself; a guest's variant is fixed"
+            )
+        });
+    }
+    let builtin = crate::agent::role::builtin_tool_names();
+    if base != name {
+        // A kind names a tool of another sort. `custom:foo` is the custom-role grammar's way of
+        // naming one script, and no script has kinds, so the same sentence fits both.
+        return Some(if base == CustomTool::NAME || !builtin.contains(&base) {
+            format!("'{name}' names a kind — hint: grant the script by its own name")
+        } else {
+            format!(
+                "'{name}' names a kind of '{base}', a built-in this list cannot grant — hint: \
+                 grant one of {} or a script in your 'shared' folder",
+                GRANTED_BUILTINS.join(", ")
+            )
+        });
+    }
+    builtin.contains(&name).then(|| {
+        format!(
+            "'{name}' is a built-in tool this list cannot grant — hint: grant one of {} or a \
+             script in your 'shared' folder",
+            GRANTED_BUILTINS.join(", ")
+        )
+    })
+}
+
 /// Whether `name` is a usable tool name: a plain file name, so no call can name a path
 /// or a dot-file. Discovery, the call path and the grant action share this one predicate.
 pub(crate) fn is_tool_name(name: &str) -> bool {
@@ -415,20 +569,20 @@ fn render_lines(tools: &[&CustomToolEntry]) -> String {
 /// Unlike the other assistant blocks this one is emitted even when there is
 /// nothing to list — a guest with no grants (and the admin's Assistant with no
 /// tools yet) still learns the feature exists.
-pub(crate) async fn context_block(user_name: &str, is_admin: bool) -> String {
-    let granted = if is_admin {
-        Vec::new()
-    } else {
-        crate::users::granted_tools(user_name).await
-    };
-    // A caller with no grants can only receive the no-grants form, so the
-    // folder is not read for them at all.
-    let catalogue = if is_admin || !granted.is_empty() {
+pub(crate) async fn context_block(account: &AccountTools) -> String {
+    // A caller whose grants can name no script can only receive the no-grants form, so the folder
+    // is not read for them at all.
+    let catalogue = if account.is_admin()
+        || account
+            .granted()
+            .iter()
+            .any(|grant| account.reaches_script(grant))
+    {
         catalogue().await
     } else {
         Vec::new()
     };
-    block_for(&catalogue, &granted, is_admin)
+    block_for(&catalogue, account)
 }
 
 /// The `<custom-tools>` block for a custom role: the same catalogue block an Assistant gets,
@@ -466,15 +620,15 @@ pub(crate) async fn script_names() -> Result<Vec<String>> {
         })
 }
 
-/// Render the block for a loaded catalogue: every tool for the admin, only the granted
+/// Render the block for a loaded catalogue: every script for the admin, only the granted
 /// ones for a guest. A grant matching no usable file contributes nothing.
-fn block_for(catalogue: &[CustomToolEntry], granted: &[String], is_admin: bool) -> String {
+fn block_for(catalogue: &[CustomToolEntry], account: &AccountTools) -> String {
     let tools: Vec<&CustomToolEntry> = catalogue
         .iter()
-        .filter(|t| is_admin || granted.iter().any(|g| g == &t.name))
+        .filter(|t| account.reaches_script(&t.name))
         .collect();
     if tools.is_empty() {
-        return load_prompt(if is_admin {
+        return load_prompt(if account.is_admin() {
             "context/custom_tools_none.md"
         } else {
             "context/custom_tools_no_grants.md"
@@ -490,13 +644,15 @@ fn render_block(tools: &[&CustomToolEntry]) -> String {
     )
 }
 
-/// Wake `user_name`'s Assistant with a notice that one of its custom-tool grants changed.
-/// The admin-side grant/revoke action is otherwise invisible to the account it applies to
-/// — the `<custom-tools>` block is fixed when the session is built.
+/// Wake `user_name`'s Assistant with a notice of a change in the tools the account holds — scripts
+/// and gated built-ins alike. The admin-side grant/revoke action is otherwise invisible to
+/// the account it applies to — the `<custom-tools>` block and the tool set are fixed when the
+/// session is built.
 ///
-/// A grant notice carries the granted tool's own entry, rendered by the same
-/// [`render_line`]: the account's list cannot name a tool granted after the session was
-/// built, so the notice is where it becomes usable. A removal says only that the tool is gone.
+/// A grant notice carries a script's own catalogue entry, rendered by the same [`render_line`]: the
+/// account's list cannot name a tool granted after the session was built, so the notice is where it
+/// becomes usable. A built-in has no entry because its description travels in the tool set from the
+/// next turn. A removal says only that the tool is gone.
 ///
 /// Nothing is announced to the admin's own Assistant (it holds every tool) nor to an
 /// account with no session yet — its first session is built with the current list.
@@ -518,23 +674,24 @@ pub(crate) async fn notify_grant_change(user_name: &str, tool: &str, granted: bo
     let content = if granted {
         // The catalogue's tool of that exact name, never the account's grants: by now the grant is
         // recorded and the account's list is stale. A name with no readable definition behind it
-        // contributes nothing. The entry is frozen into the durable envelope, so a replay shows
-        // the same text.
-        let entry = catalogue()
-            .await
-            .iter()
-            .find(|t| t.name == tool)
-            .map(|t| format!("\n{}", render_line(t)))
-            .unwrap_or_default();
+        // contributes nothing. A built-in has no shared-folder entry at all. The entry is frozen
+        // into the durable envelope, so a replay shows the same text.
+        let entry = if is_granted_builtin(tool) {
+            String::new()
+        } else {
+            catalogue()
+                .await
+                .iter()
+                .find(|t| t.name == tool)
+                .map(|t| format!("\n{}", render_line(t)))
+                .unwrap_or_default()
+        };
         substitute(
-            &load_prompt("custom_tools_granted.md"),
+            &load_prompt("tools_granted.md"),
             &[("{{tools}}", tool), ("{{entry}}", &entry)],
         )
     } else {
-        substitute(
-            &load_prompt("custom_tools_revoked.md"),
-            &[("{{tools}}", tool)],
-        )
+        substitute(&load_prompt("tools_revoked.md"), &[("{{tools}}", tool)])
     };
     if let Err(e) =
         crate::agent::message_router::deliver_assistant_notice(&agent_id, user_name, content).await
@@ -571,6 +728,9 @@ pub(crate) enum CallRefusal {
     Name { name: String },
     /// The caller may not call this name: see [`Caller`] for which rule refused it.
     Unavailable { name: String, caller: Caller },
+    /// A guest named one of the gated built-ins ([`GRANTED_BUILTINS`]) through this dispatcher: the
+    /// built-in is called directly, and the name never reaches a same-named script.
+    Builtin { name: String },
     /// No usable tool of that name: no such file, or a header the catalogue refuses.
     NotUsable { name: String },
     /// The arguments do not fit the tool's declared interface.
@@ -607,6 +767,10 @@ impl CallRefusal {
             } => anyhow::anyhow!(
                 "forbidden: custom tool \"{name}\" is not one this role holds — hint: a role \
                  calls only the custom tools its own tool list names"
+            ),
+            Self::Builtin { name } => anyhow::anyhow!(
+                "forbidden: \"{name}\" is a built-in tool — hint: call it directly; the `custom` \
+                 tool reaches only the scripts in the admin's `shared` folder"
             ),
             Self::NotUsable { name } => anyhow::anyhow!(
                 "not-found: custom tool \"{name}\" is not usable — hint: a custom tool is a \
@@ -646,14 +810,7 @@ pub(crate) async fn resolve_tool_call(
     supplied: &Map<String, Value>,
     strict: bool,
 ) -> Result<ResolvedCall, CallRefusal> {
-    // The admin's own rule reaches every script, so its grant list is never read.
-    let admin = crate::users::is_admin(caller).await;
-    let granted = if admin {
-        Vec::new()
-    } else {
-        crate::users::granted_tools(caller).await
-    };
-    ScriptGrant::Account { admin, granted }
+    ScriptGrant::Account(AccountTools::of(caller).await)
         .resolve(name, supplied, strict)
         .await
 }
@@ -797,8 +954,9 @@ fn ignored_arguments(tool: &CustomToolEntry, supplied: &Map<String, Value>) -> V
 #[derive(Debug, Clone)]
 pub(crate) enum ScriptGrant {
     /// An account's rule, with the facts that settle it already read: the admin may call any
-    /// script, a guest only the ones granted to it.
-    Account { admin: bool, granted: Vec<String> },
+    /// script, a guest only the ones granted to it — except that a [`GRANTED_BUILTINS`] name is the
+    /// built-in and never a script, so it reaches nothing here.
+    Account(AccountTools),
     /// A custom role's own record: exactly the scripts it names.
     Role(Vec<String>),
 }
@@ -809,9 +967,7 @@ impl ScriptGrant {
     #[must_use]
     pub(crate) fn reaches(&self, name: &str) -> bool {
         match self {
-            Self::Account { admin, granted } => {
-                *admin || granted.iter().any(|granted| granted == name)
-            }
+            Self::Account(account) => account.reaches_script(name),
             Self::Role(held) => held.iter().any(|held| held == name),
         }
     }
@@ -829,11 +985,23 @@ impl ScriptGrant {
         strict: bool,
     ) -> Result<ResolvedCall, CallRefusal> {
         check_name(name)?;
+        // A guest's name for a gated built-in means the built-in, never a same-named script: the
+        // grant list records it as the built-in, so this dispatcher cannot reach one. Held, it is
+        // called directly; not held, it falls through to the same "not granted" as any other tool.
+        if is_granted_builtin(name)
+            && let Self::Account(account) = self
+            && account.holds(name)
+            && !account.reaches_script(name)
+        {
+            return Err(CallRefusal::Builtin {
+                name: name.to_string(),
+            });
+        }
         if !self.reaches(name) {
             return Err(CallRefusal::Unavailable {
                 name: name.to_string(),
                 caller: match self {
-                    Self::Account { .. } => Caller::Account,
+                    Self::Account(_) => Caller::Account,
                     Self::Role(_) => Caller::Role,
                 },
             });
@@ -1069,28 +1237,95 @@ mod tests {
         };
         let catalogue = [entry("alpha"), entry("beta")];
 
-        let admin = block_for(&catalogue, &[], true);
+        let admin = block_for(&catalogue, &AccountTools::admin());
         assert!(
             admin.contains("alpha") && admin.contains("beta"),
             "got: {admin}"
         );
 
-        let granted = block_for(&catalogue, &["beta".to_string()], false);
+        let granted = block_for(
+            &catalogue,
+            &AccountTools::new(false, vec!["beta".to_string()]),
+        );
         assert!(
             granted.contains("beta") && !granted.contains("alpha"),
             "got: {granted}"
         );
 
         // A grant whose file is gone contributes nothing.
-        let ungranted = block_for(&catalogue, &["gone".to_string()], false);
+        let ungranted = block_for(
+            &catalogue,
+            &AccountTools::new(false, vec!["gone".to_string()]),
+        );
         assert!(
             !ungranted.contains("alpha") && !ungranted.contains("beta"),
             "got: {ungranted}"
         );
     }
 
-    /// A role's catalogue block lists only its own usable scripts, and a role whose scripts have no
-    /// usable definition gets the unavailable form rather than no block.
+    /// A shared-folder script named like one of the gated built-ins is never reachable under that
+    /// name by a guest — the name means the built-in — so the dispatcher neither lists nor resolves
+    /// it, and refuses it with the sentence that says where the built-in is called from. The admin's
+    /// own reach is unchanged.
+    #[test]
+    fn a_reserved_builtin_name_never_reaches_a_same_named_script() {
+        let script = CustomToolEntry {
+            name: "image_gen".to_string(),
+            description: "A script shadowing the built-in.".to_string(),
+            params: Vec::new(),
+            path: PathBuf::from("image_gen.ts"),
+        };
+        let listings = [ToolListing::Usable(script.clone())];
+        let empty = Map::new();
+        let granted = ["image_gen".to_string()];
+
+        let guest = ScriptGrant::Account(AccountTools::new(false, granted.to_vec()));
+        assert!(!guest.reaches("image_gen"), "the name means the built-in");
+        let message = guest
+            .resolve_in(&listings, "image_gen", &empty, true)
+            .err()
+            .expect("a guest must not reach the script")
+            .into_error()
+            .to_string();
+        assert!(
+            message.contains("is a built-in tool") && message.contains("call it directly"),
+            "got: {message}"
+        );
+        assert!(
+            !block_for(
+                std::slice::from_ref(&script),
+                &AccountTools::new(false, granted.to_vec())
+            )
+            .contains("image_gen"),
+            "the block must not list the script either"
+        );
+
+        // A guest that does not hold the built-in is not told to call it directly — it cannot.
+        let message = ScriptGrant::Account(AccountTools::default())
+            .resolve_in(&listings, "image_gen", &empty, true)
+            .err()
+            .expect("a guest without the grant reaches nothing")
+            .into_error()
+            .to_string();
+        assert!(
+            message.contains("is not granted to you"),
+            "an ungranted guest must be told it lacks the tool, got: {message}"
+        );
+
+        let admin = ScriptGrant::Account(AccountTools::admin());
+        assert!(admin.reaches("image_gen"));
+        assert!(
+            admin
+                .resolve_in(&listings, "image_gen", &empty, true)
+                .is_ok()
+        );
+        // The admin's own block still lists the script he can call.
+        assert!(
+            block_for(std::slice::from_ref(&script), &AccountTools::admin()).contains("image_gen"),
+            "the admin's block must list a script he still reaches"
+        );
+    }
+
     #[tokio::test]
     async fn role_block_lists_only_its_own_scripts_and_says_so_when_none_is_usable() {
         crate::util::test::init_management_test_stores().await;
@@ -1316,6 +1551,84 @@ mod tests {
         }
     }
 
+    /// The grant surface names the three gated built-ins and the admin's shared-folder scripts,
+    /// and refuses everything else a name could be: another built-in (the list would record a
+    /// permission that grants nothing), a kind of one of the three (a guest's variant is fixed), or
+    /// a name that could never be a tool's.
+    #[test]
+    fn a_grant_accepts_the_three_builtins_and_scripts_and_refuses_everything_else() {
+        for name in ["analyze", "image_gen", "video_gen", "my_script"] {
+            assert_eq!(
+                grant_refusal(name),
+                None,
+                "'{name}' must be recordable as a grant"
+            );
+        }
+
+        // Another built-in is refused, whether the registry holds it or it is composed per role.
+        for name in [
+            "web_search",
+            "reference",
+            "chrome",
+            "read",
+            "shell",
+            "mahbot_config",
+            "create_ticket",
+        ] {
+            let refusal = grant_refusal(name).expect("a built-in outside the three is refused");
+            assert!(
+                refusal.contains("built-in"),
+                "'{name}' must be refused as a built-in, got: {refusal}"
+            );
+        }
+
+        // A kind is refused for the three (a guest's variant is fixed, so a stored kind would be a
+        // permission the account does not get) and for every other name: `custom:` is the prefix
+        // that names a script, so it is a kind of the dispatcher, never a grant.
+        for name in ["analyze:quick", "image_gen:deep", "custom:foo"] {
+            let refusal = grant_refusal(name).expect("a kind is refused");
+            assert!(
+                refusal.contains("kind"),
+                "'{name}' must be refused as a kind, got: {refusal}"
+            );
+        }
+        // A kind of a built-in outside the three names nothing grantable either, and the refusal
+        // says so rather than implying that built-in has kinds.
+        for name in ["read:x", "send:worker"] {
+            let refusal = grant_refusal(name).expect("a kind of another built-in is refused");
+            assert!(
+                refusal.contains("a built-in this list cannot grant"),
+                "'{name}' must name the built-in it cannot grant, got: {refusal}"
+            );
+        }
+        // A kind of a script's own name is the script grammar's, and the way out is the script.
+        let refusal = grant_refusal("my_script:foo").expect("a kind of a script's name is refused");
+        assert!(
+            refusal.contains("grant the script by its own name"),
+            "got: {refusal}"
+        );
+
+        // Only a name no script could have, or a kind of the three (whose variant is fixed), is
+        // certainly a no-op. A stored name outside them may still back a shared-folder script of
+        // that name, so the owner surface must not call it inert.
+        for name in ["analyze:quick", "image_gen:deep", "a/b", ".hidden", ""] {
+            assert!(grants_nothing(name), "'{name}' can never act");
+        }
+        for name in ["analyze", "read", "web_search", "my_script"] {
+            assert!(!grants_nothing(name), "'{name}' may still act");
+        }
+
+        // A name that could never be a tool's — a path, a dot-file, nothing — is refused before any
+        // store is touched.
+        for name in ["a/b", ".hidden", ""] {
+            let refusal = grant_refusal(name).expect("a name that is not a tool name is refused");
+            assert!(
+                refusal.contains("cannot be a tool name"),
+                "'{name}' must be refused as a name, got: {refusal}"
+            );
+        }
+    }
+
     /// One grant notice: the guest it wakes and the tool it names — with the
     /// tool's own catalogue entry when the catalogue holds a readable definition
     /// for it.
@@ -1363,6 +1676,14 @@ mod tests {
                 tool: ABSENT,
                 entry: None,
             },
+            // A gated built-in has no shared-folder entry at all: its description travels in the
+            // tool set from the next turn, so the notice names it and nothing more.
+            GrantNoticeCase {
+                name: "a granted built-in carries the name alone",
+                guest: "grant_notice_builtin_guest",
+                tool: "image_gen",
+                entry: None,
+            },
             // The entry is the block's own rendering of the tool — the very text a
             // session-start list shows for it — following the notice's wording as
             // its own line.
@@ -1397,7 +1718,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("[{}] an existing session is woken", case.name));
             let mut granted = format!(
                 "<custom-tools-notice>\n\
-                 Custom tools granted to your account: {}\n",
+                 Tools granted to your account: {}\n",
                 case.tool
             );
             if let Some(entry) = case.entry {
@@ -1427,7 +1748,7 @@ mod tests {
                 job.content,
                 format!(
                     "<custom-tools-notice>\n\
-                     Custom tools removed from your account: {}\n\
+                     Tools removed from your account: {}\n\
                      </custom-tools-notice>\n",
                     case.tool
                 ),
@@ -1488,7 +1809,7 @@ mod tests {
         }
     }
 
-    /// Whether a durable custom-tool notice is addressed to `agent_id`.
+    /// Whether a durable tool notice is addressed to `agent_id`.
     async fn has_tool_notice(agent_id: &str) -> bool {
         crate::jobs::list_pending_jobs(&crate::session::store().conn)
             .await

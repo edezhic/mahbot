@@ -19,6 +19,7 @@ use futures_util::future::join_all;
 use crate::pipeline::board::BOARD;
 use crate::prompt::{build_workspace_context, format_ticket_block, load_prompt, substitute};
 use crate::runtime_events::RuntimeEvent;
+use crate::tools::custom::AccountTools;
 use crate::workspace::{WORKSPACES, truncate_workspace_notes};
 
 use crate::agent::skills;
@@ -61,6 +62,10 @@ pub(crate) struct Session {
     /// `None` for every other run. A staffed stage is a stage, not a branch: it keeps the stage's
     /// context and records no branch metadata.
     pub(crate) stage: Option<Role>,
+    /// The account this run acts for — its admin flag and grant list, which decide the gated
+    /// built-in tools and the model surfaces. Set by [`crate::Agent::new`]; the default (a guest
+    /// with nothing granted) for every run that is not an Assistant.
+    pub(crate) account: AccountTools,
     /// The provider this conversation holds, so every model call of a run goes to the same one. It
     /// survives a restart, a resumed run and a re-dispatched agent: loaded at
     /// [`init`](Self::init) and kept in step by the caller that resolves it.
@@ -224,7 +229,6 @@ impl Session {
         channel: &str,
         user_name: &str,
         round_ts: Option<&str>,
-        is_admin: bool,
     ) -> Result<()> {
         let present: Vec<&str> = messages
             .iter()
@@ -241,7 +245,6 @@ impl Session {
                 channel,
                 user_name,
                 round_ts,
-                is_admin,
                 at == 0,
             )
             .await?;
@@ -266,7 +269,6 @@ impl Session {
         channel: &str,
         user_name: &str,
         round_ts: Option<&str>,
-        is_admin: bool,
         turn_first: bool,
     ) -> Result<()> {
         if !msg.is_empty() {
@@ -280,23 +282,29 @@ impl Session {
                 activity,
                 unreadable_lines,
             } = Self::turn_blocks(
-                agent_id, msg, ws, role, user_name, is_admin, is_new, turn_first,
+                agent_id,
+                msg,
+                ws,
+                role,
+                user_name,
+                &self.account,
+                is_new,
+                turn_first,
             )
             .await;
 
             if is_new {
-                let (mut msgs, snapshot) = Self::build_turn_messages(
-                    &content,
+                let (mut msgs, snapshot) = Self::build_context_messages(
                     ws,
                     role,
                     work,
-                    round_ts,
-                    is_admin,
+                    &self.account,
                     user_name,
                     self.launch.as_ref(),
                     self.stage,
                 )
                 .await;
+                msgs.push(crate::session::user_msg_with_ts(&content, round_ts));
 
                 // Batch-write all messages and session context atomically. A launch session's
                 // leading context block is `msgs` minus the one turn message, and its length is
@@ -332,7 +340,7 @@ impl Session {
                     // Refreshed for EVERY folder change, including one whose previous folder no
                     // longer resolves: the block's length was recorded when it was written, so
                     // nothing about the old folder is needed.
-                    self.refresh_context_block(agent_id, ws, role, work, is_admin, user_name)
+                    self.refresh_context_block(agent_id, ws, role, work, user_name)
                         .await?;
                     // The launch landed in a different folder than the one recorded, so the engine
                     // the branch held for that folder is now unreferenced — release it (the new
@@ -365,49 +373,52 @@ impl Session {
                 }
                 self.take_persisted(batch);
             }
-            // The activity state the message just written carries — recorded only once the append
-            // landed, so a failed write cannot silently swallow the change.
-            if let Some(location) = activity
-                && let Err(e) = crate::session::store()
-                    .set_user_activity(agent_id, location.as_str())
-                    .await
-            {
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    error = %e,
-                    "Failed to record the user-activity reference"
-                );
-            }
-            // A branch session records its kind and address — a custom role's name and the
-            // identifier it continues, or a worker branch's `None` role name and its branch name —
-            // on EVERY appending turn, so the dead-session poller can resume the branch as the same
-            // kind without parsing the agent ID. Outside the `is_new` branch, so one failed
-            // first-turn write cannot leave the branch permanently unrecorded. A stage staffed by a
-            // custom role carries a launch too, but it is a stage: it is not a branch and records
-            // nothing here.
-            if self.stage.is_none()
-                && let Some(launch) = &self.launch
-                && let Err(e) = crate::session::store()
-                    .set_branch(
-                        agent_id,
-                        (launch.role == Role::Custom).then_some(launch.name.as_str()),
-                        launch.identifier.as_deref(),
-                        launch.reply_to.as_deref(),
-                        launch.chain.as_deref(),
-                        launch.extract.as_ref(),
-                    )
-                    .await
-            {
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    error = %e,
-                    "Failed to record branch session metadata"
-                );
-            }
+            self.record_post_append(agent_id, activity).await;
             self.persisted_len = self.history.len();
             self.publish_transcript();
         }
         Ok(())
+    }
+
+    /// Record what only makes sense once the append landed: the activity state the message carries,
+    /// and a branch session's kind and address. A failed write of either is reported, not fatal.
+    async fn record_post_append(&self, agent_id: &str, activity: Option<Location>) {
+        if let Some(location) = activity
+            && let Err(e) = crate::session::store()
+                .set_user_activity(agent_id, location.as_str())
+                .await
+        {
+            tracing::warn!(
+                agent_id = %agent_id,
+                error = %e,
+                "Failed to record the user-activity reference"
+            );
+        }
+        // A branch session records its kind and address — a custom role's name and the identifier
+        // it continues, or a worker branch's `None` role name and its branch name — on EVERY
+        // appending turn, so the dead-session poller can resume the branch as the same kind without
+        // parsing the agent ID. Outside the first-turn branch, so one failed first-turn write cannot
+        // leave the branch permanently unrecorded. A stage staffed by a custom role carries a launch
+        // too, but it is a stage: it is not a branch and records nothing here.
+        if self.stage.is_none()
+            && let Some(launch) = &self.launch
+            && let Err(e) = crate::session::store()
+                .set_branch(
+                    agent_id,
+                    (launch.role == Role::Custom).then_some(launch.name.as_str()),
+                    launch.identifier.as_deref(),
+                    launch.reply_to.as_deref(),
+                    launch.chain.as_deref(),
+                    launch.extract.as_ref(),
+                )
+                .await
+        {
+            tracing::warn!(
+                agent_id = %agent_id,
+                error = %e,
+                "Failed to record branch session metadata"
+            );
+        }
     }
 
     /// Rebuild a launch session's opening context block for the folder the branch now works in: the
@@ -422,7 +433,6 @@ impl Session {
         ws: &Workspace,
         role: &Role,
         work: &crate::work_unit::WorkUnit,
-        is_admin: bool,
         user_name: &str,
     ) -> Result<()> {
         let previous_block_len = crate::session::store()
@@ -446,7 +456,7 @@ impl Session {
             ws,
             role,
             work,
-            is_admin,
+            &self.account,
             user_name,
             self.launch.as_ref(),
             self.stage,
@@ -750,7 +760,6 @@ impl Session {
         ws: &Workspace,
         role: &Role,
         work: &crate::work_unit::WorkUnit,
-        is_admin: bool,
         user_name: &str,
         turn_start: usize,
     ) {
@@ -759,7 +768,7 @@ impl Session {
             ws,
             role,
             work,
-            is_admin,
+            &self.account,
             user_name,
             self.launch.as_ref(),
             self.stage,
@@ -853,19 +862,22 @@ impl Session {
 
     /// Build fresh system prompt + the work unit's ticket block for the current turn: the
     /// system-level messages plus the model snapshot rendered in the `<active-models-opts>` block
-    /// (`Default` when none was injected).
+    /// (`Default` when none was injected). `account` decides a guest's role prompt and model block;
+    /// the admin holds every gated tool.
     ///
     /// Message order, which the cached prefix depends on: the role's opening ([`role_opening`] —
     /// the shared identity sentence plus the role description), the universal rules
     /// ([`rule_blocks`]), onboarding guide (the admin's Assistant while onboarding), active-models
-    /// opts (Assistant), then the stage tail ([`Self::stage_tail`]): workspace boilerplate
+    /// opts (Assistant, holding only the models the account has a tool for), then the stage tail
+    /// ([`Self::stage_tail`]): workspace boilerplate
     /// (`<workspace-context>` carries `MEMORY.md` only for the account's own Assistant), skills,
     /// automations, personal files, workspaces, custom tools, custom roles, board context (Manager),
     /// ticket block.
     ///
     /// Caching contract: called directly by [`Session::apply_summary`] when rebuilding context after
-    /// compaction, and wrapped by [`Self::build_turn_messages`] to add the per-turn user message. The
-    /// Assistant block is re-emitted on compaction, so long sessions never lose the capability info.
+    /// compaction, and by [`Self::append_turn_message`], which adds the per-turn user message after
+    /// it. The Assistant block is re-emitted on compaction, so long sessions never lose the
+    /// capability info.
     ///
     /// Custom roles: a [`Role::Custom`] session opens with the fixed [`custom_role_block`] (under
     /// the same identity sentence), the launch's authorial text and then the universal rules, and a
@@ -880,11 +892,12 @@ impl Session {
         ws: &Workspace,
         role: &Role,
         work: &crate::work_unit::WorkUnit,
-        is_admin: bool,
+        account: &AccountTools,
         user_name: &str,
         launch: Option<&crate::Launch>,
         stage: Option<Role>,
     ) -> (Vec<ChatMessage>, ModelSnapshot) {
+        let is_admin = account.is_admin();
         // A `Role::Custom` session ALWAYS opens with the custom prompt. A launch without one (a
         // mis-routed envelope, an old row, a bug) renders the fixed block with an empty authorial
         // part instead of falling through to the built-in path, which would
@@ -912,12 +925,12 @@ impl Session {
             // A custom role staffing a stage keeps that stage's own context: the workspace block
             // is looked up under the stage, so the role sees the stage's notes, skills and ticket.
             if let Some(stage) = stage {
-                msgs.extend(Self::stage_tail(ws, role, stage, user_name, is_admin, work).await);
+                msgs.extend(Self::stage_tail(ws, role, stage, user_name, account, work).await);
             }
             return (msgs, ModelSnapshot::default());
         }
 
-        let role_description = role.role_description_for(is_admin);
+        let role_description = role.role_description_for(account);
         let mut msgs = Vec::with_capacity(9);
         msgs.push(ChatMessage::system(role_opening(&role_description)));
         msgs.extend(rule_blocks(*role, is_admin));
@@ -945,13 +958,13 @@ impl Session {
         let mut snapshot = ModelSnapshot::default();
         if matches!(role, Role::Assistant)
             && let Some((block, rendered)) =
-                crate::tools::active_models::render_block(user_name).await
+                crate::tools::active_models::render_block(user_name, account).await
         {
             msgs.push(ChatMessage::system(block));
             snapshot = rendered;
         }
 
-        msgs.extend(Self::stage_tail(ws, role, *role, user_name, is_admin, work).await);
+        msgs.extend(Self::stage_tail(ws, role, *role, user_name, account, work).await);
         (msgs, snapshot)
     }
 
@@ -965,9 +978,10 @@ impl Session {
         role: &Role,
         stage: Role,
         user_name: &str,
-        is_admin: bool,
+        account: &AccountTools,
         work: &crate::work_unit::WorkUnit,
     ) -> Vec<ChatMessage> {
+        let is_admin = account.is_admin();
         let (stored_context, board_context) = tokio::join!(
             lookup_workspace_context(ws, &stage),
             build_board_context(ws, &stage),
@@ -1025,7 +1039,7 @@ impl Session {
         if matches!(role, Role::Assistant) {
             let ((automations, workspaces, personal_files, custom_roles), custom_tools) = tokio::join!(
                 fetch_assistant_context(user_name, is_admin),
-                crate::tools::custom::context_block(user_name, is_admin),
+                crate::tools::custom::context_block(account),
             );
             for block in assistant_context_blocks(
                 is_admin,
@@ -1045,31 +1059,6 @@ impl Session {
             msgs.push(ChatMessage::system(format_ticket_block(t)));
         }
         msgs
-    }
-
-    /// Build the fresh system prompt, the work unit's ticket block and the user message: the
-    /// system messages above plus the user message, and the rendered active-models snapshot
-    /// (Assistant only). Caching contract: the output is persisted on the FIRST turn (via
-    /// `batch_append_with_context` in [`Self::append_turn_message`]) and loaded from the DB
-    /// afterwards — this is only called for new sessions. System prompts are cached; user messages
-    /// carry the timestamp block, round-pinned for parallel-round first messages and fresh
-    /// otherwise.
-    #[expect(clippy::too_many_arguments)]
-    async fn build_turn_messages(
-        msg: &str,
-        ws: &Workspace,
-        role: &Role,
-        work: &crate::work_unit::WorkUnit,
-        round_ts: Option<&str>,
-        is_admin: bool,
-        user_name: &str,
-        launch: Option<&crate::Launch>,
-        stage: Option<Role>,
-    ) -> (Vec<ChatMessage>, ModelSnapshot) {
-        let (mut msgs, snapshot) =
-            Self::build_context_messages(ws, role, work, is_admin, user_name, launch, stage).await;
-        msgs.push(crate::session::user_msg_with_ts(msg, round_ts));
-        (msgs, snapshot)
     }
 
     // Persist the `<active-models-opts>` baseline after the system prompt (re)build. Only the model
@@ -1124,7 +1113,7 @@ impl Session {
         ws: &Workspace,
         role: &Role,
         user_name: &str,
-        is_admin: bool,
+        account: &AccountTools,
         is_new: bool,
         turn_first: bool,
     ) -> TurnBlocks {
@@ -1136,7 +1125,7 @@ impl Session {
         }
         let unreadable = super::unreadable::drain(agent_id);
         let (content, snapshot) = if !is_new && matches!(role, Role::Assistant) {
-            Self::prepend_model_change(agent_id, msg, user_name).await
+            Self::prepend_model_change(agent_id, msg, user_name, account).await
         } else {
             (msg.to_string(), None)
         };
@@ -1147,7 +1136,7 @@ impl Session {
         };
         let content = crate::session::personal_changes::prepend_changes(&content, ws, role).await;
         let (content, activity) =
-            super::activity::prepend(&content, agent_id, role, is_admin).await;
+            super::activity::prepend(&content, agent_id, role, account.is_admin()).await;
         TurnBlocks {
             content,
             snapshot,
@@ -1157,13 +1146,15 @@ impl Session {
     }
 
     /// Detect a mid-session image/video model change against the persisted baseline, driven by the
-    /// user's per-user model picks. On a change, returns the message with a change-info block
-    /// prepended plus the snapshot to persist (the caller persists it only after the message is
-    /// stored); otherwise the message unchanged and no snapshot.
+    /// user's per-user model picks. A guest is compared only on the sides it holds a tool for, so a
+    /// model it cannot use never fires a change line. On a change, returns the message with a
+    /// change-info block prepended plus the snapshot to persist (the caller persists it only after
+    /// the message is stored); otherwise the message unchanged and no snapshot.
     async fn prepend_model_change(
         agent_id: &str,
         msg: &str,
         user_name: &str,
+        account: &AccountTools,
     ) -> (String, Option<ModelSnapshot>) {
         let Some(previous) = crate::session::store()
             .get_active_models(agent_id)
@@ -1172,7 +1163,7 @@ impl Session {
         else {
             return (msg.to_string(), None);
         };
-        let current = ModelSnapshot::from_user(user_name).await;
+        let current = ModelSnapshot::from_user(user_name, account).await;
 
         // Advance only the changed model(s): a model whose section never rendered must not enter
         // the baseline through an unrelated change, or a later switch of it would fire for an id
@@ -1619,7 +1610,7 @@ mod tests {
             .set_video_model(user, "video-a")
             .await
             .expect("set video model");
-        let baseline = ModelSnapshot::from_user(user).await;
+        let baseline = ModelSnapshot::from_user(user, &AccountTools::admin()).await;
         crate::session::store()
             .set_active_models(agent_id, Some(&baseline.to_json()))
             .await
@@ -1633,7 +1624,8 @@ mod tests {
             .set_video_model(user, "video-b")
             .await
             .expect("set video model");
-        let (out, new_snapshot) = Session::prepend_model_change(agent_id, "hello", user).await;
+        let (out, new_snapshot) =
+            Session::prepend_model_change(agent_id, "hello", user, &AccountTools::admin()).await;
         assert!(
             out.starts_with(
                 "<model-change>Active image model changed from model-a to model-b.</model-change>\n\
@@ -1650,13 +1642,18 @@ mod tests {
             .set_active_models(agent_id, Some(&new_snapshot.to_json()))
             .await
             .expect("baseline advanced");
-        let (out, snapshot) = Session::prepend_model_change(agent_id, "again", user).await;
+        let (out, snapshot) =
+            Session::prepend_model_change(agent_id, "again", user, &AccountTools::admin()).await;
         assert_eq!(out, "again");
         assert!(snapshot.is_none());
 
-        let (out, snapshot) =
-            Session::prepend_model_change("test_assistant_no_baseline", "hello", "no_such_user")
-                .await;
+        let (out, snapshot) = Session::prepend_model_change(
+            "test_assistant_no_baseline",
+            "hello",
+            "no_such_user",
+            &AccountTools::admin(),
+        )
+        .await;
         assert_eq!(out, "hello");
         assert!(snapshot.is_none());
     }
@@ -1694,7 +1691,8 @@ mod tests {
             .set_video_model(user, "video-b")
             .await
             .expect("set video model");
-        let (out, new_snapshot) = Session::prepend_model_change(agent_id, "hello", user).await;
+        let (out, new_snapshot) =
+            Session::prepend_model_change(agent_id, "hello", user, &AccountTools::admin()).await;
         assert!(
             out.starts_with("<model-change>Active video model changed from video-a to video-b.")
         );
@@ -1710,7 +1708,8 @@ mod tests {
             .set_image_gen_model(user, "image-b")
             .await
             .expect("set image model");
-        let (out, snapshot) = Session::prepend_model_change(agent_id, "again", user).await;
+        let (out, snapshot) =
+            Session::prepend_model_change(agent_id, "again", user, &AccountTools::admin()).await;
         assert_eq!(out, "again");
         assert!(snapshot.is_none());
     }
@@ -2246,7 +2245,7 @@ mod tests {
             &ws,
             &crate::Role::Custom,
             &crate::work_unit::WorkUnit::Turn,
-            false,
+            &AccountTools::default(),
             "admin",
             Some(&launch),
             None,
@@ -2300,7 +2299,7 @@ mod tests {
             &ws,
             &crate::Role::Custom,
             &crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::clone(&ticket)),
-            false,
+            &AccountTools::default(),
             "admin",
             Some(&launch),
             Some(crate::Role::Analyst),
@@ -2352,7 +2351,7 @@ mod tests {
                     &ws,
                     &role,
                     &crate::work_unit::WorkUnit::Turn,
-                    is_admin,
+                    &AccountTools::new(is_admin, Vec::new()),
                     "admin",
                     (role == crate::Role::Custom).then_some(&launch),
                     None,
@@ -2368,7 +2367,7 @@ mod tests {
                 let expected = if role == crate::Role::Custom {
                     custom_role_block(&ws)
                 } else {
-                    role.role_description_for(is_admin)
+                    role.role_description_for(&AccountTools::new(is_admin, Vec::new()))
                 };
                 assert_eq!(
                     own_text, expected,
@@ -2406,7 +2405,7 @@ mod tests {
                     &ws,
                     &role,
                     &crate::work_unit::WorkUnit::Turn,
-                    is_admin,
+                    &AccountTools::new(is_admin, Vec::new()),
                     "admin",
                     (role == crate::Role::Custom).then_some(&launch),
                     None,
@@ -2467,7 +2466,7 @@ mod tests {
             &ws,
             &crate::Role::Custom,
             &crate::work_unit::WorkUnit::Turn,
-            false,
+            &AccountTools::default(),
             "admin",
             Some(&launch),
             None,
@@ -2507,7 +2506,6 @@ mod tests {
                     "gui",
                     "tester",
                     None,
-                    false,
                     true,
                 )
                 .await
@@ -2519,7 +2517,7 @@ mod tests {
                 ws,
                 &crate::Role::Worker,
                 &crate::work_unit::WorkUnit::Turn,
-                false,
+                &AccountTools::default(),
                 "tester",
                 Some(launch),
                 None,
@@ -2635,7 +2633,6 @@ mod tests {
                 "telegram",
                 "ada",
                 None,
-                false,
                 true,
             )
             .await
@@ -2682,7 +2679,7 @@ mod tests {
                 ws,
                 &role,
                 &crate::work_unit::WorkUnit::Turn,
-                false,
+                &AccountTools::default(),
                 user_name,
                 None,
                 None,

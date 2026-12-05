@@ -26,7 +26,7 @@ use crate::config::{
 use crate::custom_role::CustomRoleBehavior;
 use crate::tools::ToolAnswer;
 use crate::users::telegram;
-use crate::users::{ADMIN_USER_NAME, AddUserOutcome, GrantChange, format_grants};
+use crate::users::{ADMIN_USER_NAME, AddUserOutcome, GrantChange};
 use crate::{Tool, Workspace};
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -194,7 +194,9 @@ fn build_schema() -> serde_json::Value {
             },
             "tool": {
                 "type": "string",
-                "description": "(grant_tool / revoke_tool) The custom tool's name."
+                "description": "(grant_tool / revoke_tool) The tool's name — `analyze`, `image_gen`, \
+                                `video_gen`, or a script in the 'shared' folder of your personal \
+                                workspace."
             },
             "tools": {
                 "type": "array",
@@ -573,14 +575,11 @@ impl MahbotConfigTool {
     async fn exec_grant_tool(&self, args: serde_json::Value) -> anyhow::Result<String> {
         let user = super::get_str(&args, "user")?;
         let tool = super::get_str(&args, "tool")?;
-        // A grant is recorded whatever the catalogue holds, but a name that could never be a
-        // tool name (a path, a dot-file, empty) is a typo worth reporting now rather than storing
-        // a grant that can never resolve.
-        if !crate::tools::custom::is_tool_name(tool) {
-            return Err(err(format!(
-                "usage: '{tool}' cannot be a custom tool name — hint: a tool's name is its \
-                 file name without the extension, with no path separators or leading dot"
-            )));
+        // A grant names one of the grantable built-ins or a script in the shared folder; a name
+        // that could never resolve — a path, a dot-file, empty, or a built-in the list does not act
+        // on — is a typo worth reporting now rather than storing a permission that grants nothing.
+        if let Some(refusal) = crate::tools::custom::grant_refusal(tool) {
+            return Err(err(format!("usage: {refusal}")));
         }
 
         let store = crate::users::store();
@@ -600,8 +599,8 @@ impl MahbotConfigTool {
         }
         let grants = store.get_grants(user).await?;
         Ok(format!(
-            "Granted custom tool '{tool}' to '{user}'. Their custom tools are now: {}.",
-            format_grants(&grants)
+            "Granted tool '{tool}' to '{user}'. Their tools are now: {}.",
+            crate::users::render_grants(&grants)
         ))
     }
 
@@ -616,16 +615,21 @@ impl MahbotConfigTool {
             GrantChange::NoUser => {
                 return Ok(format!("No user '{user}' — nothing was revoked."));
             }
-            // Only a real change is announced — see `exec_grant_tool`.
-            GrantChange::Unchanged => {}
+            // Likewise a name that was not granted — including one the list can never hold, which
+            // is why this is answered rather than refused: a legacy entry still needs a way out.
+            GrantChange::Unchanged => {
+                return Ok(format!(
+                    "'{tool}' is not granted to '{user}' — nothing was revoked."
+                ));
+            }
             GrantChange::Changed => {
                 crate::tools::custom::notify_grant_change(user, tool, false).await;
             }
         }
         let grants = store.get_grants(user).await?;
         Ok(format!(
-            "Revoked custom tool '{tool}' from '{user}'. Their custom tools are now: {}.",
-            format_grants(&grants)
+            "Revoked tool '{tool}' from '{user}'. Their tools are now: {}.",
+            crate::users::render_grants(&grants)
         ))
     }
 
@@ -636,11 +640,11 @@ impl MahbotConfigTool {
         let Some(user) = user else {
             let all = store.list_grants().await?;
             if all.is_empty() {
-                return Ok("No custom tools are granted to any user.".to_string());
+                return Ok("No tools are granted to any user.".to_string());
             }
             return Ok(all
                 .iter()
-                .map(|(user, grants)| format!("{user}: {}", format_grants(grants)))
+                .map(|(user, grants)| format!("{user}: {}", crate::users::render_grants(grants)))
                 .collect::<Vec<String>>()
                 .join("\n"));
         };
@@ -651,9 +655,9 @@ impl MahbotConfigTool {
             if !store.user_exists(user).await? {
                 return Ok(format!("No user '{user}' — nothing to list."));
             }
-            return Ok(format!("No custom tools are granted to {user}."));
+            return Ok(format!("No tools are granted to {user}."));
         }
-        Ok(format!("{user}: {}", format_grants(&grants)))
+        Ok(format!("{user}: {}", crate::users::render_grants(&grants)))
     }
 
     async fn exec_create_custom_role(&self, args: serde_json::Value) -> anyhow::Result<String> {
@@ -716,6 +720,7 @@ impl MahbotConfigTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::custom::AccountTools;
     use crate::workspace::test_ws;
     use serde_json::json;
 
@@ -906,7 +911,29 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("cannot be a custom tool name"), "got: {err}");
+        assert!(err.contains("cannot be a tool name"), "got: {err}");
+
+        // The list acts on the three gated built-ins and on shared-folder scripts alone: another
+        // built-in, and a kind of one of the three, would record a permission that grants nothing.
+        let err = tool
+            .execute(
+                &ws,
+                json!({ "action": "grant_tool", "user": "someone", "tool": "web_search" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("built-in"), "got: {err}");
+
+        let err = tool
+            .execute(
+                &ws,
+                json!({ "action": "grant_tool", "user": "someone", "tool": "analyze:quick" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("kind"), "got: {err}");
 
         let err = tool
             .execute(&ws, json!({ "action": "bogus_action" }))
@@ -1012,6 +1039,107 @@ mod tests {
                 && err.contains("tools")
                 && err.contains("behavior"),
             "update with nothing to change must be a usage error, got: {err}"
+        );
+    }
+
+    /// A gated built-in granted through the config tool reaches the guest's own turn — the grant
+    /// list is what its Assistant's tool set is built from — and a revocation takes it back out.
+    #[tokio::test]
+    async fn a_granted_builtin_reaches_the_guest_turn_and_revoking_takes_it_back() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let tool = MahbotConfigTool;
+        let ws = test_ws("/tmp/test_ws");
+        let guest = "granted_builtin_guest";
+        crate::users::store()
+            .add_user(guest)
+            .await
+            .expect("create the guest account");
+        let sessions = std::sync::Arc::new(crate::tools::chrome::ChromeRunSessions::default());
+        // The guest's own turn, built from what the store answers.
+        let held = || async {
+            crate::Role::Assistant
+                .tools(&ws, &AccountTools::of(guest).await, sessions.clone())
+                .iter()
+                .any(|built| built.name() == "image_gen")
+        };
+
+        let answer = tool
+            .execute(
+                &ws,
+                json!({ "action": "grant_tool", "user": guest, "tool": "image_gen" }),
+            )
+            .await
+            .expect("a grant of a gated built-in is recorded");
+        assert!(
+            answer.contains("Granted tool 'image_gen'"),
+            "the answer must report the grant, got: {answer}"
+        );
+        assert!(
+            held().await,
+            "the guest's own turn must hold `image_gen` once granted"
+        );
+
+        let answer = tool
+            .execute(
+                &ws,
+                json!({ "action": "revoke_tool", "user": guest, "tool": "image_gen" }),
+            )
+            .await
+            .expect("a revocation of a gated built-in is recorded");
+        assert!(
+            answer.contains("Revoked tool 'image_gen'"),
+            "the answer must report the revocation, got: {answer}"
+        );
+        assert!(
+            !held().await,
+            "the guest's own turn must not hold `image_gen` once revoked"
+        );
+    }
+
+    /// A revoke of a name the list does not hold answers honestly instead of confirming a change,
+    /// and a stored entry the list does not act on is shown with the way out rather than as a
+    /// permission.
+    #[tokio::test]
+    async fn an_unstorable_grant_entry_is_never_reported_as_a_permission() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let tool = MahbotConfigTool;
+        let ws = test_ws("/tmp/test_ws");
+        let guest = "unstorable_grant_guest";
+        crate::users::store()
+            .add_user(guest)
+            .await
+            .expect("create the guest account");
+
+        // A name the list can never hold, and one that was never granted: neither is a revocation.
+        for name in ["web_search", "analyze:quick", "never_granted"] {
+            let answer = tool
+                .execute(
+                    &ws,
+                    json!({ "action": "revoke_tool", "user": guest, "tool": name }),
+                )
+                .await
+                .expect("a revoke of an absent grant is answered, not refused");
+            assert!(
+                answer.contains("nothing was revoked"),
+                "'{name}' must not be reported as revoked, got: {answer}"
+            );
+        }
+
+        // A stored entry the list does not act on — a legacy write, or one made before the surface
+        // refused it — still shows, flagged.
+        crate::users::store()
+            .add_grant(guest, "analyze:quick")
+            .await
+            .expect("seed the entry the list does not act on");
+        let answer = tool
+            .execute(&ws, json!({ "action": "list_grants", "user": guest }))
+            .await
+            .expect("the list is answered");
+        assert!(
+            answer.contains("analyze:quick") && answer.contains("granted nothing"),
+            "the inert entry must be listed and flagged, got: {answer}"
         );
     }
 

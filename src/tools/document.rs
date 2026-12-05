@@ -4671,6 +4671,7 @@ fn path_strings(paths: &[PathBuf]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::custom::AccountTools;
     use crate::util::test::noisy_png;
     use crate::workspace::test_ws_named;
 
@@ -6433,7 +6434,7 @@ mod tests {
         let (tools, _) = crate::agent::role_tools_and_specs(
             crate::Role::Assistant,
             &ws,
-            false,
+            &AccountTools::default(),
             std::sync::Arc::default(),
             None,
         );

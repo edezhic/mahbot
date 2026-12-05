@@ -693,9 +693,6 @@ pub struct Agent {
     /// The user who triggered this run — tools route async sub-agent results back
     /// through it.
     pub(crate) user_name: String,
-    /// Whether the triggering account is the admin — gates the Assistant's widened toolset and role
-    /// prompt.
-    pub(crate) is_admin: bool,
     /// The channel origin (gui, voice, cli, or a transport's name) of the triggering message.
     pub(crate) channel: String,
     /// The provider this run's model calls are pinned to; see [`crate::providers::selection`] for

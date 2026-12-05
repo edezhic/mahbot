@@ -1009,11 +1009,16 @@ mod tests {
         let addr = server.addr;
 
         server.stop();
-        let listener = TcpListener::bind(addr).expect("the port is free after stop");
-        drop(listener);
-        assert!(
-            TcpStream::connect(addr).is_err(),
-            "nothing answers after stop"
-        );
+        // The port is a machine-wide resource: a server another test starts may take it the instant
+        // this one releases it, so a bind that fails is retried rather than read as our own leak. A
+        // server that never released the socket holds it for the whole deadline.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while let Err(e) = TcpListener::bind(addr) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the port is free after stop: {e}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }

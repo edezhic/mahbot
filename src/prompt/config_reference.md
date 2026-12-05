@@ -45,8 +45,10 @@ Bracketed fields are the ones the action reads.
 - `list_users` — every account with its Telegram binding.
 - `setup_web_search` (`provider`, `key`) — register `deepseek` or `exa` with its key; both are
   required.
-- `grant_tool` / `revoke_tool` (`user`, `tool`) — grant or revoke one custom tool for one account;
-  idempotent.
+- `grant_tool` / `revoke_tool` (`user`, `tool`) — grant or revoke one tool for one account;
+  idempotent. `tool` is `analyze`, `image_gen`, `video_gen`, or a script in the owner's `shared`
+  folder; any other built-in tool's name is refused, and a kind (`analyze:quick`) is not accepted
+  for the three.
 - `list_grants` (`user`) — the recorded grants: `user` for one account, omitted for every account
   with any.
 - `create_custom_role` / `update_custom_role` / `list_custom_roles` / `delete_custom_role`

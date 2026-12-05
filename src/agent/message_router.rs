@@ -1053,12 +1053,8 @@ async fn consumer_loop(
         let mut messages: Vec<String> = queued.iter().map(|item| item.content.clone()).collect();
         messages.push(message);
 
-        // The admin gets the Assistant's widened toolset and role prompt; everyone else runs
-        // the guest Assistant. Manager and custom-role jobs resolve no users, so `is_admin` is
-        // false for both and nothing reads it — a custom role's strength is its tool subset.
-        let is_admin = users
-            .first()
-            .is_some_and(|user| crate::users::is_admin_name(&user.name));
+        // The admin gets the Assistant's widened toolset and role prompt; everyone else runs the
+        // guest Assistant. The turn reads the account's admin flag from the store itself.
         // The Running Agents grouping: a branch launch is one conversation keyed by its own
         // agent id, labelled with its role and branch; everything else is a plain turn.
         let work = match (&job.custom_role, job.chain()) {
@@ -1093,7 +1089,6 @@ async fn consumer_loop(
             &message_refs,
             job.user_name.clone(),
             job.channel.clone(),
-            is_admin,
             None,
             false,
             None,
@@ -2141,6 +2136,7 @@ mod tests {
     use super::*;
     use crate::Role;
     use crate::channels::{GuiChannel, SendOutcome};
+    use crate::tools::custom::AccountTools;
     use std::sync::Arc;
 
     /// An urgent message never overtakes what already waited, nor pulls a later arrival.
@@ -2505,7 +2501,7 @@ mod tests {
             crate::work_unit::WorkUnit::Turn,
             "admin".to_string(),
             "gui".to_string(),
-            false,
+            AccountTools::default(),
             None,
         );
         fail_turn_outcomes(&agent, &job, &batch, "the turn failed").await;
@@ -2594,7 +2590,7 @@ mod tests {
             crate::work_unit::WorkUnit::Turn,
             "admin".to_string(),
             "gui".to_string(),
-            false,
+            AccountTools::default(),
             None,
         );
         let mut job = make_job(Role::Worker, &ws.name, "admin", "gui");

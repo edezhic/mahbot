@@ -19,6 +19,7 @@ use chrono::{DateTime, Duration as ChronoDuration};
 
 use crate::Workspace;
 use crate::db;
+use crate::tools::custom::AccountTools;
 use crate::tools::custom::{CallRefusal, ScriptGrant};
 use crate::tools::shell::ProgramOutcome;
 use crate::util::UnwrapPoison;
@@ -965,65 +966,53 @@ enum TriggerTool {
 }
 
 /// What a check armed by one role may reach: that role's own scripts and built-in tools, built once
-/// so the arm-time and fire-time checks are the very same set. The account is carried, so a grant
-/// list can never be read for a different account than the admin flag; it is read only for a guest,
-/// whose grants are the whole of what it may reach in the shared folder.
+/// so the arm-time and fire-time checks are the very same set. Both facts are read in [`Self::of`]
+/// from the one account the check is armed for, so the script reach and the built-in set cannot
+/// disagree, and no call can be entitled under a different account's grants.
 ///
 /// [`Self::of`] answers `Ok(None)` when a recorded role's record has gone: it entitles nothing, and
 /// falling back to the account's wider grants would hand the check a tool nobody checked.
 pub(crate) struct Entitlement {
-    /// The account whose Assistant armed the check.
-    user: String,
     /// A custom role's declared tools; `None` for the account's own Assistant.
     role_tools: Option<Vec<String>>,
-    /// The account's admin flag. A role's record is its whole set, so this cannot widen one.
-    admin: bool,
+    /// The account's admin flag and grant list — which of the gated built-in tools it holds, and the
+    /// scripts it may reach. The default (a guest with nothing granted) for a custom role, whose
+    /// record is its whole set.
+    account: AccountTools,
 }
 
 impl Entitlement {
     /// Read the entitlement of a check armed by `role` for `user`: a recorded role's own record, or
-    /// the account's admin flag. A failed read is an error, never a narrower set.
+    /// the account's admin flag and grant list. A failed read is an error, never a narrower set.
     pub(crate) async fn of(user: &str, role: Option<&str>) -> Result<Option<Self>> {
-        let user = user.to_string();
         let Some(role) = role else {
-            let admin = crate::users::is_admin_checked(&user).await?;
             return Ok(Some(Self {
-                user,
                 role_tools: None,
-                admin,
+                account: AccountTools::of_checked(user).await?,
             }));
         };
         let Some(record) = crate::custom_role::get(role).await? else {
             return Ok(None);
         };
         Ok(Some(Self {
-            user,
             role_tools: Some(record.tools),
-            admin: false,
+            account: AccountTools::default(),
         }))
     }
 
     /// What this entitlement reaches in the admin's shared folder — the question asked before the
     /// folder is read, so a refusal cannot reveal what the folder holds.
-    pub(crate) async fn scripts(&self) -> Result<ScriptGrant> {
+    pub(crate) fn scripts(&self) -> ScriptGrant {
         if let Some(held) = &self.role_tools {
-            return Ok(ScriptGrant::Role(crate::tools::grants::scripts_of(held)));
+            return ScriptGrant::Role(crate::tools::grants::scripts_of(held));
         }
-        Ok(ScriptGrant::Account {
-            admin: self.admin,
-            // The admin's own rule reaches every script, so its grant list is never consulted.
-            granted: if self.admin {
-                Vec::new()
-            } else {
-                crate::users::granted_tools_checked(&self.user).await?
-            },
-        })
+        ScriptGrant::Account(self.account.clone())
     }
 
     /// The built-in tools this entitlement holds, built exactly as that role's own turn builds them,
     /// so entitlement and the tool that fires are one construction.
     pub(crate) fn tools(&self) -> Vec<Box<dyn crate::Tool>> {
-        crate::Role::check_tools(self.admin, self.role_tools.as_deref())
+        crate::Role::check_tools(&self.account, self.role_tools.as_deref())
     }
 }
 
@@ -1065,10 +1054,7 @@ async fn resolve_trigger_tool(
                 ));
             }
         };
-        let grant = match entitlement.scripts().await {
-            Ok(grant) => grant,
-            Err(error) => return Err(unresolvable(error)),
-        };
+        let grant = entitlement.scripts();
         return grant
             .resolve_in(&listings, tool, &trigger.args, true)
             .map(TriggerTool::Script)
@@ -1115,7 +1101,7 @@ fn builtin_refusal(tool: &str, held: bool) -> TriggerOutcome {
 fn broken(tool: &str, refusal: CallRefusal) -> TriggerOutcome {
     match refusal {
         CallRefusal::Arguments(error) => arguments_no_longer_fit(tool, &error),
-        CallRefusal::Unavailable { .. } => no_longer_available(tool),
+        CallRefusal::Unavailable { .. } | CallRefusal::Builtin { .. } => no_longer_available(tool),
         CallRefusal::Name { .. } | CallRefusal::NotUsable { .. } => {
             TriggerOutcome::Broken(format!("the tool \"{tool}\" is no longer usable"))
         }
@@ -1816,6 +1802,69 @@ mod tests {
             ),
             _ => panic!("a tool the owner does not hold must not run"),
         }
+    }
+
+    /// A grant is read fresh at fire time, so a gated built-in the account has since lost is the
+    /// same broken check as one it never held: the reason names the loss rather than a failed run,
+    /// and the automation goes with it.
+    #[tokio::test]
+    async fn a_gated_builtin_a_guest_lost_is_a_broken_check() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let guest = "automation_lost_grant_guest";
+        // A non-admin account: the owner holds every gated built-in unconditionally, so only a
+        // guest's set depends on the grant list.
+        let store = crate::users::store();
+        store
+            .add_user(guest)
+            .await
+            .expect("create the guest account");
+        store
+            .add_grant(guest, "image_gen")
+            .await
+            .expect("record the grant");
+
+        let held = |tools: Vec<Box<dyn crate::Tool>>| -> bool {
+            tools.iter().any(|tool| tool.name() == "image_gen")
+        };
+        assert!(
+            held(
+                Entitlement::of(guest, None)
+                    .await
+                    .expect("a readable store answers")
+                    .expect("the account's own Assistant is an entitlement")
+                    .tools()
+            ),
+            "a guest granted `image_gen` is entitled to it"
+        );
+
+        store
+            .remove_grant(guest, "image_gen")
+            .await
+            .expect("revoke the grant");
+        let trigger = Trigger {
+            tool: "image_gen".to_string(),
+            args: serde_json::Map::new(),
+            builtin: true,
+            entitled_by_role: None,
+        };
+        match resolve_trigger_tool(guest, &trigger).await {
+            Err(TriggerOutcome::Broken(reason)) => assert!(
+                reason.contains("no longer available to you"),
+                "a lost grant is a broken check, got: {reason}"
+            ),
+            _ => panic!("a built-in the account no longer holds must not resolve"),
+        }
+        assert!(
+            !held(
+                Entitlement::of(guest, None)
+                    .await
+                    .expect("a readable store answers")
+                    .expect("the account's own Assistant is an entitlement")
+                    .tools()
+            ),
+            "a freshly read entitlement must no longer hold `image_gen`"
+        );
     }
 
     /// The recorded bit is what keeps the two namespaces apart: a check armed as a script stays a

@@ -707,17 +707,18 @@ pub(crate) const FAMILIES: &[Family] = &[
             },
             Operation {
                 action: Some("grant_tool"),
-                purpose: "Give a user one of your custom tools",
-                flags: &[USER_FLAG, CUSTOM_TOOL_FLAG],
+                purpose: "Give a user a tool: `analyze`, `image_gen`, `video_gen`, or a script in \
+                          your `shared` folder",
+                flags: &[USER_FLAG, GRANT_TOOL_FLAG],
             },
             Operation {
                 action: Some("revoke_tool"),
-                purpose: "Take one of your custom tools back from a user",
-                flags: &[USER_FLAG, CUSTOM_TOOL_FLAG],
+                purpose: "Take a granted tool back from a user",
+                flags: &[USER_FLAG, GRANT_TOOL_FLAG],
             },
             Operation {
                 action: Some("list_grants"),
-                purpose: "List the custom tools granted to a user, or to every user",
+                purpose: "List the tools granted to a user, or to every user",
                 flags: &[Flag {
                     arg: "user",
                     kind: FlagKind::Value,
@@ -1827,10 +1828,11 @@ const USER_FLAG: Flag = Flag {
 };
 
 /// The `tool` argument of the grant actions — see [`USER_FLAG`].
-const CUSTOM_TOOL_FLAG: Flag = Flag {
+const GRANT_TOOL_FLAG: Flag = Flag {
     arg: "tool",
     kind: FlagKind::Value,
-    purpose: "The custom tool's name — a script in the 'shared' folder of your personal workspace",
+    purpose: "The tool's name — `analyze`, `image_gen`, `video_gen`, or a script in the 'shared' \
+              folder of your personal workspace",
 };
 
 /// One of the command lines this module fronts, resolved from its word by
@@ -3056,6 +3058,7 @@ mod tests {
     use super::*;
     use crate::chrome::contract::OutKind;
     use crate::db::ipc::CallReply;
+    use crate::tools::custom::AccountTools;
 
     /// Every entry point this build has is discoverable from `mahbot -h` — the
     /// families in the derived form ([`family_syntax`]), the rest by their own word —
@@ -3135,7 +3138,7 @@ mod tests {
     fn admin_toolset() -> Vec<Box<dyn crate::Tool>> {
         crate::Role::Assistant.tools(
             &crate::workspace::test_ws("test"),
-            true,
+            &AccountTools::admin(),
             std::sync::Arc::new(crate::tools::chrome::ChromeRunSessions::default()),
         )
     }

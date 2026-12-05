@@ -14,6 +14,7 @@ use tracing::Instrument as _;
 
 use crate::db::ipc::{CallReply, CallRequest};
 use crate::tools::ToolAnswer;
+use crate::tools::custom::AccountTools;
 
 /// Carry one command-line operation out in the running product. An operation is a side effect that
 /// may route into the message pipeline, so it is never served before the instance has finished
@@ -67,7 +68,7 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
     let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
     let tools = crate::Role::Assistant.tools(
         &ws,
-        true,
+        &AccountTools::admin(),
         Arc::new(crate::tools::chrome::ChromeRunSessions::default()),
     );
     let Some(tool) = crate::tools::find_tool(&tools, &call.tool) else {

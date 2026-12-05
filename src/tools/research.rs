@@ -41,6 +41,7 @@ use crate::tools::analyze::{
     round_timeout,
 };
 use crate::tools::build_async_result_envelope;
+use crate::tools::custom::AccountTools;
 use crate::{ChatMessage, ChatRequest, ChatRequestMeta, Role, ToolSpec, Workspace};
 use anyhow::Result;
 use futures_util::FutureExt;
@@ -1990,7 +1991,7 @@ async fn round1_research(
     // Dispatch-time wrap-up snapshots: frozen params + advertised tool schemas, captured before
     // spawn (aborted tasks lose their values). The specs are constant across the round's members
     // (same role+workspace).
-    let wrap_up_specs = role_tool_specs(Role::Analyst, ws, false);
+    let wrap_up_specs = role_tool_specs(Role::Analyst, ws, &AccountTools::default());
     let mut settled = vec![false; plan.sub_questions.len()];
     let mut idx = 0usize;
     let ledger_snapshot = ledger.render();
@@ -2140,7 +2141,7 @@ async fn run_gap_round(
     let mut members: Vec<_> = Vec::new();
     let mut snapshots: Vec<WrapUpEntry> = Vec::new();
     // Dispatch-time wrap-up snapshots (see round1_research) — same specs for every member.
-    let wrap_up_specs = role_tool_specs(Role::Analyst, ws, false);
+    let wrap_up_specs = role_tool_specs(Role::Analyst, ws, &AccountTools::default());
     for (i, gap) in gaps.iter().enumerate() {
         let ws = ws.clone();
         let question = question.to_string();

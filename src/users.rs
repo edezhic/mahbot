@@ -464,7 +464,7 @@ impl UserStore {
         Ok(())
     }
 
-    /// The custom tools granted to `user_name`, byte-sorted; empty when the user has no grants or
+    /// The tools granted to `user_name`, byte-sorted; empty when the user has no grants or
     /// no row.
     pub(crate) async fn get_grants(&self, user_name: &str) -> Result<Vec<String>> {
         Ok(parse_grants(
@@ -472,7 +472,7 @@ impl UserStore {
         ))
     }
 
-    /// Grant the custom tool `tool` to `user_name`. Granting is idempotent, and a grant never
+    /// Grant the tool `tool` to `user_name`. Granting is idempotent, and a grant never
     /// inserts a users row (a ghost user would appear in the GUI), so the caller reports the
     /// missing user itself.
     pub(crate) async fn add_grant(&self, user_name: &str, tool: &str) -> Result<GrantChange> {
@@ -486,7 +486,7 @@ impl UserStore {
         .await
     }
 
-    /// Revoke the custom tool `tool` from `user_name`. Idempotent: an absent grant is a silent
+    /// Revoke the tool `tool` from `user_name`. Idempotent: an absent grant is a silent
     /// no-op. The result tells the caller which of the three cases it hit, so it can report a
     /// missing user instead of a false confirmation — a revoke never inserts a row either.
     pub(crate) async fn remove_grant(&self, user_name: &str, tool: &str) -> Result<GrantChange> {
@@ -498,7 +498,7 @@ impl UserStore {
         .await
     }
 
-    /// Every user with at least one granted custom tool, ordered by user name. The empty-list
+    /// Every user with at least one granted tool, ordered by user name. The empty-list
     /// filter runs in Rust rather than SQL: `[]` and an unparseable value are both empty sets, and
     /// the users table is tiny.
     pub(crate) async fn list_grants(&self) -> Result<Vec<(String, Vec<String>)>> {
@@ -1148,21 +1148,18 @@ async fn is_admin_in(store: Option<&UserStore>, user_name: &str) -> Result<bool>
 }
 
 /// Whether `user_name` is the admin account — [`is_admin_in`] bound to the process-global account
-/// store, with a failed read reported.
-pub(crate) async fn is_admin_checked(user_name: &str) -> Result<bool> {
-    is_admin_in(USER_STORE.get(), user_name).await
-}
-
-/// Whether `user_name` is the admin account — [`is_admin_checked`] with a failed read answered
-/// `false`, for the call sites whose answer cannot wait. The answer never defaults to admin rights.
+/// store, with a failed read answered `false`, for the call sites whose answer cannot wait. The
+/// answer never defaults to admin rights.
 pub async fn is_admin(user_name: &str) -> bool {
-    is_admin_checked(user_name).await.unwrap_or_else(|e| {
-        warn!(error = %e, user_name, "Failed to read the admin account");
-        false
-    })
+    is_admin_in(USER_STORE.get(), user_name)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, user_name, "Failed to read the admin account");
+            false
+        })
 }
 
-/// The custom tools granted to `user_name`, with a failed read reported rather than answered as "no
+/// The tools granted to `user_name`, with a failed read reported rather than answered as "no
 /// grants".
 pub(crate) async fn granted_tools_checked(user_name: &str) -> Result<Vec<String>> {
     let Some(store) = USER_STORE.get() else {
@@ -1171,21 +1168,34 @@ pub(crate) async fn granted_tools_checked(user_name: &str) -> Result<Vec<String>
     store.get_grants(user_name).await
 }
 
-/// A failed read yields no grants, which fails every access decision closed.
-pub(crate) async fn granted_tools(user_name: &str) -> Vec<String> {
-    granted_tools_checked(user_name).await.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, user_name, "Failed to read granted custom tools");
-        Vec::new()
-    })
-}
-
-/// Render a custom-tool grant list for display: `a, b`, or `none` when empty.
+/// Render a grant list for display: `a, b`, or `none` when empty.
 #[must_use]
-pub(crate) fn format_grants(grants: &[String]) -> String {
+fn format_grants(grants: &[String]) -> String {
     if grants.is_empty() {
         "none".to_string()
     } else {
         grants.join(", ")
+    }
+}
+
+/// [`format_grants`] for the owner-facing surfaces, which must not present an entry the list does
+/// not act on as a permission: a stored name that can never act is named on a second line, with the
+/// way out.
+#[must_use]
+pub(crate) fn render_grants(grants: &[String]) -> String {
+    let inert: Vec<&str> = grants
+        .iter()
+        .filter(|grant| crate::tools::custom::grants_nothing(grant))
+        .map(String::as_str)
+        .collect();
+    let list = format_grants(grants);
+    if inert.is_empty() {
+        list
+    } else {
+        format!(
+            "{list}\n  ({} granted nothing — revoke to clean up)",
+            inert.join(", ")
+        )
     }
 }
 

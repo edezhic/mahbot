@@ -9,6 +9,7 @@
 //! every global store shares one test root; isolated-store tests run freely.
 
 use crate::pipeline::board::{BoardStore, Ticket, TicketPhase};
+use crate::tools::custom::AccountTools;
 use crate::util::test::{
     STORE_LOCK, create_test_workspace, expect_ticket, expect_ticket_phase,
     init_management_test_stores, make_ticket,
@@ -4480,7 +4481,7 @@ async fn a_staffed_stage_holds_the_folder_only_when_its_role_edits() {
             crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::clone(&ticket)),
             String::new(),
             String::new(),
-            false,
+            AccountTools::default(),
             Some(crate::agent::RunAs::Staffed(crate::agent::StaffedRun {
                 launch: launch("editor"),
                 stage: crate::agent::StaffedStage {

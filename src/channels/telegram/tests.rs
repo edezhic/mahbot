@@ -3930,7 +3930,7 @@ async fn user_command_entries_reflect_admin_state() {
     }
 
     // bob: a guest — no admin commands and, the Assistant being the only role, no role-switch entry
-    // either. Model commands remain available.
+    // either. Both pickers belong to tools a guest holds only by grant, and bob holds none.
     let bob = user_command_entries(&services, "bob").await;
     let cmds: Vec<&str> = bob.iter().map(|(c, _)| c.as_str()).collect();
     for cmd in [
@@ -3946,12 +3946,12 @@ async fn user_command_entries_reflect_admin_state() {
         "maintenance_off",
         "assistant",
         "manager",
+        "image_models",
+        "video_models",
     ] {
         assert!(!cmds.contains(&cmd), "{cmd} must not reach a guest's menu");
     }
-    assert!(cmds.contains(&"image_models"));
-    assert!(cmds.contains(&"video_models"));
-    assert_eq!(cmds[0], "image_models");
+    assert_eq!(cmds, ["clear"]);
 }
 
 /// Both model pickers carry model buttons only — one row per model, the account's active model
@@ -5980,6 +5980,9 @@ struct RecordingOperations {
     /// [`test_operations`] keeps.
     calls: Option<std::sync::Mutex<Vec<String>>>,
     reply: &'static str,
+    /// What the grant question answers — the worded refusal a picker check sends, or `None` when
+    /// the account may pick.
+    media_model_refusal: Option<&'static str>,
 }
 
 impl RecordingOperations {
@@ -5988,6 +5991,7 @@ impl RecordingOperations {
         Self {
             calls: Some(std::sync::Mutex::new(Vec::new())),
             reply,
+            media_model_refusal: None,
         }
     }
 
@@ -5995,6 +5999,7 @@ impl RecordingOperations {
     const SILENT: Self = Self {
         calls: None,
         reply: "",
+        media_model_refusal: None,
     };
 
     fn record(&self, call: String) {
@@ -6043,6 +6048,11 @@ impl crate::channels::Operations for RecordingOperations {
 
     async fn active_media_model(&self, _user_name: &str, _kind: GenerationKind) -> String {
         String::new()
+    }
+
+    async fn media_model_refusal(&self, user_name: &str, kind: GenerationKind) -> Option<String> {
+        self.record(format!("granted:{user_name}:{kind:?}"));
+        self.media_model_refusal.map(str::to_string)
     }
 
     async fn set_media_model(
@@ -6263,6 +6273,42 @@ async fn control_commands_hand_every_decision_to_the_product() {
     // `/clear` and `/update` deliver their own answer through the product, so the channel sent
     // nothing for them: only the two text commands above appear here.
     assert_eq!(outbound.replies().len(), 2);
+}
+
+/// A model picker is refused, not opened, for an account that does not hold its tool — the same
+/// grant the agent's catalogue reads — and the refusal names the capability rather than the tool.
+#[tokio::test]
+async fn a_model_picker_is_refused_without_its_tool() {
+    use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
+
+    // The product words the refusal; the channel only sends it.
+    let refusal = "This command needs image generation, which is not granted to your account.";
+    let operations = Arc::new(RecordingOperations {
+        media_model_refusal: Some(refusal),
+        ..RecordingOperations::answering("unused")
+    });
+    let outbound = Arc::new(RecordingOutbound::default());
+    let services = recording_services(operations.clone(), outbound.clone());
+
+    for (command, kind) in [
+        (BotCommand::ImageModels, GenerationKind::Image),
+        (BotCommand::VideoModels, GenerationKind::Video),
+    ] {
+        let msg = telegram_msg("alice", "/models");
+        handle_bot_command(&msg, command, &services).await;
+        assert!(
+            operations
+                .calls()
+                .iter()
+                .any(|call| call == &format!("granted:alice:{kind:?}")),
+            "{command:?} must ask the product whether its tool is granted"
+        );
+        assert_eq!(
+            outbound.replies().last().cloned(),
+            Some((NAME.to_string(), refusal.to_string())),
+            "{command:?} must send the product's refusal verbatim"
+        );
+    }
 }
 
 /// The channel answers its own control plane through the interface: a command is handled and

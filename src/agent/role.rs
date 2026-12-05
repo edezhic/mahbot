@@ -155,6 +155,15 @@ impl std::str::FromStr for Role {
 /// wording the model is taught and the wording a transcript carries cannot drift.
 const UNTRANSCRIBED: (&str, &str) = ("{{untranscribed}}", crate::speech::UNTRANSCRIBED);
 
+/// The guest Assistant's capability sections, in the order they are appended: the gated built-in
+/// tool whose grant decides the section, and the asset holding it. A guest's prompt describes a
+/// tool exactly when the account holds it, so the text and the catalogue cannot disagree.
+pub(crate) const ASSISTANT_CAPABILITY_ASSETS: [(&str, &str); 3] = [
+    (GATED_IMAGE_GEN, "role/assistant_image_gen.md"),
+    (GATED_VIDEO_GEN, "role/assistant_video_gen.md"),
+    (GATED_ANALYZE, "role/assistant_analyze.md"),
+];
+
 impl Role {
     /// Canonical role name as a `&'static str` (lowercase), via the [`strum::IntoStaticStr`]
     /// derive.
@@ -178,24 +187,35 @@ impl Role {
         )
     }
 
-    /// Role description widened for the admin's Assistant: only the Assistant has a separate one
-    /// when the triggering account is the admin; every other role ignores `is_admin`.
+    /// Role description widened for the admin's Assistant and for a guest's grant list. Only the
+    /// Assistant has a separate admin prompt; every other role ignores both arguments. A guest's
+    /// prompt is the base asset plus one section per gated built-in the account holds, so the text
+    /// and the tool catalogue cannot disagree.
     #[must_use]
-    pub fn role_description_for(&self, is_admin: bool) -> String {
-        if *self == Role::Assistant && is_admin {
+    pub(crate) fn role_description_for(self, account: &AccountTools) -> String {
+        if self != Role::Assistant {
+            return self.role_description();
+        }
+        if account.is_admin() {
             let say_note = crate::prompt::load_prompt("role/assistant_admin_say.md");
             let media_delivery = crate::prompt::media_delivery();
-            crate::prompt::substitute(
+            return crate::prompt::substitute(
                 &crate::prompt::load_prompt("role/assistant_admin.md"),
                 &[
                     ("{{say_tool}}", say_note.trim()),
                     UNTRANSCRIBED,
                     ("{{media_delivery}}", &media_delivery),
                 ],
-            )
-        } else {
-            self.role_description()
+            );
         }
+        let mut description = self.role_description();
+        for (tool, asset) in ASSISTANT_CAPABILITY_ASSETS {
+            if account.holds(tool) {
+                description.push_str("\n\n");
+                description.push_str(crate::prompt::load_prompt(asset).trim_end());
+            }
+        }
+        description
     }
 
     /// Discovery prompt, loaded from the embedded prompt files.
@@ -234,6 +254,7 @@ impl Role {
 use crate::Tool;
 use crate::Workspace;
 use crate::config::CONFIG;
+use crate::tools::custom::{AccountTools, GATED_ANALYZE, GATED_IMAGE_GEN, GATED_VIDEO_GEN};
 use crate::tools::registry::ToolGrant;
 use crate::tools::{
     AddCommentTool, Addressee, AnalyzeDepth, AnalyzeTool, ChromeTool, CreateTicketTool, CustomTool,
@@ -245,6 +266,25 @@ use crate::tools::{
 /// surface, the `say` voice and the `show_tab` raise are the administrator's Assistant's alone. A
 /// stored entry naming one stays on the record and builds nothing.
 const CUSTOM_ROLE_WITHHELD_TOOLS: &[&str] = &["computer", "say", "show_tab"];
+
+/// Every built-in tool's name, whatever role holds it: the registry's entries plus the tools
+/// composed per role (the ticket tools, the browser, the reference and web search). The grant
+/// surface refuses any of these outside [`crate::tools::custom::GRANTED_BUILTINS`].
+#[must_use]
+pub(crate) fn builtin_tool_names() -> Vec<&'static str> {
+    let mut names = crate::tools::registry::names();
+    names.extend([
+        "chrome",
+        "reference",
+        "web_search",
+        "create_ticket",
+        "update_ticket",
+        "list_tickets",
+        "get_ticket",
+        "add_comment",
+    ]);
+    names
+}
 
 impl Role {
     /// Core read/search tools — plus the shell in `shell` mode when one is requested — for the
@@ -299,36 +339,51 @@ impl Role {
     }
 
     /// The Assistant's static core tool set: the admin's own minus `web_search` ([`Role::tools`]
-    /// appends that afterwards), plus the guest-only `files` and `report_gap`. `is_admin` widens it
-    /// with the admin-only shell, send, computer, browser-raise, config, pipeline and voice tools,
-    /// and narrows it in two places — `files`, which exists only because a guest has no shell, and
-    /// `report_gap`, the guest's only route to the owner. A custom role's derivation starts from
-    /// this set minus [`CUSTOM_ROLE_WITHHELD_TOOLS`].
-    fn assistant_core_tools(is_admin: bool) -> Vec<Box<dyn Tool>> {
-        // The optional `place` argument belongs to the admin's Assistant: a guest's round always
-        // runs in its own workspace, and a custom role's dispatch tools come from its own grants.
-        let analyze = if is_admin {
-            Self::from_registry("analyze", ToolGrant::AnalyzeAdmin)
-        } else {
-            Self::from_registry("analyze", ToolGrant::AnalyzeGuest)
-        };
+    /// appends that afterwards), plus the guest-only `files` and `report_gap`. The account's admin
+    /// flag widens it with the admin-only shell, send, computer, browser-raise, config, pipeline and
+    /// voice tools, and narrows it in two places — `files`, which exists only because a guest has no
+    /// shell, and `report_gap`, the guest's only route to the owner. The admin's set is
+    /// unconditional; a guest's holds `analyze`, `image_gen` and `video_gen` only when its grant
+    /// list names them ([`crate::tools::custom::GRANTED_BUILTINS`]). A custom role's derivation
+    /// starts from this set minus [`CUSTOM_ROLE_WITHHELD_TOOLS`].
+    ///
+    /// The order is the prompt-cache prefix, and a run that holds everything sees today's order:
+    /// the gated entries are built in their old positions, never appended.
+    fn assistant_core_tools(account: &AccountTools) -> Vec<Box<dyn Tool>> {
+        let is_admin = account.is_admin();
         // The admin's Assistant reaches the machine; a guest's is confined to its own workspace.
         let path = if is_admin {
             ToolGrant::PathUnrestricted
         } else {
             ToolGrant::PathWorkspace
         };
-        let mut t: Vec<Box<dyn Tool>> = vec![
-            analyze,
+        let mut t: Vec<Box<dyn Tool>> = Vec::new();
+        // The optional `place` argument belongs to the admin's Assistant: a guest's round always
+        // runs in its own workspace, and a custom role's dispatch tools come from its own grants.
+        if account.holds(GATED_ANALYZE) {
+            t.push(if is_admin {
+                Self::from_registry(GATED_ANALYZE, ToolGrant::AnalyzeAdmin)
+            } else {
+                Self::from_registry(GATED_ANALYZE, ToolGrant::AnalyzeGuest)
+            });
+        }
+        t.extend([
             Self::from_registry("add_automation", ToolGrant::Default),
             Self::from_registry("list_automations", ToolGrant::Default),
             Self::from_registry("remove_automation", ToolGrant::Default),
             Self::from_registry("edit", path),
             Self::from_registry("search", ToolGrant::Default),
             Self::from_registry("sleep", ToolGrant::Default),
-            // Media tools serve every Assistant alike: the models they use resolve per-user.
-            Self::from_registry("image_gen", ToolGrant::Default),
-            Self::from_registry("video_gen", ToolGrant::Default),
+        ]);
+        // The media tools follow the grant in their old positions; the models they use resolve
+        // per-user.
+        if account.holds(GATED_IMAGE_GEN) {
+            t.push(Self::from_registry(GATED_IMAGE_GEN, ToolGrant::Default));
+        }
+        if account.holds(GATED_VIDEO_GEN) {
+            t.push(Self::from_registry(GATED_VIDEO_GEN, ToolGrant::Default));
+        }
+        t.extend([
             // The rasterizer serves every account: it reads the file and its resources under the
             // caller's own access and writes into that caller's workspace.
             Self::from_registry("rasterize", path),
@@ -339,7 +394,7 @@ impl Role {
             // PhotoCraft takes no access: it holds no boundary on a path, for the admin and a
             // guest alike, so it is built without one.
             Self::from_registry("photocraft", ToolGrant::Default),
-        ];
+        ]);
         // A guest's Assistant has no shell, so arranging its own files needs a tool of its own.
         if !is_admin {
             t.push(Self::from_registry("files", ToolGrant::Default));
@@ -386,7 +441,7 @@ impl Role {
     /// The tools an automation's check may name, built exactly as the armer's own turn builds them:
     /// entitlement and the tool that fires are one construction, so a variant is never checked
     /// under one grant and run under another. `launch` is a custom role's record; `None` is the
-    /// caller's own Assistant set.
+    /// caller's own Assistant set, built from the same `account`.
     ///
     /// A tool that needs the turn's own identity ([`Tool::runs_as_a_check`]) and the two entry
     /// points that are not checks at all — the `custom` dispatcher, since a trigger names a script
@@ -395,11 +450,14 @@ impl Role {
     /// arming and firing: arming refuses such a tool, while a check whose runtime is being
     /// installed waits for it.
     #[must_use]
-    pub(crate) fn check_tools(is_admin: bool, launch: Option<&[String]>) -> Vec<Box<dyn Tool>> {
+    pub(crate) fn check_tools(
+        account: &AccountTools,
+        launch: Option<&[String]>,
+    ) -> Vec<Box<dyn Tool>> {
         let tools = if let Some(entries) = launch {
             Self::custom_role_tools(entries)
         } else {
-            let mut tools = Self::assistant_core_tools(is_admin);
+            let mut tools = Self::assistant_core_tools(account);
             Self::add_web_search_tool(&mut tools);
             tools
         };
@@ -418,7 +476,7 @@ impl Role {
     /// its record names at least one script, and [`Self::custom_role_tools`] builds it from those
     /// names — so the base set has none.
     fn custom_role_base_tools() -> Vec<Box<dyn Tool>> {
-        Self::assistant_core_tools(true)
+        Self::assistant_core_tools(&AccountTools::admin())
             .into_iter()
             .filter(|tool| !CUSTOM_ROLE_WITHHELD_TOOLS.contains(&tool.name()))
             .filter(|tool| tool.name() != CustomTool::NAME)
@@ -427,19 +485,20 @@ impl Role {
 
     /// Build the tool set for this role. Ticket tools are bound to `ws` at construction — every
     /// operation is confined to it, except that the archive search spans the installation and
-    /// `get_ticket` opens a prefixed ID from any workspace. `is_admin` widens the Assistant's set
-    /// with `shell`, `send`, `computer`, `show_tab`, `mahbot_config`, `mahbot_debug`, `workspace`
-    /// and `say`, and removes the guest-only `files` and `report_gap`; every other role's set is
-    /// byte-identical whatever its value. [`Tool::is_advertised`] then drops a tool this machine
-    /// cannot serve: `computer` without a supported platform backend, `document` and `hyperframes`
-    /// without the bun runtime, `chrome` and `show_tab` while the browser daemon is down.
-    /// `chrome_sessions` is the run-scoped tracker shared with the agent's `ChromeTool`, so every
-    /// session the run opens is handed to the run-end release queue.
+    /// `get_ticket` opens a prefixed ID from any workspace. `account`'s admin flag widens the
+    /// Assistant's set with `shell`, `send`, `computer`, `show_tab`, `mahbot_config`,
+    /// `mahbot_debug`, `workspace` and `say`, and removes the guest-only `files` and `report_gap`;
+    /// every other role's set is byte-identical whatever its value. A guest's grant list decides
+    /// whether it holds `analyze`, `image_gen` and `video_gen`. [`Tool::is_advertised`]
+    /// then drops a tool this machine cannot serve: `computer` without a supported platform backend,
+    /// `document` and `hyperframes` without the bun runtime, `chrome` and `show_tab` while the
+    /// browser daemon is down. `chrome_sessions` is the run-scoped tracker shared with the agent's
+    /// `ChromeTool`, so every session the run opens is handed to the run-end release queue.
     #[must_use]
     pub(crate) fn tools(
         self,
         ws: &Workspace,
-        is_admin: bool,
+        account: &AccountTools,
         chrome_sessions: std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
     ) -> Vec<Box<dyn Tool>> {
         let mut tools: Vec<Box<dyn Tool>> = match self {
@@ -502,7 +561,7 @@ impl Role {
                 t.push(Box::new(CreateTicketTool::new("maintainer", ws)));
                 t
             }
-            Role::Assistant => Self::assistant_core_tools(is_admin),
+            Role::Assistant => Self::assistant_core_tools(account),
             // A custom role's tools come from its own record — the chosen subset of the static
             // Assistant set minus [`CUSTOM_ROLE_WITHHELD_TOOLS`] — so the static factory has none
             // for it.
@@ -523,7 +582,7 @@ impl Role {
             // carries the detail of `extract` and `for`; a guest's holds no `send` at all. The rule
             // itself lives on [`Role::is_owner_assistant`], so the arguments and their detail
             // cannot diverge.
-            let owner_arguments = is_admin && self.is_owner_assistant();
+            let owner_arguments = account.is_admin() && self.is_owner_assistant();
             tools.push(Box::new(ReferenceTool::new(
                 Self::holders(&tools),
                 owner_arguments,
@@ -693,8 +752,8 @@ mod tests {
         let names = |tools: Vec<Box<dyn crate::Tool>>| -> Vec<&'static str> {
             tools.iter().map(|tool| tool.name()).collect()
         };
-        let admin = names(Role::check_tools(true, None));
-        let guest = names(Role::check_tools(false, None));
+        let admin = names(Role::check_tools(&AccountTools::admin(), None));
+        let guest = names(Role::check_tools(&AccountTools::default(), None));
 
         for name in [
             "shell",
@@ -707,7 +766,7 @@ mod tests {
             assert!(admin.contains(&name), "the admin holds `{name}`");
             assert!(!guest.contains(&name), "a guest does not hold `{name}`");
         }
-        for name in ["read", "search", "sleep", "image_gen"] {
+        for name in ["read", "search", "sleep"] {
             assert!(guest.contains(&name), "a guest holds `{name}`");
         }
         for absent in [
@@ -728,12 +787,133 @@ mod tests {
         // is asked for.
         assert_eq!(
             names(Role::check_tools(
-                true,
+                &AccountTools::admin(),
                 Some(&["read".to_string(), "computer".to_string()])
             )),
             vec!["read"],
             "a custom role's checks are the tools its record grants, minus what cannot be a check"
         );
+    }
+
+    /// A gated built-in is named in a guest's prompt exactly when the account holds it, so the text
+    /// and the tool catalogue cannot disagree: the owner's prompt names all three unconditionally,
+    /// and no other role's prompt is widened by a grant list it never reads.
+    #[test]
+    fn a_guest_prompt_names_a_gated_tool_exactly_when_it_is_granted() {
+        let ungranted = Role::Assistant.role_description_for(&AccountTools::default());
+        for name in crate::tools::custom::GRANTED_BUILTINS {
+            let backticked = format!("`{name}`");
+            assert!(
+                !ungranted.contains(&backticked),
+                "an ungranted guest's prompt must not name `{name}`"
+            );
+            let granted = Role::Assistant
+                .role_description_for(&AccountTools::new(false, vec![name.to_string()]));
+            assert!(
+                granted.contains(&backticked),
+                "a guest granted `{name}` must be told about it"
+            );
+            for other in crate::tools::custom::GRANTED_BUILTINS
+                .into_iter()
+                .filter(|other| *other != name)
+            {
+                assert!(
+                    !granted.contains(&format!("`{other}`")),
+                    "granting `{name}` must not describe `{other}`"
+                );
+            }
+        }
+
+        // The owner holds all three unconditionally.
+        let admin = Role::Assistant.role_description_for(&AccountTools::admin());
+        for name in crate::tools::custom::GRANTED_BUILTINS {
+            assert!(
+                admin.contains(&format!("`{name}`")),
+                "the owner's prompt must name `{name}`"
+            );
+        }
+
+        // No other role reads a grant list; a custom role has no static prompt at all.
+        for role in Role::iter().filter(|role| *role != Role::Assistant && *role != Role::Custom) {
+            assert_eq!(
+                role.role_description_for(&AccountTools::default()),
+                role.role_description(),
+                "{}: only the Assistant reads a grant list",
+                role.as_str()
+            );
+        }
+    }
+
+    /// A guest's Assistant holds the three gated built-ins exactly when its account's grant list
+    /// names them, keeps the rest of its media and document work without a grant, and the owner
+    /// holds all three without one.
+    #[test]
+    fn a_guest_holds_the_gated_builtins_only_when_granted() {
+        let ws = crate::workspace::test_ws("gated");
+        let names = |grants: &[String]| -> Vec<&'static str> {
+            Role::Assistant
+                .tools(
+                    &ws,
+                    &AccountTools::new(false, grants.to_vec()),
+                    test_sessions(),
+                )
+                .iter()
+                .map(|tool| tool.name())
+                .collect()
+        };
+
+        let ungranted = names(&[]);
+        for name in crate::tools::custom::GRANTED_BUILTINS {
+            assert!(
+                !ungranted.contains(&name),
+                "an ungranted guest holds no `{name}`"
+            );
+        }
+        for name in [
+            "read",
+            "edit",
+            "search",
+            "files",
+            "report_gap",
+            "custom",
+            "sleep",
+            "add_automation",
+            "rasterize",
+            "document",
+            "hyperframes",
+            "photocraft",
+        ] {
+            assert!(
+                ungranted.contains(&name),
+                "a guest holds `{name}` without a grant"
+            );
+        }
+
+        for name in crate::tools::custom::GRANTED_BUILTINS {
+            let granted = names(&[name.to_string()]);
+            assert!(granted.contains(&name), "a guest granted `{name}` holds it");
+            for other in crate::tools::custom::GRANTED_BUILTINS
+                .into_iter()
+                .filter(|other| *other != name)
+            {
+                assert!(
+                    !granted.contains(&other),
+                    "granting `{name}` must not build `{other}`"
+                );
+            }
+        }
+
+        let admin: Vec<&str> = Role::Assistant
+            .tools(&ws, &AccountTools::admin(), test_sessions())
+            .iter()
+            .map(|tool| tool.name())
+            .collect();
+        for name in crate::tools::custom::GRANTED_BUILTINS {
+            assert!(
+                admin.contains(&name),
+                "the owner holds `{name}` without a grant"
+            );
+        }
     }
 
     #[test]
@@ -743,7 +923,7 @@ mod tests {
             catalog.contains(&"sleep"),
             "sleep must be selectable — it is how a role ends a quiet turn"
         );
-        let mut expected: Vec<&str> = Role::assistant_core_tools(true)
+        let mut expected: Vec<&str> = Role::assistant_core_tools(&AccountTools::admin())
             .iter()
             .map(|tool| tool.name())
             .filter(|name| !CUSTOM_ROLE_WITHHELD_TOOLS.contains(name))
@@ -933,7 +1113,7 @@ mod tests {
             for is_admin in [false, true] {
                 let tools = role.tools(
                     &crate::workspace::test_ws("test"),
-                    is_admin,
+                    &AccountTools::new(is_admin, Vec::new()),
                     test_sessions(),
                 );
                 assert!(
@@ -951,12 +1131,34 @@ mod tests {
         }
     }
 
+    /// The grant surface refuses a name that is a built-in tool, so its list of built-ins must cover
+    /// every tool a role can build: a composed tool missing from it would be stored as a grant and
+    /// grant nothing — the very permission the refusal exists to prevent.
+    #[test]
+    fn every_builtin_tool_name_is_known_to_the_grant_surface() {
+        let ws = crate::workspace::test_ws("builtin_names");
+        let known = builtin_tool_names();
+        // The owner's account builds the widest set; every other role ignores it, so one pass
+        // covers each role's whole catalogue.
+        let owner = AccountTools::admin();
+        for role in Role::iter().filter(|role| *role != Role::Custom) {
+            for tool in role.tools(&ws, &owner, test_sessions()) {
+                assert!(
+                    known.contains(&tool.name()),
+                    "{}: `{}` must be listed in builtin_tool_names()",
+                    role.as_str(),
+                    tool.name()
+                );
+            }
+        }
+    }
+
     #[test]
     fn stray_processes_is_held_by_sanitation_alone() {
         let ws = crate::workspace::test_ws("test");
         for role in Role::iter().filter(|role| !matches!(role, Role::Sanitation | Role::Custom)) {
             let names: Vec<&str> = role
-                .tools(&ws, true, test_sessions())
+                .tools(&ws, &AccountTools::admin(), test_sessions())
                 .iter()
                 .map(|tool| tool.name())
                 .collect();
@@ -982,7 +1184,11 @@ mod tests {
         let _ = crate::config::CONFIG.set_string_field("web_search_provider", "exa");
         let _ = crate::config::CONFIG.set_string_field("exa_key", "test-key");
         let names: Vec<&str> = crate::Role::Sanitation
-            .tools(&crate::workspace::test_ws("test"), false, test_sessions())
+            .tools(
+                &crate::workspace::test_ws("test"),
+                &AccountTools::default(),
+                test_sessions(),
+            )
             .iter()
             .map(|t| t.name())
             .collect();
@@ -1004,7 +1210,7 @@ mod tests {
         let _config = crate::util::test::ConfigFixture::snapshot();
         crate::config::CONFIG.swap(crate::config::ConfigData::STRUCT_FIELDS_DEFAULT);
         let ws = crate::workspace::test_ws("test");
-        let qa = crate::Role::Qa.tools(&ws, false, test_sessions());
+        let qa = crate::Role::Qa.tools(&ws, &AccountTools::default(), test_sessions());
 
         let names: Vec<&str> = qa.iter().map(|t| t.name()).collect();
         assert_eq!(
@@ -1027,8 +1233,11 @@ mod tests {
         // Acceptance pin: the Manager's single delegation path is a `quick` `analyze` — a deep
         // analysis and every `send` addressee belong to the admin's Assistant. Its analyze declares
         // no `depth` choice and no `place`.
-        let tools =
-            crate::Role::Manager.tools(&crate::workspace::test_ws("test"), false, test_sessions());
+        let tools = crate::Role::Manager.tools(
+            &crate::workspace::test_ws("test"),
+            &AccountTools::default(),
+            test_sessions(),
+        );
         let analyze = tools
             .iter()
             .find(|t| t.name() == "analyze")
@@ -1053,8 +1262,14 @@ mod tests {
         // The Assistant toolset must differ by whether the triggering account is the admin: a
         // guest's has no shell/send/computer, the admin's does.
         let ws = crate::workspace::test_ws("test");
-        let guest = crate::Role::Assistant.tools(&ws, false, test_sessions());
-        let admin = crate::Role::Assistant.tools(&ws, true, test_sessions());
+        // The guest holds `analyze` when it is granted, so the `place` comparison below is between
+        // the two `analyze` variants rather than between a tool and its absence.
+        let guest = crate::Role::Assistant.tools(
+            &ws,
+            &AccountTools::new(false, vec!["analyze".to_string()]),
+            test_sessions(),
+        );
+        let admin = crate::Role::Assistant.tools(&ws, &AccountTools::admin(), test_sessions());
 
         // `computer` is admin-only wherever the platform can serve it.
         for &name in &["shell", "send", "computer"] {
@@ -1142,7 +1357,11 @@ mod tests {
             for role in Role::iter() {
                 for is_admin in [false, true] {
                     let has = role
-                        .tools(&ws, is_admin, test_sessions())
+                        .tools(
+                            &ws,
+                            &AccountTools::new(is_admin, Vec::new()),
+                            test_sessions(),
+                        )
                         .iter()
                         .any(|t| t.name() == name);
                     assert_eq!(
@@ -1177,7 +1396,7 @@ mod tests {
         for name in ["proj", "personal:admin"] {
             let ws = crate::workspace::test_ws_named("/tmp/proj", name);
             let has = Role::Analyst
-                .tools(&ws, false, test_sessions())
+                .tools(&ws, &AccountTools::default(), test_sessions())
                 .iter()
                 .any(|t| t.name() == "shell");
             assert!(has, "analysts in {name} must keep the shell");
@@ -1185,7 +1404,7 @@ mod tests {
         for name in ["personal:lyuba", "personal:"] {
             let ws = crate::workspace::test_ws_named("/tmp/personal", name);
             let names: Vec<&str> = Role::Analyst
-                .tools(&ws, false, test_sessions())
+                .tools(&ws, &AccountTools::default(), test_sessions())
                 .iter()
                 .map(|t| t.name())
                 .collect();
@@ -1208,7 +1427,11 @@ mod tests {
         for role in Role::iter() {
             for is_admin in [false, true] {
                 let Some(send) = role
-                    .tools(&ws, is_admin, test_sessions())
+                    .tools(
+                        &ws,
+                        &AccountTools::new(is_admin, Vec::new()),
+                        test_sessions(),
+                    )
                     .into_iter()
                     .find(|t| t.name() == "send")
                 else {

@@ -1768,7 +1768,6 @@ mod tests {
                 "gui",
                 "tester",
                 None,
-                false,
                 true,
             )
             .await

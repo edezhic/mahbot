@@ -242,7 +242,6 @@ pub(crate) async fn run_implement_with_job(
         &[if has_session { "" } else { task }],
         args.user_name.to_string(),
         args.channel.to_string(),
-        false,
         None,
         resume,
         None,

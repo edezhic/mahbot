@@ -23,6 +23,7 @@ use crate::agent::{run_agent, run_default_agent};
 use crate::outcome::Outcome;
 use crate::prompt::{load_prompt, load_prompt_sections, substitute};
 use crate::tools::Tool;
+use crate::tools::custom::AccountTools;
 use crate::{Agent, ChatMessage, DEFAULT_MAX_TOKENS, Role, Workspace};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -456,7 +457,7 @@ pub(crate) async fn run_analyze_with_job(
                 },
                 String::new(),
                 String::new(),
-                false,
+                AccountTools::default(),
                 None,
             );
             let _ = agent.session.init(&slot.agent_id).await;
@@ -549,7 +550,6 @@ async fn run_analyze_slots(
                     &[if has_session { "" } else { task.as_str() }],
                     String::new(),
                     String::new(),
-                    false,
                     None,
                     resume,
                     Some(round),
@@ -1705,7 +1705,7 @@ mod tests {
             crate::work_unit::WorkUnit::Turn,
             String::new(),
             String::new(),
-            false,
+            AccountTools::default(),
             None,
         );
         AnalyzeRun::settle(agent, response.map(ToString::to_string))
@@ -3971,7 +3971,7 @@ mod tests {
                 },
                 String::new(),
                 String::new(),
-                false,
+                AccountTools::default(),
                 None,
             )
         };

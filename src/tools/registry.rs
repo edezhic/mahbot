@@ -148,10 +148,11 @@ pub fn build(name: &str, grant: ToolGrant) -> Option<Box<dyn Tool>> {
     Some(build(grant))
 }
 
-/// Every registered tool's name, in registration order. Test-only: a caller that wants a tool
-/// builds it by name, and the two consistency tests ([`crate::tools::grants`]' classification of
-/// which tools write the tree, and this module's own order check) are its readers.
-#[cfg(test)]
+/// Every registered tool's name, in registration order. Read by the grant surface's built-in check
+/// ([`crate::agent::role::builtin_tool_names`]), which refuses an account grant naming any built-in
+/// outside [`crate::tools::custom::GRANTED_BUILTINS`], and by the two consistency tests
+/// ([`crate::tools::grants`]' classification of which tools write the tree, and this module's own
+/// order check).
 pub(crate) fn names() -> Vec<&'static str> {
     init_global();
     REGISTRY

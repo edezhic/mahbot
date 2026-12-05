@@ -710,6 +710,11 @@ pub trait Operations: Send + Sync {
     /// The model `user_name` has chosen for one kind of produced media.
     async fn active_media_model(&self, user_name: &str, kind: GenerationKind) -> String;
 
+    /// The refusal when `user_name` may not pick a model of `kind`, or `None` when they may. It
+    /// follows the same grant the agent's tool catalogue and its model block read; the owner holds
+    /// every tool.
+    async fn media_model_refusal(&self, user_name: &str, kind: GenerationKind) -> Option<String>;
+
     /// Record `user_name`'s choice for one kind of produced media, returning the acknowledgement
     /// to show or the refusal. The channel carries the choice; the product decides whether it is a
     /// model it offers and what the person is told.

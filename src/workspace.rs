@@ -2027,6 +2027,7 @@ pub fn test_ws_named(path: &str, name: &str) -> Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::custom::AccountTools;
     use crate::util::test::{refusing_provider, wait_for_discovery_runs};
     use tempfile::TempDir;
 
@@ -2758,7 +2759,7 @@ mod tests {
             crate::work_unit::WorkUnit::Turn,
             String::new(),
             String::new(),
-            false,
+            AccountTools::default(),
             None,
         );
         agent.failure_class = class;
@@ -2829,7 +2830,7 @@ mod tests {
             crate::work_unit::WorkUnit::Turn,
             String::new(),
             String::new(),
-            false,
+            AccountTools::default(),
             None,
         );
         agent.mark_paused_frozen();

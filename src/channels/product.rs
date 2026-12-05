@@ -21,6 +21,8 @@ use crate::channels::{
     IntakeJournal, IntakeLedger, LocalRelay, MenuCommand, MessageOrigin, Operations, Outbound,
     OutboundHttp, SendMessage, SenderIdentity, Staging, WindDown,
 };
+use crate::tools::active_models::ModelKind;
+use crate::tools::custom::AccountTools;
 use crate::util::{RECORDED_PATH_MAX_CHARS, UnwrapPoison, truncate};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -242,8 +244,9 @@ impl Accounts for ProductAccounts {
     }
 
     async fn command_menu(&self, user_name: &str) -> Vec<MenuCommand> {
+        let account = AccountTools::of(user_name).await;
         let mut menu = Vec::new();
-        if crate::users::is_admin(user_name).await {
+        if account.is_admin() {
             menu.push(MenuCommand::Board);
             menu.push(MenuCommand::Archive);
             // `/update` is global (the single admin) and offered only when the shared availability
@@ -252,11 +255,37 @@ impl Accounts for ProductAccounts {
                 menu.push(MenuCommand::Update);
             }
         }
-        menu.push(MenuCommand::ImageModels);
-        menu.push(MenuCommand::VideoModels);
+        // A picker follows its tool: an account without the grant is not offered a choice it
+        // cannot act on.
+        if account.holds(media_tool(GenerationKind::Image)) {
+            menu.push(MenuCommand::ImageModels);
+        }
+        if account.holds(media_tool(GenerationKind::Video)) {
+            menu.push(MenuCommand::VideoModels);
+        }
         menu.push(MenuCommand::Clear);
         menu
     }
+}
+
+/// The built-in tool a model picker picks for.
+fn media_tool(kind: GenerationKind) -> &'static str {
+    match kind {
+        GenerationKind::Image => ModelKind::Image.tool(),
+        GenerationKind::Video => ModelKind::Video.tool(),
+    }
+}
+
+/// The refusal when `user_name` may not pick a model of `kind`, or `None` when they may — the same
+/// grant the agent's catalogue and its model block read, for the command and its buttons alike.
+async fn media_pick_refusal(user_name: &str, kind: GenerationKind) -> Option<String> {
+    let account = AccountTools::of(user_name).await;
+    let capability = match kind {
+        GenerationKind::Image => "image generation",
+        GenerationKind::Video => "video generation",
+    };
+    (!account.holds(media_tool(kind)))
+        .then(|| format!("This command needs {capability}, which is not granted to your account."))
 }
 
 /// The product's answers to the channel's control plane.
@@ -364,12 +393,19 @@ impl Operations for ProductOperations {
         }
     }
 
+    async fn media_model_refusal(&self, user_name: &str, kind: GenerationKind) -> Option<String> {
+        media_pick_refusal(user_name, kind).await
+    }
+
     async fn set_media_model(
         &self,
         user_name: &str,
         kind: GenerationKind,
         model: &str,
     ) -> Result<String, String> {
+        if let Some(refusal) = media_pick_refusal(user_name, kind).await {
+            return Err(refusal);
+        }
         let display_name = match kind {
             GenerationKind::Image => "Image generation",
             GenerationKind::Video => "Video",
@@ -539,6 +575,81 @@ mod tests {
             ProductOperations.archive("guest", "/Archive", true).await,
         ] {
             assert_eq!(answer, crate::self_update::ADMIN_ONLY_CMD_MSG);
+        }
+    }
+
+    /// A model picker is offered only to an account whose grant list holds the tool it picks for:
+    /// the owner holds both unconditionally, a guest neither until one is granted. The menu and the
+    /// command's own check read the same predicate, so what is offered is what will open.
+    #[tokio::test]
+    async fn a_model_picker_is_offered_only_to_an_account_holding_its_tool() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+        let store = crate::users::store();
+        for (user, grant) in [
+            ("picker_guest_none", None),
+            ("picker_guest_image", Some("image_gen")),
+            ("picker_guest_video", Some("video_gen")),
+        ] {
+            store
+                .add_user(user)
+                .await
+                .expect("the picker guest account is seeded");
+            if let Some(grant) = grant {
+                store
+                    .add_grant(user, grant)
+                    .await
+                    .expect("the picker guest's grant is recorded");
+            }
+        }
+
+        let menu = |user: &'static str| async move { ProductAccounts.command_menu(user).await };
+        for (user, image, video) in [
+            (crate::users::ADMIN_USER_NAME, true, true),
+            ("picker_guest_none", false, false),
+            ("picker_guest_image", true, false),
+            ("picker_guest_video", false, true),
+        ] {
+            let offered = menu(user).await;
+            assert_eq!(
+                offered.contains(&MenuCommand::ImageModels),
+                image,
+                "{user}: the image picker follows `image_gen`"
+            );
+            assert_eq!(
+                offered.contains(&MenuCommand::VideoModels),
+                video,
+                "{user}: the video picker follows `video_gen`"
+            );
+            assert_eq!(
+                offered.last(),
+                Some(&MenuCommand::Clear),
+                "{user}: the menu still ends with /clear"
+            );
+        }
+
+        // The command and the button it opens answer alike: one grant decides both.
+        for (user, kind, refused) in [
+            ("picker_guest_none", GenerationKind::Image, true),
+            ("picker_guest_none", GenerationKind::Video, true),
+            ("picker_guest_image", GenerationKind::Image, false),
+            ("picker_guest_video", GenerationKind::Video, false),
+        ] {
+            assert_eq!(
+                ProductOperations
+                    .media_model_refusal(user, kind)
+                    .await
+                    .is_some(),
+                refused,
+                "{user}: the command follows the grant"
+            );
+            if refused {
+                let err = ProductOperations
+                    .set_media_model(user, kind, "picker-model")
+                    .await
+                    .expect_err("a picker without its tool must not store a model");
+                assert!(err.contains("not granted"), "{user}: {err}");
+            }
         }
     }
 }

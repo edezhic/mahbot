@@ -23,7 +23,7 @@ Frame anchors are mutually exclusive with ALL reference inputs: a request combin
 
 ## Restyling a clip
 
-For a style change, pair the source with a style-reference image (generate one via `image_gen` if none exists) and give each reference an explicit role in the prompt; name the target style concretely; keep composition, camera, movement and timing unchanged and change ONE visual category per call, in order: background → wardrobe → lighting → grade. Full restyle while preserving the plot is at the edge of every model: iterate single-category passes and verify each pass before continuing.
+For a style change, pair the source with a style-reference image (generate one with `image_gen` when your tool set holds it, or ask the user for one) and give each reference an explicit role in the prompt; name the target style concretely; keep composition, camera, movement and timing unchanged and change ONE visual category per call, in order: background → wardrobe → lighting → grade. Full restyle while preserving the plot is at the edge of every model: iterate single-category passes and verify each pass before continuing.
 
 ## References and limits
 

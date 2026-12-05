@@ -15,6 +15,7 @@ use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker, parse_
 use crate::providers::reasoning::assistant_replay_payload;
 use crate::session::Session;
 use crate::stop::StopReason;
+use crate::tools::custom::AccountTools;
 use crate::tools::{
     ImagePayload, ToolExecutionOutcome, find_tool, format_tool_failure_feedback,
     normalize_tool_call,
@@ -422,13 +423,13 @@ pub(crate) enum RunAs {
 /// One-pass derivation of a role's advertised tools and their specs — the single
 /// source for [`Agent::new`] and [`role_tool_specs`], so the frozen replay can never
 /// drift from the live tools (KV-cache byte identity). The caller owns the run-scoped
-/// chrome tracker, released at the run's end. `launch` is a branch role's launch (its
-/// record's tool subset); `None` for built-ins.
+/// chrome tracker, released at the run's end. `account` decides the gated built-ins a guest holds;
+/// `launch` is a branch role's launch (its record's tool subset); `None` for built-ins.
 #[must_use]
 pub(crate) fn role_tools_and_specs(
     role: crate::Role,
     ws: &crate::Workspace,
-    is_admin: bool,
+    account: &AccountTools,
     chrome_sessions: std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
     launch: Option<&crate::Launch>,
 ) -> (Vec<Box<dyn Tool>>, Vec<crate::ToolSpec>) {
@@ -437,7 +438,7 @@ pub(crate) fn role_tools_and_specs(
     let tools: Vec<Box<dyn Tool>> = if role == crate::Role::Custom {
         crate::Role::custom_role_tools(launch.map(|c| c.tools.as_slice()).unwrap_or_default())
     } else {
-        role.tools(ws, is_admin, chrome_sessions)
+        role.tools(ws, account, chrome_sessions)
     }
     .into_iter()
     .filter(|t| t.is_advertised())
@@ -452,12 +453,12 @@ pub(crate) fn role_tools_and_specs(
 pub(crate) fn role_tool_specs(
     role: crate::Role,
     ws: &crate::Workspace,
-    is_admin: bool,
+    account: &AccountTools,
 ) -> Vec<crate::ToolSpec> {
     role_tools_and_specs(
         role,
         ws,
-        is_admin,
+        account,
         std::sync::Arc::new(crate::tools::chrome::ChromeRunSessions::default()),
         None,
     )
@@ -525,7 +526,8 @@ impl Agent {
     /// `run` is who the run is made as beyond `role`: a branch role's launch, or a stage's custom
     /// role — its launch attached to the session so the system prompt is assembled from it, and the
     /// stage it staffs, which makes the run's prompt the stage's and its folder hold follow the
-    /// role's own tools.
+    /// role's own tools. `account` gates the built-in tools a guest holds; it is carried on the
+    /// session for the same reason it builds the tools.
     #[must_use]
     #[expect(clippy::too_many_arguments)] // one positional arg per construction field; callers use literals
     pub(crate) fn new(
@@ -535,7 +537,7 @@ impl Agent {
         work: crate::work_unit::WorkUnit,
         user_name: String,
         channel: String,
-        is_admin: bool,
+        account: AccountTools,
         run: Option<RunAs>,
     ) -> Self {
         let (launch, staffed) = match run {
@@ -547,7 +549,7 @@ impl Agent {
         let (tools, tool_specs) = role_tools_and_specs(
             role,
             ws,
-            is_admin,
+            &account,
             std::sync::Arc::clone(&chrome_sessions),
             launch.as_ref(),
         );
@@ -606,6 +608,9 @@ impl Agent {
         // first turn, and the workspace block re-rendered from it later.
         session.launch = launch;
         session.stage = staffed.map(|stage| stage.role);
+        // The account's facts, so the prompt and the model surfaces are built from the same set
+        // the catalogue is.
+        session.account = account;
 
         Self {
             agent_id,
@@ -620,7 +625,6 @@ impl Agent {
             tool_stats: std::sync::Mutex::new(Vec::new()),
             user_name,
             channel,
-            is_admin,
             incoming_rx: None,
             provider: crate::providers::selection::ProviderSelection::default(),
             round_ts: None,
@@ -940,7 +944,6 @@ impl Agent {
                     &self.channel,
                     &self.user_name,
                     self.round_ts.as_deref(),
-                    self.is_admin,
                 )
                 .await?;
             self.turn_recorded = true;
@@ -2436,7 +2439,6 @@ impl Agent {
                         &self.workspace,
                         &self.role,
                         &self.work,
-                        self.is_admin,
                         &self.user_name,
                         turn_start,
                     )
@@ -2756,6 +2758,8 @@ impl Drop for RunEndCleanup {
 /// `user_name` and `channel` identify the message's origin, so tools route sub-agent
 /// results to the right user. `work` is what this run works for. `run` is who the run is made as
 /// beyond `role` — see [`Agent::new`]. `messages` arrives in arrival order (see [`Agent::work`]).
+/// A guest Assistant's account grant list is read here, at the one point every run is built; no
+/// other role consults the account, so no other run pays for the read.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn run_agent(
     agent_id: String,
@@ -2765,7 +2769,6 @@ pub(crate) async fn run_agent(
     messages: &[&str],
     user_name: String,
     channel: String,
-    is_admin: bool,
     incoming_rx: Option<
         tokio::sync::mpsc::UnboundedReceiver<crate::agent::message_router::AgentJob>,
     >,
@@ -2786,7 +2789,15 @@ pub(crate) async fn run_agent(
     let _router_guard = incoming_rx
         .is_some()
         .then(|| UnregisterOnDrop(agent_id.clone()));
-    let mut agent = Agent::new(agent_id, role, ws, work, user_name, channel, is_admin, run);
+    // The account's grant list decides which of the gated built-in tools a guest holds. Only an
+    // Assistant turn is gated — no other role builds those tools — so no other run pays for the
+    // read.
+    let account = if role == crate::Role::Assistant {
+        AccountTools::of(&user_name).await
+    } else {
+        AccountTools::default()
+    };
+    let mut agent = Agent::new(agent_id, role, ws, work, user_name, channel, account, run);
     agent.incoming_rx = incoming_rx;
     if let Some(round) = round {
         agent.round_ts = Some(round.round_ts);
@@ -2893,7 +2904,6 @@ pub(crate) async fn run_default_agent(
         &[message],
         String::new(),
         String::new(),
-        false,
         None,
         resume,
         round,
@@ -3050,7 +3060,6 @@ mod tests {
             tool_stats: std::sync::Mutex::new(Vec::new()),
             user_name: String::new(),
             channel: String::new(),
-            is_admin: false,
             incoming_rx: None,
             provider: crate::providers::selection::ProviderSelection::default(),
             round_ts: None,
@@ -3779,7 +3788,6 @@ mod tests {
             &["task"],
             String::new(),
             String::new(),
-            false,
             None,
             false,
             Some(RoundOpts {
@@ -3826,7 +3834,6 @@ mod tests {
             &["hello"],
             "sleep_user".to_string(),
             "gui".to_string(),
-            false,
             None,
             false,
             None,
@@ -3870,7 +3877,6 @@ mod tests {
             &["wake up"],
             "sleep_user".to_string(),
             "gui".to_string(),
-            false,
             None,
             false,
             None,
@@ -3912,7 +3918,6 @@ mod tests {
             &["hello"],
             "sleep_text_user".to_string(),
             "gui".to_string(),
-            false,
             None,
             false,
             None,
@@ -3991,7 +3996,6 @@ mod tests {
             &["hello"],
             "sleep_bundle_user".to_string(),
             "gui".to_string(),
-            false,
             None,
             false,
             None,

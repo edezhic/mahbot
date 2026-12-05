@@ -113,14 +113,23 @@ pub(crate) async fn handle_bot_command(
     match cmd {
         BotCommand::Start => handle_start_command(msg, services).await,
         BotCommand::Clear => services.operations.clear_session(msg).await,
-        // Media model selection is available to every user (models are stored per-user, and every
-        // user has the Assistant role).
         BotCommand::ImageModels | BotCommand::VideoModels => {
             let kind = if cmd == BotCommand::ImageModels {
                 GenerationKind::Image
             } else {
                 GenerationKind::Video
             };
+            // A picker follows the grant the agent's catalogue reads: a guest without the tool is
+            // refused the command, not merely left out of the menu (a menu is a suggestion). The
+            // product words the refusal.
+            if let Some(refusal) = services
+                .operations
+                .media_model_refusal(&msg.user_name, kind)
+                .await
+            {
+                reply(services, msg, refusal).await;
+                return;
+            }
             handle_models_command(msg, kind, services).await;
         }
         // `/agents` replies that there is nothing to switch (the Assistant is every account's only

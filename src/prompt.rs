@@ -359,6 +359,12 @@ mod tests {
                 }
             }
         }
+        // A table of asset paths is not a literal `load_prompt` call, so it is checked by name.
+        for (_, asset) in crate::agent::role::ASSISTANT_CAPABILITY_ASSETS {
+            if prompt_asset(asset).is_none() {
+                missing.push(format!("ASSISTANT_CAPABILITY_ASSETS: {asset}"));
+            }
+        }
         assert!(
             missing.is_empty(),
             "prompt assets named by the code but not embedded: {missing:?}"
