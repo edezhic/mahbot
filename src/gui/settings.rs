@@ -4,7 +4,6 @@
 //! settles (debounced text inputs, immediate toggles and pickers). Also manages
 //! workspaces, users, custom tools and custom roles, each with its modal dialogs.
 
-use crate::Role;
 use crate::Workspace;
 use crate::audio::output::Unplayable;
 use crate::config::CONFIG_KEY_VOICE_ENABLED;
@@ -23,7 +22,7 @@ use crate::users::telegram;
 use crate::util::model_state::ModelState;
 use crate::workspace::MAX_WORKSPACE_NOTES_CHARS;
 use crate::workspace_profile::MAX_CRITERIA_BYTES;
-use strum::{EnumCount, IntoEnumIterator};
+use strum::EnumCount;
 
 use iced::widget::Text;
 use iced::widget::text::IntoFragment;
@@ -414,6 +413,81 @@ pub enum SettingsMessage {
     TtsToggleResult(u64, Result<(), String>),
     /// Retry the synthesiser's model load after a failure.
     TtsRetryModels,
+}
+
+/// The three controls a workspace card offers under its folder address, in this order. Each is one
+/// icon and one lowercase word; the icons carry the meaning, so a hover names the surface in full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceControl {
+    Diagnostics,
+    Rules,
+    Profile,
+}
+
+impl WorkspaceControl {
+    const ALL: [Self; 3] = [Self::Diagnostics, Self::Rules, Self::Profile];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Diagnostics => "diagnostics",
+            Self::Rules => "rules",
+            Self::Profile => "profile",
+        }
+    }
+
+    /// What a hover reveals; the visible label stays the single word.
+    fn full_name(self) -> &'static str {
+        match self {
+            Self::Diagnostics => "Detected project commands",
+            Self::Rules => "Project rules",
+            Self::Profile => "Workspace profile",
+        }
+    }
+
+    fn icon(self) -> Text<'static, iced::Theme, iced::Renderer> {
+        match self {
+            Self::Diagnostics => theme::workspace_diagnostics_icon(),
+            Self::Rules => theme::workspace_rules_icon(),
+            Self::Profile => theme::workspace_profile_icon(),
+        }
+    }
+
+    fn message(self, workspace: &str) -> SettingsMessage {
+        let workspace = workspace.to_string();
+        SettingsMessage::WorkspaceMsg(match self {
+            Self::Diagnostics => workspaces::WorkspacesMessage::ShowDiagnostics(workspace),
+            Self::Rules => workspaces::WorkspacesMessage::OpenRules(workspace),
+            Self::Profile => workspaces::WorkspacesMessage::OpenProfile(workspace),
+        })
+    }
+
+    /// The card's second line: the three controls, one colour for icon and word alike.
+    fn row(workspace: &str) -> Element<'static, SettingsMessage> {
+        let mut controls = Row::new()
+            .spacing(theme::SPACE_4)
+            .align_y(Alignment::Center);
+        for control in Self::ALL {
+            controls = controls.push(widgets::icon_tooltip_button(
+                row![
+                    control
+                        .icon()
+                        .size(theme::TEXT_14)
+                        .color(theme::TEXT_SECONDARY),
+                    text(control.label())
+                        .size(theme::TEXT_14)
+                        .color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(theme::SPACE_4)
+                .align_y(Alignment::Center),
+                control.full_name(),
+                Some(control.message(workspace)),
+                button::DEFAULT_PADDING,
+                theme::button_text,
+                tooltip::Position::Top,
+            ));
+        }
+        controls.into()
+    }
 }
 
 /// Debounce for text inputs: persist once typing pauses this long, or at once on Enter.
@@ -1780,91 +1854,8 @@ impl SettingsState {
                         ]
                         .spacing(theme::SPACE_10)
                         .align_y(Alignment::Center),
-                        // Line 2 — per-role context icons, general context, Diag, Rules.
-                        {
-                            let mut left = Row::new()
-                                .spacing(theme::SPACE_4)
-                                .align_y(Alignment::Center);
-                            let mut role_btns = Row::new().spacing(theme::SPACE_2);
-                            for role in Role::iter()
-                                .filter(|r| crate::agent::role::role_info(r).has_discovery)
-                            {
-                                let name = role.as_str();
-                                let (color, _bg) = theme::role_badge_color_for(&role);
-                                role_btns = role_btns.push(widgets::icon_tooltip_button(
-                                    theme::role_icon(&role).size(theme::TEXT_14).color(color),
-                                    role.display_label(),
-                                    Some(SettingsMessage::WorkspaceMsg(
-                                        workspaces::WorkspacesMessage::ViewContext(
-                                            ws_item.name.clone(),
-                                            name.to_string(),
-                                        ),
-                                    )),
-                                    // Half the 10px horizontal pad so role icons sit closer.
-                                    [theme::PAD_5, theme::PAD_5],
-                                    theme::button_text,
-                                    tooltip::Position::Top,
-                                ));
-                            }
-                            left = left.push(role_btns);
-                            left = left.push(widgets::icon_tooltip_button(
-                                theme::general_context_icon()
-                                    .size(theme::TEXT_14)
-                                    .color(theme::ACCENT),
-                                "General context",
-                                Some(SettingsMessage::WorkspaceMsg(
-                                    workspaces::WorkspacesMessage::ViewGeneralContext(
-                                        ws_item.name.clone(),
-                                    ),
-                                )),
-                                button::DEFAULT_PADDING,
-                                theme::button_text,
-                                tooltip::Position::Top,
-                            ));
-                            left = left.push(widgets::icon_tooltip_button(
-                                theme::diagnostics_icon()
-                                    .size(theme::TEXT_14)
-                                    .color(theme::TEXT_PRIMARY),
-                                "Diagnostics commands",
-                                Some(SettingsMessage::WorkspaceMsg(
-                                    workspaces::WorkspacesMessage::ShowDiagnostics(
-                                        ws_item.name.clone(),
-                                    ),
-                                )),
-                                button::DEFAULT_PADDING,
-                                theme::button_text,
-                                tooltip::Position::Top,
-                            ));
-                            left = left.push(
-                                button(text("Rules").size(theme::TEXT_14).color(theme::TEXT_MUTED))
-                                    .padding(button::DEFAULT_PADDING)
-                                    .style(theme::button_text)
-                                    .on_press(SettingsMessage::WorkspaceMsg(
-                                        workspaces::WorkspacesMessage::OpenRules(
-                                            ws_item.name.clone(),
-                                        ),
-                                    )),
-                            );
-                            // Every row offers the profile, whatever its badge: a confirmed
-                            // workspace has no other way to its stages.
-                            left = left.push(
-                                button(
-                                    text("Profile")
-                                        .size(theme::TEXT_14)
-                                        .color(theme::TEXT_MUTED),
-                                )
-                                .padding(button::DEFAULT_PADDING)
-                                .style(theme::button_text)
-                                .on_press(
-                                    SettingsMessage::WorkspaceMsg(
-                                        workspaces::WorkspacesMessage::OpenProfile(
-                                            ws_item.name.clone(),
-                                        ),
-                                    ),
-                                ),
-                            );
-                            left
-                        },
+                        // Line 2 — the three controls, each one icon and one lowercase word.
+                        WorkspaceControl::row(&ws_item.name),
                     ]
                     .spacing(theme::SPACE_6),
                 )
@@ -2714,80 +2705,6 @@ impl SettingsState {
         .into()
     }
 
-    /// The read-only workspace context popup: one role's context or the general one, as markdown.
-    fn contexts_dialog<'a>(
-        context: &'a (
-            String,
-            workspaces::ContextKind,
-            Option<Vec<iced::widget::markdown::Item>>,
-        ),
-        error: Option<&'a str>,
-    ) -> Element<'a, SettingsMessage> {
-        let (ws_name, kind, md_items) = context;
-
-        let scope = match kind {
-            workspaces::ContextKind::Role(role) => format!("{role} context"),
-            workspaces::ContextKind::General => "General context".to_string(),
-        };
-
-        let body: Element<'_, SettingsMessage> = match md_items {
-            None => container(widgets::loading_text())
-                .width(Length::Fill)
-                .into(),
-            Some(items) => {
-                let mut view_col = column![];
-
-                if let Some(err) = error {
-                    view_col = view_col.push(widgets::error_banner(err));
-                    view_col = view_col.push(Space::new().height(8));
-                }
-
-                if items.is_empty() {
-                    view_col = view_col.push(
-                        text("Not yet discovered")
-                            .size(theme::TEXT_13)
-                            .color(theme::TEXT_MUTED),
-                    );
-                } else {
-                    let md: Element<'_, SettingsMessage> =
-                        super::selectable::markdown::view(items, theme::markdown_settings()).map(
-                            |url| {
-                                SettingsMessage::WorkspaceMsg(
-                                    workspaces::WorkspacesMessage::LinkClicked(url),
-                                )
-                            },
-                        );
-                    view_col = view_col.push(
-                        container(widgets::vscroll_sized(md, Length::Fill, Length::Shrink))
-                            .padding([theme::PAD_4, 0.0])
-                            .height(Length::Fixed(300.0))
-                            .style(|_| {
-                                theme::container_style(theme::BG_BASE, 4.0, 1.0, theme::BORDER)
-                            }),
-                    );
-                }
-
-                view_col.spacing(theme::SPACE_4).into()
-            }
-        };
-
-        dialog::dialog_shell(
-            column![
-                dialog::dialog_title_row(
-                    dialog::dialog_title(format!("{scope}: {ws_name}")),
-                    SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::ContextsClose),
-                ),
-                Space::new().height(16),
-                body,
-            ]
-            .spacing(theme::SPACE_4)
-            .width(Length::Fill),
-            620.0,
-            24.0,
-        )
-        .into()
-    }
-
     /// The workspace profile popup: one block per stage — what runs it, the picker that changes it,
     /// and for verification's roles the list in force beside the owner's own criteria. A document
     /// this build cannot read shows its error and the whole-profile reset alone. A refusal is
@@ -3006,12 +2923,6 @@ impl SettingsState {
             widgets::modal_backdrop(
                 Self::rules_dialog(rules),
                 SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::RulesDismiss),
-                0.5,
-            )
-        } else if let Some(context) = self.workspaces_state.context_view.as_ref() {
-            widgets::modal_backdrop(
-                Self::contexts_dialog(context, self.workspaces_state.context_view_error.as_deref()),
-                SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::ContextsClose),
                 0.5,
             )
         } else if let Some(ref diag_ws_name) = self.workspaces_state.diagnostics_modal {
@@ -4519,6 +4430,35 @@ fn modal_dialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The workspace card's control row is exactly the three named words, in order, and each one
+    /// opens the surface it names.
+    #[test]
+    fn the_workspace_card_offers_only_diagnostics_rules_and_profile() {
+        assert_eq!(
+            WorkspaceControl::ALL.map(WorkspaceControl::label),
+            ["diagnostics", "rules", "profile"]
+        );
+
+        for control in WorkspaceControl::ALL {
+            let opened = match control.message("ws") {
+                SettingsMessage::WorkspaceMsg(msg) => msg,
+                other => panic!("{control:?} must open a workspace surface, got {other:?}"),
+            };
+            let name = match (control, opened) {
+                (
+                    WorkspaceControl::Diagnostics,
+                    workspaces::WorkspacesMessage::ShowDiagnostics(name),
+                )
+                | (WorkspaceControl::Rules, workspaces::WorkspacesMessage::OpenRules(name))
+                | (WorkspaceControl::Profile, workspaces::WorkspacesMessage::OpenProfile(name)) => {
+                    name
+                }
+                (control, opened) => panic!("{control:?} opened the wrong surface: {opened:?}"),
+            };
+            assert_eq!(name, "ws");
+        }
+    }
 
     /// The speech row's one precedence rule: an off switch claims nothing, a machine that cannot
     /// play outranks whatever the engine is doing, and a failed load keeps its retry with the

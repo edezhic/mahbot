@@ -140,16 +140,28 @@ pub fn role_icon(role: &crate::Role) -> iced::widget::Text<'static, iced::Theme,
     }
 }
 
-/// Returns the Lucide icon widget for the workspace GENERAL context (the discovery-produced
-/// summary for non-role LLM calls).
+/// The ticket-comment author badge for the diagnostics stage.
 #[must_use]
-pub fn general_context_icon() -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
-    lucide::book_open_text()
+fn diagnostics_badge_icon() -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
+    lucide::stethoscope()
 }
 
+/// The commands the project runs: the workspace card's `diagnostics` control.
 #[must_use]
-pub fn diagnostics_icon() -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
-    lucide::stethoscope()
+pub fn workspace_diagnostics_icon() -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
+    lucide::square_terminal()
+}
+
+/// A written list of instructions: the workspace card's `rules` control.
+#[must_use]
+pub fn workspace_rules_icon() -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
+    lucide::scroll_text()
+}
+
+/// Who staffs the pipeline's stages: the workspace card's `profile` control.
+#[must_use]
+pub fn workspace_profile_icon() -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
+    lucide::users_round()
 }
 
 /// The chat-style role icon and its badge foreground color for a ticket-comment author label, or
@@ -178,7 +190,7 @@ pub fn comment_author_icon(
         "manager" => Some(icon_for(crate::Role::Manager)),
         "sanitation" => Some(icon_for(crate::Role::Sanitation)),
         "assistant" => Some(icon_for(crate::Role::Assistant)),
-        "diagnostics" => Some((diagnostics_icon(), TEXT_PRIMARY)),
+        "diagnostics" => Some((diagnostics_badge_icon(), TEXT_PRIMARY)),
         _ => None,
     }
 }

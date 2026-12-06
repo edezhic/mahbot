@@ -475,10 +475,9 @@ impl Message {
         match self {
             Message::Board(board::BoardMessage::LinkClicked(url))
             | Message::Sessions(sessions::SessionsMessage::LinkClicked(url))
-            | Message::ProviderPicker(provider_picker::Message::LinkClicked(url))
-            | Message::Settings(settings::SettingsMessage::WorkspaceMsg(
-                workspaces::WorkspacesMessage::LinkClicked(url),
-            )) => Some(url.as_str()),
+            | Message::ProviderPicker(provider_picker::Message::LinkClicked(url)) => {
+                Some(url.as_str())
+            }
             _ => None,
         }
     }

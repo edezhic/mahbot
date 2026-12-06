@@ -5,7 +5,6 @@ use crate::workspace::truncate_workspace_notes;
 use crate::workspace_profile::{BUILTIN, Edit, NONE, Profile, Runs, Slot, SlotRole, Staffing};
 
 use iced::Task;
-use iced::widget::markdown;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -14,7 +13,7 @@ use super::editor_widget::EditorAction;
 use super::widgets::PickOption;
 
 #[derive(Debug, Clone)]
-#[expect(private_interfaces)] // ContextKind is deliberately pub(crate) (see gui/mod.rs Message)
+#[expect(private_interfaces)] // ProfileLoaded is deliberately pub(crate) (see gui/mod.rs Message)
 pub enum WorkspacesMessage {
     DeleteWorkspace(String),
     ConfirmDelete(String),
@@ -22,17 +21,6 @@ pub enum WorkspacesMessage {
     DeleteResult(Result<(String, Option<String>), String>),
     Reanalyze(String),
     ReanalyzeResult(Result<(), String>),
-
-    /// User clicked a role icon to view per-agent context (read-only markdown).
-    ViewContext(String, String), // workspace_name, role
-
-    /// User clicked the general-context icon to view the workspace's non-role context (read-only
-    /// markdown).
-    ViewGeneralContext(String), // workspace_name
-
-    ContextViewed(String, ContextKind, Result<Option<String>, String>), // ws_name, kind, result
-
-    LinkClicked(String),
 
     ShowDiagnostics(String),
 
@@ -55,7 +43,6 @@ pub enum WorkspacesMessage {
     RulesDiscard,
     /// Escape or a click outside the popup: close it only when nothing is unsaved.
     RulesDismiss,
-    ContextsClose,
 
     /// Open the profile popup for a workspace. Its backdrop covers the page, so it is the only
     /// surface reachable until it closes.
@@ -79,12 +66,6 @@ pub enum WorkspacesMessage {
     ProfileDismiss,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ContextKind {
-    Role(String),
-    General,
-}
-
 pub struct WorkspacesState {
     pub(crate) workspaces: Vec<Workspace>,
     /// Each workspace's profile state, resolved when the list is synced: parsing the stored
@@ -92,11 +73,6 @@ pub struct WorkspacesState {
     pub(crate) profile_states: HashMap<String, crate::workspace_profile::ProfileState>,
     pub(crate) load_state: super::common::AsyncLoadState,
     pub(crate) delete_target: Option<String>,
-
-    /// Read-only context view modal: (workspace_name, context kind, parsed_markdown_items). `None`
-    /// while the modal is not open, `Some` with `None` items while loading.
-    pub(crate) context_view: Option<(String, ContextKind, Option<Vec<markdown::Item>>)>,
-    pub(crate) context_view_error: Option<String>,
 
     pub(crate) diagnostics_modal: Option<String>,
     pub(crate) diagnostics_edit_buffers:
@@ -454,8 +430,6 @@ impl WorkspacesState {
             profile_states: HashMap::new(),
             load_state: super::common::AsyncLoadState::new(),
             delete_target: None,
-            context_view: None,
-            context_view_error: None,
             diagnostics_modal: None,
             diagnostics_edit_buffers: HashMap::new(),
             diagnostics_busy: false,
@@ -515,76 +489,6 @@ impl WorkspacesState {
             WorkspacesMessage::ReanalyzeResult(Err(e)) => {
                 self.load_state.fail(e.clone());
                 Task::done(WorkspacesMessage::Toast(super::ToastMessage::Error(e)))
-            }
-            WorkspacesMessage::ViewContext(ws_name, role) => {
-                self.context_view = Some((ws_name.clone(), ContextKind::Role(role.clone()), None));
-                self.context_view_error = None;
-                let ws_name2 = ws_name.clone();
-                let role2 = role.clone();
-                Task::perform(
-                    async move {
-                        let content = crate::workspace::store()
-                            .get_context(&ws_name, &role)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok::<_, String>((ws_name, role, content))
-                    },
-                    move |res| match res {
-                        Ok((name, role, content)) => WorkspacesMessage::ContextViewed(
-                            name,
-                            ContextKind::Role(role),
-                            Ok(content),
-                        ),
-                        Err(e) => WorkspacesMessage::ContextViewed(
-                            ws_name2,
-                            ContextKind::Role(role2),
-                            Err(e),
-                        ),
-                    },
-                )
-            }
-            WorkspacesMessage::ViewGeneralContext(ws_name) => {
-                self.context_view = Some((ws_name.clone(), ContextKind::General, None));
-                self.context_view_error = None;
-                let ws_name2 = ws_name.clone();
-                Task::perform(
-                    async move {
-                        let content = crate::workspace::store()
-                            .get_general_context(&ws_name)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok::<_, String>((ws_name, content))
-                    },
-                    move |res| match res {
-                        Ok((name, content)) => WorkspacesMessage::ContextViewed(
-                            name,
-                            ContextKind::General,
-                            Ok(content),
-                        ),
-                        Err(e) => {
-                            WorkspacesMessage::ContextViewed(ws_name2, ContextKind::General, Err(e))
-                        }
-                    },
-                )
-            }
-            WorkspacesMessage::ContextViewed(ws_name, kind, result) => {
-                // A fetch that lands after the popup was dismissed has nowhere to go: reopening it
-                // would undo the dismissal.
-                if self.context_view.is_none() {
-                    return Task::none();
-                }
-                let items = match &result {
-                    Ok(Some(content)) => markdown::parse(content).collect(),
-                    Ok(None) | Err(_) => Vec::new(),
-                };
-                self.context_view_error = result.err();
-                self.context_view = Some((ws_name, kind, Some(items)));
-                Task::none()
-            }
-            WorkspacesMessage::LinkClicked(_url) => {
-                // Handled by the Dashboard (mod.rs) which intercepts this variant to call
-                // open_url() before forwarding to update().
-                Task::none()
             }
             WorkspacesMessage::ShowDiagnostics(name) => {
                 self.diagnostics_modal = Some(name.clone());
@@ -764,12 +668,6 @@ impl WorkspacesState {
             // Escape and a click outside are not ways out of unsaved text: only Save and the corner
             // cross are.
             WorkspacesMessage::RulesDismiss => self.dismiss_rules(),
-            WorkspacesMessage::ContextsClose => {
-                self.context_view = None;
-                self.context_view_error = None;
-                Task::none()
-            }
-
             WorkspacesMessage::OpenProfile(workspace) => {
                 self.pending_profile = Some(workspace.clone());
                 let asked = workspace.clone();
@@ -900,10 +798,6 @@ impl WorkspacesState {
                     self.dismiss_profile()
                 } else if self.rules_editor.is_some() {
                     self.dismiss_rules()
-                } else if self.context_view.is_some() {
-                    self.context_view = None;
-                    self.context_view_error = None;
-                    Task::none()
                 } else if self.diagnostics_modal.is_some() {
                     self.diagnostics_modal = None;
                     self.diagnostics_edit_buffers.clear();
