@@ -685,7 +685,6 @@ fn is_worker_branch(agent_id: &str) -> bool {
 mod tests {
     use super::super::BatchMetadata;
     use super::*;
-    use crate::Tool;
 
     /// A custom branch with no role record (or a session that never recorded one) has no prompt and
     /// no tool set: `attempt_recovery` abandons it rather than spending retry budget on a turn that
@@ -1334,24 +1333,23 @@ mod tests {
     // the serial_test keys for the globals it touches (`provider` for the fake provider,
     // `drain` for the shutdown drain flag).
 
-    /// Seed a direct session whose tail is a dangling emission-time analyze tool-call frame
-    /// plus the caller-owned launched durable job, checkpointed as if a prior run completed the
-    /// analyst round; returns the `job_id`. Shared scaffolding for the e2e/live/paused recovery
-    /// tests: it persists the frame and context, backdates `last_activity` past the grace
-    /// period, drives the sync analyze dispatch under a drain (leaving the job `launched` with
-    /// the call result-less), then checkpoints the roster outcomes as the durable resume input.
-    #[expect(clippy::too_many_lines)] // deliberate: seeding the durable-job state is one cohesive fixture
+    /// Seed a direct session whose tail is a dangling emission-time worker tool-call frame plus
+    /// the caller-owned launched durable job, checkpointed as if a prior run completed the worker
+    /// round; returns the `job_id`. Shared scaffolding for the e2e/live/paused recovery tests: it
+    /// persists the frame and context, backdates `last_activity` past the grace period, drives the
+    /// sync `send` worker dispatch under a drain (leaving the job `launched` with the call
+    /// result-less), then checkpoints the roster outcome as the durable resume input.
     async fn seed_dangling_durable_session(agent_id: &str, ws: &crate::Workspace) -> String {
         let conn = &crate::session::store().conn;
 
-        // Emission-time frame: the caller's session durably records the analyze
+        // Emission-time frame: the caller's session durably records the worker
         // call BEFORE the drain-cut execution leaves its result absent.
         let frame = crate::providers::reasoning::assistant_replay_payload(
             Some(""),
             &[crate::ToolCall {
-                id: "call_analyze_e2e".to_string(),
-                name: "analyze".to_string(),
-                arguments: serde_json::json!({"message": "analyze this"}),
+                id: "call_worker_e2e".to_string(),
+                name: "send".to_string(),
+                arguments: serde_json::json!({"message": "do the work", "addressee": "worker"}),
             }],
             None,
         )
@@ -1360,7 +1358,7 @@ mod tests {
             .append_messages(
                 agent_id,
                 &[
-                    crate::ChatMessage::user("run the analysis"),
+                    crate::ChatMessage::user("do the work"),
                     crate::ChatMessage::assistant(frame),
                 ],
                 false,
@@ -1378,21 +1376,18 @@ mod tests {
         .await
         .unwrap();
 
-        // Drive the sync analyze dispatch under the caller's task-local pin with
+        // Drive the sync worker dispatch under the caller's task-local pin with
         // an active drain: it leaves the durable job launched (DrainCut).
         let _drain = crate::util::test::DrainGuard::begin();
-        let tool = crate::tools::analyze::AnalyzeTool::new(
-            crate::tools::analyze::DispatchMode::Sync,
-            crate::Role::Engineer,
-        );
         let res = crate::agent::CURRENT_TOOL_AGENT_ID
             .scope(Some(agent_id.to_string()), async {
-                tool.execute(ws, serde_json::json!({"message": "analyze this"}))
+                crate::tools::SyncDurableCore::Worker
+                    .run_sync_dispatch(ws, "do the work", crate::Role::Engineer)
                     .await
             })
             .await;
         crate::shutdown::drain_clear();
-        let err = res.expect_err("drain must cut the sync analyze dispatch");
+        let err = res.expect_err("drain must cut the sync worker dispatch");
         assert!(
             err.downcast_ref::<crate::tools::CallSuspended>().is_some(),
             "CallSuspended carrier expected: {err:#}"
@@ -1401,12 +1396,16 @@ mod tests {
         // The frame row is persisted, NO tool-result row, job launched caller-owned.
         let jobs = conn
             .query(
-                "SELECT id, status, caller_agent_id FROM jobs WHERE caller_agent_id = ?1 AND kind = 'analyze'",
+                &format!(
+                    "SELECT id, status, caller_agent_id FROM jobs WHERE caller_agent_id = ?1 AND \
+                     kind = '{}'",
+                    crate::jobs::IMPLEMENT_KIND
+                ),
                 crate::db::params![agent_id],
             )
             .await
             .unwrap();
-        assert_eq!(jobs.len(), 1, "one launched analyze job");
+        assert_eq!(jobs.len(), 1, "one launched worker job");
         assert_eq!(jobs[0].get::<String>(1).unwrap(), "launched");
         assert_eq!(
             jobs[0].get::<String>(2).unwrap(),
@@ -1431,33 +1430,26 @@ mod tests {
             "frame persisted with NO tool-result row: {roles:?}"
         );
 
-        // Simulate the durable checkpoint: exactly one analyst slot reconstructed
-        // as Done (its outcome) while the other slots produced no valid response.
+        // Simulate the durable checkpoint: the worker slot reconstructed as Done with its
+        // outcome, so the resume is LLM-free.
         let roster = crate::jobs::list_agents_for_job(conn, &job_id)
             .await
             .unwrap();
-        assert!(
-            roster.len() >= 2,
-            "analyze round spawns multiple analysts: {}",
-            roster.len()
-        );
-        for (i, row) in roster.iter().enumerate() {
-            let outcome = if i == 0 { "ANALYST_RAW" } else { "" };
-            crate::jobs::write_agent_outcome(
-                conn,
-                &job_id,
-                &row.agent_id,
-                crate::outcome::Outcome::Done,
-                Some(outcome),
-            )
-            .await
-            .unwrap();
-        }
+        assert_eq!(roster.len(), 1, "a worker round spawns one worker");
+        crate::jobs::write_agent_outcome(
+            conn,
+            &job_id,
+            &roster[0].agent_id,
+            crate::outcome::Outcome::Done,
+            Some("WORKER_RAW"),
+        )
+        .await
+        .unwrap();
 
         job_id
     }
 
-    /// Full poller e2e: a dangling emission-time analyze frame (drain-cut mid-tool-round) is
+    /// Full poller e2e: a dangling emission-time worker frame (drain-cut mid-tool-round) is
     /// classified as a recovery candidate, the recovery re-run routes a RecoveryRetry, the
     /// consumer's universal `complete_pending_tool_calls` resumes the durable job LLM-free, and
     /// only then does the recovery round call the model once — asserted to exactly one
@@ -1535,9 +1527,9 @@ mod tests {
         assert_eq!(tool_row.get::<String>(0).unwrap(), "tool");
         let payload: crate::ToolResultPayload =
             serde_json::from_str(&tool_row.get::<String>(1).unwrap()).unwrap();
-        assert_eq!(payload.tool_call_id, "call_analyze_e2e");
+        assert_eq!(payload.tool_call_id, "call_worker_e2e");
         assert!(
-            payload.content.contains("ANALYST_RAW"),
+            payload.content.contains("WORKER_RAW"),
             "checkpointed outcome recorded: {}",
             payload.content
         );

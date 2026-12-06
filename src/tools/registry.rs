@@ -21,7 +21,6 @@ use crate::Role;
 use crate::Tool;
 use crate::util::UnwrapPoison;
 
-use super::analyze::DispatchMode;
 use super::path::PathAccess;
 use super::shell::ShellMode;
 use super::{
@@ -57,15 +56,15 @@ pub enum ToolGrant {
     PathWorkspace,
     /// `read` under the general allowlist (the pipeline roles).
     PathAllowlisted,
-    /// `analyze` for the Engineer: synchronous, quick only.
-    AnalyzeSyncEngineer,
-    /// `analyze` for the Maintainer: synchronous, quick only.
-    AnalyzeSyncMaintainer,
-    /// `analyze` for the Manager: asynchronous, quick only.
-    AnalyzeAsyncManager,
-    /// `analyze` for the admin's Assistant: asynchronous, both depths, `place`.
+    /// `analyze` for the Engineer: quick only, no cancel action.
+    AnalyzeEngineer,
+    /// `analyze` for the Maintainer: quick only, no cancel action.
+    AnalyzeMaintainer,
+    /// `analyze` for the Manager: quick only, cancellable.
+    AnalyzeManager,
+    /// `analyze` for the admin's Assistant: both depths, `place`, cancellable.
     AnalyzeAdmin,
-    /// `analyze` for a guest's Assistant: asynchronous, quick only.
+    /// `analyze` for a guest's Assistant: quick only, cancellable.
     AnalyzeGuest,
     /// `send` for the Engineer: synchronous, the worker only.
     SendEngineer,
@@ -198,11 +197,11 @@ pub(crate) fn path_access(grant: ToolGrant) -> PathAccess {
 
 fn build_analyze(grant: ToolGrant) -> Box<dyn Tool> {
     let tool = match grant {
-        ToolGrant::AnalyzeSyncEngineer => AnalyzeTool::new(DispatchMode::Sync, Role::Engineer),
-        ToolGrant::AnalyzeSyncMaintainer => AnalyzeTool::new(DispatchMode::Sync, Role::Maintainer),
-        ToolGrant::AnalyzeAsyncManager => AnalyzeTool::new(DispatchMode::Async, Role::Manager),
-        ToolGrant::AnalyzeAdmin => AnalyzeTool::admin(Role::Assistant),
-        _ => AnalyzeTool::new(DispatchMode::Async, Role::Assistant),
+        ToolGrant::AnalyzeEngineer => AnalyzeTool::engineer(),
+        ToolGrant::AnalyzeMaintainer => AnalyzeTool::maintainer(),
+        ToolGrant::AnalyzeManager => AnalyzeTool::manager(),
+        ToolGrant::AnalyzeAdmin => AnalyzeTool::admin(),
+        _ => AnalyzeTool::guest(),
     };
     Box::new(tool)
 }

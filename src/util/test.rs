@@ -1395,6 +1395,26 @@ pub(crate) async fn record_row(id: &str) -> Option<(String, Option<String>)> {
         .expect("read the record row")
 }
 
+/// Whether a `jobs` row stands under `id`.
+pub(crate) async fn job_row_exists(id: &str) -> bool {
+    !crate::session::store()
+        .conn
+        .query("SELECT id FROM jobs WHERE id = ?1", db::params![id])
+        .await
+        .expect("read the job rows")
+        .is_empty()
+}
+
+/// Whether a `pending_jobs` row stands under `id`.
+pub(crate) async fn pending_row_exists(id: &str) -> bool {
+    !crate::session::store()
+        .conn
+        .query("SELECT id FROM pending_jobs WHERE id = ?1", db::params![id])
+        .await
+        .expect("read the outbox")
+        .is_empty()
+}
+
 /// Make `dir` a repository git answers for, with no commit of its own — for the
 /// nested repositories a test builds inside a folder it created itself.
 ///

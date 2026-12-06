@@ -212,9 +212,7 @@ mod tests {
                 crate::Role::Assistant,
                 &[],
                 &SpawnChild::Research,
-                None,
-                None,
-                None,
+                crate::jobs::Dispatch::default(),
             )
             .await
             .unwrap();
@@ -256,9 +254,7 @@ mod tests {
                 crate::Role::Sanitation,
                 &[],
                 &SpawnChild::ResearchCleanup,
-                None,
-                None,
-                None,
+                crate::jobs::Dispatch::default(),
             )
             .await
             .unwrap();
@@ -534,13 +530,11 @@ mod tests {
             crate::Role::Assistant,
             &[],
             &crate::jobs::SpawnChild::Research,
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         .unwrap();
-        let _guard = crate::stop::register(job_id, None);
+        let _guard = crate::stop::register(job_id);
         crate::stop::fire(job_id);
         let envelope = crate::jobs::complete_durable_job(
             job_id,
@@ -550,6 +544,7 @@ mod tests {
             "caller-user",
             "telegram",
             &ws.name,
+            None,
             None,
         )
         .await;
@@ -580,8 +575,8 @@ mod tests {
             "job row survives the rollback — the sweep deletes it"
         );
         assert!(
-            envelope.pending_job_id.is_some(),
-            "the caller gate (is_cancelled) decides routing"
+            envelope.pending_job_id.is_none(),
+            "the envelope records that nothing was queued"
         );
     }
 }

@@ -2,10 +2,9 @@
 //! analysis rounds, named by the job id its acknowledgement carried, and durably discards its
 //! result. The cancel-signal registry lives in [`crate::stop`].
 //!
-//! Ownership: a round is the caller's while its `jobs` row (or, before that row is written, its
-//! in-process cancel-signal entry) does, or while its produced result waits in `pending_jobs`.
-//! Anything else — a delivered, an already-cancelled and a never-dispatched id alike — is
-//! answered as nothing of the caller's by that name.
+//! Ownership: a round is the caller's while its `jobs` row does, or while its produced result waits
+//! in `pending_jobs`. Anything else — a delivered, an already-cancelled and a never-dispatched id
+//! alike — is answered as nothing of the caller's by that name.
 //!
 //! The stop is durable because the round's OWN rows are deleted, never merely signalled: a
 //! surviving `kind='analyze'` row would be resumed at the next start and a surviving
@@ -21,9 +20,8 @@
 //! Only this round's own id is deleted (never by target), its agents stop as a group via
 //! [`ParentKey::AnalyzeRound`], and its sessions are left as a completed round's are. A `deep`
 //! investigation, a worker round, another agent's round and an id that names nothing are refused
-//! by the `kind = 'analyze'` filter and left alone. A repeat cancel of a still-unwinding round
-//! answers as stopped again while its invocation is registered — except a round resumed at boot,
-//! whose entry records no dispatching session.
+//! by the `kind = 'analyze'` filter and left alone. A repeat cancel of a round that is already gone
+//! answers as nothing of the caller's.
 
 use crate::agent::message_router::MessageKind;
 use crate::agent::registry::ParentKey;
@@ -90,7 +88,7 @@ fn not_discarded(job_id: &str) -> anyhow::Error {
 }
 
 /// Find the caller's round in the durable state, in the order that state decides: the live `jobs`
-/// row, then a queued result, then the in-process entry.
+/// row, then a queued result.
 async fn locate(
     conn: &Connection,
     job_id: &str,
@@ -100,20 +98,14 @@ async fn locate(
     if let Some(round) = crate::jobs::analyze_round_owned_by(conn, job_id, caller).await? {
         return Ok(Some((Cancelled::Stopped, round.exec_dir)));
     }
-    if let Some(envelope) = crate::jobs::pending_envelope(conn, job_id).await? {
+    if let Some((envelope, target)) = crate::jobs::pending_envelope(conn, job_id).await? {
         // A queued analyze result addressed to the caller: its round is over and the result was
         // never delivered.
-        if envelope.kind == MessageKind::AnalyzeToolResult
-            && crate::jobs::envelope_target(&envelope) == caller
-        {
+        if envelope.kind == MessageKind::AnalyzeToolResult && target == caller {
             return Ok(Some((Cancelled::Discarded, None)));
         }
     }
-    // A round whose row is not written yet, or whose row this very cancel just removed.
-    Ok(
-        (crate::stop::registered_caller(job_id).as_deref() == Some(caller))
-            .then_some((Cancelled::Stopped, None)),
-    )
+    Ok(None)
 }
 
 /// The cancel action's answer to its caller — one plain line per outcome.

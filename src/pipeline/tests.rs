@@ -512,9 +512,7 @@ async fn phase_job_is_unique_and_terminalizes() {
             phase,
             ticket_id: ticket_id.clone(),
         },
-        None,
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .unwrap();
@@ -533,9 +531,7 @@ async fn phase_job_is_unique_and_terminalizes() {
             phase,
             ticket_id: ticket_id.clone(),
         },
-        None,
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .expect_err("duplicate phase job must be rejected by the unique index");
@@ -750,9 +746,7 @@ async fn bounce_once(ws: &Workspace, bounce_count: i64) -> Ticket {
             phase: TicketPhase::Verification,
             ticket_id: id.clone(),
         },
-        None,
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .unwrap();
@@ -805,9 +799,7 @@ async fn bounce_to_development_returns_ticket_without_tripping() {
             phase: TicketPhase::Verification,
             ticket_id: id.clone(),
         },
-        None,
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .unwrap();
@@ -867,9 +859,7 @@ async fn bounce_breaker_trips_to_failed() {
             phase: TicketPhase::Verification,
             ticket_id: id.clone(),
         },
-        None,
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .unwrap();
@@ -948,9 +938,7 @@ async fn reset_phase_attempt_destroys_attempt_and_pauses() {
             phase: TicketPhase::InDevelopment,
             ticket_id: id.clone(),
         },
-        None,
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .unwrap();
@@ -1017,9 +1005,7 @@ async fn reset_phase_attempt_analysis_does_not_pause() {
             phase: TicketPhase::Analysis,
             ticket_id: id.clone(),
         },
-        None,
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .unwrap();
@@ -1304,9 +1290,7 @@ async fn spawn_phase_job(
             phase,
             ticket_id: ticket_id.to_string(),
         },
-        None,
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .unwrap();
@@ -3304,12 +3288,13 @@ async fn a_round_dispatched_onto_a_paused_workspace_stops_before_it_runs() {
 }
 
 /// (i) A stage re-drive whose session carries a dangling analyze call runs the universal
-/// resume-completion step BEFORE the engineer's model round: the owned analyze job (Done roster) is
-/// terminalized, its consolidated result settles contiguously after the frame, and only then does
-/// the engineer LLM round proceed (the Done-slot replay adds zero LLM calls).
+/// resume-completion step BEFORE the engineer's model round: `analyze` is acknowledged only after
+/// its round is durable, so a call left dangling was never acknowledged — it is settled with a note
+/// and never dispatched a second time, the round it started keeps its own row (its result arrives
+/// in a later turn), and only then does the engineer's LLM round proceed.
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
-async fn stage_re_drive_completes_dangling_calls_before_model_round() {
+async fn stage_re_drive_settles_a_dangling_analyze_call_before_model_round() {
     let _guard = STORE_LOCK.lock().await;
     init_management_test_stores().await;
     let store = crate::pipeline::board::store();
@@ -3368,9 +3353,7 @@ async fn stage_re_drive_completes_dangling_calls_before_model_round() {
             task: "stage analysis".to_string(),
         }],
         &crate::jobs::SpawnChild::Analyze,
-        Some(&pin),
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .unwrap();
@@ -3398,8 +3381,9 @@ async fn stage_re_drive_completes_dangling_calls_before_model_round() {
     )
     .await;
 
-    // The dangling analyze job was terminalized by the completion (before the engineer's model
-    // round).
+    // The dangling analyze call was settled with its note by the completion (before the engineer's
+    // model round), and the round it started keeps its row: that row is the round's own record,
+    // whose result arrives in a later turn.
     let jobs = conn
         .query(
             "SELECT id FROM jobs WHERE id = ?1",
@@ -3407,9 +3391,10 @@ async fn stage_re_drive_completes_dangling_calls_before_model_round() {
         )
         .await
         .unwrap();
-    assert!(
-        jobs.is_empty(),
-        "the dangling analyze job must be terminalized"
+    assert_eq!(
+        jobs.len(),
+        1,
+        "the running round's row is left to the round that delivers its result"
     );
 
     // The stage session carries the settled tool result contiguous after the frame, then the
@@ -3430,11 +3415,17 @@ async fn stage_re_drive_completes_dangling_calls_before_model_round() {
     let payload: crate::ToolResultPayload =
         serde_json::from_str(&rows[2].get::<String>(2).unwrap()).unwrap();
     assert_eq!(payload.tool_call_id, "call_stage_analyze");
-    assert_eq!(payload.content, "STAGE_RESULT");
+    assert!(
+        payload
+            .content
+            .contains("interrupted before it was acknowledged"),
+        "the unacknowledged call is settled with a note, not with a round's result: {}",
+        payload.content
+    );
 
     // The engineer's model round proceeded AFTER the settle — its first request already carries the
-    // settled tool result, and the Done-slot replay added zero LLM calls (exactly the engineer
-    // answer + summary extraction ran).
+    // settled note, and settling it added no LLM call (exactly the engineer answer + summary
+    // extraction ran).
     let messages = fake.request_messages.lock().unwrap();
     assert_eq!(
         messages.len(),
@@ -3442,8 +3433,8 @@ async fn stage_re_drive_completes_dangling_calls_before_model_round() {
         "engineer round made exactly two LLM calls"
     );
     assert!(
-        messages[0].contains("STAGE_RESULT"),
-        "the engineer's first model round sees the settled result"
+        messages[0].contains("interrupted before it was acknowledged"),
+        "the engineer's first model round sees the settled note"
     );
 }
 

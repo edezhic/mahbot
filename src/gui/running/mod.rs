@@ -238,7 +238,7 @@ fn parent_group_kind(parent: &ParentKey) -> GroupKind {
 ///
 /// Group identity is (kind, key) plus — for tickets/analyze rounds/singletons — the workspace:
 /// ticket ids embed the workspace name and analyze-round keys are scoped to one, so the extra
-/// component closes any cross-workspace collision (two concurrent sync analyze rounds drawing
+/// component closes any cross-workspace collision (two concurrent analyze rounds drawing
 /// the same short NanoID suffix).
 ///
 /// Research, branch-launch and chain groups are matched on (kind, key) alone, because a

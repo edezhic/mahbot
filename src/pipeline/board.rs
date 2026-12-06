@@ -1234,16 +1234,21 @@ impl BoardStore {
             });
         }
         crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(ticket_id);
-        // A terminal transition (Done/Cancelled/Failed) completes the ticket's phase jobs
-        // (idempotent; no-op when it has none), so a manual Done/Cancelled does not leave a
-        // lingering 'launched' phase job. The pipeline path completes them at its own Done handoff
-        // functions, so this only fires for external/manual callers.
+        // A move ends the ticket's stages. A terminal transition (Done/Cancelled/Failed) completes
+        // the ticket's phase jobs (idempotent; no-op when it has none), so a manual Done/Cancelled
+        // does not leave a lingering 'launched' phase job — the pipeline path completes them at its
+        // own Done handoff functions, so this only fires for external/manual callers. Any move also
+        // drops what a stage that ended with no live observer left behind: a wait suspended by a
+        // pause keeps its rounds and its queued result, and a later run of the same session would
+        // consume them as fresh findings.
         // Guard on the session store being initialized: this is the MANUAL path, and some
         // board-only contexts (tests) never open the session DB.
-        if target_phase.is_terminal()
-            && let Some(session) = crate::session::SESSIONS.get()
-        {
-            let _ = crate::jobs::complete_ticket_phase_jobs(&session.conn, ticket_id).await;
+        if let Some(session) = crate::session::SESSIONS.get() {
+            if target_phase.is_terminal() {
+                let _ = crate::jobs::complete_ticket_phase_jobs(&session.conn, ticket_id).await;
+            } else if let Err(e) = crate::jobs::end_ticket_stages(&session.conn, ticket_id).await {
+                warn!(ticket = %ticket_id, error = %e, "Failed to end a moved ticket's stages");
+            }
         }
         Ok(())
     }

@@ -1,15 +1,17 @@
 //! AnalyzeTool — dispatches a batch of parallel analysts at `quick` (one round)
 //! or `deep` (the multi-round investigation, [`super::research`]).
 //!
-//! Dispatch-only: analysts are read-only research agents, never mutation-capable.
+//! Dispatch-only and always asynchronous: analysts are read-only research agents, never
+//! mutation-capable, and every call returns an acknowledgement while its result arrives later as
+//! an `<analyze-tool-result>` message in the dispatching session. A session that waits for the
+//! rounds it started (a ticket stage, the maintainer) holds its answer until they arrive.
+//!
 //! The cancel action dispatches nothing — it deletes the named round's own rows.
 //! A holder with both depths declares the `depth` choice; one with a fixed depth
-//! does not. Holders: the Engineer, Manager and Maintainer run `quick` (sync for
-//! the Engineer/Maintainer, async for the Manager); a guest Assistant runs `quick`
-//! async; the admin Assistant runs both depths async and alone accepts an optional
-//! `place` (a managed workspace name or an absolute path) for `quick`, moving the
-//! round's execution root for that call only — `deep` ignores it. Argument
-//! mechanics and refusals live in [`super::delegation`].
+//! does not. Holders: the Engineer, Manager and Maintainer run `quick`; a guest Assistant runs
+//! `quick`; the admin Assistant runs both depths and alone accepts an optional `place` (a managed
+//! workspace name or an absolute path) for `quick`, moving the round's execution root for that call
+//! only — `deep` ignores it. Argument mechanics and refusals live in [`super::delegation`].
 //!
 //! Two decorrelated analysts per round report structured claim-level findings; the
 //! shared [`crate::consensus`] pass groups them and computes agreement brackets in
@@ -32,23 +34,8 @@ use serde_json::json;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-/// Decorrelated parallel analysts per round (durable and sync share the width).
+/// Decorrelated parallel analysts per round.
 const PARALLEL_ANALYST_COUNT: usize = 2;
-
-/// [`Sync`](DispatchMode::Sync) blocks the caller until the sub-agent completes;
-/// [`Async`](DispatchMode::Async) injects its result via the caller's agent queue.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DispatchMode {
-    Sync,
-    Async,
-}
-
-impl DispatchMode {
-    #[must_use]
-    pub const fn is_async(self) -> bool {
-        matches!(self, Self::Async)
-    }
-}
 
 /// `quick` is one round of parallel analysts; `deep` the multi-round investigation
 /// whose report arrives hours later. [`Self::ALL`] is in interface order.
@@ -86,10 +73,18 @@ pub(crate) const ACTION_ARG: &str = "action";
 pub(crate) const JOB_ID_ARG: &str = "job_id";
 const ACTION_CANCEL: &str = "cancel";
 
+/// Whether a call's arguments ask the cancel action rather than a dispatch.
+#[must_use]
+pub(crate) fn is_cancel_call(arguments: &serde_json::Value) -> bool {
+    arguments
+        .get(ACTION_ARG)
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|action| action == ACTION_CANCEL)
+}
+
 pub struct AnalyzeTool {
-    dispatch_mode: DispatchMode,
-    /// Routes async results to the correct agent channel (Manager → manager_{ws},
-    /// Assistant → direct_{...}).
+    /// The role the tool was built for, recorded so a guest's Assistant and the shipped roles
+    /// share one constructor.
     pub caller_role: Role,
     /// The depths this holder may call, in interface order. A single depth is never
     /// declared as a choice argument.
@@ -97,34 +92,60 @@ pub struct AnalyzeTool {
     /// Whether the optional `place` argument is accepted — the admin Assistant and any
     /// custom role holding `quick`; every other holder keeps the argument-less interface.
     accepts_place: bool,
+    /// Whether this holder is offered the cancel action. Being asynchronous does not grant it: the
+    /// Engineer and the Maintainer gain no cancel — a stage's rounds are ended with the stage, not
+    /// by its holder.
+    cancel: bool,
 }
 
 impl AnalyzeTool {
-    /// The quick-only, no-`place` variant: Engineer, Manager, Maintainer, guest Assistant.
-    #[must_use]
-    pub fn new(dispatch_mode: DispatchMode, caller_role: Role) -> Self {
+    fn quick_only(caller_role: Role, cancel: bool) -> Self {
         Self {
-            dispatch_mode,
             caller_role,
             kinds: vec![AnalyzeDepth::Quick],
             accepts_place: false,
+            cancel,
         }
     }
 
-    /// Both depths plus the optional `place` (honoured for `quick` only), always async:
-    /// only a durable background round can honour a place, recording its directory for resume.
+    /// The Engineer's quick round: no cancel action, no `place`.
     #[must_use]
-    pub fn admin(caller_role: Role) -> Self {
+    pub fn engineer() -> Self {
+        Self::quick_only(Role::Engineer, false)
+    }
+
+    /// The Maintainer's quick round: no cancel action, no `place`.
+    #[must_use]
+    pub fn maintainer() -> Self {
+        Self::quick_only(Role::Maintainer, false)
+    }
+
+    /// The Manager's quick round, cancellable.
+    #[must_use]
+    pub fn manager() -> Self {
+        Self::quick_only(Role::Manager, true)
+    }
+
+    /// A guest's Assistant: a quick, cancellable round in the account's own workspace.
+    #[must_use]
+    pub fn guest() -> Self {
+        Self::quick_only(Role::Assistant, true)
+    }
+
+    /// Both depths plus the optional `place` (honoured for `quick` only), cancellable. Only the
+    /// admin Assistant holds this form.
+    #[must_use]
+    pub fn admin() -> Self {
         Self {
-            dispatch_mode: DispatchMode::Async,
-            caller_role,
+            caller_role: Role::Assistant,
             kinds: vec![AnalyzeDepth::Quick, AnalyzeDepth::Deep],
             accepts_place: true,
+            cancel: true,
         }
     }
 
-    /// A custom role's exactly-granted depths, always async, with `place` iff `quick` is
-    /// held. Never empty — a kindless grant takes the narrowest kind (`quick`).
+    /// A custom role's exactly-granted depths, with `place` iff `quick` is held. Never empty — a
+    /// kindless grant takes the narrowest kind (`quick`).
     #[must_use]
     pub fn granted(kinds: &[AnalyzeDepth]) -> Self {
         let kinds = if kinds.is_empty() {
@@ -134,19 +155,17 @@ impl AnalyzeTool {
         };
         let accepts_place = kinds.contains(&AnalyzeDepth::Quick);
         Self {
-            dispatch_mode: DispatchMode::Async,
             caller_role: Role::Custom,
             kinds,
             accepts_place,
+            cancel: true,
         }
     }
 
-    /// Only a holder that can dispatch an asynchronous `quick` round is offered the
-    /// cancel action: the Manager, the Assistant and a custom role granted `quick`. A
-    /// sync or `deep`-only holder dispatches work this action deliberately does not stop.
+    /// Only a holder offered the cancel action and holding `quick` is given it.
     #[must_use]
     fn cancels(&self) -> bool {
-        self.dispatch_mode.is_async() && self.kinds.contains(&AnalyzeDepth::Quick)
+        self.cancel && self.kinds.contains(&AnalyzeDepth::Quick)
     }
 }
 
@@ -162,10 +181,10 @@ impl Tool for AnalyzeTool {
         false
     }
 
-    /// Compose from shared fragments: base text, the quick note, the depth note, the
-    /// `place` note, the async note and — only where cancel is offered — the cancel
-    /// note. The deep note always carries the long-running warning and the
-    /// scope-confirmation requirement.
+    /// Compose from shared fragments: base text, the quick note, the depth note, the `place` note
+    /// and — only where cancel is offered — the cancel note. The deep note always carries the
+    /// long-running warning and the scope-confirmation requirement; the base text carries the
+    /// asynchronous contract every call shares.
     fn description(&self) -> String {
         let mut parts = vec![load_prompt("tool/analyze.md")];
         if self.kinds.contains(&AnalyzeDepth::Quick) {
@@ -182,13 +201,10 @@ impl Tool for AnalyzeTool {
         if self.accepts_place {
             parts.push(load_prompt("tool/analyze_place.md"));
         }
-        if self.dispatch_mode.is_async() {
-            parts.push(load_prompt("tool/analyze_async.md"));
-        }
         if self.cancels() {
             parts.push(load_prompt("tool/analyze_cancel.md"));
         }
-        // One pointer, last, whatever the holder's depths, mode and grants assembled above.
+        // One pointer, last, whatever the holder's depths and grants assembled above.
         crate::tools::tool_reference::standing(self.name(), &parts.join("\n\n"))
     }
 
@@ -299,32 +315,53 @@ impl Tool for AnalyzeTool {
                 } else {
                     None
                 };
-                if self.dispatch_mode.is_async() {
-                    let job_id = crate::generate_id();
-                    super::SyncDurableCore::Analyze.spawn_dispatch(
-                        ws,
-                        place.as_ref(),
-                        message,
-                        self.caller_role,
-                        job_id.clone(),
-                        None,
-                    );
-                    return Ok(format!(
-                        "Analysis dispatched (job {job_id}). The consolidated answer follows \
-                         as an <analyze-tool-result> message unless you cancel the round first."
-                    ));
-                }
-                // Sync path — a place is impossible here: `admin()`/`granted()`
-                // are async-only.
-                super::SyncDurableCore::Analyze
-                    .run_sync_dispatch(ws, message, self.caller_role)
-                    .await
+                let job_id = crate::generate_id();
+                // The round's rows are durable BEFORE the acknowledgement, so a call the model
+                // never saw acknowledged is never dispatched a second time; the round then runs
+                // as a resume of its own rows, exactly like a boot resume.
+                let caller = crate::agent::current_agent_id();
+                spawn_round(
+                    ws,
+                    place.as_ref(),
+                    message,
+                    self.caller_role,
+                    &job_id,
+                    caller.as_deref(),
+                )
+                .await?;
+                let delivery = ws.clone();
+                let exec_dir = place.as_ref().map(|p| p.path.clone());
+                let id = job_id.clone();
+                tokio::spawn(async move {
+                    // A round that panics outside its own core leaves a row nobody completes: a
+                    // stage waiting for it would be held open until a restart, so it is released
+                    // here instead.
+                    let caught = crate::tools::caught_round("Analyze round", async {
+                        resume_analyze_round(&id, &delivery, exec_dir.as_deref()).await;
+                    })
+                    .await;
+                    if let Err(panic) = caught {
+                        tracing::warn!(job = %id, panic = %panic, "Analyze round panicked — releasing it");
+                        if let Err(e) =
+                            crate::jobs::terminalize_job(&crate::session::store().conn, &id).await
+                        {
+                            tracing::warn!(job = %id, error = %e, "Failed to release a panicked analyze round");
+                        }
+                    }
+                });
+                let cancel_note = if self.cancels() {
+                    " Cancel the round before it completes to discard it."
+                } else {
+                    ""
+                };
+                return Ok(format!(
+                    "Analysis dispatched (job {job_id}). The consolidated answer follows as an \
+                     <analyze-tool-result> message in a later turn.{cancel_note}"
+                ));
             }
-            AnalyzeDepth::Deep => Ok(super::research::dispatch_deep_analysis(
-                ws,
-                message,
-                self.caller_role,
-            )),
+            AnalyzeDepth::Deep => {
+                super::research::dispatch_deep_analysis(ws, message, self.caller_role).await
+            }
         }
     }
 }
@@ -335,25 +372,66 @@ struct AnalyzeSlot {
     task: String,
 }
 
-/// Spawn the analyze job + roster (one tx), run the analysts, checkpoint per-agent
-/// outcomes, consolidate. `pre_done` are slots already completed by an earlier resume.
-#[expect(clippy::too_many_lines)]
+/// Write a quick round's `jobs` row and analyst roster in one transaction, before the caller is
+/// acknowledged. The round then runs as a resume of these rows. `caller` is the dispatching
+/// session: for a session that waits for its rounds it is recorded as the result's delivery target
+/// (see [`crate::jobs::is_awaited_session`]); every other caller's round is delivered by routing.
+async fn spawn_round(
+    ws: &Workspace,
+    place: Option<&Workspace>,
+    message: &str,
+    caller_role: Role,
+    job_id: &str,
+    caller: Option<&str>,
+) -> anyhow::Result<()> {
+    let custom = crate::agent::tool_delegation_launch();
+    let caller_role = caller_role.for_launch(custom.as_ref());
+    let user_name = crate::agent::tool_user_name();
+    let channel = crate::agent::tool_channel();
+    let target = caller.filter(|id| crate::jobs::is_awaited_session(id));
+    let exec = place.unwrap_or(ws);
+    let suffix = crate::generate_suffix();
+    let angles = load_analyst_angles();
+    let mut agents: Vec<crate::jobs::NewAgent> = Vec::with_capacity(PARALLEL_ANALYST_COUNT);
+    for i in 0..PARALLEL_ANALYST_COUNT {
+        let slot = analyst_slot(exec, &angles, &suffix, i, message);
+        agents.push(crate::jobs::NewAgent {
+            agent_id: slot.agent_id,
+            kind: crate::jobs::AgentKind::Analyst,
+            idx: Some(i64::try_from(i).unwrap_or(i64::MAX)),
+            task: slot.task,
+        });
+    }
+    crate::jobs::spawn_job(
+        &crate::session::store().conn,
+        job_id,
+        message,
+        &ws.name,
+        &user_name,
+        &channel,
+        caller_role,
+        &agents,
+        &crate::jobs::SpawnChild::Analyze,
+        crate::jobs::Dispatch {
+            target,
+            // The round's execution directory, so a restart resumes there.
+            exec_dir: place.map(|p| p.path.as_str()),
+            // The custom role's launch, so a resume rebuilds its branch envelope.
+            custom: custom.as_ref(),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Run the analysts, checkpoint per-agent outcomes, consolidate. `pre_done` are slots already
+/// completed by an earlier resume. Only ever entered as a resume: the tool writes the round's row
+/// and roster before it acknowledges, so the round always runs over its own stored rows.
 pub(crate) async fn run_analyze_with_job(
     ws: &Workspace,
     message: &str,
-    args: crate::tools::CoreJobArgs<'_>,
+    job_id: &str,
 ) -> anyhow::Result<crate::tools::SyncCoreOutcome> {
-    let crate::tools::CoreJobArgs {
-        job_id,
-        caller_role,
-        user_name,
-        channel,
-        spawn,
-        caller_agent_id,
-        fail_on_checkpoint_error,
-        ..
-    } = args;
-    let resume = spawn.is_none();
     let deadline = std::time::Instant::now() + round_timeout();
     // The signal may have fired before the round started: the caller was already
     // answered and the round's rows swept, so stop before writing anything.
@@ -361,70 +439,22 @@ pub(crate) async fn run_analyze_with_job(
         return Ok(crate::tools::SyncCoreOutcome::Cancelled);
     }
 
-    let (slots, pre_done) = match &spawn {
-        // Resume: reuse the stored roster (agent ids + final tasks) — never
-        // regenerate ids, or the PK conflicts and the rows stop matching.
-        None => {
-            let rows =
-                crate::jobs::list_agents_for_job(&crate::session::store().conn, job_id).await?;
-            let slots: Vec<AnalyzeSlot> = rows
-                .iter()
-                .map(|r| AnalyzeSlot {
-                    agent_id: r.agent_id.clone(),
-                    task: r.task.clone(),
-                })
-                .collect();
-            // Done slots from their stored outcomes; the rest re-run their tasks.
-            let pre_done: Vec<(String, String)> = rows
-                .iter()
-                .filter(|r| r.status == crate::outcome::Outcome::Done.as_str())
-                .filter_map(|r| r.outcome.clone().map(|o| (r.agent_id.clone(), o)))
-                .collect();
-            (slots, pre_done)
-        }
-        // Fresh dispatch: roster and job BEFORE any analyst session write, with the
-        // caller identity persisted so a later resume reaches the ORIGINAL caller.
-        Some(spawn) => {
-            let suffix = crate::generate_suffix();
-            let angles = load_analyst_angles();
-            let mut slots: Vec<AnalyzeSlot> = Vec::with_capacity(PARALLEL_ANALYST_COUNT);
-            let mut agents: Vec<crate::jobs::NewAgent> = Vec::with_capacity(PARALLEL_ANALYST_COUNT);
-            for i in 0..PARALLEL_ANALYST_COUNT {
-                let slot = analyst_slot(ws, &angles, &suffix, i, message);
-                agents.push(crate::jobs::NewAgent {
-                    agent_id: slot.agent_id.clone(),
-                    kind: crate::jobs::AgentKind::Analyst,
-                    idx: Some(i64::try_from(i).unwrap_or(i64::MAX)),
-                    task: slot.task.clone(),
-                });
-                slots.push(slot);
-            }
-            crate::jobs::spawn_job(
-                &crate::session::store().conn,
-                job_id,
-                message,
-                spawn.delivery_name,
-                user_name,
-                channel,
-                caller_role,
-                &agents,
-                &crate::jobs::SpawnChild::Analyze,
-                caller_agent_id,
-                // The round's execution directory, so a restart resumes there.
-                spawn.exec_dir,
-                // The custom role's launch, so a resume rebuilds its branch envelope.
-                spawn.custom_launch,
-            )
-            .await?;
-            // A cancel can land while the roster is built or before this INSERT
-            // commits. `spawn_job`'s gate refuses the row then, so this only turns the
-            // stop into the round's outcome — a cancelled round is never resumed.
-            if crate::stop::cancelled(job_id) {
-                return Ok(crate::tools::SyncCoreOutcome::Cancelled);
-            }
-            (slots, Vec::new())
-        }
-    };
+    // Reuse the stored roster (agent ids + final tasks) — never regenerate ids, or the PK
+    // conflicts and the rows stop matching. Done slots come from their stored outcomes; the rest
+    // re-run their tasks.
+    let rows = crate::jobs::list_agents_for_job(&crate::session::store().conn, job_id).await?;
+    let slots: Vec<AnalyzeSlot> = rows
+        .iter()
+        .map(|r| AnalyzeSlot {
+            agent_id: r.agent_id.clone(),
+            task: r.task.clone(),
+        })
+        .collect();
+    let pre_done: Vec<(String, String)> = rows
+        .iter()
+        .filter(|r| r.status == crate::outcome::Outcome::Done.as_str())
+        .filter_map(|r| r.outcome.clone().map(|o| (r.agent_id.clone(), o)))
+        .collect();
 
     let fresh_slots: Vec<&AnalyzeSlot> = slots
         .iter()
@@ -432,7 +462,7 @@ pub(crate) async fn run_analyze_with_job(
         .collect();
     // Round key = the durable job_id, stable across resume so a resumed round's
     // analysts and consolidation call group together.
-    let fresh_runs = run_analyze_slots(ws, &fresh_slots, deadline, resume, job_id, message).await;
+    let fresh_runs = run_analyze_slots(ws, &fresh_slots, deadline, job_id, message).await;
 
     // Cancelled as a group while the analysts ran, so their runs already carry the
     // stopped outcome: no checkpoint write, extraction or consolidation, and the
@@ -488,11 +518,7 @@ pub(crate) async fn run_analyze_with_job(
         )
         .await
         {
-            // Sync fails the tool call on a checkpoint DB error so the model retries;
-            // async/boot-resume warn and continue (outcomes are recomputable).
-            if fail_on_checkpoint_error {
-                return Err(e.context("failed to checkpoint analyze outcome"));
-            }
+            // Outcomes are recomputable, so a checkpoint fault never fails the round.
             tracing::warn!(job = %job_id, error = %e, "Failed to checkpoint analyze outcome");
         }
     }
@@ -514,14 +540,13 @@ pub(crate) async fn run_analyze_with_job(
     )
 }
 
-/// Run the slots concurrently, deadline-bounded. `round_key` (the durable `job_id`, or
-/// a fresh suffix on the sync path) registers every analyst with `AnalyzeRound` so the
-/// Running Agents view groups them with the round's consolidation call.
+/// Run the slots concurrently, deadline-bounded, as a resume of their stored sessions. `round_key`
+/// (the durable `job_id`) registers every analyst with `AnalyzeRound` so the Running Agents view
+/// groups them with the round's consolidation call.
 async fn run_analyze_slots(
     ws: &Workspace,
     slots: &[&AnalyzeSlot],
     deadline: std::time::Instant,
-    resume: bool,
     round_key: &str,
     question: &str,
 ) -> Vec<AnalyzeRun> {
@@ -537,8 +562,7 @@ async fn run_analyze_slots(
                 // Session non-emptiness discriminator: a resumed slot whose session
                 // already holds the task continues with an empty message (no duplicate
                 // task prompt); a missing/empty session dispatches with the stored task.
-                let has_session = resume && crate::session::store().has_content(&agent_id).await;
-                // Dynamic resume (resume + conditional message), not a default dispatch.
+                let has_session = crate::session::store().has_content(&agent_id).await;
                 run_agent(
                     agent_id,
                     crate::Role::Analyst,
@@ -551,7 +575,7 @@ async fn run_analyze_slots(
                     String::new(),
                     String::new(),
                     None,
-                    resume,
+                    true,
                     Some(round),
                     None,
                 )
@@ -559,7 +583,7 @@ async fn run_analyze_slots(
             }
         })
         .collect();
-    let handles = crate::agent::spawn_staggered_round(members, resume).await;
+    let handles = crate::agent::spawn_staggered_round(members, true).await;
     await_round_members(handles, deadline)
         .await
         .into_iter()
@@ -882,7 +906,7 @@ async fn consolidate_analyst_runs(
     // Drain-watch coverage: extraction runs while the analyst Agents are registered, which keeps
     // the drain-watch from firing; the grouping pass runs with zero live agents and is covered by
     // the guard inside the shared consensus core (`run_grouping_repair`). `consolidate_findings`
-    // re-checks the drain flag before grouping, closing the sync-only window in between. No phase
+    // re-checks the drain flag before grouping, closing the window in between. No phase
     // guard here: it would duplicate the core's row and register a phantom one on 0/1-valid
     // rounds where no grouping call runs.
     let valid_count = runs
@@ -2254,7 +2278,7 @@ mod tests {
             assert_contains_not_contains(case.name, &text, case.contains, case.not_contains);
             // The tool's format_output returns the output verbatim — no head/tail
             // sandwich — so a marker and all findings reach the caller.
-            let tool = AnalyzeTool::new(DispatchMode::Sync, Role::Engineer);
+            let tool = AnalyzeTool::engineer();
             assert_eq!(
                 tool.format_output(&text),
                 text,
@@ -2407,9 +2431,10 @@ mod tests {
                     task: "question?".to_string(),
                 }],
                 &crate::jobs::SpawnChild::Analyze,
-                None,
-                case.place,
-                None,
+                crate::jobs::Dispatch {
+                    exec_dir: case.place,
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -2552,7 +2577,7 @@ mod tests {
             .scope("admin".to_string(), async {
                 crate::agent::CURRENT_TOOL_CHANNEL
                     .scope("gui".to_string(), async {
-                        AnalyzeTool::admin(Role::Assistant)
+                        AnalyzeTool::admin()
                             .execute(
                                 &caller,
                                 json!({ "message": "what is here", "place": place_path }),
@@ -2696,7 +2721,7 @@ mod tests {
                 .unwrap()
                 .to_string();
 
-        let tool = AnalyzeTool::new(DispatchMode::Async, Role::Assistant);
+        let tool = AnalyzeTool::guest();
         // A value the admin's tool refuses must not become a new error for the guest.
         for place in ["not_a_managed_workspace", place_path.as_str()] {
             let ack = tool
@@ -2814,7 +2839,7 @@ mod tests {
 
         // A `place` the `quick` depth refuses: not a directory at all.
         let bogus = "/definitely/not/a/directory/xyz";
-        let admin = AnalyzeTool::admin(Role::Assistant);
+        let admin = AnalyzeTool::admin();
         let err = dispatch_analyze(
             &admin,
             &caller,
@@ -3005,14 +3030,15 @@ mod tests {
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
-        let _provider_guard = install_fake_provider(Arc::new(GatedProvider {
+        let provider = Arc::new(GatedProvider {
             calls: std::sync::Mutex::new(Vec::new()),
             open: gate_rx,
-        }));
+        });
+        let _provider_guard = install_fake_provider(provider.clone());
         let caller_id = cancel_test_caller_id();
         let mut rx = crate::agent::message_router::register_agent(&caller_id);
         let caller = crate::workspace::test_ws_named("/tmp/test_ws_analyze_cancel", CANCEL_TEST_WS);
-        let tool = AnalyzeTool::new(DispatchMode::Async, Role::Assistant);
+        let tool = AnalyzeTool::guest();
 
         let ack = run_as_cancel_test_caller(&tool, &caller, json!({ "message": "what changed" }))
             .await
@@ -3041,6 +3067,17 @@ mod tests {
             .map(|r| r.get::<String>(0).unwrap())
             .collect();
         assert!(!roster.is_empty(), "the round has an analyst roster");
+
+        // The round is live only once every analyst has reached the gate: the cancel below must
+        // meet a running round, not the unwind of one that failed before its first call.
+        let parked_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while provider.calls.lock().unwrap_poison().len() < PARALLEL_ANALYST_COUNT {
+            assert!(
+                std::time::Instant::now() < parked_by,
+                "the round never reached its analysts"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
 
         // A synthetic call card belonging to the round, as its consolidation call registers
         // one: the cancel must remove it so the round stops showing as running work.
@@ -3114,8 +3151,10 @@ mod tests {
             "the cancelled round must stop being shown as running work"
         );
 
-        // The round is still running (its entry is registered until its invocation exits),
-        // so a second cancel of the same id is answered as stopped again.
+        // A repeat cancel answers by whether the round's invocation is still registered: while it
+        // unwinds the id is answered as stopped again, and once it has exited the id names nothing
+        // of the caller's. Which of the two lands is the round's own exit racing these assertions,
+        // so both are correct — and neither re-arms the round or delivers anything.
         let answer = run_as_cancel_test_caller(
             &tool,
             &caller,
@@ -3123,7 +3162,11 @@ mod tests {
         )
         .await
         .expect("the repeat cancel is answered");
-        assert!(answer.contains("Cancelled the analysis round"), "{answer}");
+        assert!(
+            answer.contains("Cancelled the analysis round")
+                || answer.contains("No analysis round of this session to cancel"),
+            "{answer}"
+        );
 
         // Let the parked round unwind: nothing may resurrect its rows or reach the caller.
         gate_tx.send(true).unwrap();
@@ -3189,10 +3232,20 @@ mod tests {
         let mut rx = crate::agent::message_router::register_agent(&caller_id);
         let caller =
             crate::workspace::test_ws_named("/tmp/test_ws_analyze_cancel_discard", CANCEL_TEST_WS);
-        let tool = AnalyzeTool::new(DispatchMode::Async, Role::Assistant);
+        let tool = AnalyzeTool::guest();
         let job_id = "analyze_cancel_discard_job";
 
-        // A produced result with no round row left: the delivery is all that remains.
+        // A produced result: its round row is what the completion consumes, leaving the delivery
+        // as all that remains.
+        seed_round_row(
+            &caller,
+            job_id,
+            CANCEL_TEST_USER,
+            Role::Assistant,
+            None,
+            &crate::jobs::SpawnChild::Analyze,
+        )
+        .await;
         crate::jobs::complete_durable_job(
             job_id,
             format!("<analyze-tool-result>\n\nJob: {job_id}\n\nfindings"),
@@ -3201,6 +3254,7 @@ mod tests {
             CANCEL_TEST_USER,
             "gui",
             &caller.name,
+            None,
             None,
         )
         .await;
@@ -3256,57 +3310,6 @@ mod tests {
         );
     }
 
-    /// A cancelled round leaves no resumable row: a dispatch that observes the cancel at its
-    /// entry returns before writing anything, delivers nothing and releases the synthetic
-    /// place's engine. The write inside the dispatch's own row transaction is the gate
-    /// `jobs::spawn_job` covers, pinned in `spawn_job_refuses_a_cancelled_rounds_row`.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn a_cancelled_dispatch_leaves_no_resumable_row() {
-        crate::util::test::init_management_test_stores().await;
-        let ws = test_ws("/tmp/test_ws_analyze_cancel_dispatch");
-        let job_id = "analyze_cancel_dispatch_job";
-
-        // The cancelled dispatch must release the picker/watcher it created for the
-        // synthetic `dir-…` place.
-        let place_dir = std::env::temp_dir().join("mahbot_analyze_cancel_place");
-        std::fs::create_dir_all(&place_dir).unwrap();
-        let place =
-            crate::workspace::test_ws_named(place_dir.to_str().unwrap(), "dir-cancel-place-test");
-        crate::workspace_index::get_or_init_engine(&place.name, std::path::Path::new(&place.path))
-            .unwrap();
-        assert!(
-            crate::workspace_index::get_engine_by_name(&place.name).is_some(),
-            "the place's search engine must be registered before the dispatch"
-        );
-
-        let _cancel_guard = crate::stop::register(job_id, None);
-        crate::stop::fire(job_id);
-
-        let delivered = crate::tools::SyncDurableCore::Analyze
-            .dispatch_durable(
-                &ws,
-                Some(&place),
-                "task",
-                Role::Assistant,
-                "user",
-                "gui",
-                job_id,
-                None,
-                None,
-            )
-            .await;
-        assert!(delivered.is_none(), "a cancelled round delivers nothing");
-        assert!(
-            !cancel_row_exists("jobs", job_id).await,
-            "the cancelled dispatch must write no row for a start to resume"
-        );
-        assert!(
-            crate::workspace_index::get_engine_by_name(&place.name).is_none(),
-            "a cancelled round must not leave its picker/watcher held"
-        );
-    }
-
     /// A cancel landing between the boot scan and the resume's cancel-signal registration
     /// still stops the round: the mark reaches the registration, so the resume runs nothing
     /// and a caller answered as stopped is never delivered to.
@@ -3335,9 +3338,7 @@ mod tests {
                 task: "question?".to_string(),
             }],
             &crate::jobs::SpawnChild::Analyze,
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         .unwrap();
@@ -3388,6 +3389,7 @@ mod tests {
         user: &str,
         role: Role,
         launch: Option<&crate::Launch>,
+        child: &crate::jobs::SpawnChild,
     ) {
         crate::jobs::spawn_job(
             &crate::session::store().conn,
@@ -3398,13 +3400,117 @@ mod tests {
             "gui",
             role,
             &[],
-            &crate::jobs::SpawnChild::Analyze,
-            None,
-            None,
-            launch,
+            child,
+            crate::jobs::Dispatch {
+                custom: launch,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
+    }
+
+    /// The round records the dispatching session as its delivery target exactly when that session
+    /// waits for its rounds — a ticket stage and the maintainer do, every other caller's round is
+    /// delivered by routing. This is the one link between the acknowledgement and the wait.
+    #[tokio::test]
+    #[serial_test::serial(drain, recover_from_restart)]
+    async fn a_round_records_the_dispatching_session_only_when_it_waits() {
+        crate::util::test::init_management_test_stores().await;
+        let ws = test_ws("/tmp/test_ws_analyze_round_target");
+        let conn = &crate::session::store().conn;
+        for (caller, waits) in [
+            ("ticket_target_1_engineer", true),
+            ("maintainer_target_ws", true),
+            ("manager_target_ws", false),
+            ("admin_target_ws_engineer", false),
+        ] {
+            let job_id = format!("analyze_target_{caller}");
+            spawn_round(
+                &ws,
+                None,
+                "question?",
+                Role::Engineer,
+                &job_id,
+                Some(caller),
+            )
+            .await
+            .expect("the round's rows");
+            let recorded: Option<String> = conn
+                .query(
+                    "SELECT target_agent_id FROM jobs WHERE id = ?1",
+                    crate::db::params![job_id.as_str()],
+                )
+                .await
+                .expect("read the round's row")
+                .first()
+                .and_then(|row| row.get::<Option<String>>(0).ok())
+                .flatten();
+            assert_eq!(
+                recorded.as_deref(),
+                waits.then_some(caller),
+                "{caller}: only a session that waits for its rounds is its result's address"
+            );
+            crate::jobs::delete_round_rows(conn, &job_id)
+                .await
+                .expect("clean up this test's round");
+        }
+    }
+
+    /// The acknowledgement a turn sees: the round's rows are durable before it is returned, the
+    /// dispatching stage is its result's address, and the engineer is offered no cancel. This is
+    /// the one path a call takes — `execute` is where the ack and the row meet.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain, recover_from_restart)]
+    async fn the_acknowledgement_records_the_stage_session_as_the_results_address() {
+        crate::util::test::init_management_test_stores().await;
+        let _provider = crate::util::test::refusing_provider();
+        let ws = test_ws("/tmp/test_ws_analyze_ack_target");
+        let stage = "ticket_ack_target_engineer";
+        let ack = crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(
+                Some(stage.to_string()),
+                AnalyzeTool::engineer().execute(&ws, json!({"message": "what breaks?"})),
+            )
+            .await
+            .expect("the acknowledgement");
+        assert!(ack.starts_with("Analysis dispatched (job "), "{ack}");
+        assert!(
+            !ack.contains("Cancel the round"),
+            "the engineer holds no cancel: {ack}"
+        );
+        let job_id = ack["Analysis dispatched (job ".len()..]
+            .split(')')
+            .next()
+            .expect("the ack carries the round's id");
+        let target: Option<String> = crate::session::store()
+            .conn
+            .query(
+                "SELECT target_agent_id FROM jobs WHERE id = ?1",
+                crate::db::params![job_id],
+            )
+            .await
+            .expect("read the round's row")
+            .first()
+            .and_then(|row| row.get::<Option<String>>(0).ok())
+            .flatten();
+        assert_eq!(
+            target.as_deref(),
+            Some(stage),
+            "the acknowledged round is addressed to the session that dispatched it"
+        );
+        // The round runs on in the background; against a refusing provider it ends, and its result
+        // is dropped for a session that does not exist.
+        for _ in 0..200 {
+            if !crate::util::test::job_row_exists(job_id).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            !crate::util::test::job_row_exists(job_id).await,
+            "the round settled on its own"
+        );
     }
 
     /// Ownership is the calling SESSION, via the crate's ONE delivery-address derivation
@@ -3420,8 +3526,16 @@ mod tests {
         // A Manager round cancelled by the workspace's manager session, in a turn with no
         // user (pipeline ticket notifications).
         let manager_job = "analyze_cancel_manager_job";
-        seed_round_row(&ws, manager_job, "asking-user", Role::Manager, None).await;
-        let manager_tool = AnalyzeTool::new(DispatchMode::Async, Role::Manager);
+        seed_round_row(
+            &ws,
+            manager_job,
+            "asking-user",
+            Role::Manager,
+            None,
+            &crate::jobs::SpawnChild::Analyze,
+        )
+        .await;
+        let manager_tool = AnalyzeTool::manager();
         let answer = run_as_caller(
             &manager_tool,
             &ws,
@@ -3451,9 +3565,17 @@ mod tests {
             chain: None,
             extract: None,
         };
-        seed_round_row(&ws, branch_job, "branch-user", Role::Custom, Some(&launch)).await;
+        seed_round_row(
+            &ws,
+            branch_job,
+            "branch-user",
+            Role::Custom,
+            Some(&launch),
+            &crate::jobs::SpawnChild::Analyze,
+        )
+        .await;
         let answer = run_as_caller(
-            &AnalyzeTool::new(DispatchMode::Async, Role::Assistant),
+            &AnalyzeTool::guest(),
             &ws,
             "branch-user",
             branch,
@@ -3506,9 +3628,10 @@ mod tests {
             Role::Assistant,
             &[],
             &crate::jobs::SpawnChild::Analyze,
-            None,
-            Some(&place_path),
-            None,
+            crate::jobs::Dispatch {
+                exec_dir: Some(&place_path),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -3521,7 +3644,7 @@ mod tests {
         );
 
         let answer = run_as_cancel_test_caller(
-            &AnalyzeTool::new(DispatchMode::Async, Role::Assistant),
+            &AnalyzeTool::guest(),
             &caller,
             json!({ "action": "cancel", "job_id": job_id }),
         )
@@ -3578,7 +3701,7 @@ mod tests {
         let _provider_guard = install_fake_provider(provider.clone() as Arc<dyn crate::Provider>);
         let ws = test_ws("/tmp/test_ws_analyze_cancel_no_further_call");
         let round = "analyze_cancel_no_further_call";
-        let _cancel_guard = crate::stop::register(round, None);
+        let _cancel_guard = crate::stop::register(round);
 
         // Part 1 — extraction: both calls are in flight when the cancel lands, so neither
         // may re-ask once the gate opens.
@@ -3614,7 +3737,7 @@ mod tests {
         // no repair round may start. A fresh round key is registered (the entry gate would
         // catch the already-fired signal) and the gate re-armed so grouping parks.
         let round2 = "analyze_cancel_no_further_call_consolidate";
-        let _cancel_guard2 = crate::stop::register(round2, None);
+        let _cancel_guard2 = crate::stop::register(round2);
         gate_tx.send(false).unwrap();
         let (result, ()) = tokio::join!(
             consolidate_findings(
@@ -3655,10 +3778,19 @@ mod tests {
             "/tmp/test_ws_analyze_cancel_siblings",
             CANCEL_SIBLING_WS,
         );
-        let tool = AnalyzeTool::new(DispatchMode::Async, Role::Assistant);
+        let tool = AnalyzeTool::guest();
 
         // The caller's other round, already produced and waiting.
         let sibling = "analyze_cancel_sibling_job";
+        seed_round_row(
+            &caller,
+            sibling,
+            CANCEL_SIBLING_USER,
+            Role::Assistant,
+            None,
+            &crate::jobs::SpawnChild::Analyze,
+        )
+        .await;
         crate::jobs::complete_durable_job(
             sibling,
             format!("<analyze-tool-result>\n\nJob: {sibling}\n\nsibling findings"),
@@ -3667,6 +3799,7 @@ mod tests {
             CANCEL_SIBLING_USER,
             "gui",
             &caller.name,
+            None,
             None,
         )
         .await;
@@ -3682,9 +3815,7 @@ mod tests {
             crate::Role::Assistant,
             &[],
             &crate::jobs::SpawnChild::Analyze,
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         .unwrap();
@@ -3740,7 +3871,7 @@ mod tests {
             "/tmp/test_ws_analyze_cancel_refuse",
             CANCEL_SIBLING_WS,
         );
-        let tool = AnalyzeTool::new(DispatchMode::Async, Role::Assistant);
+        let tool = AnalyzeTool::guest();
 
         // An id that names nothing is answered without touching anything.
         let answer = run_as_caller(
@@ -3773,9 +3904,7 @@ mod tests {
             crate::Role::Assistant,
             &[],
             &crate::jobs::SpawnChild::Research,
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         .unwrap();
@@ -3812,9 +3941,7 @@ mod tests {
             crate::Role::Engineer,
             &[],
             &crate::jobs::SpawnChild::Analyze,
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         .unwrap();
@@ -3852,6 +3979,20 @@ mod tests {
                 crate::agent::message_router::MessageKind::ImplementResult,
             ),
         ] {
+            let child = if kind == crate::agent::message_router::MessageKind::ResearchResult {
+                crate::jobs::SpawnChild::Research
+            } else {
+                crate::jobs::SpawnChild::Implement
+            };
+            seed_round_row(
+                &caller,
+                job_id,
+                CANCEL_SIBLING_USER,
+                Role::Assistant,
+                None,
+                &child,
+            )
+            .await;
             crate::jobs::complete_durable_job(
                 job_id,
                 format!("<report>\n\nJob: {job_id}\n\nreport"),
@@ -3860,6 +4001,7 @@ mod tests {
                 CANCEL_SIBLING_USER,
                 "gui",
                 &caller.name,
+                None,
                 None,
             )
             .await;
@@ -3900,13 +4042,11 @@ mod tests {
             crate::Role::Assistant,
             &[],
             &crate::jobs::SpawnChild::Analyze,
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         .unwrap();
-        let mine_round = crate::stop::register("mine_cancel_round", Some(&caller_id));
+        let mine_round = crate::stop::register("mine_cancel_round");
         let answer = run_as_caller(
             &tool,
             &caller,
@@ -3959,7 +4099,7 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let ws = test_ws("/tmp/test_ws_analyze_cancel_late_register");
         let job_id = "analyze_late_register_round";
-        let round = crate::stop::register(job_id, None);
+        let round = crate::stop::register(job_id);
         let analyst = |id: &str| {
             crate::Agent::new(
                 id.to_string(),
@@ -3995,26 +4135,22 @@ mod tests {
         );
     }
 
-    /// A dangling cancel frame is re-executed, never bound to an unrelated job: the core
-    /// resolution refuses an `analyze` call carrying an `action`, while the plain form
-    /// still resolves to the quick round.
+    /// No analyze call is ever resolved to a round: its rounds are all asynchronous, and a call
+    /// left dangling by a crash was never acknowledged, so it is settled with a note instead of
+    /// being dispatched again.
     #[test]
-    fn a_cancel_frame_is_never_resolved_to_a_dispatch() {
-        assert!(
-            crate::tools::SyncDurableCore::from_call(
-                "analyze",
-                &json!({ "action": "cancel", "job_id": "abc" }),
-            )
-            .is_none(),
-            "a dangling cancel frame must be re-executed, never resolved to a dispatch"
-        );
-        assert!(
-            matches!(
-                crate::tools::SyncDurableCore::from_call("analyze", &json!({ "message": "q" })),
-                Some(crate::tools::SyncDurableCore::Analyze)
-            ),
-            "a plain analyze call still resolves to its quick round"
-        );
+    fn no_analyze_call_is_resolved_to_a_dispatch() {
+        for args in [
+            json!({ "action": "cancel", "job_id": "abc" }),
+            json!({ "message": "q" }),
+            json!({ "message": "q", "depth": "quick" }),
+            json!({ "message": "q", "depth": "deep" }),
+        ] {
+            assert!(
+                crate::tools::SyncDurableCore::from_call("analyze", &args).is_none(),
+                "an analyze call must never resolve to a durable round: {args}"
+            );
+        }
     }
 
     /// Offered exactly where a quick async round can be dispatched: `action`/`job_id` appear on
@@ -4022,8 +4158,8 @@ mod tests {
     #[test]
     fn the_cancel_action_is_offered_only_where_a_quick_round_can_be_dispatched() {
         for tool in [
-            AnalyzeTool::admin(Role::Assistant),
-            AnalyzeTool::new(DispatchMode::Async, Role::Manager),
+            AnalyzeTool::admin(),
+            AnalyzeTool::manager(),
             AnalyzeTool::granted(&[AnalyzeDepth::Quick]),
         ] {
             let schema = tool.parameters_schema();
@@ -4065,8 +4201,8 @@ mod tests {
             );
         }
         for tool in [
-            AnalyzeTool::new(DispatchMode::Sync, Role::Engineer),
-            AnalyzeTool::new(DispatchMode::Sync, Role::Maintainer),
+            AnalyzeTool::engineer(),
+            AnalyzeTool::maintainer(),
             AnalyzeTool::granted(&[AnalyzeDepth::Deep]),
         ] {
             let schema = tool.parameters_schema();
@@ -4138,9 +4274,10 @@ mod tests {
                 task: "analyze task".to_string(),
             }],
             &crate::jobs::SpawnChild::Analyze,
-            Some(pin),
-            None,
-            None,
+            crate::jobs::Dispatch {
+                caller: Some(pin),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -4157,13 +4294,14 @@ mod tests {
         }
     }
 
-    /// `find_owned_launched_jobs` returns only the caller's launched analyze/implement jobs —
-    /// a research-kind and a ticket-phase-kind job on the same pin are ignored — newest first.
+    /// `find_owned_launched_jobs` returns only the caller's launched worker (`send`) jobs — a
+    /// research-kind, a ticket-phase-kind and an analyze-kind job on the same pin are ignored —
+    /// newest first.
     #[tokio::test]
     async fn find_owned_launched_jobs_ignores_other_kinds() {
         crate::util::test::init_management_test_stores().await;
         let ws = test_ws("/tmp/test_ws_find_owned");
-        let pin = "sync_analyze_find_pin";
+        let pin = "sync_worker_find_pin";
         let conn = &crate::session::store().conn;
 
         // A research-kind job owned by the pin.
@@ -4182,9 +4320,10 @@ mod tests {
                 task: "r".to_string(),
             }],
             &crate::jobs::SpawnChild::Research,
-            Some(pin),
-            None,
-            None,
+            crate::jobs::Dispatch {
+                caller: Some(pin),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -4215,23 +4354,49 @@ mod tests {
                 phase: crate::pipeline::board::TicketPhase::Analysis,
                 ticket_id: ticket_id.clone(),
             },
-            Some(pin),
-            None,
-            None,
+            crate::jobs::Dispatch {
+                caller: Some(pin),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
 
-        seed_analyze_job(&ws, "analyze_newer", pin, None).await;
-        seed_analyze_job(&ws, "analyze_older", pin, None).await;
-        // Backdated so the newest-first assertion is deterministic at `created_at` second
-        // precision.
-        conn.execute(
-            "UPDATE jobs SET created_at = ?1 WHERE id = ?2",
-            crate::db::params!["2023-01-02T00:00:00+00:00", "analyze_older"],
-        )
-        .await
-        .unwrap();
+        for (id, created) in [
+            ("worker_newer", None),
+            ("worker_older", Some("2023-01-02T00:00:00+00:00")),
+        ] {
+            crate::jobs::spawn_job(
+                conn,
+                id,
+                "worker task",
+                &ws.name,
+                "caller",
+                "telegram",
+                crate::Role::Engineer,
+                &[],
+                &crate::jobs::SpawnChild::Implement,
+                crate::jobs::Dispatch {
+                    caller: Some(pin),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            // Backdated so the newest-first assertion is deterministic at `created_at` second
+            // precision.
+            if let Some(created) = created {
+                conn.execute(
+                    "UPDATE jobs SET created_at = ?1 WHERE id = ?2",
+                    crate::db::params![created, id],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        // An asynchronous analyze round on the same pin: the caller's resume-completion step owns
+        // only worker rounds, and this one is the wait's.
+        seed_analyze_job(&ws, "analyze_async", pin, None).await;
 
         let owned = crate::jobs::find_owned_launched_jobs(conn, pin)
             .await
@@ -4239,8 +4404,8 @@ mod tests {
         let ids: Vec<&str> = owned.iter().map(|j| j.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["analyze_newer", "analyze_older"],
-            "only analyze jobs returned, newest first"
+            vec!["worker_newer", "worker_older"],
+            "only worker jobs returned, newest first"
         );
     }
 
@@ -4395,48 +4560,6 @@ mod tests {
         assert!(
             !closed,
             "verification skipped when more than half the window elapsed"
-        );
-    }
-
-    /// (e) With drain active, a sync analyze dispatch surfaces [`CallSuspended`] and leaves
-    /// the caller-owned job `launched` — never terminalized.
-    #[tokio::test]
-    #[serial_test::serial(drain)] // serializes the process-global drain flag
-    async fn sync_analyze_draincut_returns_call_suspended_error() {
-        crate::util::test::init_management_test_stores().await;
-        let ws = test_ws("/tmp/test_ws_sync_analyze_draincut");
-        let pin = "sync_analyze_draincut_pin";
-        let conn = &crate::session::store().conn;
-
-        let _drain = crate::util::test::DrainGuard::begin();
-        let tool = AnalyzeTool::new(DispatchMode::Sync, crate::Role::Engineer);
-        let res = crate::agent::CURRENT_TOOL_AGENT_ID
-            .scope(Some(pin.to_string()), async {
-                tool.execute(&ws, json!({"message": "analyze task"})).await
-            })
-            .await;
-        crate::shutdown::drain_clear();
-
-        let err = res.expect_err("drain must cut the sync analyze dispatch");
-        assert!(
-            err.downcast_ref::<crate::tools::CallSuspended>().is_some(),
-            "CallSuspended carrier expected: {err:#}"
-        );
-
-        // The durable job stays launched, caller-owned by the pin.
-        let rows = conn
-            .query(
-                "SELECT status, caller_agent_id FROM jobs WHERE caller_agent_id = ?1 AND kind = 'analyze'",
-                crate::db::params![pin],
-            )
-            .await
-            .unwrap();
-        assert_eq!(rows.len(), 1, "one launched analyze job");
-        assert_eq!(rows[0].get::<String>(0).unwrap(), "launched");
-        assert_eq!(
-            rows[0].get::<String>(1).unwrap(),
-            pin,
-            "job is caller-owned by the session pin"
         );
     }
 

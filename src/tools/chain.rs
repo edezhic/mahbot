@@ -988,9 +988,7 @@ mod tests {
             crate::Role::Worker,
             &[],
             &crate::jobs::SpawnChild::Implement,
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         .expect("seed the running step's row");

@@ -726,9 +726,7 @@ async fn dispatch_temp_cleanup(roots: &[CleanupRoot]) -> Result<()> {
             task: prompt.clone(),
         }],
         &crate::jobs::SpawnChild::TempCleanup,
-        None,
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .map_err(|e| {

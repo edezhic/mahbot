@@ -1514,16 +1514,20 @@ impl SessionStore {
     }
 
     /// Whether a conversation still exists: its session row is there. A launcher whose conversation
-    /// was purged (a one-off run after its TTL) has nowhere to receive a reply.
-    pub(crate) async fn session_exists(&self, agent_id: &str) -> bool {
-        self.read_optional_row(
-            "SELECT 1 FROM session_metadata WHERE agent_id = ?1",
-            agent_id,
-            "Failed to read whether a session still exists",
-            |row| row.get::<Option<i64>>(0),
-        )
-        .await
-        .is_some()
+    /// was purged (a one-off run after its TTL) has nowhere to receive a reply. A read fault is an
+    /// error, never "gone": a caller that would delete durable work on absence must tell the two
+    /// apart.
+    pub(crate) async fn session_exists(&self, agent_id: &str) -> anyhow::Result<bool> {
+        let row = self
+            .conn
+            .query_optional(
+                "SELECT 1 FROM session_metadata WHERE agent_id = ?1",
+                db::params![agent_id],
+                |row| row.get::<Option<i64>>(0),
+            )
+            .await
+            .context("read whether a session still exists")?;
+        Ok(row.is_some())
     }
 
     pub(crate) async fn get_launch_stopped(&self, agent_id: &str) -> bool {
@@ -1616,14 +1620,27 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
             .iter()
             .map(|prefix| Value::Text(format!("{prefix}%"))),
     );
+    // A session with a live agent is never purged, whatever its traffic: a stage or maintainer
+    // waiting for its analysis keeps the session the result is delivered into.
+    let (live_in, live_params) = crate::agent::registry::AgentRegistry::live_agent_in("agent_id");
+    let live_predicate = live_in.map_or_else(String::new, |p| format!(" AND NOT ({p})"));
+    build_params.extend(live_params);
 
     // Safety-critical predicate shared by both DELETEs. The agents table IS the protection marker:
     // a session referenced by any agents row is never purged. For ticket-phase jobs that protection
     // ends when the phase purge removes the job row; a launched non-phase job's protection ends when
-    // the job ends, and a settled record's when its retention deletes the record row.
+    // the job ends, and a settled record's when its retention deletes the record row. A live agent
+    // protects its session the same way, whatever its traffic: a run waiting for its analysis holds
+    // the session its result is delivered into. So does the durable work itself — a round still
+    // running or a result not yet consumed names the session it belongs to, which is what keeps a
+    // wait suspended by a pause or a restart (the maintainer has no roster row) alive.
     let safety_predicate = format!(
         "last_activity < ? AND {prefix_patterns} \
-         AND agent_id NOT IN (SELECT agent_id FROM agents)"
+         AND agent_id NOT IN (SELECT agent_id FROM agents){live_predicate} \
+         AND agent_id NOT IN (SELECT target_agent_id FROM jobs \
+           WHERE status = 'launched' AND target_agent_id IS NOT NULL) \
+         AND agent_id NOT IN (SELECT target_agent_id FROM pending_jobs \
+           WHERE target_agent_id IS NOT NULL)"
     );
 
     // The launch folders of the rows about to go: a one-off custom-role run's engine is held for
@@ -1962,9 +1979,10 @@ mod tests {
             crate::Role::Engineer,
             &[],
             &crate::jobs::SpawnChild::Analyze,
-            Some(&agent_id),
-            None,
-            None,
+            crate::jobs::Dispatch {
+                caller: Some(&agent_id),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -2287,6 +2305,141 @@ mod tests {
             remaining.iter().any(|s| s.agent_id == fresh),
             "a transient session inside the TTL window must survive"
         );
+    }
+
+    /// A transient session with durable work of its own is never purged, however old its traffic: a
+    /// wait suspended by a pause or a restart has no live agent, and the maintainer has no roster
+    /// row — the round or the result it is waiting for is what keeps its session alive.
+    #[tokio::test]
+    async fn a_suspended_waits_transient_session_survives_the_ttl_purge() {
+        crate::util::test::init_test_stores().await;
+        let conn = &store().conn;
+        let with_round = format!("maintainer_{}", unique_key());
+        let with_result = format!("maintainer_{}", unique_key());
+        for id in [&with_round, &with_result] {
+            store()
+                .batch_append_with_context(
+                    id,
+                    &[ChatMessage::user("waiting for the round")],
+                    BatchMetadata::context("test_channel", "test_user", "test_ws", "maintainer"),
+                )
+                .await
+                .unwrap();
+            // Backdate past the TTL window: the age is not what saves it.
+            let past = (Utc::now() - ChronoDuration::hours(3)).to_rfc3339();
+            conn.execute(
+                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
+                crate::db::params![past, id.as_str()],
+            )
+            .await
+            .unwrap();
+        }
+        // One waits for a round still running, the other for a result it has not consumed.
+        for (job_id, target) in [
+            ("ttl_suspended_round", &with_round),
+            ("ttl_queued_round", &with_result),
+        ] {
+            crate::jobs::spawn_job(
+                conn,
+                job_id,
+                "the round's task",
+                "ttl_ws",
+                "caller-user",
+                "gui",
+                crate::Role::Maintainer,
+                &[],
+                &crate::jobs::SpawnChild::Analyze,
+                crate::jobs::Dispatch {
+                    target: Some(target),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        crate::jobs::complete_durable_job(
+            "ttl_queued_round",
+            "the round's findings".to_string(),
+            crate::agent::message_router::MessageKind::AnalyzeToolResult,
+            crate::Role::Maintainer,
+            "caller-user",
+            "gui",
+            "ttl_ws",
+            None,
+            Some(&with_result),
+        )
+        .await;
+
+        cleanup_old_transient_sessions().await.unwrap();
+
+        let remaining = store().list_sessions_with_metadata().await;
+        assert!(
+            remaining.iter().any(|s| s.agent_id == with_round),
+            "a session with a round still running is kept"
+        );
+        assert!(
+            remaining.iter().any(|s| s.agent_id == with_result),
+            "a session with an undelivered result is kept"
+        );
+        // This test's own rows: a later purge in the shared store must not see them.
+        conn.execute(
+            "DELETE FROM jobs WHERE id IN ('ttl_suspended_round', 'ttl_queued_round')",
+            crate::db::params![],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "DELETE FROM pending_jobs WHERE id = 'ttl_queued_round'",
+            crate::db::params![],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A transient session whose agent is live is never purged, however old its traffic: a stage
+    /// or the maintainer waiting for its analysis keeps the session the result is delivered into.
+    #[tokio::test]
+    async fn a_live_agents_transient_session_survives_the_ttl_purge() {
+        crate::util::test::init_test_stores().await;
+        let agent_id = format!("ticket_{}", unique_key());
+        let ws = crate::workspace::test_ws_named("/_test_live_transient", "live_transient");
+        store()
+            .batch_append_with_context(
+                &agent_id,
+                &[ChatMessage::user("waiting for the round")],
+                BatchMetadata::context("test_channel", "test_user", "test_ws", "engineer"),
+            )
+            .await
+            .unwrap();
+        // Backdate past the TTL window: the age is not what saves it.
+        let past = (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
+        store()
+            .conn
+            .execute(
+                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
+                crate::db::params![past, agent_id.as_str()],
+            )
+            .await
+            .unwrap();
+        let generation = crate::util::test::register_running_agent(
+            &agent_id,
+            crate::Role::Engineer,
+            &ws,
+            None,
+            None,
+        );
+
+        cleanup_old_transient_sessions().await.unwrap();
+
+        assert!(
+            store()
+                .list_sessions_with_metadata()
+                .await
+                .iter()
+                .any(|s| s.agent_id == agent_id),
+            "a live agent's session is kept for the result it waits for"
+        );
+        crate::agent::registry::AGENT_REGISTRY.deregister(&agent_id, generation);
     }
 
     #[tokio::test]

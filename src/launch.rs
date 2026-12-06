@@ -289,6 +289,23 @@ impl std::fmt::Display for WorkspacePaused {
 
 impl std::error::Error for WorkspacePaused {}
 
+/// A stage whose run stopped deliberately: its ticket left the phase, the run was cancelled, or
+/// the product is draining. Not a failure — nothing it produced is posted, and a draining stage
+/// continues afterwards with its rounds and results kept.
+#[derive(Debug)]
+pub(crate) struct StageStopped {
+    /// What stopped it, as the run reports it.
+    pub reason: &'static str,
+}
+
+impl std::fmt::Display for StageStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stage stopped: {}", self.reason)
+    }
+}
+
+impl std::error::Error for StageStopped {}
+
 /// Whether `error` is a workspace freeze — the one typed signal a pre-start refusal and a mid-run
 /// stop share, so a caller never spells the condition a second time.
 #[must_use]
@@ -302,6 +319,12 @@ pub(crate) fn is_paused(error: &anyhow::Error) -> bool {
 #[must_use]
 pub(crate) fn waits_for_later(error: &anyhow::Error) -> bool {
     is_paused(error) || error.downcast_ref::<FolderHeld>().is_some()
+}
+/// Whether `error` is a run the product stopped deliberately rather than one that failed — a stage
+/// ended with its ticket or its cancel, or suspended by the drain. Such a run reports no failure.
+#[must_use]
+pub(crate) fn is_cooperative_end(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<StageStopped>().is_some()
 }
 
 /// How a launch treats a folder another group is already working in.

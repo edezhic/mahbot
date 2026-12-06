@@ -64,6 +64,8 @@
 //!   [`run_add_role_snapshots`]), arriving with the same release.
 //! - `90` — the `trace_delivery` position row on the logs store (see [`TRACE_DELIVERY_TABLE`]),
 //!   arriving with the same release.
+//! - `91` — the `jobs.target_agent_id` column naming the dispatching session a round's result is
+//!   delivered into (see [`run_add_jobs_target_agent_id`]), arriving with the same release.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -85,7 +87,11 @@
 //! - `89` — the custom-role snapshots on `agents` and `ticket_comments`; no shipped build
 //!   records it.
 //! - `90` — the `trace_delivery` position row on the logs store; no shipped build records it.
-//! - Next id: `91`.
+//! - `91` — the dispatching session a round's result is delivered into; no shipped build records
+//!   it.
+//! - `92` — the `jobs.target_agent_id` index a waiting stage's poll plans on; no shipped build
+//!   records it.
+//! - Next id: `93`.
 //!
 //! Retired, and never to be reused:
 //!
@@ -211,7 +217,8 @@ pub(crate) struct Migration {
 ///   also seek `id` within it: `idx_sessions_agent_id`.
 /// - `jobs` — the research-run lookup, the phase-job lookup, the caller's
 ///   launched-job read and the stale purge all plan on
-///   `idx_jobs_kind_status (kind=?)`; `idx_jobs_phase_ticket` is unique.
+///   `idx_jobs_kind_status (kind=?)`; a waiting stage's round count plans on
+///   `idx_jobs_target_agent`; `idx_jobs_phase_ticket` is unique.
 /// - `agents` — the session-pin upsert and its delete (`WHERE agent_id = ? AND
 ///   job_id IS NULL`) plan on the unique `idx_agents_anchor`.
 /// - `pending_jobs` — the per-target delete plans on
@@ -354,7 +361,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     extract        TEXT,
     round_profile  TEXT,
     reason         TEXT,
-    chain_steps    INTEGER
+    chain_steps    INTEGER,
+    target_agent_id TEXT
 );
 CREATE TABLE IF NOT EXISTS agents (
     job_id     TEXT REFERENCES jobs(id) ON DELETE CASCADE,
@@ -535,6 +543,7 @@ CREATE TABLE IF NOT EXISTS custom_roles (
 CREATE INDEX IF NOT EXISTS idx_ticket_comments_ticket_id ON ticket_comments(ticket_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_agent_id ON sessions(agent_id, id);
 CREATE INDEX IF NOT EXISTS idx_jobs_kind_status ON jobs(kind, status);
+CREATE INDEX IF NOT EXISTS idx_jobs_target_agent ON jobs(target_agent_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_anchor ON agents(agent_id) WHERE job_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_pending_jobs_agent_created ON pending_jobs(target_agent_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS workspace_contexts_null_role ON workspace_contexts(workspace_name) WHERE role IS NULL;
@@ -739,10 +748,17 @@ const TRACE_DELIVERY_TABLE: &str = "CREATE TABLE IF NOT EXISTS trace_delivery (
     value TEXT NOT NULL
 );";
 
+/// Entry `92`: the index a waiting stage's round count reads through (`outstanding_rounds`, polled
+/// once a second per stage) — `jobs` otherwise offers only `idx_jobs_kind_status`, whose leading
+/// column a target-address filter does not use. The baseline (`24`) already declares it, so on a
+/// fresh install this is an `IF NOT EXISTS` no-op.
+const JOBS_TARGET_AGENT_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_jobs_target_agent ON jobs(target_agent_id);";
+
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
-/// Thirteen entries, split by the module header's rule: the fresh-install half is
-/// `24` and `26`; the upgrade half is `79`–`85` and `87`–`90` — the entries that can still be
+/// Fifteen entries, split by the module header's rule: the fresh-install half is
+/// `24` and `26`; the upgrade half is `79`–`85` and `87`–`92` — the entries that can still be
 /// pending on a store that has run a 0.10.x build. `69` and `86` are retired (see the module
 /// header) and are never reused. The header also carries the id → release record and the retired
 /// ids.
@@ -773,6 +789,9 @@ const TRACE_DELIVERY_TABLE: &str = "CREATE TABLE IF NOT EXISTS trace_delivery (
 ///   (see [`run_add_role_snapshots`]).
 /// - `90` creates `trace_delivery` on an existing logs store (see [`TRACE_DELIVERY_TABLE`]); the
 ///   baseline `26` declares it too, so a fresh install gets it there.
+/// - `91` adds the nullable `jobs.target_agent_id` column a waiting stage's rounds are addressed
+///   by (see [`run_add_jobs_target_agent_id`]).
+/// - `92` indexes that column for the wait's poll (see [`JOBS_TARGET_AGENT_INDEX`]).
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -838,6 +857,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "90",
         target: TargetDb::Logs,
         body: MigrationBody::Sql(TRACE_DELIVERY_TABLE),
+    },
+    Migration {
+        id: "91",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_jobs_target_agent_id),
+    },
+    Migration {
+        id: "92",
+        target: TargetDb::Core,
+        body: MigrationBody::Sql(JOBS_TARGET_AGENT_INDEX),
     },
 ];
 
@@ -983,6 +1012,17 @@ async fn run_add_chain_columns(conn: &Connection) -> anyhow::Result<()> {
 
 fn add_extract_columns(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(run_add_extract_columns(conn))
+}
+
+fn add_jobs_target_agent_id(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_add_jobs_target_agent_id(conn))
+}
+
+/// Entry `91`: the dispatching session a round's result is delivered into. A round a stage (or the
+/// maintainer) dispatched records it, so the stage can find the rounds it started and the result
+/// reaches that session instead of a role-derived address. NULL for every other round.
+async fn run_add_jobs_target_agent_id(conn: &Connection) -> anyhow::Result<()> {
+    add_column_if_missing(conn, "jobs", "target_agent_id", "TEXT").await
 }
 
 /// Entry `85`: add the nullable `jobs.extract` and `session_metadata.extract` columns — the JSON
@@ -1343,6 +1383,7 @@ mod tests {
                 "round_profile",
                 "reason",
                 "chain_steps",
+                "target_agent_id",
             ],
         ),
         (
@@ -1526,6 +1567,7 @@ mod tests {
         "idx_ticket_comments_ticket_id",
         "idx_sessions_agent_id",
         "idx_jobs_kind_status",
+        "idx_jobs_target_agent",
         "idx_agents_anchor",
         "idx_pending_jobs_agent_created",
         "workspace_contexts_null_role",
@@ -1729,7 +1771,7 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89"
+                "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89", "91", "92"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \

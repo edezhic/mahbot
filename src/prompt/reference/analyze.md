@@ -18,9 +18,9 @@ One round of two decorrelated analysts. Each reports structured, claim-level fin
 
 A long multi-round investigation that can take hours. It decomposes the question into sub-questions, runs rounds of fresh analysts over the remaining gaps, and delivers a compact, source-cited answer with the unresolved questions named, plus a detail file holding the full findings. Because it can take hours, clarify the scope with the user and confirm it explicitly before dispatching.
 
-## Asynchronous delivery
+## Delivery
 
-An asynchronous call returns immediately without findings. The result arrives later as an injected follow-up wrapped in an `<analyze-tool-result>` envelope whose body starts with a `Job: <id>` line matching the dispatch acknowledgement.
+Every call returns immediately without findings. The result arrives in a later turn, wrapped in an `<analyze-tool-result>` envelope whose body starts with a `Job: <id>` line matching the dispatch acknowledgement. Dispatch early and keep working: the answer costs you no waiting, and a ticket stage holds its own answer until every round it started has arrived.
 
 ## Cancelling
 
@@ -28,4 +28,4 @@ An asynchronous call returns immediately without findings. The result arrives la
 
 ## Result
 
-A synchronous round returns the merged findings in the tool answer; an asynchronous one returns only the acknowledgement and delivers the findings later.
+The call itself returns only the acknowledgement; the merged findings arrive in a later turn as described above.

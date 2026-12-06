@@ -1,1 +1,1 @@
-Dispatch read-only analysts to get a double-checked answer to any question
+Dispatch read-only analysts to get a double-checked answer to any question. Every call returns immediately with an acknowledgement; the findings arrive in a later turn as an `<analyze-tool-result>` message tagged with the acknowledgement's `Job: <id>`. Dispatch early and keep working — never wait on the answer, and never restate the question once it arrives.

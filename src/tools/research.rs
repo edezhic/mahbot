@@ -29,7 +29,7 @@
 //! wrap-up stage recovers deadline-aborted analysts by replaying their dispatch-time params (the
 //! KV-cache prefix).
 
-use crate::agent::message_router::{self, AgentJob, MessageKind};
+use crate::agent::message_router::{AgentJob, MessageKind};
 use crate::agent::{chat_request, role_tool_specs, run_default_agent};
 use crate::prompt::{load_prompt, substitute};
 use crate::providers::selection::ProviderSelection;
@@ -44,7 +44,6 @@ use crate::tools::build_async_result_envelope;
 use crate::tools::custom::AccountTools;
 use crate::{ChatMessage, ChatRequest, ChatRequestMeta, Role, ToolSpec, Workspace};
 use anyhow::Result;
-use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -473,171 +472,101 @@ fn plan_prefix(costs: &[usize], slots: usize) -> (usize, usize) {
 
 /// Dispatch a deep analysis run — the `deep` depth of [`AnalyzeTool`]: decompose the
 /// question, run analyst rounds against the remaining gaps, and deliver one compact answer with
-/// the full detail next to it. Spawns the resumable background run and returns the dispatch ack;
-/// exactly one answer envelope is delivered to the caller when the run completes.
-pub(crate) fn dispatch_deep_analysis(ws: &Workspace, question: &str, caller_role: Role) -> String {
-    // Read user context from task-locals BEFORE tokio::spawn so the single
-    // result envelope carries the correct user identity. The job id is generated
-    // here (before the spawn) so the immediate ack placeholder and the delivered
-    // envelope reference one identical id.
-    let ws = ws.clone();
-    let question = question.to_string();
-    let user_name = crate::agent::tool_user_name();
-    let channel = crate::agent::tool_channel();
-    // Read the caller's launch synchronously before the spawn (task-local contract): the
-    // round's envelope and job row must carry the custom branch for a custom role.
-    let custom = crate::agent::tool_delegation_launch();
-    let job_id = crate::generate_id();
-    let ack = format!(
-        "Deep analysis dispatched (job {job_id}). A compact answer will arrive when the run \
-         completes, with the full detail delivered alongside it."
-    );
-
-    tokio::spawn(async move {
-        // Catch panics so the caller ALWAYS receives the single result envelope
-        // — a panic in the dispatch task would otherwise leave the caller waiting
-        // forever on a result that can never arrive.
-        let run = std::panic::AssertUnwindSafe(async {
-            dispatch_durable_research(
-                &ws,
-                &question,
-                caller_role,
-                user_name.clone(),
-                channel.clone(),
-                &job_id,
-                custom.clone(),
-            )
-            .await
-        })
-        .catch_unwind()
-        .await;
-        let envelope = match run {
-            Ok(Some(envelope)) => envelope,
-            Ok(None) => {
-                // Shutdown/drain abort OR manual cancel: no envelope is routed now. An abort keeps
-                // the run alive for the next boot's resume (result and artifacts arrive at the real
-                // terminalization); a manual cancel stops it permanently (the cancelled-run handoff
-                // dispatches the cleanup agent — nothing is delivered).
-                tracing::info!(
-                    "Deep analysis run ended without delivery (aborted or manually cancelled)"
-                );
-                return;
-            }
-            Err(panic) => {
-                let panic = crate::util::panic_message(&*panic);
-                tracing::error!(panic = %panic, "deep analysis dispatch panicked");
-                AgentJob {
-                    content: build_async_research_message(
-                        &job_id,
-                        &Err(anyhow::anyhow!("deep analysis dispatch panicked: {panic}")),
-                    ),
-                    workspace_name: ws.name.clone(),
-                    user_name,
-                    channel,
-                    kind: MessageKind::ResearchResult,
-                    role: caller_role.for_launch(custom.as_ref()),
-                    reply_target: None,
-                    pending_job_id: Some(job_id),
-                    pause_notice_id: None,
-                    originating_workspace: None,
-                    custom_role: custom,
-                    reply_to_custom: None,
-                    urgent: false,
-                    extract: None,
-                }
-            }
-        };
-
-        // Route exactly one final envelope — the completion helper's own copy, so persisted and
-        // routed copies can never drift. A drain may drop the routed copy; the pending row
-        // survives for boot replay (at-least-once).
-        message_router::route(&crate::jobs::envelope_target(&envelope), envelope);
-    });
-
-    ack
-}
-
-/// Durable dispatch: SPAWN the job (one tx) → run the resumable orchestrator → COMPLETE (one tx
-/// — INSERT pending envelope + DELETE jobs row). `Some(envelope)` on real terminalizations (the
-/// completion helper's own copy, routed as-is), `None` on a shutdown/drain abort (run alive for
-/// boot resume) or a manual cancel. `job_id` is caller-generated BEFORE the spawn.
-async fn dispatch_durable_research(
+/// the full detail next to it. The run's rows are durable before the acknowledgement, and exactly
+/// one answer envelope is delivered to the caller when the run completes.
+pub(crate) async fn dispatch_deep_analysis(
     ws: &Workspace,
     question: &str,
     caller_role: Role,
-    user_name: String,
-    channel: String,
-    job_id: &str,
-    custom: Option<crate::Launch>,
-) -> Option<AgentJob> {
-    // The run's cancel signal lives for the whole invocation — fresh dispatch and its
-    // terminalization tail. A manual cancel fires it; the orchestrator's boundary gates stop
-    // permanently (ResearchExit::Cancelled).
-    let _cancel_guard = crate::stop::register(job_id, None);
-    // A round dispatched by a custom role owns a custom branch address — its jobs row and
-    // envelope must say `Role::Custom` plus the launch, not the construction role.
-    let caller_role = caller_role.for_launch(custom.as_ref());
-    let spawn = async {
-        // SPAWN: one tx — jobs + research_jobs child row (the shared in-tx
-        // child pattern; a crash mid-spawn leaves either all or none).
-        crate::jobs::spawn_job(
-            &crate::session::store().conn,
-            job_id,
-            question,
-            &ws.name,
-            &user_name,
-            &channel,
-            caller_role,
-            &[],
-            &crate::jobs::SpawnChild::Research,
-            None,
-            None,
-            custom.as_ref(),
-        )
-        .await
-    };
-    // Spawn failures still route an error envelope — never a silent drop.
-    let spawn_out = spawn.await;
-    let spawned = spawn_out.is_ok();
-    let exit = match spawn_out {
-        Ok(()) => run_deep_research(ws, question, job_id, false).await,
-        Err(e) => ResearchExit::Terminal(Err(e)),
-    };
-    let result = match exit {
-        // Abort: the run stays alive for the next boot's resume — the jobs row survives as
-        // 'launched' and boot-recovery re-enters the checkpointed run, so result and artifacts
-        // arrive at the real terminalization (design pin: a shutdown/drain abort is not
-        // terminalization). Nothing is written or routed here.
-        ResearchExit::Aborted => {
-            tracing::info!(
-                job = %job_id,
-                "Research run aborted by shutdown/drain — resumes at next boot"
-            );
-            return None;
-        }
-        // Manual cancel: a PERMANENT stop — the cancelled-run handoff
-        // dispatches the cleanup agent with the run's dump intent; the folder
-        // is released only by the cleanup tail. Nothing is delivered.
-        ResearchExit::Cancelled => {
-            tracing::info!(
-                job = %job_id,
-                "Research run manually cancelled — permanent stop, nothing delivered"
-            );
-            hand_off_cancelled_or_warn(job_id, ws, question).await;
-            return None;
-        }
-        ResearchExit::Terminal(result) => result,
-    };
-    terminalize_research(
-        job_id,
+) -> anyhow::Result<String> {
+    // Read the caller's context from task-locals BEFORE the spawn (task-local contract): the
+    // round's row and its envelope carry the same identity, and the job id is generated here so
+    // the acknowledgement and the delivered envelope reference one identical id.
+    let user_name = crate::agent::tool_user_name();
+    let channel = crate::agent::tool_channel();
+    let custom = crate::agent::tool_delegation_launch();
+    let caller = crate::agent::current_agent_id();
+    let target = caller
+        .as_deref()
+        .filter(|id| crate::jobs::is_awaited_session(id))
+        .map(str::to_string);
+    let job_id = crate::generate_id();
+    // SPAWN the job (one tx) before the acknowledgement: a call the model never saw acknowledged
+    // is never dispatched a second time, and the round then runs as a resume of its own row.
+    spawn_research_rows(
         ws,
-        &result,
-        caller_role,
         question,
+        caller_role,
         &user_name,
         &channel,
-        spawned,
-        custom,
+        &job_id,
+        custom.as_ref(),
+        target.as_deref(),
+    )
+    .await?;
+    let delivery = ws.clone();
+    let role = caller_role.for_launch(custom.as_ref());
+    let id = job_id.clone();
+    tokio::spawn(async move {
+        // A panicking round never leaves the caller waiting: it ends through the same completion
+        // as a round that produced no answer.
+        let caught = crate::tools::caught_round("Deep analysis round", async {
+            resume_research_run(&id, &delivery).await;
+        })
+        .await;
+        if let Err(panic) = caught {
+            let envelope = crate::jobs::complete_durable_job(
+                &id,
+                build_async_research_message(
+                    &id,
+                    &Err(anyhow::anyhow!("deep analysis round panicked: {panic}")),
+                ),
+                MessageKind::ResearchResult,
+                role,
+                &user_name,
+                &channel,
+                &delivery.name,
+                custom,
+                target.as_deref(),
+            )
+            .await;
+            crate::jobs::deliver_result(envelope, target.as_deref()).await;
+        }
+    });
+
+    Ok(format!(
+        "Deep analysis dispatched (job {job_id}). A compact answer will arrive in a later turn \
+         when the run completes, with the full detail delivered alongside it."
+    ))
+}
+
+/// Write a deep run's `jobs` row and its `research_jobs` child in one transaction.
+#[expect(clippy::too_many_arguments)]
+async fn spawn_research_rows(
+    ws: &Workspace,
+    question: &str,
+    caller_role: Role,
+    user_name: &str,
+    channel: &str,
+    job_id: &str,
+    custom: Option<&crate::Launch>,
+    target: Option<&str>,
+) -> anyhow::Result<()> {
+    crate::jobs::spawn_job(
+        &crate::session::store().conn,
+        job_id,
+        question,
+        &ws.name,
+        user_name,
+        channel,
+        caller_role.for_launch(custom),
+        &[],
+        &crate::jobs::SpawnChild::Research,
+        crate::jobs::Dispatch {
+            target,
+            custom,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -683,8 +612,8 @@ async fn terminalize_research(
     question: &str,
     user_name: &str,
     channel: &str,
-    spawned: bool,
     custom: Option<crate::Launch>,
+    target: Option<&str>,
 ) -> Option<AgentJob> {
     // Manual-cancel gate BEFORE any artifact is written: a cancel landing after the
     // orchestrator's last boundary check must not write artifacts, complete the job, dispatch
@@ -695,33 +624,26 @@ async fn terminalize_research(
         hand_off_cancelled_or_warn(job_id, ws, question).await;
         return None;
     }
+    let state = ResearchState::load(job_id).await;
     let delivered = match result {
         Ok(out) => {
-            // Terminalization artifacts BEFORE the exactly-once boundary, only for runs that
-            // started. The aborted flag (not the global shutdown state) already gated aborts
-            // above: a shutdown after a fully successful run must not skip the artifacts.
-            let answer = if spawned {
-                let state = ResearchState::load(job_id).await;
-                write_terminalization_artifacts(job_id, &out.answer, &out.detail, &state).await
-            } else {
-                out.answer.clone()
-            };
+            // Terminalization artifacts BEFORE the exactly-once boundary. The aborted flag (not
+            // the global shutdown state) already gated aborts above: a shutdown after a fully
+            // successful run must not skip the artifacts.
+            let answer =
+                write_terminalization_artifacts(job_id, &out.answer, &out.detail, &state).await;
             build_async_research_message(job_id, &Ok(answer))
         }
-        // No run output (a failed spawn): the error envelope is the archive's content.
+        // A round that produced no answer archives its error envelope instead.
         Err(e) => {
             let delivered = build_async_research_message(job_id, &Err(anyhow::anyhow!("{e:#}")));
-            if spawned {
-                let state = ResearchState::load(job_id).await;
-                write_terminalization_artifacts(job_id, &delivered, "", &state).await;
-            }
+            write_terminalization_artifacts(job_id, &delivered, "", &state).await;
             delivered
         }
     };
     // Complete BEFORE the cleanup dispatch (the cleanup row reuses id == run_id; the DELETE
     // must free it first) and BEFORE the route: a crash in between leaves the envelope
     // pending, and boot replay recreates the cleanup row while the folder still exists.
-    // UNCONDITIONAL — a failed spawn relies on this completion for its error envelope.
     let envelope = crate::jobs::complete_durable_job(
         job_id,
         delivered,
@@ -731,6 +653,7 @@ async fn terminalize_research(
         channel,
         &ws.name,
         custom,
+        target,
     )
     .await;
     // Defensive post-completion gate: the in-tx cancel gate rolled the completion back when
@@ -743,10 +666,7 @@ async fn terminalize_research(
     // Cleanup dispatch AFTER the exactly-once boundary: the cleanup row reuses id == run_id as
     // the marker that holds the folder until it completes (a wrongly-ordered row would be
     // deleted by the completion DELETE).
-    if spawned
-        && let Err(e) =
-            crate::research_cleanup::dispatch_research_cleanup(job_id, question, ws).await
-    {
+    if let Err(e) = crate::research_cleanup::dispatch_research_cleanup(job_id, question, ws).await {
         tracing::warn!(
             job = %job_id,
             error = %e,
@@ -772,7 +692,7 @@ async fn hand_off_cancelled_or_warn(job_id: &str, ws: &Workspace, question: &str
 pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
     // Register the run's cancel signal for this invocation — the boot-resume
     // path can be cancelled exactly like a fresh dispatch.
-    let _cancel_guard = crate::stop::register(job_id, None);
+    let _cancel_guard = crate::stop::register(job_id);
     let Some((caller, caller_role)) = crate::jobs::resume_job_preamble(
         &crate::session::store().conn,
         job_id,
@@ -802,8 +722,8 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
         }
         ResearchExit::Terminal(result) => result,
     };
-    // Terminalize exactly like a fresh dispatch, then route here — the
-    // resume path has no execute() wrapper to route for it.
+    // Terminalize exactly like a fresh dispatch, then hand the result over — the resume path has
+    // no `execute()` wrapper to deliver for it.
     let Some(envelope) = terminalize_research(
         job_id,
         ws,
@@ -812,14 +732,14 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
         &caller.task,
         &caller.user_name,
         &caller.channel,
-        true,
         custom,
+        caller.target_agent_id.as_deref(),
     )
     .await
     else {
         return;
     };
-    crate::agent::message_router::route(&crate::jobs::envelope_target(&envelope), envelope);
+    crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
 }
 
 /// Build the `<analyze-tool-result>` envelope — the tag both analysis depths use. The
@@ -4277,49 +4197,6 @@ mod tests {
         finish_research_run(job_id).await;
     }
 
-    /// Spawn-failure terminalization: when the spawn tx failed (no jobs row exists), the shared
-    /// tail must STILL complete the durable job so the error envelope is delivered (never a
-    /// silent drop), and must write no artifacts (no run state, no cleanup durability row). The
-    /// pending row is NOT asserted on: the completion INSERT succeeds with no jobs row.
-    #[tokio::test]
-    async fn terminalization_spawn_failure_delivers_error_envelope_without_artifacts() {
-        crate::util::test::init_management_test_stores().await;
-        let ws = crate::workspace::test_ws("/tmp/test_ws_research_spawn_fail");
-        let envelope = terminalize_research(
-            "research_job_spawn_fail_1",
-            &ws,
-            &Err(anyhow::anyhow!("spawn failed")),
-            crate::Role::Assistant,
-            "question?",
-            "caller-user",
-            "telegram",
-            false,
-            None,
-        )
-        .await
-        .expect("spawn failure still delivers an error envelope");
-        assert!(
-            envelope.content.contains("An error occurred: spawn failed"),
-            "{}",
-            envelope.content
-        );
-        let conn = &crate::session::store().conn;
-        let jobs = conn
-            .query(
-                "SELECT id FROM jobs WHERE id = ?1",
-                crate::db::params!["research_job_spawn_fail_1"],
-            )
-            .await
-            .unwrap();
-        assert!(
-            jobs.is_empty(),
-            "no cleanup durability row without a spawned run"
-        );
-        let archive =
-            crate::research_cleanup::results_archive_path("research_job_spawn_fail_1").unwrap();
-        assert!(!archive.exists(), "spawn failure must not write results.md");
-    }
-
     /// A fired manual-cancel signal must stop the orchestrator at its next stage boundary with
     /// `ResearchExit::Cancelled` (distinct from Aborted) — before synthesis, no LLM calls, no
     /// answer. The durable lifecycle is covered by research_cancel.rs tests.
@@ -4329,7 +4206,7 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/test_ws_research_cancel_boundary");
         let job_id = "research_job_cancel_boundary_1";
-        let _guard = crate::stop::register(job_id, None);
+        let _guard = crate::stop::register(job_id);
         crate::stop::fire(job_id);
         let exit = run_deep_research(&ws, "question?", job_id, true).await;
         assert!(

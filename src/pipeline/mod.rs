@@ -546,9 +546,7 @@ async fn dispatch_working_phases(ws: &Workspace, folder: &FolderHold) {
                 phase,
                 ticket_id: ticket.id.clone(),
             },
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         {
@@ -755,10 +753,24 @@ const BOUNCE_NOTICE_INTERVAL: usize = 2;
 /// not found in the database, or a database error occurred. Fail-closed.
 #[must_use]
 async fn is_ticket_in_phase(ticket_id: &str, expected_phase: TicketPhase) -> bool {
+    matches!(
+        ticket_left_phase(ticket_id, expected_phase).await,
+        Some(false)
+    )
+}
+
+/// Whether the ticket provably left `expected_phase`: `Some(true)` when the board says it did (or
+/// holds no such ticket), `Some(false)` when it is still there, `None` when the board cannot be
+/// read — a fault, which is no evidence either way. A wait keeps waiting on `None`; a stage gate
+/// treats it as "not this stage" ([`is_ticket_in_phase`]).
+pub(crate) async fn ticket_left_phase(
+    ticket_id: &str,
+    expected_phase: TicketPhase,
+) -> Option<bool> {
     match board().get_ticket_phase(ticket_id).await {
         Ok(Some(phase)) => {
-            let ok = phase == expected_phase;
-            if !ok {
+            let left = phase != expected_phase;
+            if left {
                 debug!(
                     ticket = %ticket_id,
                     expected_phase = %expected_phase,
@@ -766,15 +778,15 @@ async fn is_ticket_in_phase(ticket_id: &str, expected_phase: TicketPhase) -> boo
                     "Ticket moved externally — bailing out",
                 );
             }
-            ok
+            Some(left)
         }
         Ok(None) => {
             debug!(ticket = %ticket_id, "Ticket not found — row missing (violates architecture invariant)");
-            false
+            Some(true)
         }
         Err(e) => {
             warn!(ticket = %ticket_id, error = %e, "Failed to check ticket phase");
-            false
+            None
         }
     }
 }
@@ -1101,6 +1113,12 @@ async fn reset_phase_attempt(
     death: Option<notice::Cause>,
 ) {
     crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(&ticket.id);
+    // The attempt's stages end with it: a round one left running, or a result it queued, must not
+    // be consumed by the fresh attempt.
+    if let Err(e) = crate::jobs::end_ticket_stages(&crate::session::store().conn, &ticket.id).await
+    {
+        warn!(ticket = %ticket.id, error = %e, "Failed to end a reset stage's sessions");
+    }
     match (death, notice::Stage::of_phase(phase)) {
         (Some(cause), Some(stage)) => notice::stop_workspace(ticket, stage, cause, job_id).await,
         _ if phase.is_pipeline_occupied() => {

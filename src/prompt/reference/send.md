@@ -26,7 +26,7 @@ A message to a continuous role is handled one at a time, in the order sent, so a
 
 ## Refusals
 
-- A paused workspace: ticket rounds and launches wait there until it is resumed. A discovery pass, the `analyze` tool's rounds and a research run's analysts keep running in it.
+- A paused workspace: ticket rounds and launches wait there until it is resumed. A discovery pass and a research run's analysts keep running in it, and an analysis round the frozen stage already dispatched finishes — its result waits for the resume.
 - A folder another agent that edits the tree already holds — the engineer, the sanitation step, the admin Assistant, a worker or a custom role: one editor holds a folder at a time, because two in one folder overwrite each other's edits. The refusal names the holder. Split the work across folders, or wait for the running one to finish. Reading never holds a folder, so a ticket being analysed or verified, a discovery pass, the maintainer and a separately launched analysis do not refuse a send.
 - An address your tool does not offer, and an address's own missing argument.
 - A `role` name no custom role answers to, and a `guest` name that is not an existing account (or is your own).

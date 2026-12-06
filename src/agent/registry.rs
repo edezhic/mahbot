@@ -441,6 +441,25 @@ impl AgentRegistry {
             .collect()
     }
 
+    /// The SQL predicate matching `column` against every agent running in this process, with its
+    /// parameters — the one form both purges use to spare a live session, whatever its traffic.
+    /// `None` when nothing runs, so the caller's SQL carries no dangling clause.
+    pub(crate) fn live_agent_in(column: &str) -> (Option<String>, Vec<crate::db::Value>) {
+        let live: Vec<String> = AGENT_REGISTRY
+            .list()
+            .into_iter()
+            .map(|handle| handle.agent_id)
+            .collect();
+        if live.is_empty() {
+            return (None, Vec::new());
+        }
+        let in_list = format!("{column} IN ({})", vec!["?"; live.len()].join(", "));
+        (
+            Some(in_list),
+            live.into_iter().map(crate::db::Value::Text).collect(),
+        )
+    }
+
     /// The agent holding `folder` for a group other than `excluded_groups` — the single-writer
     /// rule every launch, the pipeline's development claim and the owner-facing status consult.
     /// Only an agent that edits the tree holds; a reading run is never found here. Path equality is
@@ -501,6 +520,25 @@ impl AgentRegistry {
             map.remove(agent_id);
             publish(RuntimeEvent::Registries);
         }
+    }
+
+    /// Take or release the folder's single-writer hold for a run that is still alive, returning
+    /// what it was. A stage that waits for its analysis holds nothing: the registration outlives
+    /// the turn, and an owner's editor may write in the folder while the stage waits.
+    pub(crate) fn set_folder_hold(&self, agent_id: &str, generation: u64, holds: bool) -> bool {
+        let mut map = self.inner.lock().unwrap_poison();
+        let Some(entry) = map.get_mut(agent_id) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        let previous = entry.handle.holds_folder;
+        if previous != holds {
+            entry.handle.holds_folder = holds;
+            publish(RuntimeEvent::Registries);
+        }
+        previous
     }
 }
 

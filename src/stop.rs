@@ -203,12 +203,10 @@ struct RunState {
 
 struct Entry {
     stop: Arc<Stop>,
-    /// The dispatching session's agent id, when the registration carried one.
-    caller: Option<String>,
 }
 
 impl RunRegistry {
-    fn register(&self, job_id: &str, caller: Option<&str>) -> RunGuard {
+    fn register(&self, job_id: &str) -> RunGuard {
         let mut state = self.inner.lock().unwrap_poison();
         // A cancel that fired while this id had no entry is picked up here: the run starts
         // pre-fired and observes it at its first boundary instead of delivering to a caller told it
@@ -224,13 +222,7 @@ impl RunRegistry {
         if pre_fired {
             stop.fire(StopReason::Cancelled);
         }
-        state.runs.insert(
-            job_id.to_string(),
-            Entry {
-                stop,
-                caller: caller.map(str::to_string),
-            },
-        );
+        state.runs.insert(job_id.to_string(), Entry { stop });
         RunGuard {
             job_id: job_id.to_string(),
         }
@@ -275,15 +267,6 @@ impl RunRegistry {
         self.inner.lock().unwrap_poison().runs.contains_key(job_id)
     }
 
-    fn registered_caller(&self, job_id: &str) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap_poison()
-            .runs
-            .get(job_id)
-            .and_then(|entry| entry.caller.clone())
-    }
-
     fn unregister(&self, job_id: &str) {
         self.inner.lock().unwrap_poison().runs.remove(job_id);
     }
@@ -301,10 +284,10 @@ impl Drop for RunGuard {
     }
 }
 
-/// Register the run's [`Stop`] for one invocation (fresh dispatch or boot resume); `caller` is the
-/// dispatching session's agent id. The caller holds the guard for the whole invocation.
-pub(crate) fn register(job_id: &str, caller: Option<&str>) -> RunGuard {
-    RUNS.register(job_id, caller)
+/// Register the run's [`Stop`] for one invocation (fresh dispatch or boot resume). The caller holds
+/// the guard for the whole invocation.
+pub(crate) fn register(job_id: &str) -> RunGuard {
+    RUNS.register(job_id)
 }
 
 /// Fire the run's cancel through its [`Stop`] — the user cancelled a research run from the Running
@@ -335,12 +318,6 @@ pub(crate) async fn await_cancel(job_id: &str) {
 /// observe a fired signal at its next boundary.
 pub(crate) fn is_registered(job_id: &str) -> bool {
     RUNS.is_registered(job_id)
-}
-
-/// The dispatching session's agent id recorded at [`register`] time — lets a cancel action prove
-/// ownership of a run whose jobs row the dispatch has not written yet.
-pub(crate) fn registered_caller(job_id: &str) -> Option<String> {
-    RUNS.registered_caller(job_id)
 }
 
 #[cfg(test)]
@@ -414,45 +391,31 @@ mod tests {
     }
 
     /// The registered run's lifecycle: an unregistered id reports no signal, a registered one
-    /// reports its signal until its guard drops, and the caller recorded at registration time is
-    /// readable back (so a cancel can prove ownership before the run's row exists). A cancel of an
-    /// unregistered id is not lost — the registration racing it starts pre-fired.
+    /// reports its signal until its guard drops. A cancel of an unregistered id is not lost — the
+    /// registration racing it starts pre-fired.
     #[tokio::test]
     async fn cancel_fires_the_registered_stop_and_the_guard_removes_the_entry_on_drop() {
         // Unregistered id: the cancel leaves a mark for a registration racing it (see the module
         // doc), and `cancelled` — which only reports a registered run's signal — stays false.
         assert!(!fire("stop_unregistered_run"));
         assert!(!cancelled("stop_unregistered_run"));
-
-        // The ownership accessor is empty for an id nothing registered.
         assert!(
             !is_registered("stop_caller_run"),
             "nothing is running for an unregistered id"
         );
-        assert_eq!(
-            registered_caller("stop_caller_run"),
-            None,
-            "an unregistered id has no recorded dispatching session"
-        );
 
-        let caller_guard = register("stop_caller_run", Some("caller_session"));
+        let guard = register("stop_caller_run");
         assert!(
             is_registered("stop_caller_run"),
             "a registered invocation is visible"
         );
-        assert_eq!(
-            registered_caller("stop_caller_run"),
-            Some("caller_session".to_string()),
-            "the dispatching session's id is recorded for the cancel action"
-        );
-        drop(caller_guard);
-        assert_eq!(
-            registered_caller("stop_caller_run"),
-            None,
-            "guard drop removes the recorded caller too"
+        drop(guard);
+        assert!(
+            !is_registered("stop_caller_run"),
+            "guard drop removes the entry"
         );
 
-        let guard = register("stop_signal_run", None);
+        let guard = register("stop_signal_run");
         assert!(!cancelled("stop_signal_run"));
         assert!(fire("stop_signal_run"), "the first cancel changes the stop");
         assert!(cancelled("stop_signal_run"), "fired signal stays visible");
@@ -472,7 +435,7 @@ mod tests {
         // run cannot run and deliver to a caller already answered as stopped.
         assert!(!is_registered("stop_late_register"));
         fire("stop_late_register");
-        let late = register("stop_late_register", None);
+        let late = register("stop_late_register");
         assert!(
             cancelled("stop_late_register"),
             "a registration racing a cancel starts pre-fired"

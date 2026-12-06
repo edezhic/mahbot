@@ -1537,13 +1537,14 @@ impl BoardState {
                     "This ticket is in the middle of the development pipeline. Confirming will:",
                     "• cancel the ticket immediately — it is archived \
                      automatically afterwards;\n\
-                     • stop any running agent — the current tool may finish, \
-                     but no further work happens;\n\
+                     • end the running stage and stop its analysis rounds — the current tool \
+                     may finish, but no further work happens and no result is delivered;\n\
                      • leave uncommitted changes in the working tree — not \
                      committed, not reverted;\n\
-                     • pause the workspace pipeline — every round on a ticket stops and no \
-                     pipeline stage advances until you manually resume it; a discovery pass, \
-                     the analyze tool's rounds and research analysts keep running.",
+                     • pause the workspace pipeline — no pipeline stage advances until you \
+                     manually resume it; a discovery pass and research analysts keep running, \
+                     and an analysis round already running finishes, its result waiting for \
+                     the resume.",
                 ]),
                 [
                     dialog::DialogAction::secondary("Keep ticket", BoardMessage::DismissCancel),

@@ -38,7 +38,7 @@ pub(crate) async fn spawn_implement_rows(
         task: task.to_string(),
     }];
     let conn = &crate::session::store().conn;
-    crate::jobs::spawn_job_with_chain(
+    crate::jobs::spawn_job(
         conn,
         args.job_id,
         task,
@@ -48,15 +48,18 @@ pub(crate) async fn spawn_implement_rows(
         args.caller_role,
         &agents,
         &crate::jobs::SpawnChild::Implement,
-        args.caller_agent_id,
-        // The round's execution directory, so a restart resumes into the same one.
-        record.exec_dir,
-        // The calling custom role's launch, so a resume rebuilds an envelope to its branch.
-        record.custom_launch,
-        // A chain step's row carries the chain, so a restart resumes the same chain.
-        args.chain,
-        // An ordinary round's row carries the schema, so a restart still transforms the answer.
-        args.extract,
+        crate::jobs::Dispatch {
+            caller: args.caller_agent_id,
+            // The round's execution directory, so a restart resumes into the same one.
+            exec_dir: record.exec_dir,
+            // The calling custom role's launch, so a resume rebuilds an envelope to its branch.
+            custom: record.custom_launch,
+            // A chain step's row carries the chain, so a restart resumes the same chain.
+            chain: args.chain,
+            // An ordinary round's row carries the schema, so a restart still transforms the answer.
+            extract: args.extract,
+            ..Default::default()
+        },
     )
     .await?;
     Ok(worker_agent_id)
@@ -653,7 +656,7 @@ mod tests {
             .expect("the schema is accepted")
         };
         let stopped = "worker_extract_stopped";
-        let _cancel_guard = crate::stop::register(stopped, None);
+        let _cancel_guard = crate::stop::register(stopped);
         // The id `envelope_target` computes for this envelope: the owner's Assistant in the
         // round's workspace.
         let caller = crate::jobs::target_agent_id(
@@ -750,9 +753,7 @@ mod tests {
                 task: "do the work".to_string(),
             }],
             &crate::jobs::SpawnChild::Implement,
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         .expect("the round's own row");

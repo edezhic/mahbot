@@ -146,7 +146,8 @@ Bracketed fields are the ones the action reads.
   included, whether or not it edits the tree; a resume lets work in flight continue from where it
   stopped, answers the messages the freeze kept, and re-drives the rounds a freeze actually
   stopped — one still running is left to finish. Reading outside a ticket is outside the freeze: a
-  discovery pass, the `analyze` tool's rounds and a research run's analysts run on, so a pause never
+  discovery pass and a research run's analysts run on, and an analysis round a frozen stage already
+  dispatched finishes too — its result is delivered when the workspace resumes, so a pause never
   refuses a re-analysis. A pause is written for any status — a workspace whose first discovery has
   not run is held out of the pipeline by its `pending` status until it has. With no `workspace`, all
   of them, and the answer reports workspace by workspace: paused, resumed, or already in that state.

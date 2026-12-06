@@ -8,8 +8,6 @@ use std::fmt::Write;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-use futures_util::future::join_all;
-
 use crate::Agent;
 use crate::Role;
 use crate::Workspace;
@@ -87,9 +85,10 @@ fn should_run_maintainer(ws: &Workspace) -> bool {
 ///
 /// ## Concurrency
 ///
-/// Workspaces are processed **concurrently** via `tokio::spawn` + `join_all`, matching the pattern
-/// used by `poll_round`. Each workspace's agent run is independent (disjoint agent IDs, no shared
-/// mutable state between runs) so concurrency is safe.
+/// Workspaces are processed **concurrently**: each cycle spawns one detached task per workspace,
+/// matching the pattern used by `poll_round`, so a run that waits for its analyses holds only its
+/// own workspace. Each workspace's agent run is independent (disjoint agent IDs, no shared mutable
+/// state between runs) so concurrency is safe.
 ///
 /// ## Behavioural notes
 ///
@@ -98,10 +97,9 @@ fn should_run_maintainer(ws: &Workspace) -> bool {
 ///   another's — acceptable since the maintainer is best-effort. Each count is
 ///   a single statement over the three pre-dev phases, so a ticket moving
 ///   between them is never counted twice.
-/// * **Double-dispatch guard**: a defensive registry check per task — a live
-///   run for the same deterministic id is never re-dispatched. The loop
-///   itself is sequential (`join_all` blocks the next cycle), so the guard
-///   only fires if a future dispatch path ever overlaps.
+/// * **Double-dispatch guard**: a registry check per task — a live run for the same deterministic
+///   id is never re-dispatched, which is what keeps a run waiting for its analyses from being
+///   started a second time by the next cycle.
 /// * **Shutdown**: all matching workspaces are spawned in a single batch even
 ///   if shutdown fires during dispatch; each task independently checks
 ///   cancellation before the LLM call. The original sequential loop's
@@ -109,10 +107,10 @@ fn should_run_maintainer(ws: &Workspace) -> bool {
 ///   check, which is consistent with the rest of the codebase (neither
 ///   `poll_round` nor `process_single_workspace` check cancellation mid-batch). Mid-execution
 ///   cancellation within a running agent is handled by the global `CancellationToken` inside
-///   `Agent::work`.
+///   `Agent::work`. The tasks are detached — the loop does not await them — so a shutdown may end
+///   one before it returns; the run's durable rows make that safe, and the next start resumes it.
 pub async fn run_maintainer_loop() {
     let interval = Duration::from_mins(1);
-    let shutdown = crate::shutdown::shutdown_token();
 
     loop {
         if !crate::shutdown::sleep_or_shutdown_or_drain(interval).await {
@@ -135,95 +133,97 @@ pub async fn run_maintainer_loop() {
         // Load prompt once before spawning (each spawned task gets its own clone).
         let prompt = crate::prompt::load_prompt("maintain.md");
 
-        let tasks: Vec<_> = workspaces
-            .into_iter()
-            .filter(should_run_maintainer)
-            .map(|ws| {
-                let prompt = prompt.clone();
-                let shutdown = shutdown.clone();
-                tokio::spawn(async move {
-                    let agent_id = crate::address::AgentAddress::maintainer(ws.name.clone()).id();
-
-                    // Defensive double-dispatch guard: never re-dispatch a live run for the same
-                    // deterministic ID.
-                    if crate::agent::registry::AGENT_REGISTRY.contains(&agent_id) {
-                        return;
-                    }
-
-                    // Resume decision: a session with content is an interrupted run to continue —
-                    // resume bypasses the debounce gate (it is not a new run).
-                    let resume = crate::session::store().has_content(&agent_id).await;
-                    if !resume && should_skip_maintainer_debounce(&ws) {
-                        return;
-                    }
-
-                    // Async pre-check (DB query) — cannot live in a sync .filter closure.
-                    if is_maintainer_pipeline_full(&ws).await {
-                        return;
-                    }
-
-                    // Early cancellation check before expensive LLM call.
-                    if shutdown.is_cancelled() {
-                        return;
-                    }
-
-                    info!(workspace = %ws.name, agent_id = %agent_id, resumed = resume, "Maintainer: starting maintenance run");
-
-                    let message = if resume {
-                        String::new()
-                    } else {
-                        prepend_recommendations(&prompt, &ws.name).await
-                    };
-                    let (mut agent, response) = run_default_agent(
-                        &agent_id,
-                        Role::Maintainer,
-                        &ws,
-                        &message,
-                        resume,
-                        None,
-                        crate::work_unit::WorkUnit::Turn,
-                    )
-                    .await;
-
-                    if let Some(_response) = response {
-                        info!(workspace = %ws.name, "Maintainer: run complete");
-
-                        // Post-run recommendation extraction — BEFORE session cleanup so the full
-                        // accumulated transcript (including a resumed run's) is available. Strictly
-                        // fail-open: any failure leaves the previous blob untouched.
-                        extract_and_store_recommendations(&mut agent, &ws).await;
-
-                        // The created tickets are the durable outcome, not the transcript — delete
-                        // the session so the next run starts fresh (does not rely on TTL cleanup),
-                        // then record the last-run timestamp.
-                        if let Err(e) = crate::session::store().delete(&agent_id).await {
-                            warn!(workspace = %ws.name, error = %e, "Maintainer: failed to delete completed session");
-                        }
-                        if let Err(e) = crate::workspace::store()
-                            .set_maintainer_last_run_at(&ws.name, &db::now())
-                            .await
-                        {
-                            warn!(workspace = %ws.name, error = %e, "Maintainer: failed to update last-run timestamp");
-                        }
-                    } else {
-                        // Error or cancellation — keep the session so the next cycle naturally
-                        // resumes; do NOT update last_run_at.
-                        info!(workspace = %ws.name, "Maintainer: run failed or cancelled — session kept for resume, last_run_at unchanged");
-                    }
-
-                    // Backlog tickets are discovered by the poll loop (BacklogAnalysis), not via
-                    // explicit notification — no Manager notification needed here.
-                })
-            })
-            .collect();
-
-        let results = join_all(tasks).await;
-        crate::util::log_join_failures(
-            results,
-            "Panic in maintainer task — maintainer loop continues",
-            "Maintainer task was cancelled — maintainer loop continues",
-        );
+        // One detached task per workspace: a run that waits for its analyses holds only its own
+        // workspace, never the next cycle. A live run for the same deterministic id is skipped by
+        // the registry guard, and a panicking run is reported without taking the loop down.
+        for ws in workspaces.into_iter().filter(should_run_maintainer) {
+            let prompt = prompt.clone();
+            tokio::spawn(async move {
+                let caught =
+                    crate::tools::caught_round("Maintainer run", maintain_workspace(ws, prompt))
+                        .await;
+                if let Err(panic) = caught {
+                    warn!(panic = %panic, "Panic in maintainer task — maintainer loop continues");
+                }
+            });
+        }
     }
+}
+
+/// One workspace's maintenance run: resume an interrupted one, dispatch a fresh one, and settle
+/// the session only once the run — including any analysis it waits for — is over.
+async fn maintain_workspace(ws: Workspace, prompt: String) {
+    let agent_id = crate::address::AgentAddress::maintainer(ws.name.clone()).id();
+
+    // Defensive double-dispatch guard: never re-dispatch a live run for the same
+    // deterministic ID.
+    if crate::agent::registry::AGENT_REGISTRY.contains(&agent_id) {
+        return;
+    }
+
+    // Resume decision: a session with content is an interrupted run to continue —
+    // resume bypasses the debounce gate (it is not a new run).
+    let resume = crate::session::store().has_content(&agent_id).await;
+    if !resume && should_skip_maintainer_debounce(&ws) {
+        return;
+    }
+
+    // Async pre-check (DB query) — cannot live in a sync .filter closure.
+    if is_maintainer_pipeline_full(&ws).await {
+        return;
+    }
+
+    // Early cancellation check before expensive LLM call.
+    if crate::shutdown::shutdown_token().is_cancelled() {
+        return;
+    }
+
+    info!(workspace = %ws.name, agent_id = %agent_id, resumed = resume, "Maintainer: starting maintenance run");
+
+    let message = if resume {
+        String::new()
+    } else {
+        prepend_recommendations(&prompt, &ws.name).await
+    };
+    let (mut agent, response) = run_default_agent(
+        &agent_id,
+        Role::Maintainer,
+        &ws,
+        &message,
+        resume,
+        None,
+        crate::work_unit::WorkUnit::Turn,
+    )
+    .await;
+
+    if let Some(_response) = response {
+        info!(workspace = %ws.name, "Maintainer: run complete");
+
+        // Post-run recommendation extraction — BEFORE session cleanup so the full
+        // accumulated transcript (including a resumed run's) is available. Strictly
+        // fail-open: any failure leaves the previous blob untouched.
+        extract_and_store_recommendations(&mut agent, &ws).await;
+
+        // The created tickets are the durable outcome, not the transcript — delete
+        // the session so the next run starts fresh (does not rely on TTL cleanup),
+        // then record the last-run timestamp.
+        if let Err(e) = crate::session::store().delete(&agent_id).await {
+            warn!(workspace = %ws.name, error = %e, "Maintainer: failed to delete completed session");
+        }
+        if let Err(e) = crate::workspace::store()
+            .set_maintainer_last_run_at(&ws.name, &db::now())
+            .await
+        {
+            warn!(workspace = %ws.name, error = %e, "Maintainer: failed to update last-run timestamp");
+        }
+    } else {
+        // Error or cancellation — keep the session so the next cycle naturally
+        // resumes; do NOT update last_run_at.
+        info!(workspace = %ws.name, "Maintainer: run failed or cancelled — session kept for resume, last_run_at unchanged");
+    }
+
+    // Backlog tickets are discovered by the poll loop (BacklogAnalysis), not via
+    // explicit notification — no Manager notification needed here.
 }
 
 /// Post-run extraction: one short-budget structured LLM call over the completed session, producing
@@ -470,6 +470,41 @@ async fn is_maintainer_pipeline_full(ws: &Workspace) -> bool {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    /// A run already live for a workspace's deterministic id is never dispatched a second time:
+    /// a run waiting for its analyses holds its own workspace, and the next cycle leaves it alone.
+    #[tokio::test]
+    #[serial_test::serial(provider)]
+    async fn a_live_maintainer_run_is_not_dispatched_twice() {
+        crate::util::test::init_management_test_stores().await;
+        let ws = crate::util::test::create_test_workspace(
+            "/tmp/test_ws_maintainer_live",
+            "maintainer_live_ws",
+        )
+        .await;
+        let agent_id = crate::address::AgentAddress::maintainer(ws.name.clone()).id();
+        let generation = crate::util::test::register_running_agent(
+            &agent_id,
+            crate::Role::Maintainer,
+            &ws,
+            None,
+            None,
+        );
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok("must not run"));
+        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
+
+        maintain_workspace(ws, "maintain it".to_string()).await;
+
+        assert!(
+            fake.request_fingerprints.lock().unwrap().is_empty(),
+            "a live run is never re-dispatched"
+        );
+        assert!(
+            !crate::session::store().has_content(&agent_id).await,
+            "the guard returns before the run starts"
+        );
+        crate::agent::registry::AGENT_REGISTRY.deregister(&agent_id, generation);
+    }
 
     /// Minimal workspace with only the fields relevant to debounce tests.
     fn ws_with(last_run_at: Option<&str>) -> Workspace {

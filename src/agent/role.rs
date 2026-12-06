@@ -532,10 +532,7 @@ impl Role {
         let mut tools: Vec<Box<dyn Tool>> = match self {
             Role::Engineer => {
                 let mut t = Self::full_core_tools(&chrome_sessions);
-                t.push(Self::from_registry(
-                    "analyze",
-                    ToolGrant::AnalyzeSyncEngineer,
-                ));
+                t.push(Self::from_registry("analyze", ToolGrant::AnalyzeEngineer));
                 t.push(Self::from_registry("send", ToolGrant::SendEngineer));
                 t
             }
@@ -548,7 +545,7 @@ impl Role {
                     Box::new(GetTicketTool::new(reporter, ws)),
                     Box::new(AddCommentTool::new(ws)),
                     Self::from_registry("search_archived_tickets", ToolGrant::Default),
-                    Self::from_registry("analyze", ToolGrant::AnalyzeAsyncManager),
+                    Self::from_registry("analyze", ToolGrant::AnalyzeManager),
                     // The Manager often has nothing to say until a ticket advances or an async
                     // analysis lands.
                     Self::from_registry("sleep", ToolGrant::Default),
@@ -582,10 +579,7 @@ impl Role {
             }
             Role::Maintainer => {
                 let mut t = Self::inspector_core_tools(Some(ShellMode::ReadOnly), &chrome_sessions);
-                t.push(Self::from_registry(
-                    "analyze",
-                    ToolGrant::AnalyzeSyncMaintainer,
-                ));
+                t.push(Self::from_registry("analyze", ToolGrant::AnalyzeMaintainer));
                 t.push(Box::new(CreateTicketTool::new("maintainer", ws)));
                 t
             }

@@ -28,6 +28,7 @@ pub mod maintainer;
 pub mod message_router;
 pub mod registry;
 pub(crate) mod role;
+mod round_wait;
 pub(crate) mod skills;
 
 // Set once per tool batch (per `execute_tool_group` round), not per individual
@@ -982,12 +983,12 @@ impl Agent {
     }
 
     /// Universal resume-completion: settle the last tool-call frame's result-less calls
-    /// BEFORE any LLM call, on every role/path. Durable sync rounds (`analyze`, `send`)
-    /// owned by this session pin are slot-resumed, everything else re-executed. Only
-    /// rounds the frame itself dispatched are bindable — an older pool entry belongs to a
-    /// settled frame and is abandoned, never bound. Settlement and terminalization commit
-    /// in ONE transaction, so a crash rolls back both and the next cycle re-settles
-    /// idempotently; results settle contiguously after their frame.
+    /// BEFORE any LLM call, on every role/path. Durable sync rounds (`send`'s worker) owned by
+    /// this session pin are slot-resumed, everything else re-executed. Only rounds the frame
+    /// itself dispatched are bindable — an older pool entry belongs to a settled frame and is
+    /// abandoned, never bound. Settlement and terminalization commit in ONE transaction, so a
+    /// crash rolls back both and the next cycle re-settles idempotently; results settle
+    /// contiguously after their frame.
     ///
     /// Intentionally ungated: drain mid-call, hard crash and stage re-drive all converge
     /// here. Completed calls are never re-run (`pending_tool_frame` excludes them).
@@ -1098,6 +1099,23 @@ impl Agent {
                             return Err(e).context("resume-core infra failure");
                         }
                     }
+                } else if call.name == "analyze" {
+                    // `analyze` is acknowledged only after its round is durable, so a call left
+                    // dangling was never acknowledged: it is settled with a note and never
+                    // dispatched a second time. A dangling cancel is a call that never ran — the
+                    // round it named is untouched, and its result still arrives.
+                    let cancel = crate::tools::analyze::is_cancel_call(&call.arguments);
+                    resumed_content = Some(if cancel {
+                        "This analyze cancel was interrupted before it ran — the round it named \
+                         was not cancelled, and its analysis still arrives as an \
+                         <analyze-tool-result> message."
+                            .to_string()
+                    } else {
+                        "This analyze call was interrupted before it was acknowledged — no second \
+                         round was dispatched for it. Any analysis it did dispatch arrives as an \
+                         <analyze-tool-result> message."
+                            .to_string()
+                    });
                 }
 
                 let formatted = if let Some(content) = resumed_content {
@@ -2800,7 +2818,8 @@ pub(crate) async fn run_agent(
         agent.agent_id.clone(),
         std::sync::Arc::clone(&agent.chrome_sessions),
     );
-    let result = agent.work(messages, resume).await;
+    let first = agent.work(messages, resume).await;
+    let result = agent.run_with_rounds(first).await;
 
     // Absorb the product's own writes into a personal folder before the turn ends, or
     // a later change report blames the user for them. Every returning turn passes here;
@@ -2837,8 +2856,10 @@ pub(crate) async fn run_agent(
             let classification = failure_classification(&agent, Some(&e));
             // Only a stop that ABORTS the run is cooperative. An urgent interrupt ends the turn
             // and leaves the run to carry on, so a turn that errored after one failed like any
-            // other — classifying it a cooperative stop would hide a real failure.
-            let stopped = agent.stop().is_some_and(StopReason::is_aborting);
+            // other — classifying it a cooperative stop would hide a real failure. A stage the
+            // product ended or suspended is cooperative too, whatever the stop signal says.
+            let stopped = agent.stop().is_some_and(StopReason::is_aborting)
+                || crate::launch::is_cooperative_end(&e);
             agent.run_failure = Some(if stopped {
                 crate::RunFailure::CooperativeStop
             } else {
@@ -2952,7 +2973,10 @@ mod tests {
     use super::*;
     use crate::Tool;
     use crate::tools::chrome_release;
-    use crate::util::test::{FakeProvider, install_fake_provider, install_test_retry_policy};
+    use crate::util::test::{
+        FakeProvider, install_fake_provider, install_test_retry_policy, job_row_exists,
+        pending_row_exists,
+    };
     use async_trait::async_trait;
 
     struct TestTool {
@@ -5814,174 +5838,7 @@ mod tests {
         assert!(agent.session.pending_tool_frame().is_none());
     }
 
-    /// (d) Full drain lifecycle: a sync analyze dispatch under an active drain
-    /// leaves the frame durably persisted with NO tool-result row and the
-    /// caller-owned job `launched` (the result is absent); after `drain_clear`,
-    /// the completion resumes the durable job — a reconstructable Done slot is
-    /// replayed (zero LLM calls), the consolidated tool result settles
-    /// contiguously after the frame, and only then is the resumed job terminalized.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)] // serializes the process-global fake provider (providers::PROVIDER) + shutdown drain flag
-    async fn drain_mid_sync_analyze_leaves_call_dangling_then_completion_resumes() {
-        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new());
-        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
-        crate::util::test::init_test_stores().await;
-        let ws = crate::workspace::test_ws("/tmp/test_ws_drain_analyze");
-        let pin = "drain_sync_analyze_pin";
-        let conn = &crate::session::store().conn;
-
-        // Emission-time frame: the caller's session durably records the analyze
-        // call BEFORE the drain-cut execution leaves its result absent.
-        let mut session = Session::default();
-        let frame = crate::providers::reasoning::assistant_replay_payload(
-            Some(""),
-            &[crate::ToolCall {
-                id: "call_analyze_d".to_string(),
-                name: "analyze".to_string(),
-                arguments: serde_json::json!({"message": "analyze this"}),
-            }],
-            None,
-        )
-        .to_string();
-        session
-            .persist_messages(
-                pin,
-                &[
-                    ChatMessage::user("analyze this"),
-                    ChatMessage::assistant(frame),
-                ],
-            )
-            .await
-            .unwrap();
-
-        // Drive the sync analyze dispatch under the caller's task-local pin with
-        // an active drain: it leaves the durable job launched (DrainCut).
-        let _drain = crate::util::test::DrainGuard::begin();
-        let tool = crate::tools::analyze::AnalyzeTool::new(
-            crate::tools::analyze::DispatchMode::Sync,
-            crate::Role::Engineer,
-        );
-        let res = crate::agent::CURRENT_TOOL_AGENT_ID
-            .scope(Some(pin.to_string()), async {
-                tool.execute(&ws, serde_json::json!({"message": "analyze this"}))
-                    .await
-            })
-            .await;
-        crate::shutdown::drain_clear();
-        let err = res.expect_err("drain must cut the sync analyze dispatch");
-        assert!(
-            err.downcast_ref::<crate::tools::CallSuspended>().is_some(),
-            "CallSuspended carrier expected: {err:#}"
-        );
-
-        // The frame row is persisted, NO tool-result row, job launched caller-owned.
-        let jobs = conn
-            .query(
-                "SELECT id, status, caller_agent_id FROM jobs WHERE caller_agent_id = ?1 AND kind = 'analyze'",
-                crate::db::params![pin],
-            )
-            .await
-            .unwrap();
-        assert_eq!(jobs.len(), 1, "one launched analyze job");
-        assert_eq!(jobs[0].get::<String>(1).unwrap(), "launched");
-        assert_eq!(
-            jobs[0].get::<String>(2).unwrap(),
-            pin,
-            "job is caller-owned by the session pin"
-        );
-        let job_id = jobs[0].get::<String>(0).unwrap();
-        let session_rows = conn
-            .query(
-                "SELECT role FROM sessions WHERE agent_id = ?1 ORDER BY id",
-                crate::db::params![pin],
-            )
-            .await
-            .unwrap();
-        let roles: Vec<String> = session_rows
-            .iter()
-            .map(|r| r.get::<String>(0).unwrap())
-            .collect();
-        assert_eq!(
-            roles,
-            vec!["user", "assistant"],
-            "frame persisted with NO tool-result row: {roles:?}"
-        );
-
-        // Simulate the durable checkpoint: exactly one analyst slot reconstructed
-        // as Done (its outcome) while the other slots produced no valid response.
-        let roster = crate::jobs::list_agents_for_job(conn, &job_id)
-            .await
-            .unwrap();
-        assert!(
-            roster.len() >= 2,
-            "analyze round spawns multiple analysts: {}",
-            roster.len()
-        );
-        for (i, row) in roster.iter().enumerate() {
-            let outcome = if i == 0 { "ANALYST_RAW" } else { "" };
-            crate::jobs::write_agent_outcome(
-                conn,
-                &job_id,
-                &row.agent_id,
-                crate::outcome::Outcome::Done,
-                Some(outcome),
-            )
-            .await
-            .unwrap();
-        }
-
-        // Run the completion: it resumes the durable job (Done slot replayed)
-        // and settles the consolidated result after the frame, then
-        // terminalizes the resumed job.
-        let mut agent = make_agent_on(vec![], pin, ws);
-        agent.session = session;
-        let settled = agent.complete_pending_tool_calls().await.unwrap();
-        assert!(settled, "resumed durable job settles a result");
-
-        // The resumed job is terminalized; zero LLM calls were made.
-        let jobs = conn
-            .query(
-                "SELECT id FROM jobs WHERE id = ?1",
-                crate::db::params![job_id.clone()],
-            )
-            .await
-            .unwrap();
-        assert!(jobs.is_empty(), "resumed job must be terminalized");
-        assert!(
-            fake.request_fingerprints.lock().unwrap().is_empty(),
-            "replaying a Done slot must not call the model"
-        );
-
-        // Tool result contiguous after the frame (in-memory + durable).
-        let history = agent.session.history();
-        let roles: Vec<crate::ChatRole> = history.iter().map(|m| m.role).collect();
-        assert_eq!(
-            roles,
-            vec![
-                crate::ChatRole::User,
-                crate::ChatRole::Assistant,
-                crate::ChatRole::Tool
-            ],
-            "tool result after the frame: {roles:?}"
-        );
-        let payload: crate::ToolResultPayload = serde_json::from_str(&history[2].content).unwrap();
-        assert_eq!(payload.tool_call_id, "call_analyze_d");
-        assert!(
-            payload.content.contains("ANALYST_RAW"),
-            "{}",
-            payload.content
-        );
-        let pending_jobs = conn
-            .query(
-                "SELECT id FROM pending_jobs WHERE id = ?1",
-                crate::db::params![job_id],
-            )
-            .await
-            .unwrap();
-        assert!(pending_jobs.is_empty(), "no envelope pending after resume");
-    }
-
-    /// (e) Two same-kind (analyze) calls in one dangling frame bind to the two
+    /// (e) Two same-kind (worker) calls in one dangling frame bind to the two
     /// OLDEST matching caller-owned jobs (rposition — jobs are newest-first,
     /// frame calls are in dispatch order), so the first frame call carries the
     /// older job's result and the second the newer; each resumed job is
@@ -5994,24 +5851,24 @@ mod tests {
         let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new());
         let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
         crate::util::test::init_test_stores().await;
-        let ws = crate::workspace::test_ws("/tmp/test_ws_two_analyze_jobs");
-        let pin = "two_analyze_jobs_pin";
+        let ws = crate::workspace::test_ws("/tmp/test_ws_two_worker_jobs");
+        let pin = "two_worker_jobs_pin";
         let conn = &crate::session::store().conn;
 
-        // Caller session with a TWO-call analyze frame (both ids dangling).
+        // Caller session with a TWO-call worker frame (both ids dangling).
         let mut session = Session::default();
         let frame = assistant_replay_payload(
             Some(""),
             &[
                 crate::ToolCall {
-                    id: "call_analyze_g1".to_string(),
-                    name: "analyze".to_string(),
-                    arguments: serde_json::json!({"message": "analyze task one"}),
+                    id: "call_worker_g1".to_string(),
+                    name: "send".to_string(),
+                    arguments: serde_json::json!({"message": "task one", "addressee": "worker"}),
                 },
                 crate::ToolCall {
-                    id: "call_analyze_g2".to_string(),
-                    name: "analyze".to_string(),
-                    arguments: serde_json::json!({"message": "analyze task two"}),
+                    id: "call_worker_g2".to_string(),
+                    name: "send".to_string(),
+                    arguments: serde_json::json!({"message": "task two", "addressee": "worker"}),
                 },
             ],
             None,
@@ -6021,7 +5878,7 @@ mod tests {
             .persist_messages(
                 pin,
                 &[
-                    ChatMessage::user("analyze this"),
+                    ChatMessage::user("do the work"),
                     ChatMessage::assistant(frame),
                 ],
             )
@@ -6032,11 +5889,11 @@ mod tests {
         // frame's OWN window (created after it): the pool itself has no age gate,
         // but a pool entry older than the frame belongs to an earlier frame and
         // is abandoned with the settle rather than bound. Seed THREE caller-owned
-        // analyze jobs, each with an all-Done roster slot (distinct stored
-        // outcomes) so each resume core replays Terminal with zero LLM calls.
+        // worker jobs, each with a Done roster slot (distinct stored outcomes) so
+        // each resume core replays Terminal with zero LLM calls.
         // The two frame calls bind the two OLDEST jobs (first call →
-        // `two_analyze_job_0`, second → `two_analyze_job_1`);
-        // `two_analyze_job_2` binds no call and is dropped with the settle.
+        // `two_worker_job_0`, second → `two_worker_job_1`);
+        // `two_worker_job_2` binds no call and is dropped with the settle.
         conn.execute(
             "UPDATE sessions SET created_at = '2024-01-01T00:00:00+00:00' \
              WHERE agent_id = ?1 AND role = 'assistant'",
@@ -6045,13 +5902,13 @@ mod tests {
         .await
         .unwrap();
         let jobs: [(&str, &str); 3] = [
-            ("two_analyze_job_0", "RESULT_ONE"),
-            ("two_analyze_job_1", "RESULT_TWO"),
-            ("two_analyze_job_2", "RESULT_THREE"),
+            ("two_worker_job_0", "RESULT_ONE"),
+            ("two_worker_job_1", "RESULT_TWO"),
+            ("two_worker_job_2", "RESULT_THREE"),
         ];
         for (i, (job_id, outcome)) in jobs.iter().copied().enumerate() {
-            let task = format!("analyze task {i}");
-            let analyst_id = format!("{job_id}_analyst");
+            let task = format!("task {i}");
+            let worker_id = format!("{job_id}_worker");
             crate::jobs::spawn_job(
                 conn,
                 job_id,
@@ -6061,22 +5918,23 @@ mod tests {
                 "telegram",
                 crate::Role::Engineer,
                 &[crate::jobs::NewAgent {
-                    agent_id: analyst_id.clone(),
-                    kind: crate::jobs::AgentKind::Analyst,
+                    agent_id: worker_id.clone(),
+                    kind: crate::jobs::AgentKind::Worker,
                     idx: Some(0),
                     task: task.clone(),
                 }],
-                &crate::jobs::SpawnChild::Analyze,
-                Some(pin),
-                None,
-                None,
+                &crate::jobs::SpawnChild::Implement,
+                crate::jobs::Dispatch {
+                    caller: Some(pin),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
             crate::jobs::write_agent_outcome(
                 conn,
                 job_id,
-                &analyst_id,
+                &worker_id,
                 crate::outcome::Outcome::Done,
                 Some(outcome),
             )
@@ -6112,7 +5970,11 @@ mod tests {
         // the call itself), so it must not stay in the pool.
         let jobs = conn
             .query(
-                "SELECT id FROM jobs WHERE caller_agent_id = ?1 AND kind = 'analyze' AND status = 'launched'",
+                &format!(
+                    "SELECT id FROM jobs WHERE caller_agent_id = ?1 AND kind = '{}' \
+                     AND status = 'launched'",
+                    crate::jobs::IMPLEMENT_KIND
+                ),
                 crate::db::params![pin],
             )
             .await
@@ -6123,9 +5985,9 @@ mod tests {
         );
 
         // Both results settled with the frame's ORIGINAL call ids and the
-        // per-call mapping is exact: the FIRST frame call (call_analyze_g1)
+        // per-call mapping is exact: the FIRST frame call (call_worker_g1)
         // carries the OLDEST job's result (RESULT_ONE), the second
-        // (call_analyze_g2) the newer job's (RESULT_TWO) — rposition binding,
+        // (call_worker_g2) the newer job's (RESULT_TWO) — rposition binding,
         // not set equality.
         let history = agent.session.history();
         let mut per_call: std::collections::HashMap<String, String> =
@@ -6139,12 +6001,12 @@ mod tests {
         }
         assert_eq!(per_call.len(), 2, "both calls settled");
         assert_eq!(
-            per_call.get("call_analyze_g1").map(String::as_str),
+            per_call.get("call_worker_g1").map(String::as_str),
             Some("RESULT_ONE"),
             "first frame call binds the OLDEST job"
         );
         assert_eq!(
-            per_call.get("call_analyze_g2").map(String::as_str),
+            per_call.get("call_worker_g2").map(String::as_str),
             Some("RESULT_TWO"),
             "second frame call binds the newer job"
         );
@@ -6189,7 +6051,7 @@ mod tests {
             .await
             .unwrap();
 
-        // The launched row that call left behind.
+        // The launched worker row that call left behind.
         crate::jobs::spawn_job(
             conn,
             "leftover_job",
@@ -6198,16 +6060,12 @@ mod tests {
             "caller-user",
             "telegram",
             crate::Role::Engineer,
-            &[crate::jobs::NewAgent {
-                agent_id: "leftover_job_analyst".to_string(),
-                kind: crate::jobs::AgentKind::Analyst,
-                idx: Some(0),
-                task: "old work".to_string(),
-            }],
-            &crate::jobs::SpawnChild::Analyze,
-            Some(pin),
-            None,
-            None,
+            &[],
+            &crate::jobs::SpawnChild::Implement,
+            crate::jobs::Dispatch {
+                caller: Some(pin),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -6282,9 +6140,10 @@ mod tests {
                 task: "the old task".to_string(),
             }],
             &crate::jobs::SpawnChild::Implement,
-            Some(pin),
-            None,
-            None,
+            crate::jobs::Dispatch {
+                caller: Some(pin),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -6553,5 +6412,396 @@ mod tests {
             agent.session.pending_tool_frame().is_none(),
             "no call is left dangling for a later turn to replay"
         );
+    }
+
+    /// A launched analysis round dispatched by `session` — the row its wait counts.
+    async fn seed_launched_round(session: &str, job_id: &str) {
+        crate::jobs::spawn_job(
+            &crate::session::store().conn,
+            job_id,
+            "the round's task",
+            "round_wait_ws",
+            "caller-user",
+            "gui",
+            crate::Role::Engineer,
+            &[crate::jobs::NewAgent {
+                agent_id: format!("{job_id}_analyst"),
+                kind: crate::jobs::AgentKind::Analyst,
+                idx: Some(0),
+                task: "the round's task".to_string(),
+            }],
+            &crate::jobs::SpawnChild::Analyze,
+            crate::jobs::Dispatch {
+                target: Some(session),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed the launched round");
+    }
+
+    /// A finished round's result waiting in the outbox for `session`: the round's row goes and its
+    /// envelope — the shape a round builds, naming its id — is kept for the session to consume as
+    /// its next turn.
+    async fn queue_result(session: &str, job_id: &str, content: &str) {
+        // Every completed round has its own row behind it — the completion is what removes it.
+        if !job_row_exists(job_id).await {
+            seed_launched_round(session, job_id).await;
+        }
+        crate::jobs::complete_durable_job(
+            job_id,
+            result_envelope(job_id, content),
+            crate::agent::message_router::MessageKind::AnalyzeToolResult,
+            crate::Role::Engineer,
+            "caller-user",
+            "gui",
+            "round_wait_ws",
+            None,
+            Some(session),
+        )
+        .await;
+    }
+
+    /// The message a round's result is delivered as.
+    fn result_envelope(job_id: &str, content: &str) -> String {
+        crate::tools::build_async_result_envelope(
+            job_id,
+            &Ok(content.to_string()),
+            "analyze-tool-result",
+            None,
+        )
+    }
+
+    /// A run whose own agent is a session that waits for its rounds — a ticket stage or the
+    /// maintainer — does not close on its first answer: the result queued for it becomes the run's
+    /// next turn, and that turn's answer is the one returned.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_waiting_session_answers_with_the_result_it_waited_for() {
+        crate::util::test::init_test_stores().await;
+        let fake = std::sync::Arc::new(
+            FakeProvider::new()
+                .ok("first answer")
+                .ok("second answer")
+                .ok("third answer")
+                .ok("fourth answer"),
+        );
+        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
+        for (session, job_id, expected) in [
+            (
+                "ticket_waits_1_engineer",
+                "waited_result_1",
+                "second answer",
+            ),
+            ("maintainer_waits_ws", "waited_result_2", "fourth answer"),
+        ] {
+            queue_result(session, job_id, "the round's findings").await;
+
+            let mut agent = make_agent_on(
+                vec![],
+                session,
+                crate::workspace::test_ws("/tmp/test_ws_round_wait"),
+            );
+            let first = agent.work(&["answer me"], false).await;
+            let answer = agent
+                .run_with_rounds(first)
+                .await
+                .expect("the wait ends in an answer");
+
+            assert_eq!(
+                answer, expected,
+                "{session}: the delivered result's turn is the run's answer"
+            );
+            assert!(
+                !pending_row_exists(job_id).await,
+                "{session}: the delivered result's row goes with the turn that consumed it"
+            );
+        }
+        assert_eq!(
+            fake.request_fingerprints.lock().unwrap().len(),
+            4,
+            "each session's first turn and its delivered one called the model"
+        );
+    }
+
+    /// An answer given while a round the session launched is still running closes nothing: only the
+    /// result's own turn answers.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn an_answer_is_withheld_while_a_launched_round_is_outstanding() {
+        crate::util::test::init_test_stores().await;
+        let session = "ticket_withholds_1_engineer";
+        let fake = std::sync::Arc::new(FakeProvider::new().ok("first answer").ok("second answer"));
+        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
+        seed_launched_round(session, "outstanding_round").await;
+        // The round finishes: its result becomes the run's next turn.
+        queue_result(session, "outstanding_round", "the round's findings").await;
+
+        let mut agent = make_agent_on(
+            vec![],
+            session,
+            crate::workspace::test_ws("/tmp/test_ws_round_wait_withheld"),
+        );
+        let first = agent.work(&["answer me"], false).await;
+        let answer = agent.run_with_rounds(first).await;
+
+        assert_eq!(
+            answer.expect("the wait ends in an answer"),
+            "second answer",
+            "the answer is the delivered turn's, never the withheld one"
+        );
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 2);
+    }
+
+    /// A result already in the session's conversation is settled, never injected a second time: a
+    /// pause can cut the turn that consumed it short, leaving the row behind. The check reads the
+    /// whole conversation, so a message the re-drive appended after it does not hide the result.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_result_already_in_the_conversation_is_not_injected_twice() {
+        crate::util::test::init_test_stores().await;
+        let session = "ticket_appended_1_engineer";
+        let fake = std::sync::Arc::new(FakeProvider::new());
+        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
+        queue_result(session, "appended_round", "the round's findings").await;
+        for message in [
+            result_envelope("appended_round", "the round's findings"),
+            "Implement ticket Appended".to_string(),
+        ] {
+            crate::util::test::seed_session_row(
+                &crate::session::store().conn,
+                session,
+                "user",
+                &message,
+            )
+            .await;
+        }
+
+        let mut agent = make_agent_on(
+            vec![],
+            session,
+            crate::workspace::test_ws("/tmp/test_ws_round_wait_appended"),
+        );
+        let answer = agent
+            .run_with_rounds(Ok("first answer".to_string()))
+            .await
+            .expect("the settled result closes the run with the answer it already had");
+
+        assert_eq!(answer, "first answer");
+        assert!(
+            fake.request_fingerprints.lock().unwrap().is_empty(),
+            "the result is never handed to a turn a second time"
+        );
+        assert!(
+            !pending_row_exists("appended_round").await,
+            "its row is settled with it"
+        );
+    }
+
+    /// A ticket that left its phase ends the wait: the stage's outstanding round and its queued
+    /// result are cancelled with it, and no answer closes the run.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_ticket_that_left_its_phase_ends_the_wait_and_cancels_its_rounds() {
+        // The board is shared: a concurrent claim must not pick this test's ticket up mid-wait.
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let store = crate::pipeline::board::store();
+        let ws = crate::util::test::create_test_workspace(
+            "/tmp/test_ws_round_wait_ended",
+            "round_wait_ended_ws",
+        )
+        .await;
+        let ticket_id = crate::util::test::make_ticket(
+            store,
+            &ws,
+            "Ended",
+            crate::pipeline::board::TicketPhase::InDevelopment,
+        )
+        .await;
+        let session = crate::jobs::session_pin_id(&ticket_id, crate::Role::Engineer.as_str());
+        seed_launched_round(&session, "ended_round_running").await;
+        queue_result(&session, "ended_round_finished", "stale findings").await;
+
+        // The stage started in a phase the ticket has since left.
+        let mut snapshot = crate::util::test::expect_ticket(store, &ticket_id).await;
+        snapshot.phase = crate::pipeline::board::TicketPhase::Verification;
+        let mut agent = make_agent_on(vec![], &session, ws);
+        agent.work = crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::new(snapshot));
+
+        let answer = agent.run_with_rounds(Ok("first answer".to_string())).await;
+
+        assert!(
+            answer.is_err(),
+            "a stage that left its phase closes no answer"
+        );
+        assert!(
+            !job_row_exists("ended_round_running").await,
+            "the ended stage's running round is cancelled with it"
+        );
+        assert!(
+            !pending_row_exists("ended_round_finished").await,
+            "the ended stage's queued result goes with it"
+        );
+    }
+
+    /// A workspace pause freezes the wait without stopping the round it waits for: the run is
+    /// suspended with its round and its queued result kept, and the stage continues at unpause.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_paused_workspace_suspends_the_wait_and_keeps_its_round() {
+        crate::util::test::init_management_test_stores().await;
+        let ws = crate::util::test::create_test_workspace(
+            "/tmp/test_ws_round_wait_paused",
+            "round_wait_paused_ws",
+        )
+        .await;
+        let session = "ticket_paused_1_engineer";
+        seed_launched_round(session, "paused_round").await;
+        queue_result(session, "paused_queued", "the round's findings").await;
+        crate::workspace::store()
+            .set_paused(&ws.name, true)
+            .await
+            .expect("pause the workspace");
+
+        let mut agent = make_agent_on(vec![], session, ws.clone());
+        let answer = agent.run_with_rounds(Ok("first answer".to_string())).await;
+
+        assert!(
+            answer.as_ref().err().is_some_and(crate::launch::is_paused),
+            "a pause suspends the wait instead of closing or failing it"
+        );
+        assert!(
+            job_row_exists("paused_round").await,
+            "a suspended wait keeps the round it is waiting for"
+        );
+        assert!(
+            pending_row_exists("paused_queued").await,
+            "a suspended wait keeps the result it has not delivered yet"
+        );
+        crate::workspace::store()
+            .set_paused(&ws.name, false)
+            .await
+            .expect("unpause the workspace");
+    }
+
+    /// A drain suspends the wait the same way: the stage is not ended, so its round and its queued
+    /// result survive for the continuation.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_drain_suspends_the_wait_without_ending_the_stage() {
+        crate::util::test::init_test_stores().await;
+        crate::shutdown::drain_clear();
+        let session = "ticket_drained_1_engineer";
+        seed_launched_round(session, "drained_round").await;
+
+        crate::shutdown::drain_begin();
+        let mut agent = make_agent_on(
+            vec![],
+            session,
+            crate::workspace::test_ws("/tmp/test_ws_round_wait_drained"),
+        );
+        let answer = agent.run_with_rounds(Ok("first answer".to_string())).await;
+        crate::shutdown::drain_clear();
+
+        assert!(
+            answer
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.downcast_ref::<crate::launch::StageStopped>().is_some()),
+            "a drain suspends the wait instead of ending the stage"
+        );
+        assert!(
+            job_row_exists("drained_round").await,
+            "a drain does not end the stage: its round is kept for the continuation"
+        );
+    }
+
+    /// A drain that begins during a turn — not only during the wait — suspends the stage too: the
+    /// turn's failure is the product stopping, not the stage failing.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_drain_that_cut_a_turn_suspends_the_stage() {
+        crate::util::test::init_test_stores().await;
+        crate::shutdown::drain_clear();
+        let session = "ticket_drained_turn_engineer";
+        seed_launched_round(session, "drained_turn_round").await;
+
+        crate::shutdown::drain_begin();
+        let mut agent = make_agent_on(
+            vec![],
+            session,
+            crate::workspace::test_ws("/tmp/test_ws_round_wait_drained_turn"),
+        );
+        let answer = agent
+            .run_with_rounds(Err(anyhow::anyhow!("the turn was cut by the drain")))
+            .await;
+        crate::shutdown::drain_clear();
+
+        assert!(
+            answer
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.downcast_ref::<crate::launch::StageStopped>().is_some()),
+            "a turn the drain cut suspends the stage"
+        );
+        assert!(
+            job_row_exists("drained_turn_round").await,
+            "the stage keeps its round instead of cancelling it"
+        );
+    }
+
+    /// The wait releases the folder's single-writer hold and takes it back afterwards: the owner's
+    /// editor may write between the run's turns.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn the_wait_releases_the_folder_hold_and_takes_it_back() {
+        crate::util::test::init_test_stores().await;
+        let ws =
+            crate::workspace::test_ws_named("/tmp/test_ws_round_wait_hold", "round_wait_hold_ws");
+        let session = "ticket_hold_1_engineer";
+        let fake = std::sync::Arc::new(FakeProvider::new().ok("second answer"));
+        let _seam = crate::util::test::install_retry_seam_dyn(fake);
+        seed_launched_round(session, "hold_round").await;
+
+        let mut agent = make_agent_on(vec![], session, ws.clone());
+        agent.generation = crate::util::test::register_running_agent(
+            session,
+            crate::Role::Engineer,
+            &ws,
+            None,
+            None,
+        );
+        let holds_folder = || {
+            crate::agent::registry::AGENT_REGISTRY
+                .list()
+                .into_iter()
+                .find(|handle| handle.agent_id == session)
+                .map(|handle| handle.holds_folder)
+        };
+        assert_eq!(holds_folder(), Some(true), "a writing run holds the folder");
+
+        let waiting = tokio::spawn(async move {
+            let answer = agent.run_with_rounds(Ok("first answer".to_string())).await;
+            (agent, answer)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while holds_folder() != Some(false) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the wait never released the folder"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        queue_result(session, "hold_round", "the round's findings").await;
+        let (agent, answer) = waiting.await.expect("the wait task must not panic");
+        assert_eq!(answer.expect("the wait ends in an answer"), "second answer");
+        assert_eq!(
+            holds_folder(),
+            Some(true),
+            "the hold is taken back once the wait ends"
+        );
+        drop(agent);
     }
 }

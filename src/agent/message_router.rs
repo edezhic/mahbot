@@ -605,15 +605,15 @@ pub(crate) async fn deliver_command_line_message(
     Ok(id)
 }
 
-// Persist an envelope to `pending_jobs`; the target agent id is derived from it by
-// [`crate::jobs::pending_job_params`]. Used by every durable producer.
+// Persist an envelope to `pending_jobs`, addressed by its own identity (no dispatching session
+// recorded a target here). Used by every durable producer.
 pub(crate) async fn persist_pending(job: &AgentJob, id: String) -> anyhow::Result<()> {
     let now = db::now();
     crate::session::store()
         .conn
         .execute(
             crate::jobs::PENDING_JOB_INSERT_SQL,
-            crate::jobs::pending_job_params(&id, job, &now)?,
+            crate::jobs::pending_job_params(&id, job, None, &now)?,
         )
         .await?;
     Ok(())
@@ -1849,6 +1849,8 @@ async fn asker_alive(asker: &Asker) -> bool {
     crate::session::store()
         .session_exists(&asker.launch.agent_id)
         .await
+        // A read fault is not a verdict: the answer still goes to the asker.
+        .unwrap_or(true)
 }
 
 /// Transport-deliver `response` to every channel binding of `users` (broadcast and

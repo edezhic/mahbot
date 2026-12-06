@@ -464,9 +464,7 @@ async fn create_cleanup_job_row(job_id: &str, ws: &Workspace) -> Result<Option<S
             task: prompt.clone(),
         }],
         &crate::jobs::SpawnChild::ResearchCleanup,
-        None,
-        None,
-        None,
+        crate::jobs::Dispatch::default(),
     )
     .await
     .map_err(|e| {
@@ -1418,9 +1416,7 @@ mod tests {
             crate::Role::Sanitation,
             &[],
             &crate::jobs::SpawnChild::ResearchCleanup,
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         .unwrap();

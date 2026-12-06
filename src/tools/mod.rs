@@ -611,8 +611,9 @@ impl Delivered {
     }
 }
 
-/// The sync analyze/worker durable cores, behind one interface so the sync dispatch, the
-/// resume-completion loop and the per-tool wrappers share one body.
+/// The durable round cores, behind one interface so the async dispatch, the resume-completion
+/// loop and the per-tool wrappers share one body. Only `Worker` is dispatched fresh — `analyze`
+/// is dispatched by its own tool and only ever re-entered here as a resume.
 #[derive(Copy, Clone)]
 pub(crate) enum SyncDurableCore {
     Analyze,
@@ -650,6 +651,10 @@ impl SyncDurableCore {
     /// argument — never by matching a stored round kind. A call that asked for another kind, an
     /// unknown value, a non-string or an unknown (or retired) tool name resolves to `None` and is
     /// re-executed instead.
+    ///
+    /// `analyze` never resolves: its rounds are all asynchronous, and a call left dangling by a
+    /// crash was never acknowledged, so it is settled with a note instead of dispatching again
+    /// (see [`crate::agent`]'s resume-completion step).
     #[must_use]
     pub(crate) fn from_call(name: &str, args: &serde_json::Value) -> Option<Self> {
         // A chain call is never settled as an ordinary round: binding its first step would
@@ -662,24 +667,9 @@ impl SyncDurableCore {
         {
             return None;
         }
-        // A cancel call names an existing round instead of starting one: a
-        // dangling cancel frame is re-executed, never resolved to a dispatch.
-        if name == "analyze"
-            && args
-                .get(crate::tools::analyze::ACTION_ARG)
-                .is_some_and(|v| !v.is_null())
-        {
-            return None;
-        }
-        // Each tool's sync form is its narrowest choice: the quick depth, the worker addressee. An
-        // absent or null choice is that kind — how a frame predating the merge reconnects to its
-        // unfinished round.
+        // Each tool's sync form is its narrowest choice: the worker addressee. An absent or null
+        // choice is that kind — how a frame predating the merge reconnects to its unfinished round.
         let (core, argument, own_choice) = match name {
-            "analyze" => (
-                Self::Analyze,
-                AnalyzeDepth::ARG,
-                AnalyzeDepth::Quick.as_str(),
-            ),
             "send" => (Self::Worker, Addressee::ARG, Addressee::Worker.as_str()),
             _ => return None,
         };
@@ -699,7 +689,9 @@ impl SyncDurableCore {
         args: CoreJobArgs<'_>,
     ) -> anyhow::Result<SyncCoreOutcome> {
         match self {
-            Self::Analyze => crate::tools::analyze::run_analyze_with_job(ws, task, args).await,
+            Self::Analyze => {
+                crate::tools::analyze::run_analyze_with_job(ws, task, args.job_id).await
+            }
             Self::Worker => crate::tools::implement::run_implement_with_job(ws, task, args).await,
         }
     }
@@ -719,9 +711,9 @@ impl SyncDurableCore {
     }
 
     /// The cancel-signal guard for the one core the cancel action can stop, `None` for the rest.
-    fn cancel_guard(self, job_id: &str, caller: Option<&str>) -> Option<crate::stop::RunGuard> {
+    fn cancel_guard(self, job_id: &str) -> Option<crate::stop::RunGuard> {
         match self {
-            Self::Analyze => Some(crate::stop::register(job_id, caller)),
+            Self::Analyze => Some(crate::stop::register(job_id)),
             Self::Worker => None,
         }
     }
@@ -868,7 +860,7 @@ impl SyncDurableCore {
         match run {
             Ok(SyncCoreOutcome::Terminal(result)) => Ok(crate::jobs::SyncResumeOutcome::Terminal(
                 caller_role,
-                caller,
+                Box::new(caller),
                 result,
             )),
             Ok(SyncCoreOutcome::DrainCut) => {
@@ -1025,6 +1017,7 @@ impl SyncDurableCore {
                 channel,
                 &delivery.name,
                 custom,
+                None,
             )
             .await,
         )
@@ -1078,9 +1071,8 @@ impl SyncDurableCore {
         exec_dir: Option<&str>,
     ) {
         let label = self.label();
-        // A resume registers its cancel signal too: its rows exist, so
-        // ownership is the row's and no caller pin is needed.
-        let _cancel_guard = self.cancel_guard(job_id, None);
+        // A resume registers its cancel signal too: its rows exist, so ownership is the row's.
+        let _cancel_guard = self.cancel_guard(job_id);
         // A cancel can land between the boot scan and the registration above; its mark reaches that
         // registration, so the signal is already fired here — return without running the round.
         if self.stopped_by_cancel(job_id) {
@@ -1170,6 +1162,7 @@ impl SyncDurableCore {
                     &caller.channel,
                     &delivery.name,
                     custom,
+                    caller.target_agent_id.as_deref(),
                 )
                 .await;
                 // Last look before the route, mirroring `spawn_dispatch`: a cancel landing
@@ -1177,10 +1170,7 @@ impl SyncDurableCore {
                 if self.stopped_by_cancel(job_id) {
                     return;
                 }
-                crate::agent::message_router::route(
-                    &crate::jobs::envelope_target(&envelope),
-                    envelope,
-                );
+                crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
                 return;
             }
         };
@@ -1250,6 +1240,7 @@ impl SyncDurableCore {
             &caller.channel,
             &delivery.name,
             custom,
+            caller.target_agent_id.as_deref(),
         )
         .await;
         // A cancel landed while this resume ran: its result is never delivered —
@@ -1257,7 +1248,12 @@ impl SyncDurableCore {
         if self.stopped_by_cancel(job_id) {
             return;
         }
-        crate::agent::message_router::route(&crate::jobs::envelope_target(&envelope), envelope);
+        // A drain that began while this round ran routes nothing: a waiting stage's result is
+        // already queued, and a routed one would start a turn the drain is winding down.
+        if crate::shutdown::aborting() {
+            return;
+        }
+        crate::jobs::deliver_result(envelope, caller.target_agent_id.as_deref()).await;
     }
 
     /// Spawn a boot-resume of one durable round. A plain function on purpose: a chain step's
@@ -1275,16 +1271,16 @@ impl SyncDurableCore {
         });
     }
 
-    /// Async dispatch entry of `analyze`'s quick depth and `send`'s worker addressee: read the
-    /// caller identity from the `CURRENT_TOOL_*` task-locals, spawn the core's durable dispatch in
-    /// the background, catch its panics, and route the resulting envelope to the caller's agent
-    /// channel. The `job_id` comes from `execute()` before this spawn, so ack and delivery share
-    /// one id. In order: `tokio::spawn` + `catch_unwind`, so a panic can never leave the caller
-    /// waiting (that path rebuilds an error envelope); the dispatch builds the success envelope
-    /// itself and it is routed as-is; `Ok(None)` (drain-cut or cancel) routes nothing; the
-    /// `aborting()` guard skips routing into a consumer that stopped pulling; the cancel signal is
-    /// consulted right before the route. `src/tools/research.rs` deliberately does not share this
-    /// scaffold (it omits the pre-route guard).
+    /// Async dispatch entry of `send`'s worker addressee: read the caller identity from the
+    /// `CURRENT_TOOL_*` task-locals, spawn the core's durable dispatch in the background, catch its
+    /// panics, and route the resulting envelope to the caller's agent channel. The `job_id` comes
+    /// from `execute()` before this spawn, so ack and delivery share one id. In order:
+    /// `tokio::spawn` + `catch_unwind`, so a panic can never leave the caller waiting (that path
+    /// rebuilds an error envelope); the dispatch builds the success envelope itself and it is
+    /// routed as-is; `Ok(None)` (drain-cut or cancel) routes nothing; the `aborting()` guard skips
+    /// routing into a consumer that stopped pulling; the cancel signal is consulted right before
+    /// the route. `src/tools/research.rs` deliberately does not share this scaffold (it omits the
+    /// pre-route guard).
     pub(crate) fn spawn_dispatch(
         self,
         delivery: &crate::Workspace,
@@ -1300,12 +1296,7 @@ impl SyncDurableCore {
         // row must carry the caller's branch for a custom role, the default construction role
         // otherwise.
         let custom = crate::agent::tool_delegation_launch();
-        // The dispatching session's agent id, read synchronously: the cancel-signal entry records
-        // it, so a cancel naming this id can prove ownership before the `jobs` row exists.
-        let caller = crate::agent::CURRENT_TOOL_AGENT_ID
-            .try_with(Clone::clone)
-            .unwrap_or(None);
-        let cancel_guard = self.cancel_guard(&job_id, caller.as_deref());
+        let cancel_guard = self.cancel_guard(&job_id);
         let (delivery, task) = (delivery.clone(), task.to_string());
         let place = place.cloned();
         let ws_name = delivery.name.clone();
@@ -1370,7 +1361,7 @@ impl SyncDurableCore {
             if crate::shutdown::aborting() {
                 return;
             }
-            crate::agent::message_router::route(&crate::jobs::envelope_target(&envelope), envelope);
+            crate::jobs::deliver_result(envelope, None).await;
         });
     }
 }
@@ -3020,9 +3011,7 @@ mod tests {
                 task: "do the work".to_string(),
             }],
             &crate::jobs::SpawnChild::Implement,
-            None,
-            None,
-            None,
+            crate::jobs::Dispatch::default(),
         )
         .await
         .expect("the round's own row");

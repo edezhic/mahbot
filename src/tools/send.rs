@@ -26,12 +26,26 @@
 
 use crate::prompt::load_prompt;
 use crate::tools::Tool;
-use crate::tools::analyze::DispatchMode;
 use crate::{Role, Workspace};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+/// How a worker run is handed over: [`Sync`](DispatchMode::Sync) blocks the caller until the
+/// sub-agent completes; [`Async`](DispatchMode::Async) acknowledges immediately and delivers the
+/// result later. Only `send`'s worker round has both forms — `analyze` is always asynchronous.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DispatchMode {
+    Sync,
+    Async,
+}
+
+impl DispatchMode {
+    const fn is_async(self) -> bool {
+        matches!(self, Self::Async)
+    }
+}
 
 /// One of `send`'s optional arguments — the shared `message` is not one.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -1241,7 +1255,7 @@ mod tests {
                 .map(|row| row.id)
                 .collect();
 
-        let analyze = crate::tools::AnalyzeTool::admin(Role::Assistant);
+        let analyze = crate::tools::AnalyzeTool::admin();
         let send = SendTool::admin(Role::Assistant);
 
         let ack = dispatch(
@@ -1583,7 +1597,7 @@ mod tests {
                 .is_none()
         );
         assert!(
-            crate::tools::AnalyzeTool::admin(Role::Assistant).parameters_schema()["properties"]["depth"]
+            crate::tools::AnalyzeTool::admin().parameters_schema()["properties"]["depth"]
                 .get("enum")
                 .is_some()
         );
