@@ -21,7 +21,7 @@ use serde_json::json;
 
 use crate::Workspace;
 use crate::guest_report::{DAILY_REPORT_CAP, Filed, MAX_REPORT_CHARS, MIN_REPORT_CHARS};
-use crate::prompt::{load_prompt, substitute};
+use crate::prompt::load_prompt;
 use crate::tools::Tool;
 
 pub(crate) struct ReportGapTool;
@@ -47,19 +47,8 @@ impl Tool for ReportGapTool {
         "report_gap"
     }
 
-    /// The limits are stated from their own constants, so the wording the model is held to and
-    /// the numbers the tool enforces cannot drift.
     fn description(&self) -> String {
-        let min = MIN_REPORT_CHARS.to_string();
-        let max = MAX_REPORT_CHARS.to_string();
-        let cap = DAILY_REPORT_CAP.to_string();
-        crate::tools::tool_reference::standing(
-            self.name(),
-            &substitute(
-                &load_prompt("tool/report_gap.md"),
-                &[("{{min}}", &min), ("{{max}}", &max), ("{{cap}}", &cap)],
-            ),
-        )
+        crate::tools::tool_reference::standing(self.name(), &load_prompt("tool/report_gap.md"))
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -67,11 +56,8 @@ impl Tool for ReportGapTool {
             &json!({
                 "report": {
                     "type": "string",
-                    "description": format!(
-                        "What the user needed and what was missing, described together in \
-                         general terms — between {MIN_REPORT_CHARS} and {MAX_REPORT_CHARS} \
-                         characters."
-                    ),
+                    "description": "What the user needed and what was missing, described \
+                                    together in general terms.",
                 }
             }),
             &["report"],
@@ -284,6 +270,34 @@ mod tests {
             job.content
         );
         reclaim(&job).await;
+    }
+
+    /// The numbers live in the refusals alone: nothing a guest's model reads states a bound or a
+    /// cap, so nothing asks it to measure a report in advance.
+    #[test]
+    fn no_guest_facing_text_states_a_limit() {
+        let tool = ReportGapTool;
+        let schema = tool.parameters_schema();
+        let argument = schema["properties"]["report"]["description"]
+            .as_str()
+            .expect("`report` carries a description");
+        for text in [tool.description(), argument.to_owned()] {
+            assert!(
+                !text.chars().any(|c| c.is_ascii_digit()),
+                "a guest-facing description states no number: {text}"
+            );
+        }
+        let reference = crate::tools::tool_reference::text("report_gap").expect("a reference page");
+        assert!(
+            !reference.contains("## Limits"),
+            "the reference has no Limits section: {reference}"
+        );
+        assert!(
+            reference.contains(
+                "A report that cannot be accepted says why — nothing needs to be measured in advance."
+            ),
+            "the reference says the refusal carries the reason: {reference}"
+        );
     }
 
     /// Every refusal names the limit it hit.

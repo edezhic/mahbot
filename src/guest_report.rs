@@ -14,8 +14,8 @@
 //! before, so it never grows past one day and nothing in it can be read back as a report.
 //!
 //! Two limits ride on it: a day's cap per guest, and a refusal of a report identical to one the
-//! same guest already filed that day (which does not spend the day). Both are stated in the
-//! tool's own description so the guest's model can comply, and a refusal names the limit it hit.
+//! same guest already filed that day (which does not spend the day). Neither is stated in the
+//! tool's description: a refusal names the limit it hit.
 
 use anyhow::Result;
 use sha2::{Digest as _, Sha256};
