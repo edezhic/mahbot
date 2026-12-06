@@ -1,9 +1,13 @@
-Read a file or directory; prefer it over shell `cat`. Text comes back line-numbered, with `offset`/`limit` selecting a range. Content is cut to a ~5 KB budget, so read big files in slices.
+Read a file, folder or http(s) address; prefer it over `cat`. `offset`/`limit` are a range in the file's unit — lines (text, source, markdown, address text), pages (PDF), sheets (Excel), slides (PowerPoint), seconds (audio, video). Counted from 1 except seconds; 0 or absent is the start, a start alone goes to the end. Text is line-numbered and cut to ~5 KB: read big files in slices.
 
-`mode` selects what is read: `content` (default) reads the file itself — images and video timelines arrive as attachments, document containers are converted to text; `symbols` lists a code file's top-level AST symbols with line ranges, the quickest way to map a large file; `zoom` returns one symbol's full source, named by `symbol`. `symbols` and `zoom` need a supported code format (Rust, JS/TS, Python, Go, C, Ruby, SQL, Markdown, JSON, TOML, CSS, HTML, shell).
-
-Supported inputs: text and code, raster images (PNG, JPEG, WebP), video and audio recordings, PDF, Word (`.doc`/`.docx`/`.docm`), Excel (`.xls`/`.xlsx`/`.xlsm`), PowerPoint (`.ppt`/`.pptx`/`.pptm`). Anything else is read as text with lossy UTF-8.
-
-A directory lists its contents instead; `mode`, `offset` and `limit` do not apply to it.
+`as` — `words`, `pictures` or `both`; absent is the kind's own answer:
+- text, source, markdown, folder: lines or a listing; nothing to draw.
+- image: the picture (PNG, JPEG, WebP); `words` gives format and size; others cannot be shown.
+- SVG, HTML: the markup; `pictures` draws the page.
+- address: the page's text, marked as content; `pictures` draws it.
+- PDF: text and embedded pictures; `pictures` needs a page range and draws those pages; `both` without one is the default.
+- Word, Excel, PowerPoint: text and embedded pictures; not drawable yet.
+- audio: the transcript; video: a timeline with frame grids.
+- archive or other binary: its kind and size, never lossy bytes.
 
 {{path_policy}}

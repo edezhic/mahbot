@@ -615,7 +615,7 @@ pub(crate) async fn cli_version() -> Option<semver::Version> {
 /// suppressed and the kill armed before the child can apply its own clock, so a silent
 /// probe ends at the product's bound (the "no answer at all" reading the wedge checks rest
 /// on). The raw [`CliRun`] comes back so a caller can tell "nothing was asked" from "no
-/// answer"; [`super::rasterize_html`] only logs which leg it took.
+/// answer"; [`super::render_html`] only logs which leg it took.
 pub(crate) async fn run_cli_bounded_at(
     path: &Path,
     args: &[&str],
@@ -1684,7 +1684,7 @@ async fn session_stop_via(path: &Path, session: &str, bound: Duration) -> Sessio
 }
 
 /// The bounded, never-killed `session stop` spawn the session-level paths use (wedge
-/// recovery, the rasterize drop, the command line's lifetime close):
+/// recovery, the render drop, the command line's lifetime close):
 /// [`run_cli_json_at`]'s judgement of the same `--json` contract on the same clocks
 /// ([`probe_clocks`]), spawned so the call is never killed — the only difference is
 /// [`CliSpawn::cancel_kills`], which fail-fast probes need and this stop must not

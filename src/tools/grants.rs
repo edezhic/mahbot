@@ -120,7 +120,6 @@ pub(crate) fn edits_tree(entry: &str) -> bool {
             | "custom"
             | "files"
             | "document"
-            | "rasterize"
             | "hyperframes"
             | "image_gen"
             | "video_gen"
@@ -328,7 +327,6 @@ mod tests {
                 "edit",
                 "image_gen",
                 "video_gen",
-                "rasterize",
                 "document",
                 "hyperframes",
                 "photocraft",
@@ -344,7 +342,6 @@ mod tests {
                 "list_automations",
                 "remove_automation",
                 "analyze",
-                "read",
                 "search",
                 "stray_processes",
                 "sleep",
@@ -359,6 +356,9 @@ mod tests {
             ],
             "the tools that cannot write the workspace tree"
         );
+        // `read` is composed per run rather than registered, so the readers above cannot name it.
+        // It is still a reader — a role granted it gains no way to change the tree — which the
+        // classification test below pins by name.
     }
 
     fn entries(items: &[&str]) -> Vec<String> {
@@ -497,7 +497,6 @@ mod tests {
             "files",
             "document",
             "document:pdf",
-            "rasterize",
             "hyperframes",
             "image_gen",
             "video_gen",
@@ -518,5 +517,18 @@ mod tests {
         ] {
             assert!(!edits_tree(reading), "{reading} reads the tree");
         }
+    }
+
+    /// A stored entry naming a tool this build no longer knows is not write access: a stage
+    /// staffed by a role holding it would otherwise take the folder's hold for a writer that is
+    /// not there. (The entry itself builds nothing — see the role test for an unknown entry.)
+    #[test]
+    fn a_stored_rasterize_entry_never_counts_as_write_access() {
+        assert!(
+            !edits_tree("rasterize"),
+            "an entry this build cannot build cannot write the tree"
+        );
+        // The grammar knows no tool names, so the entry parses; the registry is what drops it.
+        assert_eq!(parse_lossy(&entries(&["rasterize"])).len(), 1);
     }
 }

@@ -2,8 +2,9 @@
 //! line. The endpoint hands over a [`CallRequest`] and gets back a [`CallReply`]. The operation
 //! runs on the very tool an agent's assistant calls, in the owner's own workspace and with the
 //! owner's own toolset, so the frontend has no rules of its own to keep in step with the product's.
-//! The document family's `read` is the one operation with no tool behind it: it runs the product's
-//! own reader ([`crate::tools::read_document`]) and is served here before the toolset is consulted.
+//! The `read` family is served apart: its answer is a folder, not a conversation
+//! ([`crate::tools::read_files::write_for_command_line`]), so it runs before the toolset is
+//! consulted.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -51,16 +52,11 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
         return unknown_tool_refusal(&call);
     }
 
-    // The document family's `read` runs the product's own READER, which is no tool, so it is served
-    // here before the toolset is built. A product built before the operation answers it as an
-    // unknown action of the document tool — the failed class, since the family itself is served:
-    // one operation's absence cannot raise the family's protocol value without withholding the
-    // family's existing operations.
-    if call.tool == "document"
-        && call.args.get("action").and_then(serde_json::Value::as_str)
-            == Some(crate::cli::DOCUMENT_READ)
-    {
-        return execute_document_read(&call).await;
+    // The `read` family runs the product's own READER on the tool an agent calls, but delivers its
+    // answer to a folder rather than into a conversation: the whole text, and every picture the
+    // requested range yields. The frontend resolves the destination before it sends anything.
+    if call.tool == "read" {
+        return execute_read(&call).await;
     }
 
     // The owner's workspace and the admin Assistant's own toolset: the command line exposes exactly
@@ -146,21 +142,21 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
     reply(outcome)
 }
 
-/// Serve the document family's `read`: the same reading the read tool does, with the caller's
-/// destination and the family's answer shape.
-async fn execute_document_read(call: &CallRequest) -> CallReply {
+/// Serve the `read` family: the same reading the read tool does, with the caller's destination and
+/// the files it wrote as the answer.
+async fn execute_read(call: &CallRequest) -> CallReply {
     let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
-    // The frontend resolves a producing family's destination before it sends anything, so a call
-    // without one is malformed, not retryable: there is nowhere to write.
+    // The frontend resolves the destination before it sends anything, so a call without one is
+    // malformed, not retryable: there is nowhere to write.
     let Some(destination) = call.output_dir.as_deref() else {
         return CallReply::refused(
-            "the document family's read was sent with no destination directory, so nothing ran",
+            "the read family was sent with no destination directory, so nothing ran",
         );
     };
     let started = Instant::now();
     let outcome = carry_out(
         &ws,
-        crate::tools::read_document::read_for_command_line(
+        crate::tools::read_files::write_for_command_line(
             &ws,
             &call.args,
             std::path::Path::new(destination),
@@ -169,8 +165,8 @@ async fn execute_document_read(call: &CallRequest) -> CallReply {
     .await;
     record_operation(
         call,
-        "document",
-        // No tool stands behind this one, so nothing can carry a credential in its arguments.
+        "read",
+        // No tool stands behind this delivery, so nothing can carry a credential in its arguments.
         None,
         crate::util::millis_i64(started.elapsed()),
         &outcome,
@@ -640,15 +636,15 @@ mod tests {
         );
     }
 
-    /// The rasterizer's own command line, end to end through the instance: the family's tool is the
-    /// one served by name, the file the caller named is the one rendered, and the picture lands in
-    /// the DESTINATION the caller chose — never in the agent's own generated tree.
+    /// The document tool's `render` action, end to end through the instance: the file the caller
+    /// named is the one drawn, and the picture lands in the DESTINATION the caller chose — never
+    /// in the agent's own generated tree.
     #[tokio::test]
     async fn execute_renders_a_file_into_the_destination_the_caller_chose() {
         crate::util::test::init_test_stores().await;
         crate::cli::mark_ready();
 
-        let destination = crate::util::test::test_root().join("cli-rasterize");
+        let destination = crate::util::test::test_root().join("cli-render");
         let _ = tokio::fs::remove_dir_all(&destination).await;
         tokio::fs::create_dir_all(&destination)
             .await
@@ -663,8 +659,8 @@ mod tests {
         .expect("a drawing at hand");
 
         let reply = execute(CallRequest {
-            tool: "rasterize".to_string(),
-            args: serde_json::json!({ "path": drawing.to_string_lossy() }),
+            tool: "document".to_string(),
+            args: serde_json::json!({ "action": "render", "path": drawing.to_string_lossy() }),
             output_dir: Some(destination.to_string_lossy().into_owned()),
         })
         .await;
@@ -716,8 +712,12 @@ mod tests {
                 std::path::PathBuf::from,
             );
         let page = execute(CallRequest {
-            tool: "rasterize".to_string(),
-            args: serde_json::json!({ "path": source.to_string_lossy(), "page": 1 }),
+            tool: "document".to_string(),
+            args: serde_json::json!({
+                "action": "render",
+                "path": source.to_string_lossy(),
+                "page": 1,
+            }),
             output_dir: Some(destination.to_string_lossy().into_owned()),
         })
         .await;
@@ -732,10 +732,11 @@ mod tests {
         );
     }
 
-    /// The document family's `read` runs the product's own reader (no tool): the converted text
-    /// lands in a folder under the destination the caller chose.
+    /// The `read` family, end to end through the instance: the product's own reader runs on the
+    /// tool an agent calls, and what it delivers lands in a folder of its own under the
+    /// destination the caller chose.
     #[tokio::test]
-    async fn execute_reads_a_document_into_the_destination_the_caller_chose() {
+    async fn execute_reads_a_file_into_a_folder_under_the_destination_the_caller_chose() {
         crate::util::test::init_test_stores().await;
         crate::cli::mark_ready();
 
@@ -744,23 +745,14 @@ mod tests {
         tokio::fs::create_dir_all(&destination)
             .await
             .expect("a destination of the caller's own");
-        let source = destination.join("report.docx");
-        tokio::fs::write(
-            &source,
-            crate::ooxml::test_fixtures::zip_fixture(&[(
-                "word/document.xml",
-                crate::ooxml::test_fixtures::DOCX_BODY,
-            )]),
-        )
-        .await
-        .expect("a document at hand");
+        let source = destination.join("notes.txt");
+        tokio::fs::write(&source, "first line\nsecond line\n")
+            .await
+            .expect("a file at hand");
 
         let reply = execute(CallRequest {
-            tool: "document".to_string(),
-            args: serde_json::json!({
-                "action": crate::cli::DOCUMENT_READ,
-                "path": source.to_string_lossy(),
-            }),
+            tool: "read".to_string(),
+            args: serde_json::json!({ "path": source.to_string_lossy() }),
             output_dir: Some(destination.to_string_lossy().into_owned()),
         })
         .await;
@@ -775,22 +767,22 @@ mod tests {
                 || panic!("the reading names its file: {}", reply.answer),
                 std::path::PathBuf::from,
             );
+        let folder = file.parent().expect("the file is in a folder");
         assert!(
-            file.is_absolute() && file.starts_with(&destination),
-            "the file lands under the destination the caller chose: {}",
+            folder.parent() == Some(destination.as_path()),
+            "the reading lands in a folder of its own under the destination: {}",
             file.display()
         );
-        assert!(file.exists(), "the named file is there: {}", file.display());
         let text = tokio::fs::read_to_string(&file)
             .await
             .expect("the reading's text");
         assert!(
-            text.contains("First paragraph") && text.contains("Second paragraph"),
-            "the reader's extracted text is written as the text: {text}"
+            text.contains("first line") && text.contains("second line"),
+            "the file's own text is written as the text: {text}"
         );
     }
 
-    /// The picture a `rasterize` answer names by its `[IMAGE:…]` marker.
+    /// The picture a `render` answer names by its `[IMAGE:…]` marker.
     fn marked_picture(answer: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(
             answer

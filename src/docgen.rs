@@ -53,8 +53,8 @@ const KIT_SCRIPT: &[u8] = include_bytes!("../assets/docgen/document-kit.js");
 
 /// The Cyrillic-covering general-text font the product ships (see
 /// `assets/docgen/NotoSans-LICENSE.txt`): the kit embeds it into the PDFs it writes or annotates,
-/// and the rasterizer answers text naming no family — or one the machine cannot supply — with it
-/// (see [`crate::tools::rasterize`]).
+/// and the renderer answers text naming no family — or one the machine cannot supply — with it
+/// (see [`crate::tools::render`]).
 pub(crate) const TEXT_FONT_DATA: &[u8] = include_bytes!("../assets/docgen/NotoSans-Regular.ttf");
 
 /// The shared statement of the input rules, the bounds and the marks the document readers print:

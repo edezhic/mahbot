@@ -30,10 +30,12 @@ pub(crate) mod mahbot_debug;
 pub mod media_catalog;
 pub(crate) mod path;
 pub(crate) mod photocraft;
-pub(crate) mod rasterize;
-pub(crate) mod rasterize_html;
 pub(crate) mod read;
 pub(crate) mod read_document;
+pub(crate) mod read_files;
+pub(crate) mod read_page;
+pub(crate) mod render;
+pub(crate) mod render_html;
 pub(crate) mod stray_processes;
 // The name-keyed table of every tool a grant can build.
 pub mod registry;
@@ -210,7 +212,6 @@ pub(crate) use image_gen::ImageGenTool;
 pub(crate) use mahbot_config::MahbotConfigTool;
 pub(crate) use mahbot_debug::MahbotDebugTool;
 pub(crate) use photocraft::PhotocraftTool;
-pub(crate) use rasterize::RasterizeTool;
 pub(crate) use read::ReadTool;
 pub(crate) use report_gap::ReportGapTool;
 pub(crate) use say::SayTool;
@@ -1756,8 +1757,8 @@ impl ToolAnswer {
 
 /// Look up a tool by name, resolving aliases via [`normalize_tool_name`]. The slice is the set
 /// [`crate::agent::role_tools_and_specs`] assembled — registry entries through
-/// [`registry::build`], the run-scoped tools (`chrome`, `reference`, a held `custom`) composed in
-/// place — so a registered tool is dispatched here without a second table.
+/// [`registry::build`], the run-scoped tools (`chrome`, `reference`, `read`, a held `custom`)
+/// composed in place — so a registered tool is dispatched here without a second table.
 #[must_use]
 pub(crate) fn find_tool<'a>(tools: &'a [Box<dyn Tool>], name: &str) -> Option<&'a dyn Tool> {
     let normalized = normalize_tool_name(name);
@@ -1907,10 +1908,38 @@ pub(crate) enum TimelinePictures {
     TextOnly,
 }
 
-/// A reading as a tool shows it: the timeline and, when the pictures are attached, one payload
-/// apiece whose annotation names the frames it holds — so the mapping reaches the model with the
-/// image itself, and a picture the loop dedups still says which frames it holds. The one place the
-/// two go together, so the read tool and the video tools cannot drift.
+/// The payload a video's frame grid reaches the model as: the grid's own data URI and size, with
+/// the annotation naming the frames it holds. Shared by the video tool's timeline and the read
+/// tool's media arm, so the mapping every grid shows the model cannot drift between them.
+pub(crate) fn grid_payload(
+    path: &std::path::Path,
+    picture: crate::media::Picture,
+    index: usize,
+    count: usize,
+) -> ImagePayload {
+    let note = format!(
+        "picture {} of {count}: {}",
+        index + 1,
+        picture.frames_text()
+    );
+    ImagePayload {
+        path: path.display().to_string(),
+        data_uri: picture.data_uri,
+        // The payload is a grid of the video's frames, not a picture of the file: the grid's own
+        // size is what the annotation states, and the copy is that same grid, so no copy clause
+        // is owed.
+        picture_size: picture.size,
+        copy_size: picture.size,
+        format: "JPEG".to_string(),
+        recovery_note: None,
+        note: Some(note),
+        source: ImagePayloadSource::Grid,
+    }
+}
+
+/// A reading as a video tool shows it: the timeline and, when the pictures are attached, one
+/// payload apiece whose annotation names the frames it holds — so the mapping reaches the model
+/// with the image itself, and a picture the loop dedups still says which frames it holds.
 pub(crate) async fn timeline_output(
     reading: crate::media::Reading,
     pictures: TimelinePictures,
@@ -1922,26 +1951,7 @@ pub(crate) async fn timeline_output(
             let payloads = composed
                 .into_iter()
                 .enumerate()
-                .map(|(index, picture)| {
-                    let note = format!(
-                        "picture {} of {count}: {}",
-                        index + 1,
-                        picture.frames_text()
-                    );
-                    ImagePayload {
-                        path: reading.path.display().to_string(),
-                        data_uri: picture.data_uri,
-                        // The payload is a grid of the video's frames, not a picture of the file:
-                        // the grid's own size is what the annotation states, and the copy is that
-                        // same grid, so no copy clause is owed.
-                        picture_size: picture.size,
-                        copy_size: picture.size,
-                        format: "JPEG".to_string(),
-                        recovery_note: None,
-                        note: Some(note),
-                        source: ImagePayloadSource::Grid,
-                    }
-                })
+                .map(|(index, picture)| grid_payload(&reading.path, picture, index, count))
                 .collect();
             (reading.text, payloads)
         }
@@ -2607,18 +2617,15 @@ mod tests {
 
     #[test]
     fn all_media_tools_implement_media_marker() {
-        // The tools whose marker the default `format_media_result` builds. `photocraft` picks its
-        // marker per output format and overrides that method, so it declares none.
-        let tools: [(&str, Box<dyn Tool>); 5] = [
+        // The tools whose marker the default `format_media_result` builds. `photocraft` and
+        // `document` pick their marker per output format and override that method; `document`
+        // still declares the file marker it mostly answers with.
+        let tools: [(&str, Box<dyn Tool>); 4] = [
             ("ImageGenTool", Box::new(ImageGenTool)),
             ("VideoGenTool", Box::new(VideoGenTool)),
             (
                 "DocumentTool",
                 Box::new(DocumentTool::new(path::PathAccess::Workspace)),
-            ),
-            (
-                "RasterizeTool",
-                Box::new(RasterizeTool::new(path::PathAccess::Workspace)),
             ),
             (
                 "HyperframesTool",

@@ -436,7 +436,10 @@ pub(crate) fn role_tools_and_specs(
     // A custom role's set is its record's chosen subset of the admin Assistant's
     // tools; every other role keeps the static per-role factory.
     let tools: Vec<Box<dyn Tool>> = if role == crate::Role::Custom {
-        crate::Role::custom_role_tools(launch.map(|c| c.tools.as_slice()).unwrap_or_default())
+        crate::Role::custom_role_tools(
+            launch.map(|c| c.tools.as_slice()).unwrap_or_default(),
+            &chrome_sessions,
+        )
     } else {
         role.tools(ws, account, chrome_sessions)
     }

@@ -28,7 +28,7 @@
 use crate::channels::ChannelMessage;
 use crate::channels::contract::media_target::{self, MediaTarget};
 use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
-use crate::document::{DocOutcome, INLINE_TEXT_MAX_CHARS, convert_document_file};
+use crate::document::{DocOutcome, INLINE_TEXT_MAX_CHARS, Request, convert_document_file};
 use crate::tools::chrome::ChromeTool;
 use crate::util::{file_name_or_path, is_http_url};
 use regex::Regex;
@@ -553,7 +553,7 @@ async fn handle_file(
     // Extracted images go into the attachment's own per-message directory, which is what the
     // inbound IMAGE containment accepts. A file always has a parent directory.
     let out_dir = path_obj.parent().unwrap_or(path_obj);
-    match convert_document_file(path_obj, name, out_dir).await {
+    match convert_document_file(path_obj, name, out_dir, &Request::default()).await {
         DocOutcome::Text {
             text,
             images,
@@ -561,6 +561,7 @@ async fn handle_file(
             unshown,
             all_page_text_lost,
             page_text,
+            ..
         } => {
             // The IMAGE pipeline runs before the annotations are composed, because whether an
             // image was delivered decides how the no-text sentence reads.
@@ -593,9 +594,13 @@ async fn handle_file(
                 batch.annotate(format!("[File {name}: {note}]"));
             }
         }
-        DocOutcome::Unreadable { reason } => {
+        DocOutcome::Unreadable { reason } | DocOutcome::Refused { reason } => {
             batch.annotate(format!("[File {name}: {reason}]"));
         }
+        // Unreachable from the request above, which asks for the document's own answer and states
+        // no range: a pictures request is the only reading that needs one. Exhaustiveness needs
+        // the arm; it adds no wording of its own.
+        DocOutcome::NeedsRange { .. } => {}
         DocOutcome::Unsupported => {
             // The copy is what the agent would open, so claim it is openable only when it landed
             // in the workspace.
@@ -669,8 +674,10 @@ async fn deliver_document_images(
             .files_to_delete
             .extend(images[pictures.len()..].iter().cloned());
         batch.annotate(format!(
-            "[File {name}: {}]",
-            crate::document::left_out_pictures_note(images.len(), left_out)
+            "[File {name}: {} pictures in the document; {left_out} left out by the {}-picture \
+             limit]",
+            images.len(),
+            crate::document::MAX_READ_PICTURES,
         ));
     }
     if unreadable > 0 {
@@ -1928,8 +1935,7 @@ mod tests {
         );
         assert!(
             msg.content.contains(
-                "[File scan.docx: 7 pictures in the document; 1 left out by the 6-picture \
-                 limit]"
+                "[File scan.docx: 7 pictures in the document; 1 left out by the 6-picture limit]"
             ),
             "the answer must count what it left out, got: {}",
             msg.content

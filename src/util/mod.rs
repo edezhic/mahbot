@@ -25,7 +25,6 @@ pub(crate) mod registry;
 pub(crate) mod test;
 #[cfg(windows)]
 pub(crate) mod token;
-pub(crate) mod tree_sitter;
 pub(crate) mod upload_bridge;
 
 use directories::UserDirs;
@@ -991,6 +990,14 @@ pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
 /// decoded). Read by the video tool's image inputs (reference images and frame anchors) and by the
 /// OOXML reader's media classification.
 pub(crate) const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "heic", "heif"];
+
+/// The extensions a file is read as text by, whatever its bytes say: a name the caller gave as
+/// text wins over the encoding test. Read by the document converter's classification and by the
+/// read tool's, so the two can never disagree about what a `.txt` is.
+pub(crate) const PLAIN_TEXT_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "txt", "text", "rst", "adoc", "org", "csv", "json", "yaml", "yml", "toml",
+    "log",
+];
 
 /// The product-level cap on one file wherever the product bounds one: the composer's attach limit,
 /// the read tool's document-container cap and the document tool's input cap. Not a transfer limit.

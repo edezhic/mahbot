@@ -1,9 +1,12 @@
 //! The `document` tool: create `.docx`/`.xlsx`/`.pptx`/`.pdf` files, fill a
-//! user's own sample, edit an existing Office file, and edit PDF pages.
+//! user's own sample, edit an existing Office file, edit PDF pages, and render a
+//! drawing, one PDF page, an HTML page or an address into a PNG.
 //!
 //! All work is data — never code or an expression — handed to the embedded
 //! document kit ([`crate::docgen`]) on the managed bun runtime; the model picks
-//! an action and its data, never a path.
+//! an action and its data, never a path. `render` is the one action that runs no
+//! kit code: it draws through [`crate::tools::render`], which the `read` tool
+//! shares.
 //!
 //! Every model-supplied input path is resolved with
 //! [`crate::tools::path::resolve_read_target`] under the caller's [`PathAccess`]
@@ -67,7 +70,7 @@ const UNSUPPORTED_NOTE_MAX: usize = 10;
 
 /// The fixed operation set, in the schema's order: the `oneOf` entries, the
 /// unknown-action hint and the dispatch `match` all come from it.
-const ACTIONS: [&str; 13] = [
+const ACTIONS: [&str; 14] = [
     "create",
     "fill_template",
     "docx_edit",
@@ -81,6 +84,7 @@ const ACTIONS: [&str; 13] = [
     "pdf_text",
     "pdf_image",
     "pdf_form_fill",
+    "render",
 ];
 
 /// One family's edit vocabulary, in the order the description states it: the `op`
@@ -426,6 +430,13 @@ impl Tool for DocumentTool {
     /// the marker this result carries is what mentions the file to the media sweep.
     fn media_marker(&self) -> Option<&'static str> {
         Some(FILE_MARKER)
+    }
+
+    /// A rendered picture is delivered as a picture rather than as a document — the `[IMAGE:…]`
+    /// marker, so the PNG arrives as a photo and not as a file attachment. Every other output
+    /// this tool writes is a document and keeps `[FILE:…]`.
+    fn format_media_result(&self, output_path: &Path) -> String {
+        super::document::produced_file_marker(output_path)
     }
 
     /// A reply can carry many markers (`pdf_split` lists one per range), so the list is
@@ -1267,6 +1278,23 @@ fn action_schema(action: &str) -> Value {
                 "metadata": metadata_entry(),
             }),
         ),
+        "render" => super::action_entry_schema(
+            "render",
+            "Turn an SVG, one page of a PDF, an HTML file or an http(s) address into a PNG.",
+            &["path"],
+            &json!({
+                "path": text_arg(
+                    "The file or address to render: an SVG, one page of a PDF, an HTML file, or \
+                     an http(s) address"
+                ),
+                "page": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The 1-based page to render, for a PDF of several pages; \
+                                    naming a page for any other input is refused"
+                },
+            }),
+        ),
         other => unreachable!("the schema lists exactly the dispatched actions: {other}"),
     }
 }
@@ -1337,6 +1365,7 @@ impl DocumentTool {
             "pdf_text" => self.pdf_text(ws, &args, &output).await,
             "pdf_image" => self.pdf_image(ws, &args, &output).await,
             "pdf_form_fill" => self.pdf_form_fill(ws, &args, &output).await,
+            "render" => self.render(ws, &args, &output).await,
             other => anyhow::bail!(
                 "usage: unknown action \"{other}\" — hint: use {}",
                 ACTIONS.join(", ")
@@ -1816,6 +1845,34 @@ impl DocumentTool {
         set_metadata(&mut request, metadata);
         self.deliver(request, &outputs, "filled the form into")
             .await
+    }
+
+    /// `render` — an SVG, one PDF page, an HTML page or an address as a PNG picture.
+    ///
+    /// `_output` is the tool's generated directory, which `save_generated_file` picks for itself.
+    async fn render(
+        &self,
+        ws: &Workspace,
+        args: &Value,
+        _output: &Path,
+    ) -> Result<super::ToolAnswer> {
+        // The tool is offered only while its managed runtime is present, so a call arriving
+        // without one is the whole tool's absence rather than this action's — and drawing needs
+        // nothing of the kind.
+        if crate::tools::bun::bun_binary_path().is_none() {
+            anyhow::bail!(
+                "the document tool is unavailable on this installation: its managed runtime is \
+                 not installed — hint: SVG and PDF rendering need nothing of the kind, but the \
+                 tool is offered only with that runtime"
+            );
+        }
+        let path = super::get_str(args, "path")?;
+        let page = super::get_opt_u64(args, "page")?;
+        // The renderer holds its own input gate — the 10 MB one — rather than this tool's 50 MB
+        // conversion ceiling: nothing here is loaded by the kit.
+        let picture = super::render::picture(ws, self.access, path, page, None).await?;
+        let output = super::save_generated_file(ws, &picture, "rendered", "png").await?;
+        Ok(super::ToolAnswer::done(self.format_media_result(&output)))
     }
 
     /// Run one prepared operation and turn its result into the reply: verify every
@@ -4562,6 +4619,17 @@ pub(crate) fn file_marker(path: &Path) -> String {
     format!("{FILE_MARKER}{}]", path.to_string_lossy())
 }
 
+/// The marker a produced file's answer carries: a deliverable picture is named with the image
+/// marker, every other file with [`file_marker`], so a reply attaches the picture and links the
+/// file.
+pub(crate) fn produced_file_marker(path: &Path) -> String {
+    if crate::util::has_extension(path, crate::util::DELIVERABLE_IMAGE_EXTENSIONS) {
+        format!("[IMAGE:{}]", path.to_string_lossy())
+    } else {
+        file_marker(path)
+    }
+}
+
 pub(crate) fn describe(prefix: &str, names: &[String], sizes: &[u64]) -> String {
     if names.len() == 1 {
         return format!(
@@ -6442,6 +6510,22 @@ mod tests {
             tools.iter().any(|tool| tool.name() == "document"),
             crate::tools::bun::bun_binary_path().is_some(),
             "the tool must be offered exactly while the managed bun runtime is present"
+        );
+    }
+
+    /// A rendered picture reaches the reply as a picture: its marker is `[IMAGE:…]`, while every
+    /// document this tool writes keeps `[FILE:…]`. A PNG named with the file marker arrives as a
+    /// document rather than a photo.
+    #[test]
+    fn a_rendered_picture_is_named_with_the_image_marker() {
+        let tool = confined_document();
+        assert_eq!(
+            tool.format_media_result(Path::new("/ws/generated/rendered_1.png")),
+            "[IMAGE:/ws/generated/rendered_1.png]"
+        );
+        assert_eq!(
+            tool.format_media_result(Path::new("/ws/generated/report_1.pdf")),
+            "[FILE:/ws/generated/report_1.pdf]"
         );
     }
 }

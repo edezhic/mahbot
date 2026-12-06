@@ -28,10 +28,9 @@
 
 use super::chart;
 use super::{
-    DocOutcome, Family, Relationship, SkippedImages, append_entity, attr, ensure_out_dir, part_dir,
-    part_text, read_relationships, read_zip_entry, related_part, relationship_targets,
-    relationships, rels_part_of, resolve_part, scan_elements, unopened_parts, unreadable,
-    write_media_parts,
+    DocOutcome, Family, Relationship, SkippedImages, append_entity, attr, part_dir, part_text,
+    read_relationships, read_zip_entry, related_part, relationship_targets, relationships,
+    rels_part_of, resolve_part, scan_elements, unopened_parts, unreadable, write_media_parts,
 };
 use crate::reader_output::{
     DOC_LINK, TEXT_BOX, WORD_COMMENT, WORD_ENDNOTE, WORD_FOOTER, WORD_FOOTNOTE, WORD_HEADER,
@@ -2238,7 +2237,7 @@ fn numeric_attr(elem: &Elem, max: usize) -> usize {
 /// Extract the readable content and the embedded images of a `.docx`/`.docm`
 /// ZIP package.
 #[must_use]
-pub(crate) fn convert_docx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
+pub(crate) fn convert_docx(bytes: &[u8], out_dir: Option<&Path>) -> DocOutcome {
     let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
         return unreadable(Family::Docx);
     };
@@ -2263,7 +2262,6 @@ pub(crate) fn convert_docx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
     // The peripheral parts are read before the summary is built: a revision in a
     // header or a footnote is a revision of the document too.
     let blocks = word.extra_sections(&mut archive);
-
     let mut sections: Vec<String> = Vec::new();
     if let Some(summary) = word.revision_summary() {
         // The summary leads, with a blank line after it.
@@ -2275,8 +2273,6 @@ pub(crate) fn convert_docx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
     }
     sections.extend(blocks);
     let text = sections.join("\n").trim().to_owned();
-
-    ensure_out_dir(out_dir);
 
     let mut unshown = unopened_parts(
         &mut archive,
@@ -2335,7 +2331,7 @@ mod tests {
     /// The text `convert_docx` reads out of `bytes`.
     fn text_of(bytes: &[u8]) -> String {
         let dir = tempfile::tempdir().expect("tempdir");
-        match convert_docx(bytes, dir.path()) {
+        match convert_docx(bytes, Some(dir.path())) {
             DocOutcome::Text { text, .. } => text,
             _ => panic!("expected a Text outcome for a well-formed docx"),
         }
@@ -2356,7 +2352,7 @@ mod tests {
             images,
             notes,
             ..
-        } = convert_docx(&bytes, dir.path())
+        } = convert_docx(&bytes, Some(dir.path()))
         else {
             panic!("expected Text outcome for a well-formed docx");
         };
@@ -2463,7 +2459,7 @@ mod tests {
                 notes,
                 unshown,
                 ..
-            } = convert_docx(&bytes, dir.path())
+            } = convert_docx(&bytes, Some(dir.path()))
             else {
                 panic!("{label}: expected Text outcome for a well-formed docx");
             };
@@ -3349,7 +3345,7 @@ mod tests {
         let bytes = zip_fixture(&[("word/document.xml", b"<w:document><w:body><w:p></w:body>")]);
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(matches!(
-            convert_docx(&bytes, dir.path()),
+            convert_docx(&bytes, Some(dir.path())),
             DocOutcome::Unreadable { .. }
         ));
     }

@@ -246,7 +246,7 @@ pub(crate) enum NavigationFailure {
     ErrorPage,
 }
 /// [`NavigationFailure`] of one `open` answer — the one reading both the
-/// interactive tool and a rasterize capture refuse a navigation by.
+/// interactive tool and a render capture refuse a navigation by.
 pub(crate) fn navigation_failure(
     response: &crate::chrome::contract::ChromeResponse,
 ) -> Option<NavigationFailure> {

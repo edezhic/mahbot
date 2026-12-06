@@ -86,6 +86,68 @@ impl Drop for ProbeFile {
     }
 }
 
+/// Owns one test's scratch areas: a tool that produced an artifact registers its directory under
+/// the calling agent, and dropping this reclaims it. Without it the directories land in the shared
+/// diagnostics bucket, which the pipeline's own cleanup may drain mid-test.
+pub(crate) struct SpillOwner(String);
+
+impl SpillOwner {
+    pub(crate) fn new(prefix: &str) -> Self {
+        Self(format!("{prefix}-{:016x}", rand::random::<u64>()))
+    }
+
+    pub(crate) async fn scope<T>(&self, future: impl std::future::Future<Output = T>) -> T {
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some(self.0.clone()), future)
+            .await
+    }
+}
+
+impl Drop for SpillOwner {
+    fn drop(&mut self) {
+        crate::tools::shell::cleanup_agent_spills(&self.0);
+    }
+}
+
+/// A temp directory holding `files` (name, bytes), each fixture's parent created first.
+fn fixture_dir(files: &[(&str, &[u8])]) -> tempfile::TempDir {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    for (name, bytes) in files {
+        let full = dir.path().join(name);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("create fixture dir");
+        }
+        std::fs::write(full, bytes).expect("write fixture");
+    }
+    dir
+}
+
+/// A temp workspace holding `files` — hold the `TempDir` to keep it alive.
+pub(crate) fn temp_workspace(files: &[(&str, &[u8])]) -> (tempfile::TempDir, crate::Workspace) {
+    let dir = fixture_dir(files);
+    let ws = crate::workspace::test_ws(dir.path());
+    (dir, ws)
+}
+
+/// [`temp_workspace`] as the directory itself — for a test that resolves paths under it rather than
+/// through a [`crate::Workspace`].
+pub(crate) fn temp_workspace_path(files: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
+    let dir = fixture_dir(files);
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
+/// A Word package holding `count` pictures and the body `body`.
+pub(crate) fn docx_with_images(body: &[u8], count: usize) -> Vec<u8> {
+    let png = noisy_png(16, 16);
+    let names: Vec<String> = (1..=count)
+        .map(|page| format!("word/media/page_{page}.png"))
+        .collect();
+    let mut entries: Vec<(&str, &[u8])> = vec![("word/document.xml", body)];
+    entries.extend(names.iter().map(|name| (name.as_str(), png.as_slice())));
+    crate::ooxml::test_fixtures::zip_fixture(&entries)
+}
+
 // Test-global exclusion is via [`serial_test`] keys: `provider` guards the fake-provider and
 // retry-policy globals, `drain` the shutdown drain flag. A test needs a key whenever it MUTATES
 // the guarded global or its assertions depend on its value — a reader asserting non-drain

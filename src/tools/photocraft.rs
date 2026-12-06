@@ -140,16 +140,7 @@ impl Tool for PhotocraftTool {
     }
 
     fn format_media_result(&self, output_path: &Path) -> String {
-        // The product's own deliverable-picture set, so a produced picture is delivered as one and
-        // every layered or other format is a file — beside the document tool's `[FILE:` marker.
-        let picture =
-            crate::util::has_extension(output_path, crate::util::DELIVERABLE_IMAGE_EXTENSIONS);
-        let prefix = if picture {
-            "[IMAGE:"
-        } else {
-            super::document::FILE_MARKER
-        };
-        format!("{prefix}{}]", output_path.to_string_lossy())
+        super::document::produced_file_marker(output_path)
     }
 }
 

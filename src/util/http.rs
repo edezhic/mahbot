@@ -281,6 +281,48 @@ static DENIED_IP_NETS: std::sync::LazyLock<[ipnet::IpNet; 4]> = std::sync::LazyL
     ]
 });
 
+/// What a reader's `path` names when it is an address rather than a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Address<'a> {
+    /// An http(s) address with a host: the page a reader fetches.
+    Http(&'a str),
+    /// An address this product does not read: a `file://` spelling, an http(s) spelling with no
+    /// host, or any other scheme. Refused by name, never opened as a file path.
+    Unreadable(&'a str),
+}
+
+/// Recognise an address in a reader's `path`, ahead of any path handling — the one test the
+/// reader and its command line share. Its own function rather than a loosening of
+/// [`crate::channels::contract::is_http_url`], which serves media markers and other callers on a
+/// case-sensitive prefix.
+///
+/// The scheme is read case-insensitively (`HTTP://EXAMPLE.COM` is an address) and only http(s)
+/// is readable. `file://` is caught by its own spelling because `url` gives a file URL no host,
+/// and a one-letter scheme is a Windows drive prefix rather than an address, so it stays a path.
+pub(crate) fn address_of(target: &str) -> Option<Address<'_>> {
+    let trimmed = target.trim();
+    // The scheme is read off the spelling itself: `url` refuses an address with no host and gives a
+    // `file://` one no host at all, so both would otherwise look like a path. A one-letter scheme
+    // is a Windows drive prefix, and anything with a character a scheme cannot hold is a path.
+    let (scheme, _) = trimmed.split_once(':')?;
+    let holds_scheme = scheme.len() > 1
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !holds_scheme {
+        return None;
+    }
+    let readable = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    Some(
+        if readable && url::Url::parse(trimmed).is_ok_and(|url| url.host().is_some()) {
+            Address::Http(trimmed)
+        } else {
+            Address::Unreadable(trimmed)
+        },
+    )
+}
+
 /// Validate an address is structurally safe for the daemon to fetch — the screen
 /// shared by the daemon-side fetches that use it, navigation and file delivery alike.
 ///
@@ -652,6 +694,48 @@ pub(crate) async fn download_verified(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reader's address test: only http(s) with a host is readable, the scheme is read
+    /// case-insensitively, and every other spelling that carries one is an address this product
+    /// refuses rather than a file path it opens.
+    #[test]
+    fn an_address_is_recognised_before_any_path_handling() {
+        for readable in [
+            "https://example.com/a?b=c",
+            "HTTP://EXAMPLE.COM",
+            "hTtPs://example.com",
+            "http://localhost:3000/x",
+        ] {
+            assert_eq!(
+                address_of(readable),
+                Some(Address::Http(readable)),
+                "{readable} is a page to read"
+            );
+        }
+        for unreadable in [
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "https://",
+            "ftp://example.com/x",
+            "mailto:someone@example.com",
+        ] {
+            assert_eq!(
+                address_of(unreadable),
+                Some(Address::Unreadable(unreadable)),
+                "{unreadable} is an address, never a path"
+            );
+        }
+        for path in [
+            "/tmp/x.txt",
+            "src/main.rs",
+            "~/notes.md",
+            "./a:b.txt",
+            "C:\\Users\\me\\x.txt",
+            "",
+        ] {
+            assert_eq!(address_of(path), None, "{path} is a path");
+        }
+    }
 
     /// A provider, a media endpoint and the GitHub API see the product's own name and the version it
     /// is running, not a library's name.

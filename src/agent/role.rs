@@ -258,7 +258,7 @@ use crate::tools::custom::{AccountTools, GATED_ANALYZE, GATED_IMAGE_GEN, GATED_V
 use crate::tools::registry::ToolGrant;
 use crate::tools::{
     AddCommentTool, Addressee, AnalyzeDepth, AnalyzeTool, ChromeTool, CreateTicketTool, CustomTool,
-    GetTicketTool, ListTicketsTool, ReferenceTool, SendTool, ShellMode, UpdateTicketTool,
+    GetTicketTool, ListTicketsTool, ReadTool, ReferenceTool, SendTool, ShellMode, UpdateTicketTool,
     WebSearchTool,
 };
 
@@ -273,7 +273,10 @@ const CUSTOM_ROLE_WITHHELD_TOOLS: &[&str] = &["computer", "say", "show_tab"];
 #[must_use]
 pub(crate) fn builtin_tool_names() -> Vec<&'static str> {
     let mut names = crate::tools::registry::names();
+    // `read` is composed rather than registered — it is built with the run's own chrome tracker —
+    // so the registry cannot name it, and the grant surface still has to refuse it.
     names.extend([
+        "read",
         "chrome",
         "reference",
         "web_search",
@@ -291,9 +294,12 @@ impl Role {
     /// inspector roles (Analyst, QA, Reviewer, Discovery, Maintainer). None of them may mutate the
     /// workspace, so none gets `edit`; they differ only in the shell mode, and a guest's Analyst
     /// loses the shell entirely.
-    fn inspector_core_tools(shell: Option<ShellMode>) -> Vec<Box<dyn Tool>> {
+    fn inspector_core_tools(
+        shell: Option<ShellMode>,
+        sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
+    ) -> Vec<Box<dyn Tool>> {
         let mut tools: Vec<Box<dyn Tool>> = vec![
-            Self::from_registry("read", ToolGrant::PathAllowlisted),
+            Self::read_tool(ToolGrant::PathAllowlisted, sessions),
             Self::from_registry("search", ToolGrant::Default),
         ];
         if let Some(mode) = shell {
@@ -321,13 +327,28 @@ impl Role {
         }
     }
 
-    fn full_core_tools() -> Vec<Box<dyn Tool>> {
+    fn full_core_tools(
+        sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
+    ) -> Vec<Box<dyn Tool>> {
         vec![
             Self::from_registry("shell", ToolGrant::ShellFull),
-            Self::from_registry("read", ToolGrant::PathAllowlisted),
+            Self::read_tool(ToolGrant::PathAllowlisted, sessions),
             Self::from_registry("edit", ToolGrant::PathWorkspace),
             Self::from_registry("search", ToolGrant::Default),
         ]
+    }
+
+    /// The run's own `read`: `grant` picks its access, and every read it makes shares the run's
+    /// chrome tracker, so a page read opens in the tab the run already works in and is released
+    /// with it.
+    fn read_tool(
+        grant: ToolGrant,
+        sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
+    ) -> Box<dyn Tool> {
+        Box::new(ReadTool::new(
+            crate::tools::registry::path_access(grant),
+            std::sync::Arc::clone(sessions),
+        ))
     }
 
     /// Build a registered tool in the variant the role uses. A name missing from the registry is a
@@ -349,7 +370,10 @@ impl Role {
     ///
     /// The order is the prompt-cache prefix, and a run that holds everything sees today's order:
     /// the gated entries are built in their old positions, never appended.
-    fn assistant_core_tools(account: &AccountTools) -> Vec<Box<dyn Tool>> {
+    fn assistant_core_tools(
+        account: &AccountTools,
+        sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
+    ) -> Vec<Box<dyn Tool>> {
         let is_admin = account.is_admin();
         // The admin's Assistant reaches the machine; a guest's is confined to its own workspace.
         let path = if is_admin {
@@ -384,11 +408,8 @@ impl Role {
             t.push(Self::from_registry(GATED_VIDEO_GEN, ToolGrant::Default));
         }
         t.extend([
-            // The rasterizer serves every account: it reads the file and its resources under the
-            // caller's own access and writes into that caller's workspace.
-            Self::from_registry("rasterize", path),
-            // Likewise the document tool: outputs stay in the agent's workspace, input paths follow
-            // the access.
+            // The document tool: outputs stay in the agent's workspace, input paths follow the
+            // access.
             Self::from_registry("document", path),
             Self::from_registry("hyperframes", path),
             // PhotoCraft takes no access: it holds no boundary on a path, for the admin and a
@@ -407,7 +428,7 @@ impl Role {
         t.push(Self::from_registry("custom", ToolGrant::Default));
         // A guest's read access is workspace-bounded; the admin's reaches any path the shell could
         // name.
-        t.push(Self::from_registry("read", path));
+        t.push(Self::read_tool(path, sessions));
         if is_admin {
             t.push(Self::from_registry("shell", ToolGrant::ShellFull));
             // The worker and branch surface, the Manager/custom-role addressees, and the one-way
@@ -454,10 +475,14 @@ impl Role {
         account: &AccountTools,
         launch: Option<&[String]>,
     ) -> Vec<Box<dyn Tool>> {
+        // A check runs outside any run, so it has no tab of its own: its address reads open in a
+        // session of this check's own, which the tracker stops when the tools drop — and the
+        // orphan sweep reclaims if the check is killed.
+        let sessions = crate::tools::chrome::ChromeRunSessions::ephemeral();
         let tools = if let Some(entries) = launch {
-            Self::custom_role_tools(entries)
+            Self::custom_role_tools(entries, &sessions)
         } else {
-            let mut tools = Self::assistant_core_tools(account);
+            let mut tools = Self::assistant_core_tools(account, &sessions);
             Self::add_web_search_tool(&mut tools);
             tools
         };
@@ -475,8 +500,10 @@ impl Role {
     /// withheld tool. The `custom` dispatcher is not a grant at all — a role holds it exactly when
     /// its record names at least one script, and [`Self::custom_role_tools`] builds it from those
     /// names — so the base set has none.
-    fn custom_role_base_tools() -> Vec<Box<dyn Tool>> {
-        Self::assistant_core_tools(&AccountTools::admin())
+    fn custom_role_base_tools(
+        sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
+    ) -> Vec<Box<dyn Tool>> {
+        Self::assistant_core_tools(&AccountTools::admin(), sessions)
             .into_iter()
             .filter(|tool| !CUSTOM_ROLE_WITHHELD_TOOLS.contains(&tool.name()))
             .filter(|tool| tool.name() != CustomTool::NAME)
@@ -493,7 +520,8 @@ impl Role {
     /// then drops a tool this machine cannot serve: `computer` without a supported platform backend,
     /// `document` and `hyperframes` without the bun runtime, `chrome` and `show_tab` while the
     /// browser daemon is down. `chrome_sessions` is the run-scoped tracker shared with the agent's
-    /// `ChromeTool`, so every session the run opens is handed to the run-end release queue.
+    /// `ChromeTool` and its `read`, so every session the run opens — the page an address read
+    /// navigates included — is handed to the run-end release queue.
     #[must_use]
     pub(crate) fn tools(
         self,
@@ -503,7 +531,7 @@ impl Role {
     ) -> Vec<Box<dyn Tool>> {
         let mut tools: Vec<Box<dyn Tool>> = match self {
             Role::Engineer => {
-                let mut t = Self::full_core_tools();
+                let mut t = Self::full_core_tools(&chrome_sessions);
                 t.push(Self::from_registry(
                     "analyze",
                     ToolGrant::AnalyzeSyncEngineer,
@@ -528,17 +556,17 @@ impl Role {
             }
             Role::Analyst => {
                 let shell = Self::analyst_shell_allowed(ws).then_some(ShellMode::ReadOnly);
-                let mut t = Self::inspector_core_tools(shell);
+                let mut t = Self::inspector_core_tools(shell, &chrome_sessions);
                 t.push(Box::new(ChromeTool::new(chrome_sessions)));
                 t
             }
-            Role::Worker => Self::full_core_tools(),
+            Role::Worker => Self::full_core_tools(&chrome_sessions),
             // QA runs the build roles' unrestricted shell so it can start the product and observe
             // it. The mode is the only thing it shares with them: no `edit`, and the no-mutation
             // rule lives in `role/qa.md`.
-            Role::Qa => Self::inspector_core_tools(Some(ShellMode::Full)),
+            Role::Qa => Self::inspector_core_tools(Some(ShellMode::Full), &chrome_sessions),
             Role::Reviewer | Role::Discovery => {
-                Self::inspector_core_tools(Some(ShellMode::ReadOnly))
+                Self::inspector_core_tools(Some(ShellMode::ReadOnly), &chrome_sessions)
             }
             Role::Sanitation => {
                 // Sanitation deliberately has NO search tools: it inspects and cleans specific
@@ -547,13 +575,13 @@ impl Role {
                 // to the garbage it removes; the read-only shell refuses process-ending commands,
                 // and every other read-only-shell role keeps that refusal.
                 vec![
-                    Self::from_registry("read", ToolGrant::PathAllowlisted),
+                    Self::read_tool(ToolGrant::PathAllowlisted, &chrome_sessions),
                     Self::from_registry("shell", ToolGrant::ShellReadOnly),
                     Self::from_registry("stray_processes", ToolGrant::Default),
                 ]
             }
             Role::Maintainer => {
-                let mut t = Self::inspector_core_tools(Some(ShellMode::ReadOnly));
+                let mut t = Self::inspector_core_tools(Some(ShellMode::ReadOnly), &chrome_sessions);
                 t.push(Self::from_registry(
                     "analyze",
                     ToolGrant::AnalyzeSyncMaintainer,
@@ -561,7 +589,7 @@ impl Role {
                 t.push(Box::new(CreateTicketTool::new("maintainer", ws)));
                 t
             }
-            Role::Assistant => Self::assistant_core_tools(account),
+            Role::Assistant => Self::assistant_core_tools(account, &chrome_sessions),
             // A custom role's tools come from its own record — the chosen subset of the static
             // Assistant set minus [`CUSTOM_ROLE_WITHHELD_TOOLS`] — so the static factory has none
             // for it.
@@ -608,14 +636,17 @@ impl Role {
     /// choice), as is an entry naming a withheld tool. The caller applies `is_advertised()` to the
     /// result.
     #[must_use]
-    pub(crate) fn custom_role_tools(entries: &[String]) -> Vec<Box<dyn Tool>> {
+    pub(crate) fn custom_role_tools(
+        entries: &[String],
+        sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
+    ) -> Vec<Box<dyn Tool>> {
         // One unparsable stored entry drops itself alone, never the record's whole tool set.
         let grants = crate::tools::grants::parse_lossy(entries);
         let granted: Vec<&str> = grants
             .iter()
             .filter_map(crate::tools::grants::Grant::tool)
             .collect();
-        let mut tools: Vec<Box<dyn Tool>> = Self::custom_role_base_tools()
+        let mut tools: Vec<Box<dyn Tool>> = Self::custom_role_base_tools(sessions)
             .into_iter()
             // The dispatch tools are rebuilt from their grants below, never taken from the static
             // admin set.
@@ -681,7 +712,9 @@ impl Role {
     /// separate entries validated against the shared folder.
     #[must_use]
     pub(crate) fn custom_role_tool_catalog() -> Vec<&'static str> {
-        let mut names: Vec<&'static str> = Self::custom_role_base_tools()
+        // Only the names are wanted, so the set is built with a tracker that never opens a page.
+        let sessions = std::sync::Arc::new(crate::tools::chrome::ChromeRunSessions::default());
+        let mut names: Vec<&'static str> = Self::custom_role_base_tools(&sessions)
             .iter()
             .map(|tool| tool.name())
             .collect();
@@ -878,7 +911,6 @@ mod tests {
             "custom",
             "sleep",
             "add_automation",
-            "rasterize",
             "document",
             "hyperframes",
             "photocraft",
@@ -923,7 +955,8 @@ mod tests {
             catalog.contains(&"sleep"),
             "sleep must be selectable — it is how a role ends a quiet turn"
         );
-        let mut expected: Vec<&str> = Role::assistant_core_tools(&AccountTools::admin())
+        let sessions = test_sessions();
+        let mut expected: Vec<&str> = Role::assistant_core_tools(&AccountTools::admin(), &sessions)
             .iter()
             .map(|tool| tool.name())
             .filter(|name| !CUSTOM_ROLE_WITHHELD_TOOLS.contains(name))
@@ -937,7 +970,7 @@ mod tests {
              dispatcher, plus web_search"
         );
         let all_names: Vec<String> = catalog.iter().map(ToString::to_string).collect();
-        let built: Vec<&str> = Role::custom_role_tools(&all_names)
+        let built: Vec<&str> = Role::custom_role_tools(&all_names, &sessions)
             .iter()
             .map(|tool| tool.name())
             .collect();
@@ -957,17 +990,22 @@ mod tests {
             assert!(built.contains(name), "'{name}' must build");
         }
 
-        let chosen = Role::custom_role_tools(&[
-            "read".to_string(),
-            "sleep".to_string(),
-            "not-a-tool".to_string(),
-        ]);
+        let chosen = Role::custom_role_tools(
+            &[
+                "read".to_string(),
+                "sleep".to_string(),
+                "not-a-tool".to_string(),
+                // A stored entry naming the retired renderer: the registry no longer builds it.
+                "rasterize".to_string(),
+            ],
+            &sessions,
+        );
         let mut chosen_names: Vec<&str> = chosen.iter().map(|tool| tool.name()).collect();
         chosen_names.sort_unstable();
         // The shared reference is not a grant and every set carries it, so the assertions below
         // read the granted set alone.
         assert_eq!(chosen_names, vec!["read", "reference", "sleep"]);
-        let empty: Vec<&str> = Role::custom_role_tools(&[])
+        let empty: Vec<&str> = Role::custom_role_tools(&[], &sessions)
             .iter()
             .map(|tool| tool.name())
             .collect();
@@ -985,7 +1023,7 @@ mod tests {
         );
         let granted = |entries: &[&str]| -> Vec<String> {
             let entries: Vec<String> = entries.iter().map(|s| (*s).to_string()).collect();
-            Role::custom_role_tools(&entries)
+            Role::custom_role_tools(&entries, &sessions)
                 .iter()
                 .map(|tool| tool.name().to_string())
                 .filter(|name| name != "reference")
@@ -1024,9 +1062,10 @@ mod tests {
 
     #[test]
     fn granted_dispatch_tools_offer_exactly_the_granted_kinds() {
+        let sessions = test_sessions();
         let granted = |entries: &[&str]| {
             let entries: Vec<String> = entries.iter().map(|s| (*s).to_string()).collect();
-            Role::custom_role_tools(&entries)
+            Role::custom_role_tools(&entries, &sessions)
         };
         let props =
             |tools: &[Box<dyn Tool>], name: &str| -> serde_json::Map<String, serde_json::Value> {

@@ -1,12 +1,13 @@
 //! Command-line frontends onto the RUNNING product.
 //!
 //! A family here is no second implementation: `mahbot config …`,
-//! `mahbot workspace …`, `mahbot send …` and the producing families (`document`,
-//! `image`, `video`, `rasterize`, `photocraft`, plus the document family's own `read`) carry
-//! the operation into the live instance, where the very tool an agent calls runs
-//! it — the same validation and limits, and the same immediate effect on the
-//! product (a `send` hands its message to an agent one-way). No store is opened
-//! or written here, so there is no second writer and no second copy of any rule.
+//! `mahbot workspace …`, `mahbot send …` and the file families (`document`,
+//! `image`, `video`, `photocraft`, and `read`, whose answer lands in a folder of
+//! its own) carry the operation into the live instance, where the very tool an
+//! agent calls runs it — the same validation and limits, and the same immediate
+//! effect on the product (a `send` hands its message to an agent one-way). No
+//! store is opened or written here, so there is no second writer and no second
+//! copy of any rule.
 //!
 //! A producing family adds a destination — the COMMAND LINE's own operand, never
 //! a tool argument ([`FlagKind::Destination`]), on the operations that write into
@@ -68,16 +69,17 @@ Usage:
                          acknowledgement names the dispatch row its id reports on;
                          nothing comes back from the one-way address
   mahbot document <operation> [flags]
-                         Read a document with the RUNNING product's reader, or
-                         produce one with its document tool
+                         Produce a document with the RUNNING product's document
+                         tool — write, fill a template, edit an Office file,
+                         every PDF operation, and a rendered picture
+  mahbot read [flags]    Read a file, a folder or an http(s) address with the RUNNING
+                         product's own reader — its text, its pictures, or both, in a
+                         folder of their own
   mahbot image gen [flags]
                          Produce a picture with the RUNNING product's picture tool
   mahbot video gen [flags]
                          Produce or edit a clip with the RUNNING product's video
                          tool
-  mahbot rasterize [flags]
-                         Turn a file into an ordinary picture with the RUNNING
-                         product's rasterizer
   mahbot photocraft <operation> [flags]
                          Edit photographs and other images with the RUNNING
                          product's PhotoCraft engine
@@ -239,8 +241,7 @@ pub(crate) struct Family {
 
 pub(crate) enum Surface {
     /// `mahbot <word> <operation> [flags]`: one operation per sub-command, each
-    /// running the family's tool — or, in one case, the product's own reader
-    /// ([`DOCUMENT_READ`]).
+    /// running the family's tool.
     Operations(&'static [Operation]),
     /// The family IS its operation: `mahbot <word> [flags]`, no operation word at
     /// all, and the args carry no `action` key.
@@ -253,7 +254,6 @@ pub(crate) enum Surface {
 pub(crate) struct Operation {
     /// The tool's own `action` value, or `None` where the tool takes no action
     /// (the picture tool and the video tool): the operation then IS that tool.
-    /// [`DOCUMENT_READ`] is the one action no tool holds.
     pub(crate) action: Option<&'static str>,
     /// One line for the family's help and the operation's own help.
     pub(crate) purpose: &'static str,
@@ -367,7 +367,8 @@ pub(crate) struct Flag {
 /// holds. A kind whose value names a path also RESOLVES it (see [`caller_path`]):
 /// a `Path` its one value, a `PathList` every entry, a `Structured` every string
 /// the fields it carries name, a `Directory` its one folder — and an
-/// `UncheckedPath` and an `Output` too, minus the proof that the path is there.
+/// `UncheckedPath`, an `Output` and an `AddressOrPath` too, minus the proof that
+/// the path is there.
 #[derive(Clone, Copy)]
 pub(crate) enum FlagKind {
     /// One value per occurrence: `--name bob`, read as text or — like the kinds
@@ -388,6 +389,15 @@ pub(crate) enum FlagKind {
     /// whether it is usable is the tool's to judge.
     /// No `@<file>` form: the value already names the path.
     UncheckedPath,
+    /// One path OR address per occurrence (`--path ./report.txt`,
+    /// `--path https://example.test/`): a value the reader's own test
+    /// ([`crate::util::http::address_of`]) recognises as an address travels
+    /// VERBATIM, so the instance's own rule judges it — and refuses a `file://`
+    /// spelling as an address rather than this frontend looking it up as a path.
+    /// Anything else resolves exactly as [`UncheckedPath`](Self::UncheckedPath)
+    /// does, with no proof it is there: a folder is as valid as a file.
+    /// No `@<file>` form: the value already names the file or the address.
+    AddressOrPath,
     /// One DIRECTORY per occurrence (`--path ./proj`): resolved exactly as
     /// [`Path`](Self::Path) is, and it must be there — the folder a workspace is
     /// asked to manage is one that exists, so a typo is the caller's misuse here
@@ -443,9 +453,10 @@ impl FlagKind {
     /// The kinds whose value can be long or structured — a text, a list, a
     /// structure — have it, so a caller is never capped by the command line's own
     /// length. [`Path`](Self::Path), [`UncheckedPath`](Self::UncheckedPath),
-    /// [`Output`](Self::Output) and [`Destination`](Self::Destination) do not: their
-    /// value names the file (or directory) itself. [`Number`](Self::Number) and
-    /// [`Present`](Self::Present) do not either: neither carries text.
+    /// [`AddressOrPath`](Self::AddressOrPath), [`Output`](Self::Output) and
+    /// [`Destination`](Self::Destination) do not: their value names the file (or
+    /// directory) itself. [`Number`](Self::Number) and [`Present`](Self::Present) do not
+    /// either: neither carries text.
     #[must_use]
     const fn has_file_form(&self) -> bool {
         matches!(
@@ -455,13 +466,10 @@ impl FlagKind {
     }
 }
 
-/// The document family's `read` operation word — the `action` value the instance
-/// reads as "the product's own reader"
-/// ([`crate::tools::read_document::read_for_command_line`]). Deliberately no action
-/// of the document tool: agents read documents through the `read` tool they have,
-/// so the tool gains no action and its prompt nothing new. The registry test ties
-/// every tool-backed operation to its tool's actions and pins this one separately.
-pub(crate) const DOCUMENT_READ: &str = "read";
+/// The `read` family's word — the one family whose surface is a READING. Named here because the
+/// read-only shell refuses it by its own rule ([`crate::tools::shell::readonly`]), and the registry
+/// and that rule must not spell it two ways.
+pub(crate) const READ_WORD: &str = "read";
 
 const PROFILE_READ: Operation = Operation {
     action: Some("profile"),
@@ -1160,15 +1168,9 @@ pub(crate) const FAMILIES: &[Family] = &[
         // tool, so the call comes back as the environment's class — nothing ran —
         // rather than as a failed operation.
         protocol: crate::db::ipc::CALL_STORE,
-        purpose: "Read a document with the product's own reader, or produce one with its document \
-                  tool — write, fill a template, edit an Office file, and every PDF operation",
+        purpose: "Produce a document with its document tool — write, fill a template, edit an \
+                  Office file, every PDF operation, and a rendered picture",
         surface: Surface::Operations(&[
-            Operation {
-                action: Some(DOCUMENT_READ),
-                purpose: "Read a document with the running product's own reader: its full text and \
-                          every image it produces, in a folder of their own",
-                flags: &[DOCUMENT_PATH_FLAG, DOCUMENT_FILE_NAME_FLAG, OUTPUT_DIR_FLAG],
-            },
             Operation {
                 action: Some("create"),
                 purpose: "Write a new file: docx/pptx/pdf blocks, or xlsx sheets",
@@ -1330,6 +1332,29 @@ pub(crate) const FAMILIES: &[Family] = &[
                     OUTPUT_DIR_FLAG,
                 ],
             },
+            Operation {
+                action: Some("render"),
+                purpose: "Draw a picture file: an SVG, one page of a PDF, an HTML file, or an \
+                          http(s) address",
+                flags: &[RENDER_PATH_FLAG, RENDER_PAGE_FLAG, OUTPUT_DIR_FLAG],
+            },
+        ]),
+    },
+    Family {
+        word: READ_WORD,
+        tool: "read",
+        // The one family this build added whose surface is a reading: a product built before it
+        // serves no such family, so the frame is refused as an unknown store — nothing ran.
+        protocol: crate::db::ipc::CALL_STORE_READ,
+        purpose: "Read a file, a folder or an http(s) address with the running product's own \
+                  reader — its text, its pictures, or both, written into a folder of their own",
+        surface: Surface::Standalone(&[
+            READ_PATH_FLAG,
+            READ_OFFSET_FLAG,
+            READ_LIMIT_FLAG,
+            READ_AS_FLAG,
+            DOCUMENT_FILE_NAME_FLAG,
+            OUTPUT_DIR_FLAG,
         ]),
     },
     Family {
@@ -1377,13 +1402,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                 OUTPUT_DIR_FLAG,
             ],
         }]),
-    },
-    Family {
-        word: "rasterize",
-        tool: "rasterize",
-        protocol: crate::db::ipc::CALL_STORE,
-        purpose: "Turn a file into an ordinary picture with the running product's own rasterizer",
-        surface: Surface::Standalone(&[RASTER_PATH_FLAG, RASTER_PAGE_FLAG, OUTPUT_DIR_FLAG]),
     },
     Family {
         word: "photocraft",
@@ -1434,18 +1452,46 @@ pub(crate) const FAMILIES: &[Family] = &[
     },
 ];
 
-const RASTER_PATH_FLAG: Flag = Flag {
+const RENDER_PATH_FLAG: Flag = Flag {
     arg: "path",
     kind: FlagKind::Path,
-    purpose: "The file to render — an SVG, one page of a PDF, or an HTML file inside your \
-              personal workspace — or an http(s) address; resolved where this command runs, and \
-              read with the owner's own authority",
+    purpose: "The file to render — an SVG, one page of a PDF or an HTML file — or an http(s) \
+              address; resolved where this command runs, and read with the owner's own authority",
 };
 
-const RASTER_PAGE_FLAG: Flag = Flag {
+const RENDER_PAGE_FLAG: Flag = Flag {
     arg: "page",
     kind: FlagKind::Number,
     purpose: "The 1-based page to render, for a PDF of several pages",
+};
+
+/// The reader's input: a file, a folder or an address.
+const READ_PATH_FLAG: Flag = Flag {
+    arg: "path",
+    kind: FlagKind::AddressOrPath,
+    purpose: "The file, folder or http(s) address to read — resolved where this command runs, and \
+              read with the owner's own authority",
+};
+
+const READ_OFFSET_FLAG: Flag = Flag {
+    arg: "offset",
+    kind: FlagKind::Number,
+    purpose: "Where the reading starts: the first line (text, source, markdown, an address's \
+              text), page (PDF), sheet (Excel), slide (PowerPoint) or second (audio, video); 0 or \
+              left out is the beginning",
+};
+
+const READ_LIMIT_FLAG: Flag = Flag {
+    arg: "limit",
+    kind: FlagKind::Number,
+    purpose: "How many of the same unit to read — lines, pages, sheets, slides or seconds; left \
+              out reads to the end",
+};
+
+const READ_AS_FLAG: Flag = Flag {
+    arg: "as",
+    kind: FlagKind::Value,
+    purpose: "What to return: `words`, `pictures` or `both`; left out is each kind's own answer",
 };
 
 /// The destination every producing operation carries: the command line's OWN
@@ -1459,7 +1505,8 @@ const OUTPUT_DIR_FLAG: Flag = Flag {
               there instead",
 };
 
-/// The base name of what it produces — every document operation carries it.
+/// The base name of what it produces — every document operation but `render`, which the tool
+/// names itself, and the read family, whose folder it names.
 const DOCUMENT_FILE_NAME_FLAG: Flag = Flag {
     arg: "file_name",
     kind: FlagKind::Value,
@@ -1519,7 +1566,7 @@ const DOCUMENT_METADATA_FLAG: Flag = Flag {
               to the write",
 };
 
-/// The one input most operations act on — and the file the reader reads.
+/// The one input most operations act on.
 const DOCUMENT_PATH_FLAG: Flag = Flag {
     arg: "path",
     kind: FlagKind::Path,
@@ -1945,7 +1992,9 @@ pub(crate) fn family_words() -> impl Iterator<Item = &'static str> {
 pub(crate) fn producing_families() -> String {
     FAMILIES
         .iter()
-        .filter(|family| produces_files(family))
+        // `read` writes a folder, but it is refused for what a reading reaches, not for what it
+        // produces: the banner names it as the product's own binary, not as a producing family.
+        .filter(|family| family.word != READ_WORD && produces_files(family))
         .map(|family| format!("`{}`", family.word))
         .collect::<Vec<_>>()
         .join("/")
@@ -2038,6 +2087,7 @@ fn parse_flags(
             FlagKind::Value
             | FlagKind::Path
             | FlagKind::UncheckedPath
+            | FlagKind::AddressOrPath
             | FlagKind::Directory
             | FlagKind::Output
             | FlagKind::Number
@@ -2102,6 +2152,12 @@ fn take_value(
         }
         FlagKind::UncheckedPath | FlagKind::Output => {
             args.insert(arg, serde_json::Value::String(resolved_path(value)));
+        }
+        FlagKind::AddressOrPath => {
+            args.insert(
+                arg,
+                serde_json::Value::String(caller_address_or_path(value)),
+            );
         }
         FlagKind::Directory => {
             args.insert(
@@ -2205,6 +2261,15 @@ fn resolve_against_cwd(value: &str) -> String {
             |here| here.join(expanded).to_string_lossy().into_owned(),
         )
     }
+}
+
+/// A path a flag names, or an address the reader recognises: an address travels as written (the
+/// instance's own rule judges it), a path resolves where this command runs.
+fn caller_address_or_path(value: &str) -> String {
+    if crate::util::http::address_of(value).is_some() {
+        return value.to_string();
+    }
+    resolved_path(value)
 }
 
 /// A REFERENCE path a flag names, as the caller meant it and checked: resolved
@@ -2573,6 +2638,7 @@ fn flag_rows<'a>(flags: impl IntoIterator<Item = &'a Flag>) -> String {
                 FlagKind::Value => spelling.push_str(" <value>"),
                 FlagKind::Path
                 | FlagKind::UncheckedPath
+                | FlagKind::AddressOrPath
                 | FlagKind::Directory
                 | FlagKind::Output => {
                     spelling.push_str(" <path>");
@@ -3079,6 +3145,16 @@ mod tests {
     use crate::db::ipc::CallReply;
     use crate::tools::custom::AccountTools;
 
+    /// `read` writes a folder but is refused for what a reading reaches, not for what it produces:
+    /// the producing-families list names the families refused for their output, so `read` is not
+    /// one while `document` is.
+    #[test]
+    fn the_producing_families_do_not_claim_the_reader() {
+        let families = producing_families();
+        assert!(!families.contains("`read`"), "{families}");
+        assert!(families.contains("`document`"), "{families}");
+    }
+
     /// Every entry point this build has is discoverable from `mahbot -h` — the
     /// families in the derived form ([`family_syntax`]), the rest by their own word —
     /// so none is reachable only by someone who already knew it, `mahbot audio`
@@ -3218,13 +3294,6 @@ mod tests {
         family: &Family,
         operation: &Operation,
     ) -> serde_json::Map<String, serde_json::Value> {
-        // The reader is no tool action: its arguments are the two inputs the reading takes.
-        if operation.action == Some(DOCUMENT_READ) {
-            return ["path", "file_name"]
-                .into_iter()
-                .map(|name| (name.to_string(), serde_json::json!({ "type": "string" })))
-                .collect();
-        }
         let schema = tool_schema(family.tool);
         let top = schema["properties"]
             .as_object()
@@ -3267,6 +3336,12 @@ mod tests {
             .filter(|(key, _)| key != "action" && !per_action.contains(&key.as_str()))
             .collect();
         args.extend(declared.clone());
+        // `render` is the one document action that names its output itself — the tool draws the
+        // picture under a name of its own — so the root `file_name` every other action reads is
+        // no argument of it, and the command line must not offer a flag the action would ignore.
+        if action == "render" {
+            args.remove("file_name");
+        }
         args
     }
 
@@ -3411,8 +3486,7 @@ mod tests {
     /// The command line and the tools must agree on what exists, in both directions:
     /// an operation the tool cannot run, an action the command line cannot reach, a
     /// duplicate on either side. A tool taking no `action` has none in the registry
-    /// either; the one operation no tool action backs is pinned separately
-    /// ([`the_reader_is_the_one_operation_no_tool_backs`]).
+    /// either.
     #[test]
     fn operations_match_the_tools_own_actions() {
         for family in FAMILIES {
@@ -3422,8 +3496,6 @@ mod tests {
             let tool = family.tool;
             let ours: Vec<Option<&str>> = operations
                 .iter()
-                // The reader is no tool action: it is pinned in its own test.
-                .filter(|operation| operation.action != Some(DOCUMENT_READ))
                 .map(|operation| operation.action)
                 .collect();
             assert!(
@@ -3455,8 +3527,7 @@ mod tests {
                 duplicates(theirs.iter().copied()).is_empty(),
                 "'{tool}' repeats an action"
             );
-            // The command line's surface is the tool's own, action for action — no exception
-            // left but the reader, which is filtered out above and pinned in its own test.
+            // The command line's surface is the tool's own, action for action.
             let mut theirs: Vec<String> = theirs.into_iter().map(str::to_string).collect();
             let mut ours: Vec<String> = taken.into_iter().map(str::to_string).collect();
             ours.sort_unstable();
@@ -3467,41 +3538,6 @@ mod tests {
                 family.word
             );
         }
-    }
-
-    /// The reader is the one operation no tool action backs: exactly one operation
-    /// names it, the document family's, and the tool publishes no such action.
-    #[test]
-    fn the_reader_is_the_one_operation_no_tool_backs() {
-        let mut readers = Vec::new();
-        for family in FAMILIES {
-            let Surface::Operations(operations) = family.surface else {
-                continue;
-            };
-            for operation in operations {
-                if operation.action == Some(DOCUMENT_READ) {
-                    readers.push((family, operation));
-                }
-            }
-        }
-        assert_eq!(
-            readers.len(),
-            1,
-            "exactly one operation must name the reader's action"
-        );
-        let (family, _) = readers[0];
-        assert_eq!(
-            family.word, "document",
-            "the reader belongs to the document family"
-        );
-        assert_eq!(
-            family.tool, "document",
-            "the reader is served by the document tool"
-        );
-        assert!(
-            !tool_actions(&tool_schema("document")).contains(&DOCUMENT_READ),
-            "the reader must not be an action of the document tool"
-        );
     }
 
     /// A static operation is answered by this command itself — the embedded asset or the README,
@@ -3605,6 +3641,7 @@ mod tests {
             FlagKind::Value
             | FlagKind::Path
             | FlagKind::UncheckedPath
+            | FlagKind::AddressOrPath
             | FlagKind::Directory
             | FlagKind::Output => &["string"],
             FlagKind::Number => &["integer", "number"],
@@ -3624,6 +3661,7 @@ mod tests {
             FlagKind::Value => "Value",
             FlagKind::Path => "Path",
             FlagKind::UncheckedPath => "UncheckedPath",
+            FlagKind::AddressOrPath => "AddressOrPath",
             FlagKind::Directory => "Directory",
             FlagKind::Output => "Output",
             FlagKind::Number => "Number",
@@ -3714,13 +3752,22 @@ mod tests {
                 .collect(),
             Surface::Standalone(flags) => {
                 let tool = family.tool;
+                let mut arguments = tool_schema(tool)["properties"]
+                    .as_object()
+                    .expect("the tool's properties")
+                    .clone();
+                // The read family's `file_name` names the folder its answer is written into,
+                // where the tool's answer goes into a conversation: no tool argument carries it.
+                if tool == "read" {
+                    arguments.insert(
+                        "file_name".to_string(),
+                        serde_json::json!({ "type": "string" }),
+                    );
+                }
                 vec![CommandLine {
                     called: family.word.to_string(),
                     tool,
-                    arguments: tool_schema(tool)["properties"]
-                        .as_object()
-                        .expect("the tool's properties")
-                        .clone(),
+                    arguments,
                     flags,
                 }]
             }
@@ -3938,7 +3985,7 @@ mod tests {
             .collect();
         assert_eq!(
             current,
-            vec!["document", "image", "rasterize"],
+            vec!["document", "image"],
             "the families the channel's second generation added"
         );
         let named: Vec<&str> = FAMILIES
@@ -3982,6 +4029,16 @@ mod tests {
             vec!["config", "workspace"],
             "the families whose profile surface gained the staffable-stage vocabulary — a product \
              built before it would accept `analysis` as a stage"
+        );
+        let reading: Vec<&str> = FAMILIES
+            .iter()
+            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_READ)
+            .map(|cli| cli.word)
+            .collect();
+        assert_eq!(
+            reading,
+            vec!["read"],
+            "the family this build added whose surface is a reading rather than a production"
         );
         // The generations this build has outgrown are served but carried by no family any more: a
         // frontend one build behind still sends them, so the listener must keep answering them.

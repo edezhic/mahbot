@@ -815,7 +815,8 @@ const PRODUCT_READ_ONLY_SUBCOMMANDS: &[&str] = &[
 /// its window forward. `config`/`workspace` carry the owner's configuration and workspace
 /// authority, `send` dispatches the agents the owner's dispatch tool reaches, and the producing
 /// families ([`crate::cli::producing_families`]) make files with the owner's account — a read-only
-/// shell must not be a way around those roles' permissions.
+/// shell must not be a way around those roles' permissions. The `read` family has its own sentence
+/// below: it writes a folder, but what makes it a refusal is that a reading reaches any path.
 /// `second` is the word right after the verb (scanning the list would admit
 /// `mahbot foo debug`); `None` for a bare `mahbot`, a daemon launch, refused.
 /// `mahbot chrome …` is refused deliberately: the CLI drives the LIVE daemon,
@@ -824,6 +825,22 @@ const PRODUCT_READ_ONLY_SUBCOMMANDS: &[&str] = &[
 fn check_product_segment(segment: &str, second: Option<&str>) -> Result<(), String> {
     if second.is_some_and(|word| PRODUCT_READ_ONLY_SUBCOMMANDS.contains(&word)) {
         return Ok(());
+    }
+    // A reading is not a production: the reader reaches any path and any http(s) address with the
+    // owner's own authority — exactly the boundary a role's read restrictions draw — so a
+    // read-only shell must not be a way around them.
+    if second == Some(crate::cli::READ_WORD) {
+        return reject(
+            segment,
+            &format!(
+                "`{PRODUCT_BINARY} {}` reads through the running product, whose own reader reaches \
+                 any path and any http(s) address with the owner's own authority — the boundary a \
+                 role's read restrictions draw, so a read-only shell must not be a way around it.",
+                crate::cli::READ_WORD
+            ),
+            "read a file with the read tool, the stores' own data with `mahbot debug`, and the \
+             product's record with `mahbot trace`.",
+        );
     }
     let allowed = PRODUCT_READ_ONLY_SUBCOMMANDS
         .iter()
@@ -6008,7 +6025,7 @@ mod tests {
 
     /// The product's own binary is judged by its own rule: only its read-only
     /// second words run, everything else — a bare launch, the chrome frontend,
-    /// the configuration, workspace and producing families, the OpenRouter
+    /// the configuration, workspace, producing and reading families, the OpenRouter
     /// provider benchmark — is refused. The second word is read POSITIONALLY, so
     /// `mahbot foo debug` is a refusal too, and the comparison is case-sensitive
     /// on every platform (the binary's command table is too, so `mahbot DEBUG`
@@ -6034,23 +6051,24 @@ mod tests {
             // The speech command is refused with the rest: `speak` writes a file at
             // a path the caller names, and the whole family stays out of this mode.
             ("mahbot audio speak --text hi --output /tmp/x.wav", false),
-            // The document/picture/video/rasterize families are refused with them:
+            // The document/picture/video families are refused with them:
             // they run the assistant's own tools, making files with the owner's
             // account and putting them where the caller names.
             (
                 "mahbot document create --format pdf --output-dir /tmp",
                 false,
             ),
-            // The reader is refused with the rest of its family: the whole family
-            // is treated as producing, as it always has been.
-            ("mahbot document read --path /tmp/x.pdf", false),
+            ("mahbot document render --path /tmp/x.svg", false),
+            // The reader is refused for its own reason: it reaches any path and any
+            // address with the owner's own authority, so a read-only shell must not
+            // be a way around a role's read restrictions.
+            ("mahbot read --path /tmp/x.txt", false),
             ("mahbot image gen --prompt a cat", false),
             ("mahbot video gen --prompt a cat", false),
             (
                 "mahbot video gen --prompt restyle it --video-url /tmp/x.mp4",
                 false,
             ),
-            ("mahbot rasterize --path /tmp/x.svg", false),
             ("mahbot DEBUG", false), // no entry point by that word, not `debug`
             ("mahbot foo debug", false), // the verb's own next word is the one read
             ("mahbot -V", true),

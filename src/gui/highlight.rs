@@ -9,6 +9,10 @@
 //! the multi-line context of block comments, docstrings and multi-line strings.
 //!
 //! Editor: [`parse_highlights`] classifies a single in-memory buffer the same way.
+//!
+//! The extension-to-grammar table lives here ([`GRAMMARS`]): the editor is its only reader, and a
+//! new language is one row there plus a [`HighlightLanguage`] variant and its
+//! `language_and_query` arm.
 
 use iced::Color;
 use std::collections::HashMap;
@@ -431,6 +435,52 @@ pub enum HighlightLanguage {
     Markdown,
 }
 
+/// One extension and the grammar it opens, in the order a listing names them.
+type Grammar = (&'static str, fn() -> Language);
+
+/// The canonical extension-to-grammar mapping, one row per extension.
+const GRAMMARS: &[Grammar] = &[
+    ("rs", || tree_sitter_rust::LANGUAGE.into()),
+    ("js", || tree_sitter_javascript::LANGUAGE.into()),
+    ("jsx", || tree_sitter_javascript::LANGUAGE.into()),
+    ("mjs", || tree_sitter_javascript::LANGUAGE.into()),
+    ("cjs", || tree_sitter_javascript::LANGUAGE.into()),
+    ("ts", || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+    ("tsx", || tree_sitter_typescript::LANGUAGE_TSX.into()),
+    ("py", || tree_sitter_python::LANGUAGE.into()),
+    ("pyi", || tree_sitter_python::LANGUAGE.into()),
+    ("pyx", || tree_sitter_python::LANGUAGE.into()),
+    ("json", || tree_sitter_json::LANGUAGE.into()),
+    ("toml", || tree_sitter_toml_ng::LANGUAGE.into()),
+    ("sh", || tree_sitter_bash::LANGUAGE.into()),
+    ("bash", || tree_sitter_bash::LANGUAGE.into()),
+    ("zsh", || tree_sitter_bash::LANGUAGE.into()),
+    ("css", || tree_sitter_css::LANGUAGE.into()),
+    ("html", || tree_sitter_html::LANGUAGE.into()),
+    ("htm", || tree_sitter_html::LANGUAGE.into()),
+    ("go", || tree_sitter_go::LANGUAGE.into()),
+    ("rb", || tree_sitter_ruby::LANGUAGE.into()),
+    ("c", || tree_sitter_c::LANGUAGE.into()),
+    ("h", || tree_sitter_c::LANGUAGE.into()),
+    ("sql", || tree_sitter_sequel::LANGUAGE.into()),
+    ("md", || tree_sitter_md::LANGUAGE.into()),
+    ("markdown", || tree_sitter_md::LANGUAGE.into()),
+];
+
+/// Every extension the editor highlights, in [`GRAMMARS`]' order.
+#[cfg(test)]
+fn supported_extensions() -> impl Iterator<Item = &'static str> {
+    GRAMMARS.iter().map(|(ext, _)| *ext)
+}
+
+/// The grammar an extension opens, or `None` when the editor has none for it.
+fn tree_sitter_language_for_extension(ext: &str) -> Option<Language> {
+    GRAMMARS
+        .iter()
+        .find(|(candidate, _)| *candidate == ext)
+        .map(|(_, language)| language())
+}
+
 /// Lazy reverse-lookup map: tree-sitter [`Language`] → [`HighlightLanguage`].
 ///
 /// Each grammar `Language` value is a process-lifetime singleton (pointer
@@ -440,13 +490,12 @@ static LANGUAGE_TO_HIGHLIGHT: OnceLock<HashMap<Language, HighlightLanguage>> = O
 impl HighlightLanguage {
     /// Determine language from a file extension.
     ///
-    /// Delegates to the canonical mapping in
-    /// [`crate::util::tree_sitter::tree_sitter_language_for_extension`],
-    /// then looks up the returned tree-sitter [`Language`] in the
-    /// reverse-lookup map to obtain the corresponding [`HighlightLanguage`] variant.
+    /// Reads the extension's grammar out of [`GRAMMARS`], then looks up the returned tree-sitter
+    /// [`Language`] in the reverse-lookup map to obtain the corresponding
+    /// [`HighlightLanguage`] variant.
     #[must_use]
     pub fn from_extension(ext: &str) -> Option<Self> {
-        let lang = crate::util::tree_sitter::tree_sitter_language_for_extension(ext)?;
+        let lang = tree_sitter_language_for_extension(ext)?;
         LANGUAGE_TO_HIGHLIGHT
             .get_or_init(Self::build_language_map)
             .get(&lang)
@@ -645,8 +694,6 @@ mod tests {
     /// Every canonical extension maps to a variant and every variant has at least one extension.
     #[test]
     fn test_variant_extension_roundtrip() {
-        use crate::util::tree_sitter::supported_extensions;
-
         for ext in supported_extensions() {
             assert!(
                 HighlightLanguage::from_extension(ext).is_some(),
@@ -663,7 +710,7 @@ mod tests {
                 has_extension,
                 "HighlightLanguage variant {variant:?} has no extension mapped to it. \
                  Add at least one extension for this variant's tree-sitter Language \
-                 to the grammar table in util::tree_sitter.",
+                 to the grammar table in GRAMMARS.",
             );
         }
 

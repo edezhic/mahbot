@@ -2,19 +2,20 @@
 //!
 //! A `file://` URL is outside the product's URL policy and Chrome needs a manual
 //! per-extension toggle for local files, so a local page is served over a temporary
-//! read-only loopback server that lives only while the capture runs. The server hands out one
-//! file per request through the same read gate an ordinary read goes through, and its
-//! addresses are unguessable to other local processes: a long random path token, plus the
-//! cookie it sets on the page so a root-relative reference carries the token too. A wrong
-//! `Host` is refused.
+//! read-only loopback server that lives only while the capture runs. The server's root is the
+//! page's OWN folder, so nothing above it is ever handed out; it serves one file per request
+//! through the same read gate an ordinary read goes through, and its addresses are unguessable
+//! to other local processes: a long random path token, plus the cookie it sets on the page so a
+//! root-relative reference carries the token too. A wrong `Host` is refused.
 //!
-//! The capture runs in a chrome-use session of its own through the interactive tool's own
-//! dispatch ([`ChromeTool::dispatch_call`]), so it never touches an agent's tab. The page is
-//! captured at a fixed 1280 px viewport at ratio 1, clipped to the page's own box, and the
-//! browser fits that to the product's long-side cap: one image of the whole page, at a size
-//! this process can decode whole. Every browser step shares one budget; the session is
-//! stopped on every path that can run its cleanup, and the server's port is released even
-//! when the capture is cut off.
+//! The capture runs through the interactive tool's own dispatch
+//! ([`ChromeTool::dispatch_call`]). A render action takes a chrome-use session of its own and
+//! stops it; a read's address picture uses the run's own tab instead, which the run releases
+//! with everything else it opened. The page is captured at a fixed 1280 px viewport at ratio 1,
+//! clipped to the page's own box, and the browser fits that to the product's long-side cap: one
+//! image of the whole page, at a size this process can decode whole. Every browser step shares
+//! one budget; an owned session is stopped on every path that can run its cleanup, and the
+//! server's port is released even when the capture is cut off.
 
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -53,10 +54,10 @@ const SETTLE_BOUND: Duration = Duration::from_secs(6);
 /// How long the server's authorization cookie may live in the owner's profile.
 const COOKIE_MAX_AGE_SECS: u64 = 300;
 
-/// Capture an HTML document out of the caller's personal workspace. `root` and `document` are
-/// canonical, the document inside the root; the file is served over a temporary loopback server
-/// for the capture only. `name` is the caller's own spelling, quoted in every refusal, and
-/// `workspace` is what a leftover browser helper is attributed to.
+/// Capture an HTML document as a picture. `root` and `document` are canonical, the document
+/// inside the root, and the root is the document's OWN folder: the server hands out nothing
+/// outside it. `name` is the caller's own spelling, quoted in every refusal, and `workspace` is
+/// what a leftover browser helper is attributed to.
 pub(super) async fn render_file(
     root: &Path,
     document: &Path,
@@ -66,16 +67,28 @@ pub(super) async fn render_file(
 ) -> anyhow::Result<Vec<u8>> {
     let mut server = PageServer::start(root, document, access, name)?;
     let page_url = server.page_url().to_string();
-    let outcome = capture(&page_url, name, workspace, Some(&mut server)).await;
+    let outcome = capture(&page_url, name, workspace, Some(&mut server), None).await;
     // The server lives only for the capture: however it ended, the port is released before
     // the caller returns.
     server.stop();
     outcome
 }
 
-/// Capture an http(s) address as a picture, with no page server.
+/// Capture an http(s) address as a picture, with no page server, in a session of its own that is
+/// stopped afterwards.
 pub(super) async fn render_url(url: &str, name: &str, workspace: &str) -> anyhow::Result<Vec<u8>> {
-    capture(url, name, workspace, None).await
+    capture(url, name, workspace, None, None).await
+}
+
+/// Capture an http(s) address in a session the caller already owns — the run's own tab. The
+/// session is left running: the run releases it with everything else it opened.
+pub(super) async fn render_url_in_session(
+    session: &str,
+    url: &str,
+    name: &str,
+    workspace: &str,
+) -> anyhow::Result<Vec<u8>> {
+    capture(url, name, workspace, None, Some(session)).await
 }
 
 /// The steps' outcome, with the budget's expiry turned into the tool's own refusal — the
@@ -93,13 +106,15 @@ fn budgeted(
     }
 }
 
-/// Readiness, the session of its own, the steps, and teardown. `server`, when present, must
-/// stop before the session stop, which may take its own minute.
+/// Readiness, the session, the steps, and teardown. `server`, when present, must stop before the
+/// session stop, which may take its own minute. `borrowed` names a session the caller owns (the
+/// run's own tab): it is used but never stopped.
 async fn capture(
     page_url: &str,
     name: &str,
     workspace: &str,
     mut server: Option<&mut PageServer>,
+    borrowed: Option<&str>,
 ) -> anyhow::Result<Vec<u8>> {
     #[cfg(test)]
     if let Some(hook) = capture_stand_in() {
@@ -116,7 +131,10 @@ async fn capture(
     ChromeTool::ensure_available(Gate::ProfileBlind)
         .await
         .map_err(|error| anyhow::anyhow!("cannot render {name}: {error:#}"))?;
-    let mut session = RenderSession::new(cli, render_session_name());
+    let mut session = match borrowed {
+        Some(session) => RenderSession::borrowed(cli, session.to_string()),
+        None => RenderSession::new(cli, render_session_name()),
+    };
     // Only the steps are inside the budget: a refusal at any of them still reaches the teardown,
     // and a stop that runs past the budget is not cut off.
     let picture = budgeted(
@@ -142,7 +160,7 @@ async fn capture(
 /// ever will.
 fn render_session_name() -> String {
     format!(
-        "{}rasterize-{:016x}",
+        "{}render-{:016x}",
         crate::chrome::CLI_EPHEMERAL_PREFIX,
         rand::random::<u64>()
     )
@@ -262,12 +280,9 @@ async fn page_box(
 async fn best_effort_step(cli: &Path, session: &str, args: &[&str], name: &str) {
     match super::chrome_daemon::run_cli_bounded_at(cli, args, Some(session), SETTLE_BOUND).await {
         CliRun::Output(_) => {}
-        CliRun::TimedOut => tracing::debug!(page = name, "rasterize: the settle wait timed out"),
+        CliRun::TimedOut => tracing::debug!(page = name, "render: the settle wait timed out"),
         CliRun::SpawnFailure => {
-            tracing::debug!(
-                page = name,
-                "rasterize: the settle wait could not be started"
-            );
+            tracing::debug!(page = name, "render: the settle wait could not be started");
         }
     }
 }
@@ -281,11 +296,11 @@ async fn screenshot(
     name: &str,
     workspace: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    let path = std::env::temp_dir().join(format!("rasterize-{:016x}.png", rand::random::<u64>()));
+    let path = std::env::temp_dir().join(format!("render-{:016x}.png", rand::random::<u64>()));
     let _cleanup = TempCapture(path.clone());
     let path_text = path.to_string_lossy();
     let clip = format!("0,0,{},{}", page.0, page.1);
-    let cap = super::rasterize::MAX_LONG_SIDE_PX.to_string();
+    let cap = super::render::MAX_LONG_SIDE_PX.to_string();
     let shot = step(
         session.cli.as_path(),
         session.name.as_str(),
@@ -362,6 +377,16 @@ impl RenderSession {
         }
     }
 
+    /// A session the caller owns — the run's own tab — which this capture uses but must not stop.
+    /// The flag starts set, so both the explicit stop and the drop path no-op.
+    fn borrowed(cli: PathBuf, name: String) -> Self {
+        Self {
+            cli,
+            name,
+            stopped: true,
+        }
+    }
+
     async fn stop(&mut self) {
         if self.stopped {
             return;
@@ -392,7 +417,7 @@ async fn stop_session(cli: &Path, name: &str) {
         tracing::debug!(
             session = name,
             stop = ?recovery,
-            "rasterize: the render session stop was not confirmed"
+            "render: the render session stop was not confirmed"
         );
     }
 }
@@ -420,8 +445,8 @@ async fn verified_picture(bytes: Vec<u8>, name: &str) -> anyhow::Result<Vec<u8>>
     }
 }
 
-/// The workspace the server hands out: `root` is the boundary, in the one spelling the read
-/// gate answers in, and `document` the file the capture navigates to.
+/// What the server hands out: `root` is the boundary — the page's own folder — in the one
+/// spelling the read gate answers in, and `document` the file the capture navigates to.
 struct ServerContext {
     root: PathBuf,
     document: PathBuf,
@@ -466,7 +491,7 @@ impl PageServer {
         });
         let stop = Arc::clone(&stopped);
         let thread = std::thread::Builder::new()
-            .name("rasterize-http".to_string())
+            .name("render-http".to_string())
             .spawn(move || accept_loop(&listener, &context, &stop))
             .with_context(start_error)?;
         Ok(Self {
@@ -681,7 +706,7 @@ fn authorized(request: &Request, token: &str) -> bool {
     if request.target.starts_with(&format!("/{token}/")) {
         return true;
     }
-    let cookie_name = format!("mb-rasterize-{token}");
+    let cookie_name = format!("mb-render-{token}");
     request.cookie.as_ref().is_some_and(|cookie| {
         cookie.split(';').any(|part| {
             part.trim()
@@ -699,7 +724,7 @@ fn success_response(
 ) -> Vec<u8> {
     let cookie = token.map_or_else(String::new, |token| {
         format!(
-            "Set-Cookie: mb-rasterize-{token}=1; Path=/; HttpOnly; SameSite=Lax; \
+            "Set-Cookie: mb-render-{token}=1; Path=/; HttpOnly; SameSite=Lax; \
              Max-Age={COOKIE_MAX_AGE_SECS}\r\n"
         )
     });
@@ -931,7 +956,7 @@ mod tests {
         assert_eq!(status, 403, "the path carries no token");
         assert!(header(&headers, "set-cookie").is_none());
 
-        let cookie = format!("Cookie: mb-rasterize-{}=1\r\n", server.token);
+        let cookie = format!("Cookie: mb-render-{}=1\r\n", server.token);
         let (status, _, body) = request(server.addr, &get(&server, "/style.css", &cookie));
         assert_eq!(
             status, 200,

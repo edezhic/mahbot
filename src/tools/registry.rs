@@ -27,9 +27,9 @@ use super::shell::ShellMode;
 use super::{
     AddAutomationTool, AnalyzeTool, ComputerTool, CustomTool, DocumentTool, EditTool, FilesTool,
     HyperframesTool, ImageGenTool, ListAutomationsTool, MahbotConfigTool, MahbotDebugTool,
-    PhotocraftTool, RasterizeTool, ReadTool, RemoveAutomationTool, ReportGapTool, SayTool,
-    SearchArchivedTicketsTool, SearchTool, SendTool, ShellTool, ShowTabTool, SleepTool,
-    StrayProcessesTool, VideoGenTool, WorkspaceTool,
+    PhotocraftTool, RemoveAutomationTool, ReportGapTool, SayTool, SearchArchivedTicketsTool,
+    SearchTool, SendTool, ShellTool, ShowTabTool, SleepTool, StrayProcessesTool, VideoGenTool,
+    WorkspaceTool,
 };
 
 /// One tool the product can offer: the name the model calls and the factory that builds it.
@@ -105,14 +105,12 @@ pub fn init_global() {
         add("analyze", build_analyze);
         add("send", build_send);
         add("shell", build_shell);
-        add("read", build_read);
         add("edit", build_edit);
         add("search", |_| Box::new(SearchTool));
         add("stray_processes", |_| Box::new(StrayProcessesTool));
         add("sleep", |_| Box::new(SleepTool));
         add("image_gen", |_| Box::new(ImageGenTool));
         add("video_gen", |_| Box::new(VideoGenTool));
-        add("rasterize", build_rasterize);
         add("document", build_document);
         add("hyperframes", build_hyperframes);
         add("photocraft", |_| Box::new(PhotocraftTool));
@@ -171,25 +169,12 @@ fn build_shell(grant: ToolGrant) -> Box<dyn Tool> {
     Box::new(ShellTool::new(mode))
 }
 
-fn build_read(grant: ToolGrant) -> Box<dyn Tool> {
-    let tool = match grant {
-        ToolGrant::PathUnrestricted => ReadTool::new(PathAccess::Unrestricted),
-        ToolGrant::PathWorkspace => ReadTool::new(PathAccess::Workspace),
-        _ => ReadTool::general(),
-    };
-    Box::new(tool)
-}
-
 fn build_edit(grant: ToolGrant) -> Box<dyn Tool> {
     let tool = match grant {
         ToolGrant::PathUnrestricted => EditTool::new(PathAccess::Unrestricted),
         _ => EditTool::confined(),
     };
     Box::new(tool)
-}
-
-fn build_rasterize(grant: ToolGrant) -> Box<dyn Tool> {
-    Box::new(RasterizeTool::new(path_access(grant)))
 }
 
 fn build_document(grant: ToolGrant) -> Box<dyn Tool> {
@@ -200,12 +185,13 @@ fn build_hyperframes(grant: ToolGrant) -> Box<dyn Tool> {
     Box::new(HyperframesTool::new(path_access(grant)))
 }
 
-/// The access a media/document tool gets: the admin's Assistant reaches any path, everyone else
-/// stays in the workspace. `Allowlisted` reads as `Workspace` for writes, so it is not a third
-/// answer here.
-fn path_access(grant: ToolGrant) -> PathAccess {
+/// The access a path-scoped tool gets from its grant: the admin's Assistant reaches any path,
+/// `read` under the general allowlist reaches it too, and every other path-scoped tool stays in
+/// the workspace.
+pub(crate) fn path_access(grant: ToolGrant) -> PathAccess {
     match grant {
         ToolGrant::PathUnrestricted => PathAccess::Unrestricted,
+        ToolGrant::PathAllowlisted => PathAccess::Allowlisted,
         _ => PathAccess::Workspace,
     }
 }

@@ -2,13 +2,22 @@
 //! an agent can read, and report a short user-facing reason when it cannot.
 //!
 //! Shared by the inbound attachment flow ([`crate::channels::enrichment`]), the
-//! read tool and the command line's document reader; nothing here touches channel
+//! read tool and the `mahbot read` command line; nothing here touches channel
 //! state, the database, or the network. [`convert_document_file`] is the bounded
 //! async entry point every caller goes through.
 //!
 //! Format detection and the PDF arm live here; the OOXML formats in
 //! [`crate::ooxml`], their pre-OOXML ancestors in [`crate::legacy`], and what a
 //! PDF says beside its page text in [`crate::pdf_marks`].
+//!
+//! # A reading is a request
+//!
+//! Every conversion takes a [`Request`]: what to return ([`Wanted`]), a range in the
+//! document's own unit ([`UnitRange`] — pages, sheets, slides) and how many pictures the
+//! caller can take. [`Request::default`] states nothing and is the document's own answer, which
+//! is what the inbound attachment path reads. Word and the pre-OOXML families print no unit a
+//! range could select, so a stated range there is [`DocOutcome::Refused`]; only a PDF is drawn
+//! as pictures, so the rest answer [`CANNOT_BE_DRAWN`].
 //!
 //! # Invariants
 //!
@@ -94,11 +103,6 @@ const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 /// CFB/OLE container magic — what a legacy `.doc`/`.xls`/`.ppt` and a genuinely
 /// encrypted OOXML package are both wrapped in.
 pub(crate) const CFB_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
-/// Extensions treated as plain text regardless of content.
-const PLAIN_TEXT_EXTENSIONS: &[&str] = &[
-    "md", "markdown", "txt", "text", "rst", "adoc", "org", "csv", "json", "yaml", "yml", "toml",
-    "log",
-];
 
 /// Reason reported for a document whose bytes could not be read or whose conversion panicked.
 const UNREADABLE_REASON: &str = "could not be read";
@@ -145,14 +149,14 @@ pub(crate) fn attachable_pictures(images: &[PathBuf]) -> (&[PathBuf], usize) {
     (attached, left_out.len())
 }
 
-/// Body of the note reporting the pictures [`MAX_READ_PICTURES`] left out of one reading:
-/// what the document holds and how many the limit kept back. Deliberately not the wording of
-/// [`Unshown`], whose kinds are content the reading itself could not show.
+/// Body of the note reporting the pictures a reading's cap left out: how many of the document's
+/// own pictures it delivered, and that the `cap`-picture limit held the rest back. `total` counts
+/// only pictures the reading could produce, so a page it could not draw is never claimed as one.
+/// Deliberately not the wording of [`Unshown`], whose kinds are content the reading itself could
+/// not show.
 #[must_use]
-pub(crate) fn left_out_pictures_note(total: usize, left_out: usize) -> String {
-    format!(
-        "{total} pictures in the document; {left_out} left out by the {MAX_READ_PICTURES}-picture limit"
-    )
+fn left_out_pictures_note(delivered: usize, total: usize, cap: usize) -> String {
+    format!("{delivered} of {total} pictures delivered; the {cap}-picture limit left the rest out")
 }
 
 /// Body of the note pointing at the file `path` holding extracted text too long to inline.
@@ -164,6 +168,137 @@ pub(crate) fn spilled_text_note(chars: usize, path: &Path) -> String {
     )
 }
 
+/// Body of the note a stated range that selects nothing gets: the document's own count of its
+/// unit — `this workbook has 2 sheets` — so the caller can name a range inside it.
+#[must_use]
+pub(crate) fn nothing_in_range_note(subject: &str, count: usize, noun: &str) -> String {
+    format!(
+        "nothing in the range: this {subject} has {count} {}",
+        count_noun(noun, count)
+    )
+}
+
+/// Body of the note a stated range earns when it selected something: which of the document's own
+/// units the reading covers, and — for a workbook — their names, since a sheet is the one unit the
+/// reader prints under a name.
+#[must_use]
+pub(crate) fn range_note(units: Units, count: usize, noun: &str, names: &[String]) -> String {
+    let noun = count_noun(noun, units.len);
+    let first = units.first + 1;
+    let last = units.first + units.len;
+    let spanned = if units.len == 1 {
+        format!("{noun} {first} of {count}")
+    } else {
+        format!("{noun} {first}-{last} of {count}")
+    };
+    if names.is_empty() {
+        return spanned;
+    }
+    format!(
+        "{spanned}: {}",
+        names
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// `noun` in the number `count` calls for: callers pass the plural (`pages`, `sheets`, `slides`),
+/// and a count of one takes its singular.
+fn count_noun(noun: &str, count: usize) -> &str {
+    if count == 1 {
+        noun.strip_suffix('s').unwrap_or(noun)
+    } else {
+        noun
+    }
+}
+
+/// Body of the note reporting a document this engine cannot draw: the pictures arm of a request
+/// for a Word, Excel or PowerPoint file, which no reader here renders page by page.
+pub(crate) const CANNOT_BE_DRAWN: &str = "cannot be drawn as a picture yet — this document engine \
+                                          does not render Word, Excel or PowerPoint pages";
+
+/// Reason given a stated range on a document whose kind prints no unit a range could select.
+const NO_UNIT_REASON: &str =
+    "cannot be paged yet — this document has no page, sheet or slide a range could select";
+
+/// What a reading was asked to return.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    /// The kind's own default answer.
+    #[default]
+    Default,
+    /// Text only.
+    Words,
+    /// Pictures only.
+    Pictures,
+    /// Text and pictures.
+    Both,
+}
+
+/// A reading's range in the document's own unit — a 1-based first unit and how many. Neither
+/// stated is the whole document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnitRange {
+    pub start: Option<u64>,
+    pub limit: Option<u64>,
+}
+
+impl UnitRange {
+    /// Whether the caller named a range at all: a range nothing stated is the whole document.
+    pub(crate) fn is_stated(&self) -> bool {
+        self.start.is_some() || self.limit.is_some()
+    }
+
+    /// The units `count` offer that this range selects. A `0` start is the first unit, and a
+    /// start past the last selects nothing rather than being pulled back onto it.
+    pub(crate) fn resolve(&self, count: usize) -> Units {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        let first = self.start.unwrap_or(0).max(1) - 1;
+        if first >= count {
+            return Units {
+                first: usize::try_from(count).unwrap_or(usize::MAX),
+                len: 0,
+            };
+        }
+        let remaining = count - first;
+        let len = self.limit.unwrap_or(remaining).min(remaining);
+        Units {
+            first: usize::try_from(first).unwrap_or(usize::MAX),
+            len: usize::try_from(len).unwrap_or(usize::MAX),
+        }
+    }
+}
+
+/// The units `count` offer that a [`UnitRange`] selects: `first` is 0-based, `len` may be 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Units {
+    pub first: usize,
+    pub len: usize,
+}
+
+impl Units {
+    /// Whether the range selected no unit at all.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The selected units' 0-based positions, in order.
+    pub(crate) fn indices(&self) -> std::ops::Range<usize> {
+        self.first..self.first + self.len
+    }
+}
+
+/// One reading's request: what to return, over which range, and how many pictures the caller can
+/// take (`None` = no cap).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Request {
+    pub wanted: Wanted,
+    pub range: UnitRange,
+    pub picture_cap: Option<usize>,
+}
+
 #[derive(Debug)]
 pub(crate) enum DocOutcome {
     /// Text was extracted. `text` may be empty when the document has no text layer; `images`
@@ -172,6 +307,10 @@ pub(crate) enum DocOutcome {
     Text {
         text: String,
         images: Vec<PathBuf>,
+        /// Pictures a complete reading of the same request could deliver: the ones delivered plus
+        /// the ones the picture cap held back. A picture the reader could not produce is not
+        /// counted here — `unshown` reports it.
+        pictures_total: usize,
         notes: Vec<String>,
         unshown: Unshown,
         /// The reader failed on every page it was asked for, producing no text at all: the
@@ -182,7 +321,17 @@ pub(crate) enum DocOutcome {
         /// its description or form list. A caller reporting the absence of page text reads this
         /// flag, never `text.is_empty()`.
         page_text: bool,
+        /// Whether the request asked for text AND selected something to read: an empty `text` then
+        /// is a reading that found none, and a caller says so. A pictures-only reading, or one
+        /// whose range selected nothing, was not asking for text and has nothing to report.
+        text_asked: bool,
     },
+    /// A pictures request that must name a range: the document can be drawn and holds `units` of
+    /// them.
+    NeedsRange { units: usize },
+    /// The caller's own mistake: this document has no unit a range could select (Word, legacy
+    /// .xls/.ppt).
+    Refused { reason: String },
     /// A recognized format whose bytes could not be read (corrupt, or
     /// encrypted/password-protected). `reason` is user-facing and short.
     Unreadable { reason: String },
@@ -191,8 +340,25 @@ pub(crate) enum DocOutcome {
 }
 
 impl DocOutcome {
+    /// The answer for a stated range that selected none of the document's units: the note names
+    /// the count, and no text was asked for.
+    pub(crate) fn nothing_in_range(note: String) -> Self {
+        Self::Text {
+            text: String::new(),
+            images: Vec::new(),
+            pictures_total: 0,
+            notes: vec![note],
+            unshown: Unshown::default(),
+            all_page_text_lost: false,
+            page_text: false,
+            text_asked: false,
+        }
+    }
+
     /// A reading whose text is the document's own content: `page_text` is whether it printed
-    /// anything, and `all_page_text_lost` is false. The PDF reading builds [`DocOutcome::Text`].
+    /// anything, and `all_page_text_lost` is false. Every picture the reading holds is one a
+    /// complete reading of the same request would deliver; a cap the reading applied itself
+    /// says otherwise.
     pub(crate) fn text(
         text: String,
         images: Vec<PathBuf>,
@@ -201,11 +367,27 @@ impl DocOutcome {
     ) -> Self {
         Self::Text {
             page_text: !text.is_empty(),
+            pictures_total: images.len(),
             text,
             images,
             notes,
             unshown,
             all_page_text_lost: false,
+            text_asked: true,
+        }
+    }
+
+    /// A pictures request on a document this engine cannot draw: the one note says why.
+    fn cannot_be_drawn() -> Self {
+        Self::Text {
+            text: String::new(),
+            images: Vec::new(),
+            pictures_total: 0,
+            notes: vec![CANNOT_BE_DRAWN.to_string()],
+            unshown: Unshown::default(),
+            all_page_text_lost: false,
+            page_text: false,
+            text_asked: false,
         }
     }
 }
@@ -305,6 +487,17 @@ enum DocumentKind {
     Unsupported,
 }
 
+impl DocumentKind {
+    /// Whether this kind prints no unit a range could select — no page, no sheet, no slide: Word,
+    /// the pre-OOXML families, and plain text, which is returned whole.
+    fn has_no_units(&self) -> bool {
+        matches!(
+            self,
+            Self::Docx | Self::LegacyDoc | Self::LegacyXls | Self::LegacyPpt | Self::PlainText
+        )
+    }
+}
+
 /// Whether `head` opens a ZIP container — an OOXML package or a plain archive. A head of
 /// magic alone cannot tell those apart, so this answers only "a ZIP"; [`real_family`] opens
 /// the central directory to say which family a package holds.
@@ -343,7 +536,8 @@ fn classify(bytes: &[u8], path: &Path) -> DocumentKind {
         };
     }
     // A known text extension is decoded lossily; anything else must look like text (UTF-8, no NUL).
-    if crate::util::has_extension(path, PLAIN_TEXT_EXTENSIONS) || is_plain_utf8(bytes) {
+    if crate::util::has_extension(path, crate::util::PLAIN_TEXT_EXTENSIONS) || is_plain_utf8(bytes)
+    {
         return DocumentKind::PlainText;
     }
     DocumentKind::Unsupported
@@ -398,45 +592,155 @@ pub(crate) fn needs_extraction(head: &[u8], file_name: &str) -> bool {
     )
 }
 
-/// Convert `bytes` named `file_name`, writing extracted page/embedded images into `out_dir`
-/// (created if missing). Synchronous and CPU-bound — callers run it on a blocking thread;
-/// format detection is content-first, with the extension as a secondary signal.
+/// Convert `bytes` named `file_name` for `request`, writing extracted page/embedded images into
+/// `out_dir` (created if missing). Synchronous and CPU-bound — callers run it on a blocking
+/// thread; format detection is content-first, with the extension as a secondary signal.
 #[must_use]
-fn convert_document(bytes: &[u8], file_name: &str, out_dir: &Path) -> DocOutcome {
-    match classify(bytes, Path::new(file_name)) {
-        DocumentKind::Pdf => convert_pdf(bytes, out_dir),
+fn convert_document(
+    bytes: &[u8],
+    file_name: &str,
+    out_dir: &Path,
+    request: &Request,
+) -> DocOutcome {
+    let kind = classify(bytes, Path::new(file_name));
+    // Word and the pre-OOXML families print no unit a range could select, so a range they are
+    // given is the caller's mistake and is said before the parse it would cost.
+    if request.range.is_stated() && kind.has_no_units() {
+        return DocOutcome::Refused {
+            reason: NO_UNIT_REASON.to_string(),
+        };
+    }
+    // Only a PDF is drawn page by page. Every other kind answers a pictures request with the
+    // reason it cannot be, except the two whose own verdict — a password, an unsupported format
+    // — is what the caller needs first.
+    if request.wanted == Wanted::Pictures
+        && !matches!(
+            kind,
+            DocumentKind::Pdf | DocumentKind::Encrypted | DocumentKind::Unsupported
+        )
+    {
+        return DocOutcome::cannot_be_drawn();
+    }
+    // A words-only reading never writes a picture: the converters are given no output directory,
+    // so nothing is extracted to disk that the answer would discard.
+    let pictures_out = (request.wanted != Wanted::Words).then_some(out_dir);
+    match kind {
+        DocumentKind::Pdf => convert_pdf(bytes, out_dir, request),
         DocumentKind::Encrypted => DocOutcome::Unreadable {
             reason: "password-protected".to_string(),
         },
-        DocumentKind::Docx => crate::ooxml::convert_docx(bytes, out_dir),
-        DocumentKind::Xlsx => crate::ooxml::convert_xlsx(bytes, out_dir),
-        DocumentKind::Pptx => crate::ooxml::convert_pptx(bytes, out_dir),
-        DocumentKind::LegacyDoc => {
-            crate::legacy::convert(bytes, crate::legacy::Family::Doc, Some(out_dir))
-        }
-        DocumentKind::LegacyXls => {
-            crate::legacy::convert(bytes, crate::legacy::Family::Xls, Some(out_dir))
-        }
-        DocumentKind::LegacyPpt => {
-            crate::legacy::convert(bytes, crate::legacy::Family::Ppt, Some(out_dir))
-        }
-        DocumentKind::PlainText => {
-            let text = String::from_utf8_lossy(bytes).into_owned();
-            DocOutcome::text(text, Vec::new(), Vec::new(), Unshown::default())
-        }
+        DocumentKind::Docx => office_reading(
+            crate::ooxml::convert_docx(bytes, pictures_out),
+            request,
+            None,
+        ),
+        DocumentKind::Xlsx => office_reading(
+            crate::ooxml::convert_xlsx(bytes, pictures_out, request.range),
+            request,
+            Some("sheets"),
+        ),
+        DocumentKind::Pptx => office_reading(
+            crate::ooxml::convert_pptx(bytes, pictures_out, request.range),
+            request,
+            Some("slides"),
+        ),
+        DocumentKind::LegacyDoc => office_reading(
+            crate::legacy::convert(bytes, crate::legacy::Family::Doc, pictures_out),
+            request,
+            None,
+        ),
+        DocumentKind::LegacyXls => office_reading(
+            crate::legacy::convert(bytes, crate::legacy::Family::Xls, pictures_out),
+            request,
+            None,
+        ),
+        DocumentKind::LegacyPpt => office_reading(
+            crate::legacy::convert(bytes, crate::legacy::Family::Ppt, pictures_out),
+            request,
+            None,
+        ),
+        DocumentKind::PlainText => office_reading(
+            DocOutcome::text(
+                String::from_utf8_lossy(bytes).into_owned(),
+                Vec::new(),
+                Vec::new(),
+                Unshown::default(),
+            ),
+            request,
+            None,
+        ),
         DocumentKind::Unsupported => DocOutcome::Unsupported,
     }
 }
 
-/// Convert the document at `path`, named `file_name`, into text and images, writing
-/// extracted rasters into `out_dir`. The single bounded entry point shared by the inbound
-/// attachment path and the read tool. `pdf-extract` panics on malformed input, so the
+/// What an Office family does with a request: the choice decides whether the reading's text and
+/// its embedded pictures are delivered, and the cap bounds the pictures. `noun` is the unit a
+/// range selects — `None` for the families that have none, whose stated range never reaches here
+/// (see [`convert_document`], which also answers a pictures request before the parse).
+///
+/// The embedded pictures of a package carry no sheet or slide association, so they always cover
+/// the whole document; the note says so until the document engine gains one.
+fn office_reading(reading: DocOutcome, request: &Request, noun: Option<&str>) -> DocOutcome {
+    let DocOutcome::Text {
+        text,
+        mut images,
+        mut notes,
+        unshown,
+        all_page_text_lost,
+        page_text,
+        text_asked,
+        ..
+    } = reading
+    else {
+        return reading;
+    };
+    let pictures_total = images.len();
+    if let Some(cap) = request.picture_cap
+        && images.len() > cap
+    {
+        // The converters have written every media part; the ones the cap holds back must not be
+        // left unnamed on disk. The extraction itself is a package read, not a page render.
+        for path in &images[cap..] {
+            let _ = std::fs::remove_file(path);
+        }
+        images.truncate(cap);
+        notes.push(left_out_pictures_note(images.len(), pictures_total, cap));
+    }
+    // A `both` reading of a family this engine cannot draw says so — unless the stated range
+    // selected nothing, when the range miss is the whole answer and drawing never arose.
+    if request.wanted == Wanted::Both && text_asked {
+        notes.push(CANNOT_BE_DRAWN.to_string());
+    }
+    if request.range.is_stated()
+        && let Some(noun) = noun
+        && !images.is_empty()
+    {
+        notes.push(format!(
+            "the embedded pictures cover the whole document, not only the selected {noun}"
+        ));
+    }
+    DocOutcome::Text {
+        text,
+        images,
+        pictures_total,
+        notes,
+        unshown,
+        all_page_text_lost,
+        page_text,
+        text_asked,
+    }
+}
+
+/// Convert the document at `path`, named `file_name`, into text and images for `request`,
+/// writing extracted rasters into `out_dir`. The single bounded entry point shared by the
+/// inbound attachment path and the read tool. `pdf-extract` panics on malformed input, so the
 /// conversion runs on a blocking thread and its panic is contained at that boundary. The
 /// semaphore is daemon-wide: peak concurrency stays at two, the accepted trade-off.
 pub(crate) async fn convert_document_file(
     path: &Path,
     file_name: &str,
     out_dir: &Path,
+    request: &Request,
 ) -> DocOutcome {
     // Held across the read and the conversion, covering the document bytes and the conversion's
     // rasters (encoding the pages into data URIs happens later, outside this bound).
@@ -456,7 +760,10 @@ pub(crate) async fn convert_document_file(
     };
     let name = file_name.to_string();
     let out_dir = out_dir.to_path_buf();
-    match tokio::task::spawn_blocking(move || convert_document(&bytes, &name, &out_dir)).await {
+    let request = *request;
+    match tokio::task::spawn_blocking(move || convert_document(&bytes, &name, &out_dir, &request))
+        .await
+    {
         Ok(outcome) => outcome,
         Err(e) => {
             tracing::warn!(error = %e, "Document conversion failed");
@@ -493,20 +800,24 @@ pub(crate) async fn read_pptx_diagram_text(path: &Path) -> HashMap<String, Vec<S
     .unwrap_or_default()
 }
 
-/// Extract text, page rasters and embedded images from a PDF: every page that produced any
-/// text comes back as a `Page <n>:` block, in page order, however short. A page with a usable
-/// text layer also has its decodable image XObjects inlined, while a page without one is
-/// rasterized at [`RASTER_LONG_SIDE_PX`] instead, which already carries them. The document's
-/// own `Description:` leads the reading, and its annotations and form fields follow the pages
-/// ([`crate::pdf_marks`]). `page_text` says whether any page produced text of its own.
+/// Extract text, page rasters and embedded images from a PDF, over the pages `request` selects.
+///
+/// The document's own answer — [`Wanted::Default`] — is every selected page that produced any
+/// text as a `Page <n>:` block, in page order, however short. A page with a usable text layer
+/// also has its decodable image XObjects inlined, while a page without one is rasterized at
+/// [`RASTER_LONG_SIDE_PX`] instead, which already carries them, so one page yields either its
+/// embedded pictures or its raster. The document's own `Description:` leads the reading, and its
+/// annotations and form fields follow the pages ([`crate::pdf_marks`]); those marks accompany
+/// every reading that returns text, whatever the range, and a pictures-only reading returns none
+/// of them. `page_text` says whether any page produced text of its own.
 ///
 /// The text pass is per page ([`PdfTextReader`]), so a page the reader cannot read costs that
 /// page and nothing else; [`UnreadablePages`] names them. A page's text is limited to what
 /// its `/CropBox` shows.
-fn convert_pdf(bytes: &[u8], out_dir: &Path) -> DocOutcome {
+fn convert_pdf(bytes: &[u8], out_dir: &Path, request: &Request) -> DocOutcome {
     // The structure parse also settles encryption: it decrypts with the empty user password, so
     // an owner-password-only document opens, while one that needs a password reports
-    // `Decryption`. hayro also supplies the page list the loop indexes. A panic in the parse is
+    // `Decryption`. hayro also supplies the page list the loops index. A panic in the parse is
     // caught like one in the text pass below it.
     let pdf = match std::panic::catch_unwind(|| Pdf::new(bytes.to_vec())) {
         Ok(Ok(pdf)) => Some(pdf),
@@ -532,16 +843,42 @@ fn convert_pdf(bytes: &[u8], out_dir: &Path) -> DocOutcome {
 
     ensure_out_dir(out_dir);
 
-    let pages = read_pdf_pages(&reader, pdf.as_ref(), out_dir, page_count);
-    // The marks the pages carry (description, comments, form fields) are document content too:
-    // the description leads, the page-named marks follow the pages, and none is gated on the
-    // page text.
-    let mut marks = pdf.as_ref().map(crate::pdf_marks::read).unwrap_or_default();
-    let mut unshown = pages.unshown;
-    unshown.merge(&marks.unshown);
+    let units = request.range.resolve(page_count);
+    // Pictures of a document that holds more than one page must be asked for by page: the whole
+    // of a scan is not one answer, and the caller is told how many pages it could ask for.
+    if request.wanted == Wanted::Pictures && !request.range.is_stated() && page_count > 1 {
+        return DocOutcome::NeedsRange { units: page_count };
+    }
+    // `both` with nothing stated is the document's own answer: the pages that carry no text are
+    // already drawn, and drawing every other one as well is not what the document defaults to.
+    let wanted = match request.wanted {
+        Wanted::Both if !request.range.is_stated() && page_count > 1 => Wanted::Default,
+        wanted => wanted,
+    };
+    let cap = request.picture_cap;
+    let mut reading = match wanted {
+        Wanted::Pictures => read_pdf_pictures(pdf.as_ref(), out_dir, units, page_count, cap),
+        Wanted::Words => read_pdf_words(&reader, pdf.as_ref(), units, page_count),
+        Wanted::Both => read_pdf_both(&reader, pdf.as_ref(), out_dir, units, page_count, cap),
+        Wanted::Default => read_pdf_default(&reader, pdf.as_ref(), out_dir, units, page_count, cap),
+    };
+    let mut notes = reading.notes;
+    if wanted != Wanted::Pictures {
+        // The marks the pages carry (description, comments, form fields) are document content
+        // too: the description leads, the page-named marks follow the pages, and none is gated on
+        // the page text.
+        let marks = pdf.as_ref().map(crate::pdf_marks::read).unwrap_or_default();
+        reading.unshown.merge(&marks.unshown);
+        notes.extend(marks.notes);
+        if let Some(description) = marks.description {
+            reading.blocks.insert(0, description);
+        }
+        reading.blocks.extend(marks.annotations);
+        reading.blocks.extend(marks.fields);
+    }
     // Aggregated into one log line rather than one per page: a page the page tree does not hold,
     // or one whose raster could not be built, is one degradation.
-    let undelivered = unshown.count(UnshownKind::Page);
+    let undelivered = reading.unshown.count(UnshownKind::Page);
     if undelivered > 0 {
         tracing::warn!(
             pages = undelivered,
@@ -549,59 +886,112 @@ fn convert_pdf(bytes: &[u8], out_dir: &Path) -> DocOutcome {
         );
     }
     // The unread pages lead: they qualify the text and the notes below them.
-    let mut notes = pages.unread.notes();
-    notes.extend(marks.notes);
-    notes.extend(pages.skipped.notes());
-    // The description is the document's own statement about itself, so it leads the reading.
-    let mut blocks = pages.blocks;
-    if let Some(description) = marks.description.take() {
-        blocks.insert(0, description);
+    notes.extend(reading.skipped.notes());
+    // A stated range says which pages the reading covers.
+    if request.range.is_stated() && !units.is_empty() {
+        notes.push(range_note(units, page_count, "pages", &[]));
     }
-    blocks.extend(marks.annotations.take());
-    blocks.extend(marks.fields.take());
+    // Text was asked for unless a stated range selected nothing: then the range miss is the
+    // answer, while a document with no pages and no range did ask for text it could not give.
+    let text_asked = wanted != Wanted::Pictures && !(request.range.is_stated() && units.is_empty());
+    // A reading that answers with nothing at all still says what the document is: a structurally
+    // valid document with no pages has no text to lose and no page to draw.
+    if !text_asked && reading.blocks.is_empty() && reading.images.is_empty() && notes.is_empty() {
+        notes.push(nothing_in_range_note("document", page_count, "pages"));
+    }
     DocOutcome::Text {
-        text: blocks.join("\n\n"),
-        images: pages.images,
+        text: reading.blocks.join("\n\n"),
+        images: reading.images,
+        pictures_total: reading.pictures_total,
         notes,
-        unshown,
-        all_page_text_lost: pages.unread.lost_all_page_text(),
-        page_text: pages.page_text,
+        unshown: reading.unshown,
+        all_page_text_lost: reading.all_page_text_lost,
+        page_text: reading.page_text,
+        text_asked,
     }
 }
 
-/// What the page-by-page pass produced: its blocks, whether a page produced text, and what it lost.
-struct PdfPageReading {
+/// One PDF reading's answer, before the document's own marks are folded in.
+#[derive(Default)]
+struct PdfReading {
+    blocks: Vec<String>,
+    images: Vec<PathBuf>,
+    pictures_total: usize,
+    notes: Vec<String>,
+    skipped: SkippedImages,
+    unshown: Unshown,
+    all_page_text_lost: bool,
+    page_text: bool,
+    /// What each selected page owes a reading that returns text, in page order; empty for a
+    /// pictures-only reading.
+    owed: Vec<Option<PageOwed>>,
+}
+
+impl PdfReading {
+    /// The reading a text pass starts: its blocks, its notes naming what the reader lost, and
+    /// nothing drawn yet.
+    fn from_text(pass: PdfTextPass, units: Units, page_count: usize) -> Self {
+        let mut reading = Self {
+            blocks: pass.blocks,
+            page_text: pass.page_text,
+            all_page_text_lost: pass.unread.lost_all_page_text(),
+            notes: pass.unread.notes(),
+            owed: pass.owed,
+            ..Self::default()
+        };
+        reading.note_empty_range(units, page_count);
+        reading
+    }
+
+    /// Say so when a stated range selected nothing: the document's own count is what lets the
+    /// caller name a range inside it. A document with no pages and no range is not a range miss.
+    fn note_empty_range(&mut self, units: Units, page_count: usize) {
+        if units.is_empty() && page_count > 0 && self.notes.is_empty() {
+            self.notes
+                .push(nothing_in_range_note("document", page_count, "pages"));
+        }
+    }
+}
+
+/// What the text pass over the selected pages produced.
+struct PdfTextPass {
     blocks: Vec<String>,
     /// Whether a page produced usable text. A description or a form list can be all a reading
     /// says, so a caller reporting no page text reads this rather than testing for emptiness.
     page_text: bool,
-    images: Vec<PathBuf>,
-    skipped: SkippedImages,
-    unshown: Unshown,
+    /// What each selected page owes besides its text, in page order; `None` for a page the page
+    /// tree does not hold, whose usable text owes nothing else.
+    owed: Vec<Option<PageOwed>>,
     unread: UnreadablePages,
 }
 
-/// One page-by-page pass over `pdf`: each page's text, and a raster of every page without text.
-fn read_pdf_pages(
+/// What one selected page owes a reading that returns text: a raster of itself, or its own
+/// embedded pictures.
+#[derive(Clone, Copy)]
+enum PageOwed {
+    /// The page's text is usable: its embedded pictures come with it.
+    Embedded,
+    /// The page has no usable text layer, or the reader failed on it: a raster carries it.
+    Raster,
+}
+
+/// One text pass over the selected pages: each page's text, and what it owes besides.
+fn read_pdf_text(
     reader: &PdfTextReader,
     pdf: Option<&Pdf>,
-    out_dir: &Path,
+    units: Units,
     page_count: usize,
-) -> PdfPageReading {
-    let mut reading = PdfPageReading {
+) -> PdfTextPass {
+    let mut pass = PdfTextPass {
         blocks: Vec::new(),
         page_text: false,
-        images: Vec::new(),
-        skipped: SkippedImages::default(),
-        unshown: Unshown::default(),
+        owed: Vec::new(),
         unread: UnreadablePages {
             total: page_count,
             ..UnreadablePages::default()
         },
     };
-    // The images already written for the document, shared across pages ([`write_embedded_images`]).
-    let mut written = WrittenImages::default();
-    for index in 0..page_count {
+    for index in units.indices() {
         let page_number = index + 1;
         let page = pdf.and_then(|pdf| pdf.pages().get(index));
         // What the page shows is what it reads as: a crop box that hides part of the page hides
@@ -613,7 +1003,7 @@ fn read_pdf_pages(
         if read.is_some() {
             // The reader was asked for this page, so its text could have been produced: what
             // [`UnreadablePages`] counts.
-            reading.unread.attempted += 1;
+            pass.unread.attempted += 1;
         }
         // What the reader produced for this page, and whether it could finish it.
         let (text, failed) = match read {
@@ -627,38 +1017,177 @@ fn read_pdf_pages(
         let has_text = !text.is_empty();
         // Any text the page produced is content, however short: it is kept under the page's label.
         if has_text {
-            reading.page_text = true;
-            reading.blocks.push(page_block(page_number, text));
+            pass.page_text = true;
+            pass.blocks.push(page_block(page_number, text));
         }
         if failed {
             // The page's text stops where the reader did, so an image carries the rest.
             if has_text {
-                reading.unread.partial.push(page_number);
+                pass.unread.partial.push(page_number);
             } else {
-                reading.unread.lost.push(page_number);
+                pass.unread.lost.push(page_number);
             }
-            if !rasterize_page(page, page_number, out_dir, &mut reading.images) {
-                reading.unshown.add(UnshownKind::Page, 1);
-            }
+            pass.owed.push(Some(PageOwed::Raster));
         } else if is_usable_page_text(text) {
-            if let Some(page) = page {
-                write_embedded_images(
-                    page,
-                    page_number,
-                    out_dir,
-                    &mut written,
-                    &mut reading.images,
-                    &mut reading.skipped,
-                );
-            }
+            // A page the page tree does not hold has no pictures to write: its text is all it
+            // owes, and it is never counted as one that could not be delivered.
+            pass.owed.push(page.is_some().then_some(PageOwed::Embedded));
         } else {
             // No usable text layer, so the page is rendered — its text kept beside it.
-            if !rasterize_page(page, page_number, out_dir, &mut reading.images) {
-                reading.unshown.add(UnshownKind::Page, 1);
-            }
+            pass.owed.push(Some(PageOwed::Raster));
         }
     }
+    pass
+}
+
+/// The document's own answer over the selected pages: a page's text where it has a usable one,
+/// its embedded pictures with it, and a raster where it has none.
+fn read_pdf_default(
+    reader: &PdfTextReader,
+    pdf: Option<&Pdf>,
+    out_dir: &Path,
+    units: Units,
+    page_count: usize,
+    cap: Option<usize>,
+) -> PdfReading {
+    let mut reading = PdfReading::from_text(
+        read_pdf_text(reader, pdf, units, page_count),
+        units,
+        page_count,
+    );
+    let mut rasters = Vec::new();
+    let mut embedded = Vec::new();
+    for (index, owed) in units.indices().zip(&reading.owed) {
+        match owed {
+            Some(PageOwed::Raster) => rasters.push(index),
+            Some(PageOwed::Embedded) => embedded.push(index),
+            None => {}
+        }
+    }
+    deliver_pictures(pdf, out_dir, &rasters, &embedded, cap, &mut reading);
     reading
+}
+
+/// A words-only reading: the selected pages' text, with nothing drawn and no picture counted.
+fn read_pdf_words(
+    reader: &PdfTextReader,
+    pdf: Option<&Pdf>,
+    units: Units,
+    page_count: usize,
+) -> PdfReading {
+    PdfReading::from_text(
+        read_pdf_text(reader, pdf, units, page_count),
+        units,
+        page_count,
+    )
+}
+
+/// Text and pictures: the selected pages' text, a raster of every selected page, then the
+/// embedded pictures of those same pages.
+fn read_pdf_both(
+    reader: &PdfTextReader,
+    pdf: Option<&Pdf>,
+    out_dir: &Path,
+    units: Units,
+    page_count: usize,
+    cap: Option<usize>,
+) -> PdfReading {
+    let mut reading = PdfReading::from_text(
+        read_pdf_text(reader, pdf, units, page_count),
+        units,
+        page_count,
+    );
+    let pages: Vec<usize> = units.indices().collect();
+    deliver_pictures(pdf, out_dir, &pages, &pages, cap, &mut reading);
+    reading
+}
+
+/// A pictures-only reading: every page the range selects, drawn, and no text pass at all.
+fn read_pdf_pictures(
+    pdf: Option<&Pdf>,
+    out_dir: &Path,
+    units: Units,
+    page_count: usize,
+    cap: Option<usize>,
+) -> PdfReading {
+    let mut reading = PdfReading::default();
+    reading.note_empty_range(units, page_count);
+    if units.is_empty() {
+        return reading;
+    }
+    let pages: Vec<usize> = units.indices().collect();
+    deliver_pictures(pdf, out_dir, &pages, &[], cap, &mut reading);
+    reading
+}
+
+/// Deliver one PDF reading's pictures under `cap`: the pages in `rasters` drawn first, then the
+/// embedded pictures of the pages in `embedded`, so a shared cap is never spent on an early page's
+/// embedded pictures while a later scanned page goes undrawn. Only as many pictures are produced
+/// as the cap allows, so a long range never extracts and writes pictures it would discard; the
+/// reading's count and note say what was left out.
+fn deliver_pictures(
+    pdf: Option<&Pdf>,
+    out_dir: &Path,
+    rasters: &[usize],
+    embedded: &[usize],
+    cap: Option<usize>,
+    reading: &mut PdfReading,
+) {
+    let mut writer = PictureWriter::new(out_dir, cap);
+    for &index in rasters {
+        if writer.full() {
+            writer.hold_back();
+        } else {
+            draw_page(
+                pdf,
+                writer.out_dir,
+                index,
+                &mut writer.images,
+                &mut reading.unshown,
+            );
+        }
+    }
+    let mut written = WrittenImages::default();
+    for &index in embedded {
+        let Some(page) = pdf.and_then(|pdf| pdf.pages().get(index)) else {
+            continue;
+        };
+        write_embedded_images(page, index + 1, &mut written, &mut writer);
+    }
+    // A picture the cap held back is one the document holds but this reading could not deliver;
+    // one that could not be produced at all is not counted here — it is in `unshown`.
+    reading.pictures_total = writer.images.len() + writer.held_back;
+    reading.images = writer.images;
+    reading.skipped = writer.skipped;
+    if writer.held_back > 0
+        && let Some(cap) = cap
+    {
+        reading.notes.push(left_out_pictures_note(
+            reading.images.len(),
+            reading.pictures_total,
+            cap,
+        ));
+    }
+}
+
+/// Whether `delivered` pictures have reached `cap`; no cap never stops.
+fn at_picture_cap(delivered: usize, cap: Option<usize>) -> bool {
+    cap.is_some_and(|cap| delivered >= cap)
+}
+
+/// Draw 0-based `index` onto `images`: a page the page tree has no entry for, or one whose raster
+/// could not be built, is a page the reading could not show.
+fn draw_page(
+    pdf: Option<&Pdf>,
+    out_dir: &Path,
+    index: usize,
+    images: &mut Vec<PathBuf>,
+    unshown: &mut Unshown,
+) {
+    let page = pdf.and_then(|pdf| pdf.pages().get(index));
+    if !rasterize_page(page, index + 1, out_dir, images) {
+        unshown.add(UnshownKind::Page, 1);
+    }
 }
 
 enum PageText {
@@ -999,18 +1528,50 @@ struct WrittenImages {
     forms: HashSet<ObjectIdentifier>,
 }
 
+/// The pictures one reading writes into `out_dir`, under the conversation's `cap`. A picture past
+/// the cap is counted onto `held_back` rather than written, so extraction is never spent on a
+/// picture the answer would discard; `images` and `skipped` are what the reading delivers and what
+/// it could not produce.
+struct PictureWriter<'a> {
+    out_dir: &'a Path,
+    cap: Option<usize>,
+    images: Vec<PathBuf>,
+    skipped: SkippedImages,
+    held_back: usize,
+}
+
+impl<'a> PictureWriter<'a> {
+    fn new(out_dir: &'a Path, cap: Option<usize>) -> Self {
+        Self {
+            out_dir,
+            cap,
+            images: Vec::new(),
+            skipped: SkippedImages::default(),
+            held_back: 0,
+        }
+    }
+
+    /// Whether the cap is reached: no cap never stops.
+    fn full(&self) -> bool {
+        at_picture_cap(self.images.len(), self.cap)
+    }
+
+    fn hold_back(&mut self) {
+        self.held_back += 1;
+    }
+}
+
 /// Write every image in scope for `page` — its image XObjects, plus the inline images its own
-/// content stream and those of the forms it paints through draw — into `out_dir` as
-/// `page_<n>_img_<k>.jpg`, pushing each path onto `images` and counting each one left out onto
-/// `skipped`. `written` carries what the document has already written: an image object is
-/// skipped when an earlier page wrote it, and a form when an earlier page collected its images.
+/// content stream and those of the forms it paints through draw — into the writer's directory as
+/// `page_<n>_img_<k>.jpg`, pushing each path onto the writer's images and counting each one left
+/// out onto its skipped set. `written` carries what the document has already written: an image
+/// object is skipped when an earlier page wrote it, and a form when an earlier page collected its
+/// images. A picture past the cap is counted onto the writer's held-back count rather than written.
 fn write_embedded_images(
     page: &Page<'_>,
     page_number: usize,
-    out_dir: &Path,
     written: &mut WrittenImages,
-    images: &mut Vec<PathBuf>,
-    skipped: &mut SkippedImages,
+    writer: &mut PictureWriter<'_>,
 ) {
     let mut slot = 0;
     let (image_streams, form_streams) = page_image_streams(page);
@@ -1020,13 +1581,16 @@ fn write_embedded_images(
         {
             continue;
         }
-        if let Some(reason) = write_embedded_image(&stream, page_number, &mut slot, out_dir, images)
-        {
-            skipped.add(reason);
+        if writer.full() {
+            writer.hold_back();
+            continue;
+        }
+        if let Some(reason) = write_embedded_image(&stream, page_number, &mut slot, writer) {
+            writer.skipped.add(reason);
         }
     }
     if let Some(content) = page.page_stream() {
-        write_inline_images(content, page_number, &mut slot, out_dir, images, skipped);
+        write_inline_images(content, page_number, &mut slot, writer);
     }
     // A form is a content stream an inline image can sit in just as well.
     for form in form_streams {
@@ -1036,7 +1600,7 @@ fn write_embedded_images(
             continue;
         }
         if let Ok(content) = form.decoded() {
-            write_inline_images(&content, page_number, &mut slot, out_dir, images, skipped);
+            write_inline_images(&content, page_number, &mut slot, writer);
         }
     }
 }
@@ -1047,18 +1611,19 @@ fn write_embedded_image(
     stream: &Stream<'_>,
     page_number: usize,
     slot: &mut usize,
-    out_dir: &Path,
-    images: &mut Vec<PathBuf>,
+    writer: &mut PictureWriter<'_>,
 ) -> Option<SkipReason> {
     let jpeg = match embedded_image_jpeg(stream) {
         Ok(jpeg) => jpeg,
         Err(reason) => return Some(reason),
     };
-    let path = out_dir.join(format!("page_{page_number}_img_{slot}.jpg"));
+    let path = writer
+        .out_dir
+        .join(format!("page_{page_number}_img_{slot}.jpg"));
     *slot += 1;
     match std::fs::write(&path, jpeg) {
         Ok(()) => {
-            images.push(path);
+            writer.images.push(path);
             None
         }
         Err(e) => {
@@ -1069,21 +1634,24 @@ fn write_embedded_image(
 }
 
 /// Write the inline images (`BI`/`ID`/`EI`) a content stream paints, counting each one left
-/// out onto `skipped`. They carry no object identity to deduplicate by, and are painted once.
+/// out onto the writer's skipped set and each one past the cap onto its held-back count. They
+/// carry no object identity to deduplicate by, and are painted once.
 fn write_inline_images(
     content: &[u8],
     page_number: usize,
     slot: &mut usize,
-    out_dir: &Path,
-    images: &mut Vec<PathBuf>,
-    skipped: &mut SkippedImages,
+    writer: &mut PictureWriter<'_>,
 ) {
     let mut operations = TypedIter::new(content);
     while let Some(operation) = operations.next() {
-        if let TypedInstruction::InlineImage(image) = operation
-            && let Some(reason) = write_embedded_image(image.0, page_number, slot, out_dir, images)
-        {
-            skipped.add(reason);
+        if let TypedInstruction::InlineImage(image) = operation {
+            if writer.full() {
+                writer.hold_back();
+                continue;
+            }
+            if let Some(reason) = write_embedded_image(image.0, page_number, slot, writer) {
+                writer.skipped.add(reason);
+            }
         }
     }
 }
@@ -1587,7 +2155,7 @@ fn encode_jpeg(image: &RgbImage) -> Result<Vec<u8>, ()> {
 
 /// Rasterize `page` into the pixels of its picture: its visible area on white, scaled so the
 /// long side is at most `long_side` pixels and never blown up past `max_scale`. Shared with the
-/// `rasterize` tool; the cap and the encoding each caller brings are their own.
+/// `document` tool's `render` action; the cap and the encoding each caller brings are their own.
 pub(crate) fn render_page_image(
     page: &Page<'_>,
     long_side: f32,
@@ -1929,6 +2497,154 @@ mod tests {
     use crate::legacy::test_fixtures::{cfb, doc_fixture};
     use std::io::Write;
 
+    /// A ranged Office reading whose selected sheets or slides carry no text still says its
+    /// embedded pictures cover the whole document: the disclosure is about the pictures, not the
+    /// selected text.
+    #[test]
+    fn a_ranged_office_reading_discloses_whole_document_pictures_without_selected_text() {
+        let reading = DocOutcome::text(
+            String::new(),
+            vec![PathBuf::from("picture.png")],
+            Vec::new(),
+            Unshown::default(),
+        );
+        let request = Request {
+            wanted: Wanted::Both,
+            range: UnitRange {
+                start: Some(1),
+                limit: Some(1),
+            },
+            picture_cap: Some(MAX_READ_PICTURES),
+        };
+        let DocOutcome::Text { notes, .. } = office_reading(reading, &request, Some("sheets"))
+        else {
+            panic!("an office reading is text");
+        };
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("cover the whole document")),
+            "{notes:?}"
+        );
+    }
+
+    /// A zero-page document with no range is not a range miss; a stated range past the end is.
+    #[test]
+    fn an_empty_range_note_needs_a_range_that_missed() {
+        let mut reading = PdfReading::default();
+        reading.note_empty_range(UnitRange::default().resolve(0), 0);
+        assert!(
+            reading.notes.is_empty(),
+            "a zero-page document with no range is not a range miss"
+        );
+        reading.note_empty_range(
+            UnitRange {
+                start: Some(9),
+                limit: None,
+            }
+            .resolve(2),
+            2,
+        );
+        assert!(
+            reading
+                .notes
+                .iter()
+                .any(|note| note.contains("nothing in the range")),
+            "{:?}",
+            reading.notes
+        );
+    }
+
+    /// A `both` reading whose stated range selected no unit is the range miss alone: the family's
+    /// "cannot be drawn yet" is not added to a reading that selected nothing to draw.
+    #[test]
+    fn an_out_of_range_both_read_does_not_also_say_it_cannot_be_drawn() {
+        let request = Request {
+            wanted: Wanted::Both,
+            range: UnitRange {
+                start: Some(9),
+                limit: None,
+            },
+            picture_cap: Some(MAX_READ_PICTURES),
+        };
+        let miss = DocOutcome::nothing_in_range(nothing_in_range_note("workbook", 2, "sheets"));
+        let DocOutcome::Text { notes, .. } = office_reading(miss, &request, Some("sheets")) else {
+            panic!("an office reading is text");
+        };
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("nothing in the range")),
+            "{notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|note| note == CANNOT_BE_DRAWN),
+            "{notes:?}"
+        );
+    }
+
+    /// A document with no pages says its text could not be extracted rather than answering with
+    /// nothing, and a stated range on one is the range miss it is.
+    #[test]
+    fn a_zero_page_document_is_not_silent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bytes = multi_page_pdf(&[]);
+        let DocOutcome::Text {
+            text,
+            notes,
+            text_asked,
+            ..
+        } = convert_document(&bytes, "empty.pdf", dir.path(), &Request::default())
+        else {
+            panic!("a pdf is text");
+        };
+        assert!(text.is_empty());
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(
+            text_asked,
+            "a no-range read asked for text it could not get"
+        );
+
+        let ranged = Request {
+            range: UnitRange {
+                start: Some(1),
+                limit: None,
+            },
+            ..Request::default()
+        };
+        let DocOutcome::Text {
+            notes, text_asked, ..
+        } = convert_document(&bytes, "empty.pdf", dir.path(), &ranged)
+        else {
+            panic!("a pdf is text");
+        };
+        assert!(!text_asked);
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("nothing in the range")),
+            "{notes:?}"
+        );
+
+        // A pictures request has no text to report a loss of, so the document's own count is the
+        // whole answer.
+        let pictures = Request {
+            wanted: Wanted::Pictures,
+            ..Request::default()
+        };
+        let DocOutcome::Text { notes, .. } =
+            convert_document(&bytes, "empty.pdf", dir.path(), &pictures)
+        else {
+            panic!("a pdf is text");
+        };
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("this document has 0 pages")),
+            "{notes:?}"
+        );
+    }
+
     /// One embedded image XObject for [`pdf_fixture`]: dictionary entries are written verbatim,
     /// and the stream bytes are raw so real Flate streams can be built.
     struct ImageXObject {
@@ -2067,7 +2783,7 @@ mod tests {
         for name in ["words.docx", "words.docm", "words.bin"] {
             assert!(
                 matches!(
-                    convert_document(&bytes, name, dir.path()),
+                    convert_document(&bytes, name, dir.path(), &Request::default()),
                     DocOutcome::Text { text, .. } if text == "Hello legacy doc"
                 ),
                 "{name} must read as the old document its container says it is"
@@ -2092,7 +2808,7 @@ mod tests {
         for name in ["secret.docx", "book.xlsx", "old.doc", "old.xls", "blob.bin"] {
             assert!(
                 matches!(
-                    convert_document(&bytes, name, dir.path()),
+                    convert_document(&bytes, name, dir.path(), &Request::default()),
                     DocOutcome::Unreadable { reason } if reason == "password-protected"
                 ),
                 "{name} must be a password prompt"
@@ -2130,7 +2846,7 @@ mod tests {
         for name in ["mail.msg", "blob.bin"] {
             assert!(
                 matches!(
-                    convert_document(&bytes, name, dir.path()),
+                    convert_document(&bytes, name, dir.path(), &Request::default()),
                     DocOutcome::Unsupported
                 ),
                 "{name} names no document, so the ordinary read applies"
@@ -2138,17 +2854,459 @@ mod tests {
         }
         assert!(
             matches!(
-                convert_document(&bytes, "mail.docx", dir.path()),
+                convert_document(&bytes, "mail.docx", dir.path(), &Request::default()),
                 DocOutcome::Unreadable { reason } if reason == "corrupt or unsupported .docx"
             ),
             "a package name makes the reader answer a corrupt .docx"
         );
         assert!(
             matches!(
-                convert_document(&bytes, "mail.doc", dir.path()),
+                convert_document(&bytes, "mail.doc", dir.path(), &Request::default()),
                 DocOutcome::Unreadable { reason } if reason == "corrupt or unreadable .doc"
             ),
             "an old format's name hands the container to that reader"
+        );
+    }
+
+    /// A range is a 1-based first unit and a count, and it never selects past the document: an
+    /// unstated end runs to the last unit, an unstated start from the first, and a start past the
+    /// end selects nothing rather than being pulled back onto it.
+    #[test]
+    fn a_unit_range_resolves_against_the_documents_own_count() {
+        let cases = [
+            // (label, start, limit, count, expected first, expected len)
+            ("nothing stated", None, None, 5, 0, 5),
+            ("a start alone", Some(3), None, 5, 2, 3),
+            ("a limit alone", None, Some(2), 5, 0, 2),
+            ("both", Some(2), Some(2), 5, 1, 2),
+            ("a zero start is the first unit", Some(0), Some(1), 5, 0, 1),
+            (
+                "a start past the end selects nothing",
+                Some(9),
+                None,
+                5,
+                5,
+                0,
+            ),
+            ("a limit larger than the count", None, Some(50), 5, 0, 5),
+            ("the last unit alone", Some(5), Some(1), 5, 4, 1),
+            ("an empty document", None, None, 0, 0, 0),
+        ];
+        for (label, start, limit, count, first, len) in cases {
+            let range = UnitRange { start, limit };
+            assert_eq!(
+                range.resolve(count),
+                Units { first, len },
+                "{label}: {range:?} of {count}"
+            );
+            assert_eq!(
+                range.is_stated(),
+                start.is_some() || limit.is_some(),
+                "{label}: whether the caller stated a range"
+            );
+            assert_eq!(Units { first, len }.is_empty(), len == 0, "{label}");
+        }
+        assert_eq!(
+            UnitRange {
+                start: Some(2),
+                limit: Some(2)
+            }
+            .resolve(5)
+            .indices()
+            .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    /// The pictures request names its pages: a document that can be drawn says how many pages it
+    /// holds, and the whole of one is not an answer.
+    #[test]
+    fn a_pictures_request_without_a_range_names_the_documents_page_count() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let request = Request {
+            wanted: Wanted::Pictures,
+            ..Request::default()
+        };
+        assert!(
+            matches!(
+                convert_document(&image_only_pdf(), "scan.pdf", dir.path(), &request),
+                DocOutcome::Text { images, .. } if images == vec![dir.path().join("page_1.jpg")]
+            ),
+            "a one-page document is drawn whole without a range"
+        );
+        let bytes = multi_page_pdf(&[
+            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
+            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
+        ]);
+        assert!(
+            matches!(
+                convert_document(&bytes, "scan.pdf", dir.path(), &request),
+                DocOutcome::NeedsRange { units: 2 }
+            ),
+            "a two-page scan must be asked for by page"
+        );
+    }
+
+    /// A pictures reading draws exactly the pages its range selects, in page order, and says what
+    /// the cap held back; it carries no page text at all.
+    #[test]
+    fn a_pictures_reading_draws_the_selected_pages_only() {
+        let bytes = multi_page_pdf(&[
+            (
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Page one text long enough) Tj ET",
+            ),
+            (
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Page two text long enough) Tj ET",
+            ),
+            (
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Page three text long enough) Tj ET",
+            ),
+        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outcome = convert_document(
+            &bytes,
+            "report.pdf",
+            dir.path(),
+            &Request {
+                wanted: Wanted::Pictures,
+                range: UnitRange {
+                    start: Some(2),
+                    limit: Some(2),
+                },
+                picture_cap: Some(1),
+            },
+        );
+        let DocOutcome::Text {
+            text,
+            images,
+            pictures_total,
+            notes,
+            page_text,
+            ..
+        } = outcome
+        else {
+            panic!("expected a Text outcome for a pictures reading");
+        };
+        assert_eq!(text, "", "a pictures reading returns no text");
+        assert!(!page_text);
+        assert_eq!(
+            images,
+            vec![dir.path().join("page_2.jpg")],
+            "only the first page the cap allows is drawn"
+        );
+        assert_eq!(pictures_total, 2, "the range selected two pages");
+        assert_eq!(
+            notes,
+            [
+                "1 of 2 pictures delivered; the 1-picture limit left the rest out",
+                "pages 2-3 of 3"
+            ]
+        );
+    }
+
+    /// The picture cap covers BOTH sources of one answer: a text page's embedded pictures are held
+    /// back exactly as a page raster is, so a document whose pages carry many pictures never
+    /// attaches more than a conversation can take — and the answer says what was left out.
+    #[test]
+    fn the_default_reading_caps_embedded_pictures_too() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Five distinct images on one page with a usable text layer: five embedded pictures.
+        let images: Vec<ImageXObject> = (0..5)
+            .map(|n| {
+                let mut samples = solid_rgb_samples();
+                samples[0] = n;
+                ImageXObject::rgb(4, 2, Some("FlateDecode"), flate(&samples))
+            })
+            .collect();
+        let outcome = convert_document(
+            &text_pdf(&images),
+            "illustrated.pdf",
+            dir.path(),
+            &Request {
+                picture_cap: Some(2),
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text {
+            images,
+            pictures_total,
+            notes,
+            ..
+        } = outcome
+        else {
+            panic!("expected a Text outcome");
+        };
+        assert_eq!(images.len(), 2, "the cap bounds the embedded pictures too");
+        assert_eq!(pictures_total, 5, "the document holds five");
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .expect("the artifact dir")
+                .count(),
+            2,
+            "the pictures the cap held back are never extracted and written"
+        );
+        assert_eq!(
+            notes,
+            ["2 of 5 pictures delivered; the 2-picture limit left the rest out"]
+        );
+    }
+
+    /// `both` over a range longer than the cap says what it left out, exactly as the document's
+    /// own answer and a pictures-only reading do: six page rasters fill the cap and the remaining
+    /// pages are named, not silently dropped.
+    #[test]
+    fn a_both_reading_reports_the_pages_the_cap_held_back() {
+        let pages: Vec<(&str, &[u8])> = (0..8)
+            .map(|_| (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f" as &[u8]))
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outcome = convert_document(
+            &multi_page_pdf(&pages),
+            "scan.pdf",
+            dir.path(),
+            &Request {
+                wanted: Wanted::Both,
+                range: UnitRange {
+                    start: Some(1),
+                    limit: None,
+                },
+                picture_cap: Some(6),
+            },
+        );
+        let DocOutcome::Text {
+            images,
+            pictures_total,
+            notes,
+            ..
+        } = outcome
+        else {
+            panic!("expected a Text outcome for a both reading");
+        };
+        assert_eq!(images.len(), 6, "only what can be attached is drawn");
+        assert_eq!(pictures_total, 8);
+        assert_eq!(
+            notes,
+            [
+                "6 of 8 pictures delivered; the 6-picture limit left the rest out",
+                "pages 1-8 of 8"
+            ]
+        );
+    }
+
+    /// A range that selects nothing says so against the document's own page count, and delivers
+    /// nothing at all.
+    #[test]
+    fn a_range_past_the_last_page_selects_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bytes = multi_page_pdf(&[
+            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
+            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
+        ]);
+        let outcome = convert_document(
+            &bytes,
+            "scan.pdf",
+            dir.path(),
+            &Request {
+                wanted: Wanted::Pictures,
+                range: UnitRange {
+                    start: Some(9),
+                    limit: None,
+                },
+                picture_cap: None,
+            },
+        );
+        let DocOutcome::Text {
+            text,
+            images,
+            pictures_total,
+            notes,
+            ..
+        } = outcome
+        else {
+            panic!("expected a Text outcome for an empty selection");
+        };
+        assert_eq!(text, "");
+        assert!(images.is_empty(), "nothing was selected: {images:?}");
+        assert_eq!(pictures_total, 0);
+        assert_eq!(
+            notes,
+            ["nothing in the range: this document has 2 pages"],
+            "the note names what the caller could ask for"
+        );
+    }
+
+    /// A words reading of a range delivers the selected pages' text and draws nothing: no raster
+    /// is written even for a page that has no text layer at all.
+    #[test]
+    fn a_words_reading_returns_the_selected_pages_text_and_draws_nothing() {
+        let bytes = multi_page_pdf(&[
+            (
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Page one text long enough) Tj ET",
+            ),
+            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
+            (
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Page three text long enough) Tj ET",
+            ),
+        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outcome = convert_document(
+            &bytes,
+            "report.pdf",
+            dir.path(),
+            &Request {
+                wanted: Wanted::Words,
+                range: UnitRange {
+                    start: Some(1),
+                    limit: Some(2),
+                },
+                picture_cap: None,
+            },
+        );
+        let DocOutcome::Text {
+            text,
+            images,
+            pictures_total,
+            page_text,
+            ..
+        } = outcome
+        else {
+            panic!("expected a Text outcome for a words reading");
+        };
+        assert_eq!(text, "Page 1:\nPage one text long enough");
+        assert!(
+            images.is_empty(),
+            "a words reading draws nothing, even a page with no text layer: {images:?}"
+        );
+        assert_eq!(pictures_total, 0);
+        assert!(page_text);
+    }
+
+    /// `both` over a range delivers the pages' text, a raster of every selected page and then the
+    /// embedded pictures of those pages — and, with nothing stated, is the document's own answer.
+    #[test]
+    fn a_both_reading_puts_page_pictures_before_the_embedded_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = ImageXObject::rgb(4, 2, Some("FlateDecode"), flate(&solid_rgb_samples()));
+        let bytes = text_pdf(&[image]);
+        // One page, so `both` with nothing stated is the single page's text and pictures.
+        let outcome = convert_document(
+            &bytes,
+            "scan.pdf",
+            dir.path(),
+            &Request {
+                wanted: Wanted::Both,
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text {
+            text,
+            images,
+            pictures_total,
+            notes,
+            ..
+        } = outcome
+        else {
+            panic!("expected a Text outcome for a both reading");
+        };
+        assert_eq!(text, "Page 1:\nHello PDF text layer");
+        assert_eq!(
+            images,
+            vec![
+                dir.path().join("page_1.jpg"),
+                dir.path().join("page_1_img_0.jpg")
+            ],
+            "the page's own picture comes first, its embedded pictures after it"
+        );
+        assert_eq!(pictures_total, 2);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// The picture cap bounds the document's own answer too: a page that needs a raster is not
+    /// drawn once the cap is reached, and the count of what the document holds still says so.
+    #[test]
+    fn the_picture_cap_stops_the_default_reading_from_drawing() {
+        let bytes = multi_page_pdf(&[
+            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
+            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
+        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outcome = convert_document(
+            &bytes,
+            "scan.pdf",
+            dir.path(),
+            &Request {
+                picture_cap: Some(1),
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text {
+            images,
+            pictures_total,
+            notes,
+            ..
+        } = outcome
+        else {
+            panic!("expected a Text outcome for a capped reading");
+        };
+        assert_eq!(images, vec![dir.path().join("page_1.jpg")]);
+        assert_eq!(pictures_total, 2);
+        assert_eq!(
+            notes,
+            ["1 of 2 pictures delivered; the 1-picture limit left the rest out"]
+        );
+    }
+
+    /// Word and the legacy families print no unit a range could select, and none of them can be
+    /// drawn: each answer says so without pretending the request was met.
+    #[test]
+    fn word_and_legacy_documents_refuse_a_range_and_cannot_be_drawn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bytes = doc_fixture("Hello legacy doc", &[], false);
+        assert!(
+            matches!(
+                convert_document(
+                    &bytes,
+                    "words.doc",
+                    dir.path(),
+                    &Request {
+                        range: UnitRange {
+                            start: Some(1),
+                            limit: None,
+                        },
+                        ..Request::default()
+                    }
+                ),
+                DocOutcome::Refused { reason } if reason.starts_with("cannot be paged yet")
+            ),
+            "a legacy document has no unit to select"
+        );
+        assert!(
+            matches!(
+                convert_document(
+                    &bytes,
+                    "words.doc",
+                    dir.path(),
+                    &Request {
+                        wanted: Wanted::Pictures,
+                        ..Request::default()
+                    }
+                ),
+                DocOutcome::Text { text, images, notes, page_text, .. }
+                    if text.is_empty()
+                        && images.is_empty()
+                        && notes == [CANNOT_BE_DRAWN]
+                        && !page_text
+            ),
+            "a legacy document cannot be drawn"
+        );
+        assert_eq!(
+            CANNOT_BE_DRAWN,
+            "cannot be drawn as a picture yet — this document engine does not render Word, Excel or PowerPoint pages"
         );
     }
 
@@ -2159,6 +3317,7 @@ mod tests {
             b"%PDF-1.7\nthis is not a PDF body at all",
             "x.pdf",
             dir.path(),
+            &Request::default(),
         );
         assert!(
             matches!(outcome, DocOutcome::Unreadable { reason } if reason == "could not be parsed")
@@ -2178,7 +3337,12 @@ mod tests {
     /// Convert a text-layer page carrying `image` and decode the one image file the page wrote.
     fn decode_written_embedded_image(image: ImageXObject) -> image::RgbImage {
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&text_pdf(&[image]), "scan.pdf", dir.path());
+        let outcome = convert_document(
+            &text_pdf(&[image]),
+            "scan.pdf",
+            dir.path(),
+            &Request::default(),
+        );
         let DocOutcome::Text { images, notes, .. } = outcome else {
             panic!("expected Text outcome for a text-layer PDF");
         };
@@ -2245,7 +3409,12 @@ mod tests {
             ];
 
             let dir = tempfile::tempdir().expect("tempdir");
-            let outcome = convert_document(&assemble_pdf(&objects), "scan.pdf", dir.path());
+            let outcome = convert_document(
+                &assemble_pdf(&objects),
+                "scan.pdf",
+                dir.path(),
+                &Request::default(),
+            );
             let DocOutcome::Text { images, notes, .. } = outcome else {
                 panic!("{label}: expected Text outcome for a text-layer PDF");
             };
@@ -2280,7 +3449,12 @@ mod tests {
             .into_bytes(),
         ];
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&assemble_pdf(&objects), "scan.pdf", dir.path());
+        let outcome = convert_document(
+            &assemble_pdf(&objects),
+            "scan.pdf",
+            dir.path(),
+            &Request::default(),
+        );
         let DocOutcome::Text { images, notes, .. } = outcome else {
             panic!("expected Text outcome for a text-layer PDF");
         };
@@ -2312,7 +3486,12 @@ mod tests {
         // JPEG 2000 bytes this module's decoder rejects outright.
         let image = ImageXObject::rgb(2, 2, Some("JPXDecode"), b"RGBRGB12".to_vec());
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&text_pdf(&[image]), "scan.pdf", dir.path());
+        let outcome = convert_document(
+            &text_pdf(&[image]),
+            "scan.pdf",
+            dir.path(),
+            &Request::default(),
+        );
         let DocOutcome::Text { images, notes, .. } = outcome else {
             panic!("expected Text outcome for a text-layer PDF");
         };
@@ -2332,7 +3511,12 @@ mod tests {
     fn pdf_notes_a_declared_geometry_over_the_raster_envelope() {
         let image = ImageXObject::rgb(20_000, 20_000, None, Vec::new());
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&text_pdf(&[image]), "scan.pdf", dir.path());
+        let outcome = convert_document(
+            &text_pdf(&[image]),
+            "scan.pdf",
+            dir.path(),
+            &Request::default(),
+        );
         let DocOutcome::Text { images, notes, .. } = outcome else {
             panic!("expected Text outcome for a text-layer PDF");
         };
@@ -2356,7 +3540,12 @@ mod tests {
             .expect("encode the source JPEG");
         let image = ImageXObject::rgb(4, 2, Some("DCTDecode"), jpeg.clone());
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&text_pdf(&[image]), "scan.pdf", dir.path());
+        let outcome = convert_document(
+            &text_pdf(&[image]),
+            "scan.pdf",
+            dir.path(),
+            &Request::default(),
+        );
         let DocOutcome::Text { images, notes, .. } = outcome else {
             panic!("expected Text outcome for a text-layer PDF");
         };
@@ -2381,7 +3570,12 @@ mod tests {
             data: [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3].repeat(4),
         };
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&text_pdf(&[image]), "scan.pdf", dir.path());
+        let outcome = convert_document(
+            &text_pdf(&[image]),
+            "scan.pdf",
+            dir.path(),
+            &Request::default(),
+        );
         let DocOutcome::Text { images, notes, .. } = outcome else {
             panic!("expected Text outcome for a text-layer PDF");
         };
@@ -2425,7 +3619,7 @@ mod tests {
             (SMALL_PAGE, PAGE_THAT_FAILS_MIDWAY),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "report.pdf", dir.path());
+        let outcome = convert_document(&bytes, "report.pdf", dir.path(), &Request::default());
         let DocOutcome::Text {
             text,
             images,
@@ -2474,7 +3668,7 @@ mod tests {
         // delivered text is not a loss — the flag must clear.
         let bytes = pdf_with_all_pages_failing_midway();
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "report.pdf", dir.path());
+        let outcome = convert_document(&bytes, "report.pdf", dir.path(), &Request::default());
         let DocOutcome::Text {
             text,
             images,
@@ -2514,7 +3708,7 @@ mod tests {
         // find a page (hayro's structure scan still finds the one the document has).
         bytes.insert(b"%PDF-1.4\n".len(), b' ');
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "report.pdf", dir.path());
+        let outcome = convert_document(&bytes, "report.pdf", dir.path(), &Request::default());
         let DocOutcome::Text {
             text,
             images,
@@ -2543,7 +3737,7 @@ mod tests {
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "scan.pdf", dir.path());
+        let outcome = convert_document(&bytes, "scan.pdf", dir.path(), &Request::default());
         let DocOutcome::Text {
             text,
             images,
@@ -2621,7 +3815,7 @@ mod tests {
             "the fixture must set the hidden word inside the page but outside the crop"
         );
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "cropped.pdf", dir.path());
+        let outcome = convert_document(&bytes, "cropped.pdf", dir.path(), &Request::default());
         let DocOutcome::Text { text, notes, .. } = outcome else {
             panic!("expected Text outcome for a PDF with cropped pages");
         };
@@ -2657,7 +3851,7 @@ mod tests {
             "/MediaBox [0 0 612 792]",
             b"0.1 0.5 0.9 rg 0 0 612 792 re f",
         )]);
-        let outcome = convert_document(&bytes, "scan.pdf", &blocked);
+        let outcome = convert_document(&bytes, "scan.pdf", &blocked, &Request::default());
         let DocOutcome::Text {
             images, unshown, ..
         } = outcome
@@ -2724,7 +3918,12 @@ mod tests {
     #[test]
     fn pdf_page_without_text_layer_is_rasterized() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&image_only_pdf(), "scan.pdf", dir.path());
+        let outcome = convert_document(
+            &image_only_pdf(),
+            "scan.pdf",
+            dir.path(),
+            &Request::default(),
+        );
         let DocOutcome::Text {
             text,
             images,
@@ -2767,7 +3966,7 @@ mod tests {
             &format!(" /AcroForm {acroform}"),
         );
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "scan.pdf", dir.path());
+        let outcome = convert_document(&bytes, "scan.pdf", dir.path(), &Request::default());
         let DocOutcome::Text {
             text,
             images,
@@ -2820,7 +4019,7 @@ mod tests {
             &format!(" /Info {info}"),
         );
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "described.pdf", dir.path());
+        let outcome = convert_document(&bytes, "described.pdf", dir.path(), &Request::default());
         let DocOutcome::Text { text, notes, .. } = outcome else {
             panic!("expected Text outcome for a described PDF");
         };

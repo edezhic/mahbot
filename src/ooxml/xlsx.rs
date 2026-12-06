@@ -27,7 +27,9 @@ use super::{
     part_text, read_relationships, read_zip_entry, rel_id, relationship_targets, rels_part_of,
     resolve_part, scan_elements, unopened_parts, unreadable, write_media_parts,
 };
-use crate::document::{DocOutcome, SkippedImages, ensure_out_dir};
+use crate::document::{
+    DocOutcome, SkippedImages, UnitRange, Units, nothing_in_range_note, range_note,
+};
 use crate::reader_output::{
     CHART_SHEET, DOC_LINK, MARK_STORED, NO_VALUES, Unshown, UnshownKind, column_index,
     column_letters, sheet_header, text_block, text_lines,
@@ -75,12 +77,12 @@ const XLSX_CHARTSHEETS_PREFIX: &str = "xl/chartsheets/";
 /// The tail of the relationship kind naming a chart sheet (`…/relationships/chartsheet`).
 const CHART_SHEET_REL: &str = "/chartsheet";
 
-/// Extract sheet text and embedded images from an `.xlsx`/`.xlsm` package: every sheet in
-/// workbook order as `Sheet "<name>":` plus one indented line per valued cell, with hidden
-/// geometry, merged ranges and hyperlinks marked, comments and defined names following, and a
-/// sheet whose part is missing costing only itself and a note.
+/// Extract sheet text and embedded images from an `.xlsx`/`.xlsm` package: every sheet the
+/// `range` selects, in workbook order, as `Sheet "<name>":` plus one indented line per valued
+/// cell, with hidden geometry, merged ranges and hyperlinks marked, comments and defined names
+/// following, and a sheet whose part is missing costing only itself and a note.
 #[must_use]
-pub(crate) fn convert_xlsx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
+pub(crate) fn convert_xlsx(bytes: &[u8], out_dir: Option<&Path>, range: UnitRange) -> DocOutcome {
     let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
         return unreadable(Family::Xlsx);
     };
@@ -92,6 +94,14 @@ pub(crate) fn convert_xlsx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
     else {
         return unreadable(Family::Xlsx);
     };
+    // A workbook's unit is a sheet in the order the reader prints it: hidden and chart sheets
+    // alike, since they are printed too. A range that selects none of them is answered before
+    // anything is read or written.
+    let units = range.resolve(workbook.sheets.len());
+    if units.is_empty() && range.is_stated() {
+        let note = nothing_in_range_note("workbook", workbook.sheets.len(), "sheets");
+        return DocOutcome::nothing_in_range(note);
+    }
     // The relationships are read once: sheet parts, the shared-string table, styles and
     // persons are named by kind, and each sheet then resolves its own comments. An unreadable
     // list leaves every part at its conventional name, which `rels_lost` says once.
@@ -105,8 +115,6 @@ pub(crate) fn convert_xlsx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
         .bytes()
         .map(|xml| shared_strings(&xml));
     let shared = shared.as_deref().unwrap_or_default();
-
-    ensure_out_dir(out_dir);
 
     let mut notes = Vec::new();
     if rels_lost {
@@ -138,6 +146,7 @@ pub(crate) fn convert_xlsx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
     let (mut blocks, lost, chart_sheets, described) = sheet_blocks(
         &mut archive,
         &workbook,
+        units,
         &rels,
         &book,
         &persons,
@@ -146,15 +155,18 @@ pub(crate) fn convert_xlsx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
         &charts,
     );
     // Census after the sheets: a chart sheet draws one of its charts, and a chart printed
-    // where it sits is no longer a loss.
-    unshown.merge(&unopened_parts(
-        &mut archive,
-        XLSX_CHARTS_PREFIX,
-        Some(XLSX_DIAGRAMS_PREFIX),
-        XLSX_EMBEDDINGS_PREFIX,
-        Some(&chart_sheets),
-        &described,
-    ));
+    // where it sits is no longer a loss. A narrowed reading does not claim the sheets it did not
+    // select, so their charts and objects are not reported as losses.
+    if units.len == workbook.sheets.len() {
+        unshown.merge(&unopened_parts(
+            &mut archive,
+            XLSX_CHARTS_PREFIX,
+            Some(XLSX_DIAGRAMS_PREFIX),
+            XLSX_EMBEDDINGS_PREFIX,
+            Some(&chart_sheets),
+            &described,
+        ));
+    }
     // Defined names are workbook-level: they follow every sheet, never repeated into one.
     if !workbook.defined_names.is_empty() {
         blocks.push(text_lines(
@@ -170,17 +182,28 @@ pub(crate) fn convert_xlsx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
         ));
     }
     notes.extend(skipped.notes());
+    // A stated range says which sheets the reading covers, by the number and the name each is
+    // printed under.
+    if range.is_stated() && !units.is_empty() {
+        let names: Vec<String> = workbook.sheets[units.indices()]
+            .iter()
+            .map(|sheet| sheet.name.clone())
+            .collect();
+        notes.push(range_note(units, workbook.sheets.len(), "sheets", &names));
+    }
     let text = blocks.join("\n\n").trim_end().to_string();
     DocOutcome::text(text, images, notes, unshown)
 }
 
-/// Walk every sheet the workbook declares, in workbook order: their blocks, the shared-string
-/// cells they lose between them, the chart parts the chart sheets draw — excluded from the
-/// caller's census so no chart is named twice — and those printed where they sit.
+/// Walk every sheet the workbook declares that `units` selects, in workbook order: their blocks,
+/// the shared-string cells they lose between them, the chart parts the chart sheets draw —
+/// excluded from the caller's census so no chart is named twice — and those printed where they
+/// sit.
 #[expect(clippy::too_many_arguments)] // one parameter per part the walk threads through
 fn sheet_blocks<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     workbook: &Workbook,
+    units: Units,
     rels: &[Relationship],
     book: &Book<'_>,
     persons: &HashMap<String, String>,
@@ -192,7 +215,11 @@ fn sheet_blocks<R: Read + Seek>(
     let mut lost = 0usize;
     let mut chart_sheets: HashSet<String> = HashSet::new();
     let mut described = HashSet::new();
+    let selected = units.indices();
     for (index, entry) in workbook.sheets.iter().enumerate() {
+        if !selected.contains(&index) {
+            continue;
+        }
         let name = entry.name.as_str();
         let (part, chart_sheet) = resolve_sheet(rels, entry, index);
         // The sheet's own relationships name its comments and hyperlink targets, the latter
@@ -2224,6 +2251,50 @@ mod tests {
 
     const SHEET_WITH_CELLS: &[u8] = br#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c></row><row r="2"><c r="A2"><f>SUM(B1:B2)</f></c><c r="B2" t="b"><v>1</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>inline</t></is></c><c><v>7</v></c><c t="str"><f>B1&amp;1</f><v>jog</v></c></row><row r="4"><c r="A4" t="s"><v>1</v></c></row><row r="5"><c r="A5" t="s"><v>2</v></c><c r="B5" t="inlineStr"><is><t>&#1054;&#1090;&#1095;&#1105;&#1090;</t></is></c></row></sheetData></worksheet>"#;
 
+    /// A workbook's unit is a sheet in the order the reader prints it: a range delivers exactly
+    /// those sheets under their own names, and one that selects nothing says so against the
+    /// workbook's own sheet count.
+    #[test]
+    fn xlsx_reads_the_sheets_a_range_selects() {
+        let bytes = zip_fixture(&[
+            ("xl/workbook.xml", WORKBOOK),
+            ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS),
+            ("xl/sharedStrings.xml", SHARED_STRINGS),
+            ("xl/worksheets/sheet1.xml", SHEET_WITH_CELLS),
+            (
+                "xl/worksheets/sheet2.xml",
+                b"<worksheet><sheetData/></worksheet>",
+            ),
+        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let DocOutcome::Text { text, .. } = convert_xlsx(
+            &bytes,
+            Some(dir.path()),
+            UnitRange {
+                start: Some(2),
+                limit: None,
+            },
+        ) else {
+            panic!("expected Text outcome for a well-formed xlsx");
+        };
+        assert_eq!(
+            text, "Sheet \"More\": (no values)",
+            "the second sheet keeps its own number and name"
+        );
+        let DocOutcome::Text { text, notes, .. } = convert_xlsx(
+            &bytes,
+            Some(dir.path()),
+            UnitRange {
+                start: Some(9),
+                limit: None,
+            },
+        ) else {
+            panic!("expected Text outcome for an empty selection");
+        };
+        assert_eq!(text, "");
+        assert_eq!(notes, ["nothing in the range: this workbook has 2 sheets"]);
+    }
+
     #[test]
     fn xlsx_reads_cells_in_workbook_order() {
         let bytes = zip_fixture(&[
@@ -2242,7 +2313,7 @@ mod tests {
             images,
             notes,
             ..
-        } = convert_xlsx(&bytes, dir.path())
+        } = convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
         else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
@@ -2259,6 +2330,7 @@ mod tests {
     /// cut relationships part the parts it would have named — each loss said, never passed off as
     /// a shorter workbook.
     #[test]
+    #[expect(clippy::too_many_lines)] // one case per part the package can leave out
     fn xlsx_reads_parts_the_package_left_missing_or_cut() {
         let data: &[u8] =
             br#"<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#;
@@ -2354,7 +2426,9 @@ mod tests {
         for (label, parts, expected_text, expected_notes) in cases {
             let bytes = zip_fixture(&parts);
             let dir = tempfile::tempdir().expect("tempdir");
-            let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+            let DocOutcome::Text { text, notes, .. } =
+                convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+            else {
                 panic!("expected Text outcome for a readable workbook: {label}");
             };
             assert_eq!(text, expected_text, "{label}");
@@ -2381,7 +2455,9 @@ mod tests {
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, .. } = convert_xlsx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, .. } =
+            convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
         assert_eq!(text, "Sheet \"S\":\n  A1: 2 (=B1*2)\n  A2: 4 (=B1*2)");
@@ -2464,7 +2540,7 @@ mod tests {
                 notes,
                 unshown,
                 ..
-            } = convert_xlsx(&bytes, dir.path())
+            } = convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
             else {
                 panic!("expected Text outcome for a well-formed xlsx: {label}");
             };
@@ -2605,7 +2681,9 @@ mod tests {
         for (label, parts, expected_text, expected_notes) in cases {
             let bytes = zip_fixture(&parts);
             let dir = tempfile::tempdir().expect("tempdir");
-            let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+            let DocOutcome::Text { text, notes, .. } =
+                convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+            else {
                 panic!("expected Text outcome for a readable workbook: {label}");
             };
             assert_eq!(text, expected_text, "{label}");
@@ -2637,7 +2715,9 @@ mod tests {
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, notes, .. } =
+            convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
         assert_eq!(
@@ -2668,7 +2748,9 @@ mod tests {
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, .. } = convert_xlsx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, .. } =
+            convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
         assert_eq!(text, "Sheet \"Data\":\n  A1: 1904-01-01");
@@ -2715,7 +2797,9 @@ mod tests {
                 ("xl/worksheets/sheet1.xml", sheet),
             ]);
             let dir = tempfile::tempdir().expect("tempdir");
-            let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+            let DocOutcome::Text { text, notes, .. } =
+                convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+            else {
                 panic!("expected Text outcome for a well-formed xlsx: {label}");
             };
             assert_eq!(text, expected_text, "{label}");
@@ -2820,7 +2904,7 @@ mod tests {
                 ("xl/comments1.xml", comments),
             ]);
             let dir = tempfile::tempdir().expect("tempdir");
-            let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+            let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, Some(dir.path()), UnitRange::default()) else {
                 panic!("expected Text outcome for a readable workbook: {label}");
             };
             assert_eq!(text, expected_text, "{label}");
@@ -2856,7 +2940,9 @@ mod tests {
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, .. } = convert_xlsx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, .. } =
+            convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
         assert_eq!(
@@ -2886,7 +2972,9 @@ mod tests {
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, notes, .. } =
+            convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
         assert_eq!(text, "Sheet \"Data\":\n  (hidden columns: C)\n  A1: 1");
@@ -2936,7 +3024,9 @@ mod tests {
                 ("xl/worksheets/sheet1.xml", sheet),
             ]);
             let dir = tempfile::tempdir().expect("tempdir");
-            let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+            let DocOutcome::Text { text, notes, .. } =
+                convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+            else {
                 panic!("expected Text outcome for a well-formed xlsx: {label}");
             };
             assert_eq!(text, expected_text, "{label}");
@@ -2972,7 +3062,9 @@ mod tests {
             ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, notes, .. } =
+            convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
         // The cells before the budget still carry their mark.
@@ -3031,7 +3123,9 @@ a reply</text></comment><comment ref="A2" authorId="0"><text>legacy two</text></
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, notes, .. } =
+            convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
         assert_eq!(
@@ -3070,7 +3164,9 @@ a reply</text></comment><comment ref="A2" authorId="0"><text>legacy two</text></
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, notes, .. } =
+            convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
         // A caption is named in front of the target where it is not what the cell's
@@ -3150,7 +3246,9 @@ two</t></is></c><c r="C1" t="inlineStr"><is><t>cr&#13;&#10;lf</t></is></c><c r="
         for (label, parts, expected_text) in cases {
             let bytes = zip_fixture(&parts);
             let dir = tempfile::tempdir().expect("tempdir");
-            let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+            let DocOutcome::Text { text, notes, .. } =
+                convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+            else {
                 panic!("expected Text outcome for a well-formed xlsx: {label}");
             };
             assert_eq!(text, expected_text, "{label}");
@@ -3181,7 +3279,9 @@ two</t></is></c><c r="C1" t="inlineStr"><is><t>cr&#13;&#10;lf</t></is></c><c r="
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, notes, .. } =
+            convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
         assert_eq!(
@@ -3243,7 +3343,9 @@ two</t></is></c><c r="C1" t="inlineStr"><is><t>cr&#13;&#10;lf</t></is></c><c r="
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, notes, .. } = convert_xlsx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, notes, .. } =
+            convert_xlsx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a well-formed xlsx");
         };
         assert_eq!(

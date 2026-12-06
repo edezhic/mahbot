@@ -14,7 +14,8 @@
 
 use crate::docgen::ppt_marks;
 use crate::document::{
-    DRAWING_EXTENSIONS, DocOutcome, SkipReason, SkippedImages, ensure_out_dir, write_picture,
+    DRAWING_EXTENSIONS, DocOutcome, SkipReason, SkippedImages, UnitRange, ensure_out_dir,
+    nothing_in_range_note, range_note, write_picture,
 };
 use crate::reader_output::{
     Unshown, UnshownKind, slide_comments_header, slide_header, slide_notes_header, text_block,
@@ -112,14 +113,14 @@ pub(crate) fn family_of(path: &Path) -> Option<Family> {
 }
 
 /// Extract slide text, comments, speaker notes and embedded images from a
-/// `.pptx`/`.pptm` package.
+/// `.pptx`/`.pptm` package: every slide the `range` selects, in deck order.
 ///
 /// Comments and replies are read in both encodings a deck carries (legacy ISO 29500
 /// `ppt/comments/comment<N>.xml` and the 2018 threaded one), each author resolved
 /// through the deck's own registry. A slide's layout, master and theme are not read, so a
 /// chart one of them draws is not described where it sits: the report counts it.
 #[must_use]
-pub(crate) fn convert_pptx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
+pub(crate) fn convert_pptx(bytes: &[u8], out_dir: Option<&Path>, range: UnitRange) -> DocOutcome {
     let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
         return unreadable(Family::Pptx);
     };
@@ -127,9 +128,14 @@ pub(crate) fn convert_pptx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
     let Some(parts) = resolve_slide_parts(&mut archive, &presentation_rels) else {
         return unreadable(Family::Pptx);
     };
+    // A deck's unit is a slide in the order the reader prints it, hidden ones included. A range
+    // that selects none of them is answered before anything is read or written.
+    let units = range.resolve(parts.len());
+    if units.is_empty() && range.is_stated() {
+        let note = nothing_in_range_note("presentation", parts.len(), "slides");
+        return DocOutcome::nothing_in_range(note);
+    }
     let authors = read_ppt_authors(&mut archive, &presentation_rels);
-
-    ensure_out_dir(out_dir);
 
     let charts = chart::read_charts(&mut archive, PPT_CHARTS_PREFIX, false);
     let mut notes = Vec::new();
@@ -149,11 +155,11 @@ pub(crate) fn convert_pptx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
     let mut layouts: HashMap<String, HashSet<String>> = HashMap::new();
     let mut diagrams = DiagramCache::default();
     let mut described = HashSet::new();
-    for (index, part) in parts.iter().enumerate() {
+    for index in units.indices() {
         let number = index + 1;
         // A slide the presentation declares but the package does not resolve costs its own
         // number and a note: dropping it would renumber the slides after it.
-        let Some(part) = part.as_deref() else {
+        let Some(part) = parts.get(index).and_then(Option::as_deref) else {
             notes.push(format!("slide {number} could not be read"));
             continue;
         };
@@ -219,15 +225,23 @@ pub(crate) fn convert_pptx(bytes: &[u8], out_dir: &Path) -> DocOutcome {
             _ => {}
         }
     }
-    unshown.merge(&unopened_parts(
-        &mut archive,
-        PPT_CHARTS_PREFIX,
-        None, // a slide's diagrams are read: this arm prints their text
-        PPT_EMBEDDINGS_PREFIX,
-        None, // a PowerPoint package has no chart sheets
-        &described,
-    ));
+    // A narrowed reading does not claim the slides it did not select, so their charts and
+    // objects are not reported as losses.
+    if units.len == parts.len() {
+        unshown.merge(&unopened_parts(
+            &mut archive,
+            PPT_CHARTS_PREFIX,
+            None, // a slide's diagrams are read: this arm prints their text
+            PPT_EMBEDDINGS_PREFIX,
+            None, // a PowerPoint package has no chart sheets
+            &described,
+        ));
+    }
     notes.extend(skipped.notes());
+    // A stated range says which slides the reading covers, by the number each is printed under.
+    if range.is_stated() && !units.is_empty() {
+        notes.push(range_note(units, parts.len(), "slides", &[]));
+    }
     let text = blocks.join("\n\n").trim_end().to_string();
     DocOutcome::text(text, images, notes, unshown)
 }
@@ -1011,13 +1025,19 @@ fn package_media(file_name: &str) -> PackageMedia {
 /// Write every entry under `prefix` that names a raster file into `out_dir`, counting the
 /// rest into `skipped` and non-picture media into `unshown`. A nested path takes a
 /// suffixed output name rather than overwriting its predecessor (only the base name survives).
+/// No `out_dir` — a words-only reading — writes nothing: a picture the answer would discard must
+/// not be extracted or left on disk.
 fn write_media_parts<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     prefix: &str,
-    out_dir: &Path,
+    out_dir: Option<&Path>,
     skipped: &mut SkippedImages,
     unshown: &mut Unshown,
 ) -> Vec<PathBuf> {
+    let Some(out_dir) = out_dir else {
+        return Vec::new();
+    };
+    ensure_out_dir(out_dir);
     let entries: Vec<String> = entry_names(archive)
         // A media part names a file, i.e. carries an extension: directory entries and
         // extension-less names would otherwise be ingested as a nonexistent image.
@@ -1603,7 +1623,7 @@ mod tests {
             notes,
             unshown,
             ..
-        } = convert_pptx(&bytes, dir.path())
+        } = convert_pptx(&bytes, Some(dir.path()), UnitRange::default())
         else {
             panic!("expected Text outcome for a well-formed pptx");
         };
@@ -1645,7 +1665,9 @@ mod tests {
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, notes, .. } = convert_pptx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, notes, .. } =
+            convert_pptx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a readable presentation");
         };
         assert_eq!(
@@ -1683,7 +1705,9 @@ mod tests {
             ),
         ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let DocOutcome::Text { text, .. } = convert_pptx(&bytes, dir.path()) else {
+        let DocOutcome::Text { text, .. } =
+            convert_pptx(&bytes, Some(dir.path()), UnitRange::default())
+        else {
             panic!("expected Text outcome for a readable presentation");
         };
         assert_eq!(
@@ -1691,6 +1715,61 @@ mod tests {
             "Slide 1: (hidden slide)\n  Hidden\n\n\
              Slide 2:\n  Shown\n\n\
              Slide 3: (hidden slide) (no text)"
+        );
+    }
+
+    /// A deck's unit is a slide in the order the reader prints it: a range delivers exactly those
+    /// slides under their own numbers, and one that selects nothing says so against the deck's own
+    /// slide count.
+    #[test]
+    fn pptx_reads_the_slides_a_range_selects() {
+        let bytes = zip_fixture(&[
+            (
+                "ppt/presentation.xml",
+                br#"<p:presentation><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                br#"<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                br"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>First slide text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+            ),
+            (
+                "ppt/slides/slide2.xml",
+                br"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Second slide text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+            ),
+        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let DocOutcome::Text { text, .. } = convert_pptx(
+            &bytes,
+            Some(dir.path()),
+            UnitRange {
+                start: Some(2),
+                limit: None,
+            },
+        ) else {
+            panic!("expected Text outcome for a well-formed pptx");
+        };
+        assert_eq!(
+            text, "Slide 2:\n  Second slide text",
+            "the second slide keeps its own number"
+        );
+        let DocOutcome::Text { text, notes, .. } = convert_pptx(
+            &bytes,
+            Some(dir.path()),
+            UnitRange {
+                start: Some(9),
+                limit: None,
+            },
+        ) else {
+            panic!("expected Text outcome for an empty selection");
+        };
+        assert_eq!(text, "");
+        assert_eq!(
+            notes,
+            ["nothing in the range: this presentation has 2 slides"]
         );
     }
 
@@ -1775,7 +1854,7 @@ mod tests {
             let (expected_text, expected_notes) = expected;
             let bytes = zip_fixture(&fixture);
             let dir = tempfile::tempdir().expect("tempdir");
-            let DocOutcome::Text { text, notes, .. } = convert_pptx(&bytes, dir.path()) else {
+            let DocOutcome::Text { text, notes, .. } = convert_pptx(&bytes, Some(dir.path()), UnitRange::default()) else {
                 panic!("{label}: expected Text outcome for a readable presentation");
             };
             assert_eq!(text, expected_text, "{label}: the slides it could read");
@@ -1870,7 +1949,9 @@ mod tests {
             ),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let DocOutcome::Text { text, notes, .. } = convert_pptx(&fixture, dir.path()) else {
+            let DocOutcome::Text { text, notes, .. } =
+                convert_pptx(&fixture, Some(dir.path()), UnitRange::default())
+            else {
                 panic!("{label}: expected Text outcome for a readable presentation");
             };
             assert_eq!(
@@ -2014,7 +2095,9 @@ mod tests {
             ),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let DocOutcome::Text { text, .. } = convert_pptx(&fixture, dir.path()) else {
+            let DocOutcome::Text { text, .. } =
+                convert_pptx(&fixture, Some(dir.path()), UnitRange::default())
+            else {
                 panic!("{label}: expected Text outcome for a readable presentation");
             };
             assert_eq!(text, expected, "{label}: the title marks printed");
@@ -2111,7 +2194,9 @@ mod tests {
             ),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let DocOutcome::Text { text, .. } = convert_pptx(&fixture, dir.path()) else {
+            let DocOutcome::Text { text, .. } =
+                convert_pptx(&fixture, Some(dir.path()), UnitRange::default())
+            else {
                 panic!("{label}: expected Text outcome for a readable presentation");
             };
             assert_eq!(text, expected, "{label}: the diagram text printed");

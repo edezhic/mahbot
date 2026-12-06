@@ -1,10 +1,10 @@
 # document — reference
 
-`document` is one tool over thirteen actions. Every call names one `action` and that action's own arguments; `file_name` and `metadata` are shared by all of them. Every `path` resolves in your access frame.
+`document` is one tool over fourteen actions. Every call names one `action` and that action's own arguments; `file_name` and `metadata` are shared by all of them. Every `path` resolves in your access frame.
 
 ## Shared arguments
 
-- `action` — one of `create`, `fill_template`, `docx_edit`, `xlsx_edit`, `pptx_edit`, `pdf_merge`, `pdf_split`, `pdf_rotate`, `pdf_crop`, `pdf_resize`, `pdf_text`, `pdf_image`, `pdf_form_fill`.
+- `action` — one of `create`, `fill_template`, `docx_edit`, `xlsx_edit`, `pptx_edit`, `pdf_merge`, `pdf_split`, `pdf_rotate`, `pdf_crop`, `pdf_resize`, `pdf_text`, `pdf_image`, `pdf_form_fill`, `render`.
 - `file_name` — at most 80 characters; the tool appends the extension and makes the name unique.
 - `metadata` — a PDF's own description, taken by every PDF-writing action. Fields: `title`, `author`, `subject`, `keywords` (the single text the file carries), `creator`, `producer`, `created`, `modified`. A field left out stays as the file has it, except an existing `modified`, which advances to the write; an empty string clears a field, and no entry is invented for a file that carries none. A date is `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`, with an optional `Z` or `±HH:MM` offset (no offset means UTC). A file the tool builds names `mahbot` as its producer unless `producer` says otherwise.
 
@@ -141,6 +141,13 @@ What it draws becomes page content rather than an annotation object.
 - `metadata`.
 
 A PDF's form fields are separate from its page content; a placeholder you give no value is left as it was and reported back.
+
+## render
+
+- `path` — an SVG (plain or gzip-compressed), one page of a PDF, an HTML file, or an http(s) address.
+- `page` — the 1-based page, for a PDF of several pages; a one-page PDF needs none, and naming a page for any other input is refused.
+
+The picture is a PNG in `generated/`, its long side at most 2048 px and never enlarged past its own size. An input is at most 10 MB, whatever the tool's other actions take. A drawing and a page reach only the files inside their own folder and below: a stylesheet or an image in a parent folder is not read, and simply does not render. The answer names the picture with `[IMAGE:…]`.
 
 ## Refusals
 

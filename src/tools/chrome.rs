@@ -191,7 +191,9 @@ where
 /// change: the run that opened the session is its only closer.
 pub(crate) const AGENT_TAB_PREFIX: &str = "agent-tab-";
 
-const DEFAULT_TAB: &str = "default";
+/// The tab the chrome tool's own dispatch works in when a call names none: a read of an address
+/// uses it too, so the page a run opened is the page it reads.
+pub(crate) const DEFAULT_TAB: &str = "default";
 
 /// The Issues row an agent step's un-settled tab group is filed under: a named message, because the
 /// Issues view dedupes on `(message, reason)` and a reworded sentence would file the fact twice.
@@ -251,7 +253,13 @@ pub(crate) fn session_namespace(name: &str) -> &str {
 pub(crate) struct ChromeRunSessions {
     /// Namespace of this run (empty for the shared non-agent instance, which passes names through).
     namespace: String,
+    /// Opened by a caller with no run of its own: the tracker stops its sessions and drops their
+    /// records itself, since no run end will.
+    ephemeral: bool,
     names: std::sync::Mutex<BTreeSet<String>>,
+    /// Per-tab locks, shared by every tool of the run: two calls naming the same page — a chrome
+    /// action and an address read, say — serialise on it, whichever instance built them.
+    tab_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl ChromeRunSessions {
@@ -262,7 +270,9 @@ impl ChromeRunSessions {
         super::chrome_release::register_run_namespace(&namespace);
         std::sync::Arc::new(Self {
             namespace,
+            ephemeral: false,
             names: std::sync::Mutex::new(BTreeSet::new()),
+            tab_locks: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -271,17 +281,92 @@ impl ChromeRunSessions {
     }
 
     pub(crate) fn track(&self, name: &str) {
-        self.names.lock().unwrap_poison().insert(name.to_string());
+        let added = self.names.lock().unwrap_poison().insert(name.to_string());
+        if added && self.ephemeral {
+            // Record the session as in flight: the watchdog's stale-session sweep closes any
+            // mahbot-owned session it finds unrecorded, so without this it could cut a read off
+            // mid-page. [`Self::stop_sessions`] forgets the record with the session.
+            let _ = crate::chrome::cli_sessions::note_use(name, false);
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Vec<String> {
         self.names.lock().unwrap_poison().iter().cloned().collect()
+    }
+
+    /// The lock of the logical tab `tab`, created on first use: calls naming the same page
+    /// serialise, different pages run concurrently.
+    fn tab_lock(&self, tab: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.tab_locks
+            .lock()
+            .unwrap_poison()
+            .entry(tab.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Hold the logical tab `tab` for the caller's whole browser operation — a read's text fetch
+    /// and its picture capture alike — so two calls naming one page never interleave.
+    pub(crate) async fn lock(&self, tab: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.tab_lock(tab).lock_owned().await
+    }
+
+    /// The tracker a caller with no run of its own — the command line, an automation check — opens
+    /// its sessions under: an ephemeral namespace, so the product's orphan sweep reclaims it if the
+    /// caller is killed, and [`Self::stop_sessions`] closes it when the caller is done. Each call
+    /// gets its own, so two concurrent address reads never share a page to interleave on.
+    pub(crate) fn ephemeral() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            namespace: format!(
+                "{}read-{:016x}-",
+                crate::chrome::CLI_EPHEMERAL_PREFIX,
+                rand::random::<u64>()
+            ),
+            ephemeral: true,
+            names: std::sync::Mutex::new(BTreeSet::new()),
+            tab_locks: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Stop every session this tracker opened, and drop the records that named it — the tab
+    /// ledger's and the command-line session ledger's, neither of which any run end will clear for
+    /// an ephemeral namespace. The names are taken, so a later [`Drop`] does not stop them twice.
+    pub(crate) async fn stop_sessions(&self) {
+        for name in self.take_names() {
+            let _ = super::chrome_daemon::stop_session_by_name(&name).await;
+            crate::chrome::cli_sessions::forget(&name);
+        }
+        super::chrome_tab_ledger::forget_namespace(&self.namespace);
+    }
+
+    /// The tracked session names, leaving the set empty.
+    fn take_names(&self) -> Vec<String> {
+        let mut names = self.names.lock().unwrap_poison();
+        std::mem::take(&mut *names).into_iter().collect()
     }
 }
 
 impl Drop for ChromeRunSessions {
     fn drop(&mut self) {
         super::chrome_release::unregister_run_namespace(&self.namespace);
+        // An ephemeral tracker has no run end: stop what it opened and drop its records, so a
+        // command line or a check leaves no tab and no ledger entry behind. Best-effort — the
+        // orphan sweep is the net.
+        if self.ephemeral {
+            super::chrome_tab_ledger::forget_namespace(&self.namespace);
+            let names = self.take_names();
+            if names.is_empty() {
+                return;
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    for name in names {
+                        let _ = super::chrome_daemon::stop_session_by_name(&name).await;
+                        crate::chrome::cli_sessions::forget(&name);
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -299,11 +384,9 @@ pub(super) struct ActionOutput<T> {
 /// ([`TAB_ARG`]). Every session is resolved into the run's own namespace (`resolve_session` plus
 /// `ChromeRunSessions`) and handed to that run's release, so concurrent runs can never collide on
 /// or address each other's sessions, while output keeps showing the logical name. Same-tab calls
-/// are serialized by a per-tab lock.
+/// are serialized by the run's per-tab lock, shared by every tool of the run.
 #[derive(Default)]
 pub struct ChromeTool {
-    /// Per-tab locks: different tabs run concurrently without blocking each other.
-    tab_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Path of the most recent `screenshot` action's PNG, read by `image_payload` to attach it.
     /// Guarded by the action being `Screenshot`, so a stale value is never re-attached to a
     /// non-screenshot call.
@@ -338,7 +421,7 @@ impl ChromeTool {
     /// the sanitized tab. A name already carrying this namespace keeps it, but its tail is
     /// sanitized the same way, so an echoed-back name can never double-prefix into a different
     /// session.
-    fn resolve_session(&self, tab: &str) -> String {
+    pub(super) fn resolve_session(&self, tab: &str) -> String {
         if let Some(tail) = tab.strip_prefix(&self.session_prefix) {
             // The tail is sanitized like a fresh name, so the result is always `prefix` + a plain
             // identifier.
@@ -367,14 +450,7 @@ impl ChromeTool {
     }
 
     async fn acquire_tab_lock(&self, tab: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self.tab_locks.lock().unwrap_poison();
-            locks
-                .entry(tab.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        lock.lock_owned().await
+        self.chrome_sessions.tab_lock(tab).lock_owned().await
     }
 
     /// Open a URL, wait for network idle, extract clean visible text via `innerText`. Unlike the
@@ -3088,6 +3164,32 @@ mod tests {
             ChromeTool::normalize_tab(&json!({"tab":"docs","action":{"open":{"url":"x"}}}));
         assert_eq!(tab, "docs");
         assert!(note.is_none());
+    }
+
+    /// A caller with no run opens its sessions under an ephemeral namespace the product sweeps,
+    /// records them so a sweep cannot close one mid-read, and takes them for its own stop; a run's
+    /// tracker leaves its sessions to the run-end release.
+    #[test]
+    fn an_ephemeral_tracker_owns_sweepable_sessions() {
+        let tracker = ChromeRunSessions::ephemeral();
+        assert!(tracker.ephemeral);
+        let session = ChromeTool::new(std::sync::Arc::clone(&tracker)).resolve_session(DEFAULT_TAB);
+        assert!(
+            crate::tools::chrome_daemon::is_mahbot_session_name(&session),
+            "an ephemeral session must be one the orphan sweep reclaims: {session}"
+        );
+        tracker.track(&session);
+        assert!(
+            crate::chrome::cli_sessions::recorded_names().contains(&session),
+            "an ephemeral session is recorded while in use, so a sweep cannot close it mid-read"
+        );
+        assert_eq!(tracker.take_names(), vec![session.clone()]);
+        assert!(
+            tracker.snapshot().is_empty(),
+            "a stopped tracker holds no name"
+        );
+        crate::chrome::cli_sessions::forget(&session);
+        assert!(!ChromeRunSessions::for_run("test-ephemeral").ephemeral);
     }
 
     #[test]
