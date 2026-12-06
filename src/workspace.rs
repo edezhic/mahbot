@@ -1643,7 +1643,7 @@ impl WorkspaceStore {
             .await
     }
 
-    async fn set_context(&self, name: &str, role: &str, content: &str) -> Result<()> {
+    pub(crate) async fn set_context(&self, name: &str, role: &str, content: &str) -> Result<()> {
         let now = db::now();
         self.conn
             .upsert_row(
@@ -1672,7 +1672,7 @@ impl WorkspaceStore {
 
     /// Upsert the general (non-role) workspace context. The partial unique
     /// index guarantees at most one NULL-role row per workspace.
-    async fn set_general_context(&self, name: &str, content: &str) -> Result<()> {
+    pub(crate) async fn set_general_context(&self, name: &str, content: &str) -> Result<()> {
         let now = db::now();
         self.conn
             .upsert_row(

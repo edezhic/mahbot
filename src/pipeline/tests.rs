@@ -4384,7 +4384,7 @@ async fn staffed_role(prompt: &str, tools: &[&str]) -> String {
 }
 
 /// A stage staffed by a custom role runs as that role: its own instructions and tools, under a
-/// launch of its own, while the session keeps the stage it staffs for its context blocks.
+/// launch of its own, while the session stays a staffed stage rather than a branch.
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
@@ -4444,10 +4444,9 @@ async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
         vec!["read", "reference"],
         "the role's own tool set, nothing more"
     );
-    assert_eq!(
-        agent.session.stage,
-        Some(Slot::Reviewer.builtin()),
-        "the session keeps the stage whose context it reads"
+    assert!(
+        agent.session.staffs_stage,
+        "the session is a staffed stage, not a branch"
     );
     crate::agent::message_router::unregister_agent(&agent_id);
 }
@@ -4484,10 +4483,7 @@ async fn a_staffed_stage_holds_the_folder_only_when_its_role_edits() {
             AccountTools::default(),
             Some(crate::agent::RunAs::Staffed(crate::agent::StaffedRun {
                 launch: launch("editor"),
-                stage: crate::agent::StaffedStage {
-                    role: Slot::Reviewer.builtin(),
-                    edits_tree,
-                },
+                edits_tree,
             })),
         )
     };

@@ -392,23 +392,13 @@ fn injected_images_message(
     )))
 }
 
-/// The stage a custom role staffs: the shipped role whose workspace context the run reads, and
-/// whether the role can change the tree. A stage staffed by its shipped role carries no stage —
-/// its [`crate::Role`] already says both.
-#[derive(Clone, Copy)]
-pub(crate) struct StaffedStage {
-    /// The stage's shipped role: what the workspace context block is looked up under.
-    pub role: crate::Role,
-    /// Whether the role can change the tree, so the stage's line follows an editing role.
-    pub edits_tree: bool,
-}
-
-/// A stage-staffed custom role's run: the launch carrying its own instructions and tools, and the
-/// stage whose workspace context the run reads. Both travel together or not at all — a shipped
-/// role runs as itself with neither.
+/// A stage staffed by a custom role: the launch carrying the role's own instructions and tools, and
+/// whether those tools can change the tree — which decides the stage's folder hold, since the
+/// shipped role's line cannot know. A stage staffed by its shipped role carries no run: its
+/// [`crate::Role`] already says everything.
 pub(crate) struct StaffedRun {
     pub launch: crate::Launch,
-    pub stage: StaffedStage,
+    pub edits_tree: bool,
 }
 
 /// Who a run is made as, beyond the role it runs under. The three states are the whole vocabulary,
@@ -416,7 +406,7 @@ pub(crate) struct StaffedRun {
 pub(crate) enum RunAs {
     /// A branch role's launch: its record's tool subset, and no stage.
     Launch(crate::Launch),
-    /// A stage staffed by a custom role: its launch and the stage it staffs.
+    /// A stage staffed by a custom role: its launch and whether its tools edit the tree.
     Staffed(StaffedRun),
 }
 
@@ -527,10 +517,10 @@ impl Agent {
     /// the registry card's grouping key and label are read from it.
     ///
     /// `run` is who the run is made as beyond `role`: a branch role's launch, or a stage's custom
-    /// role — its launch attached to the session so the system prompt is assembled from it, and the
-    /// stage it staffs, which makes the run's prompt the stage's and its folder hold follow the
-    /// role's own tools. `account` gates the built-in tools a guest holds; it is carried on the
-    /// session for the same reason it builds the tools.
+    /// role — its launch attached to the session so the system prompt is assembled from it, and
+    /// whether its own tools edit the tree, which decides the stage's folder hold. `account` gates
+    /// the built-in tools a guest holds; it is carried on the session for the same reason it builds
+    /// the tools.
     #[must_use]
     #[expect(clippy::too_many_arguments)] // one positional arg per construction field; callers use literals
     pub(crate) fn new(
@@ -543,9 +533,11 @@ impl Agent {
         account: AccountTools,
         run: Option<RunAs>,
     ) -> Self {
-        let (launch, staffed) = match run {
+        // Who the run is made as beyond its role: a branch's launch, or a staffed stage's launch
+        // plus whether its own tools edit the tree.
+        let (launch, stage_edits) = match run {
             Some(RunAs::Launch(launch)) => (Some(launch), None),
-            Some(RunAs::Staffed(run)) => (Some(run.launch), Some(run.stage)),
+            Some(RunAs::Staffed(run)) => (Some(run.launch), Some(run.edits_tree)),
             None => (None, None),
         };
         let chrome_sessions = crate::tools::chrome::ChromeRunSessions::for_run(&agent_id);
@@ -561,11 +553,8 @@ impl Agent {
         let parent_key = work.parent();
         let parent_label = work.label().map(str::to_string);
         // The folder's hold: a shipped role follows its own line; a stage staffed by a custom role
-        // answers with that role's own tools, which its stage role cannot know.
-        let edits_tree = staffed.map_or_else(
-            || crate::work_unit::role_edits_tree(role),
-            |stage| stage.edits_tree,
-        );
+        // answers with that role's own tools, which the shipped role cannot know.
+        let edits_tree = stage_edits.unwrap_or_else(|| crate::work_unit::role_edits_tree(role));
         let holds_folder =
             crate::work_unit::holds_folder_for(parent_key.as_ref(), role.as_str(), edits_tree);
         // Registration-time manual-cancel check: a sub-agent of a research run or
@@ -610,7 +599,7 @@ impl Agent {
         // The launch travels with the session: the prompt is assembled from it at the
         // first turn, and the workspace block re-rendered from it later.
         session.launch = launch;
-        session.stage = staffed.map(|stage| stage.role);
+        session.staffs_stage = stage_edits.is_some();
         // The account's facts, so the prompt and the model surfaces are built from the same set
         // the catalogue is.
         session.account = account;

@@ -158,33 +158,32 @@ pub(crate) fn wrap_workspace_context(content: &str) -> String {
     format!("\n<workspace-context>\n{trimmed}\n</workspace-context>\n")
 }
 
-/// The general (non-role) workspace context block for non-agent LLM calls. Uses the stored
-/// general context row (role = NULL) when discovery produced one, else the file-derived
-/// builder minus the personal memory (a non-agent call is nobody's Assistant session). Stable
-/// per workspace; empty when no source has content.
-async fn build_general_workspace_context(ws: &crate::Workspace) -> String {
-    // Degrade to the file-derived fallback when the store is uninitialized (early tests) —
-    // never panic on a missing global.
+/// The general (non-role) workspace summary, when discovery produced one: the text a single
+/// non-agent model call and a custom role's session both read. A blank row counts as absent.
+pub(crate) async fn stored_general_context(ws: &crate::Workspace) -> Option<String> {
+    // Degrade to `None` when the store is uninitialized (early tests) — never panic on a missing
+    // global.
     let stored = match crate::workspace::WORKSPACES.get() {
         Some(store) => store.get_general_context(&ws.name).await.ok().flatten(),
         None => None,
     };
-    let content = match stored {
-        Some(ctx) => ctx,
-        None => build_workspace_context(ws.as_path(), false).await,
-    };
-    wrap_workspace_context(&content)
+    stored.filter(|ctx| !ctx.trim().is_empty())
 }
 
-/// Prepend the general workspace context to `messages` as the leading system message when a
-/// stored or file-derived context exists. No-op otherwise.
+/// Prepend the general workspace context to `messages` as the leading system message: the stored
+/// general summary when discovery produced one, else the file-derived builder minus the personal
+/// memory (a non-agent call is nobody's Assistant session). No-op when neither source has content.
 pub(crate) async fn prepend_general_context(
     messages: &mut Vec<crate::ChatMessage>,
     ws: &crate::Workspace,
 ) {
-    let context = build_general_workspace_context(ws).await;
-    if !context.is_empty() {
-        messages.insert(0, crate::ChatMessage::system(&context));
+    let text = match stored_general_context(ws).await {
+        Some(summary) => summary,
+        None => build_workspace_context(ws.as_path(), false).await,
+    };
+    let block = wrap_workspace_context(&text);
+    if !block.is_empty() {
+        messages.insert(0, crate::ChatMessage::system(&block));
     }
 }
 

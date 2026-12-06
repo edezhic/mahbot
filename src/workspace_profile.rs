@@ -842,9 +842,9 @@ impl Staffed {
             StaffedKind::Builtin | StaffedKind::Custom(_) => None,
         }
     }
-    /// The launch and the stage a run of this role needs, addressed at `agent_id`: a shipped role
-    /// runs as itself with neither, while a custom role's launch carries its own instructions and
-    /// tools and its stage carries the shipped role whose workspace context the run reads.
+    /// The run a custom role's stage needs, addressed at `agent_id`: the launch carrying its own
+    /// instructions and tools, and whether those tools edit the tree. A shipped role runs as itself
+    /// with neither.
     #[must_use]
     pub(crate) fn run_as(&self, agent_id: &str) -> Option<crate::agent::StaffedRun> {
         let StaffedKind::Custom(role) = &self.kind else {
@@ -862,10 +862,7 @@ impl Staffed {
                 chain: None,
                 extract: None,
             },
-            stage: crate::agent::StaffedStage {
-                role: self.role,
-                edits_tree: self.edits_tree(),
-            },
+            edits_tree: self.edits_tree(),
         })
     }
 
@@ -1292,8 +1289,7 @@ mod tests {
             .expect("a custom role runs under its own launch");
         assert_eq!(run.launch.role, crate::Role::Custom);
         assert_eq!(run.launch.prompt, "your own instructions");
-        assert_eq!(run.stage.role, crate::Role::Engineer);
-        assert!(run.stage.edits_tree);
+        assert!(run.edits_tree);
 
         let reader = Staffed::custom(Slot::Reviewer, custom("reader", &["read", "search"]));
         assert!(!reader.edits_tree());

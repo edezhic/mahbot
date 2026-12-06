@@ -58,10 +58,9 @@ pub(crate) struct Session {
     /// branch address, or a worker branch's address. `Some` for a branch session, `None` for
     /// built-in roles.
     pub(crate) launch: Option<crate::Launch>,
-    /// The stage a custom role staffs, as the shipped role whose context blocks the session reads;
-    /// `None` for every other run. A staffed stage is a stage, not a branch: it keeps the stage's
-    /// context and records no branch metadata.
-    pub(crate) stage: Option<Role>,
+    /// Whether this run staffs a pipeline stage: a stage is not a branch, so it records no branch
+    /// metadata, and it is the one custom-role run that carries a workspace context.
+    pub(crate) staffs_stage: bool,
     /// The account this run acts for — its admin flag and grant list, which decide the gated
     /// built-in tools and the model surfaces. Set by [`crate::Agent::new`]; the default (a guest
     /// with nothing granted) for every run that is not an Assistant.
@@ -301,7 +300,7 @@ impl Session {
                     &self.account,
                     user_name,
                     self.launch.as_ref(),
-                    self.stage,
+                    self.staffs_stage,
                 )
                 .await;
                 msgs.push(crate::session::user_msg_with_ts(&content, round_ts));
@@ -400,7 +399,7 @@ impl Session {
         // parsing the agent ID. Outside the first-turn branch, so one failed first-turn write cannot
         // leave the branch permanently unrecorded. A stage staffed by a custom role carries a launch
         // too, but it is a stage: it is not a branch and records nothing here.
-        if self.stage.is_none()
+        if !self.staffs_stage
             && let Some(launch) = &self.launch
             && let Err(e) = crate::session::store()
                 .set_branch(
@@ -459,7 +458,7 @@ impl Session {
             &self.account,
             user_name,
             self.launch.as_ref(),
-            self.stage,
+            self.staffs_stage,
         )
         .await;
         let fresh_len = fresh.len();
@@ -771,7 +770,7 @@ impl Session {
             &self.account,
             user_name,
             self.launch.as_ref(),
-            self.stage,
+            self.staffs_stage,
         )
         .await;
         // The leading context block is exactly `compacted` here; a launch session records its
@@ -868,8 +867,8 @@ impl Session {
     /// Message order, which the cached prefix depends on: the role's opening ([`role_opening`] —
     /// the shared identity sentence plus the role description), the universal rules
     /// ([`rule_blocks`]), onboarding guide (the admin's Assistant while onboarding), active-models
-    /// opts (Assistant, holding only the models the account has a tool for), then the stage tail
-    /// ([`Self::stage_tail`]): workspace boilerplate
+    /// opts (Assistant, holding only the models the account has a tool for), then the workspace tail
+    /// ([`Self::workspace_tail`]): workspace boilerplate
     /// (`<workspace-context>` carries `MEMORY.md` only for the account's own Assistant), skills,
     /// automations, personal files, workspaces, custom tools, custom roles, board context (Manager),
     /// ticket block.
@@ -884,10 +883,10 @@ impl Session {
     /// role whose record names custom-tool scripts then reads the same `<custom-tools>` catalogue
     /// block the admin's Assistant gets, filtered to its own scripts. Every other built-in-role
     /// block is deliberately absent, because the administrator's own words are the whole
-    /// definition — unless the role staffs a pipeline stage (`stage`), which keeps that stage's
-    /// own tail: a stage is still a stage, whoever runs it. The catalogue block is built with the
-    /// prompt, so an edited tool list shows from the next session — the accepted staleness of the
-    /// whole block.
+    /// definition — unless the role staffs a pipeline stage (`staffs_stage`), which gives it the
+    /// shared workspace tail: a stage is still a stage, whoever runs it. The catalogue block is
+    /// built with the prompt, so an edited tool list shows from the next session — the accepted
+    /// staleness of the whole block.
     async fn build_context_messages(
         ws: &Workspace,
         role: &Role,
@@ -895,7 +894,7 @@ impl Session {
         account: &AccountTools,
         user_name: &str,
         launch: Option<&crate::Launch>,
-        stage: Option<Role>,
+        staffs_stage: bool,
     ) -> (Vec<ChatMessage>, ModelSnapshot) {
         let is_admin = account.is_admin();
         // A `Role::Custom` session ALWAYS opens with the custom prompt. A launch without one (a
@@ -922,10 +921,11 @@ impl Session {
                     crate::tools::custom::role_context_block(&scripts).await,
                 ));
             }
-            // A custom role staffing a stage keeps that stage's own context: the workspace block
-            // is looked up under the stage, so the role sees the stage's notes, skills and ticket.
-            if let Some(stage) = stage {
-                msgs.extend(Self::stage_tail(ws, role, stage, user_name, account, work).await);
+            // A custom role staffing a stage keeps the stage's tail — its notes, skills and ticket —
+            // but the workspace context in it is the general summary: a custom role has no
+            // discovered context of its own.
+            if staffs_stage {
+                msgs.extend(Self::workspace_tail(ws, role, user_name, account, work).await);
             }
             return (msgs, ModelSnapshot::default());
         }
@@ -964,27 +964,26 @@ impl Session {
             snapshot = rendered;
         }
 
-        msgs.extend(Self::stage_tail(ws, role, *role, user_name, account, work).await);
+        msgs.extend(Self::workspace_tail(ws, role, user_name, account, work).await);
         (msgs, snapshot)
     }
 
-    /// The tail every stage shares, whoever staffs it: the workspace boilerplate, the skills, the
-    /// Assistant's own snapshots (never for a custom role), the board context (the Manager's) and
-    /// the work unit's `<current-ticket>` block. `role` decides the blocks that belong to one role;
-    /// `stage` is the shipped role whose workspace context and board block are read, so a stage
-    /// staffed by a custom role still sees the stage's own context.
-    async fn stage_tail(
+    /// The tail every session shares, whoever runs it: the workspace boilerplate carrying the
+    /// working role's workspace context, the skills, the Assistant's own snapshots (never for a
+    /// custom role), the board context (the Manager's) and the work unit's `<current-ticket>` block.
+    /// `role` decides every block that belongs to one role — including which workspace summary the
+    /// boilerplate carries.
+    async fn workspace_tail(
         ws: &Workspace,
         role: &Role,
-        stage: Role,
         user_name: &str,
         account: &AccountTools,
         work: &crate::work_unit::WorkUnit,
     ) -> Vec<ChatMessage> {
         let is_admin = account.is_admin();
         let (stored_context, board_context) = tokio::join!(
-            lookup_workspace_context(ws, &stage),
-            build_board_context(ws, &stage),
+            lookup_workspace_context(ws, role),
+            build_board_context(ws, role),
         );
 
         let workspace_context = if let Some(ctx) = stored_context.as_deref() {
@@ -1493,9 +1492,17 @@ async fn fetch_personal_files(user_name: &str) -> Option<String> {
     .flatten()
 }
 
+/// The discovered workspace summary the working role reads: its own, or — a custom role has no
+/// discovered context of its own — the general summary a single non-agent model call receives.
+/// `None` when no summary exists, so the caller falls back to the file-derived context.
 async fn lookup_workspace_context(ws: &Workspace, role: &Role) -> Option<String> {
-    let workspaces = crate::workspace::store();
-    workspaces.get_context(&ws.name, role.as_str()).await.ok()?
+    if matches!(role, Role::Custom) {
+        return crate::prompt::stored_general_context(ws).await;
+    }
+    crate::workspace::store()
+        .get_context(&ws.name, role.as_str())
+        .await
+        .ok()?
 }
 
 #[cfg(test)]
@@ -2248,7 +2255,7 @@ mod tests {
             &AccountTools::default(),
             "admin",
             Some(&launch),
-            None,
+            false,
         )
         .await;
 
@@ -2270,12 +2277,22 @@ mod tests {
         );
     }
 
-    /// A custom role that staffs a pipeline stage keeps that stage's own context: the workspace
-    /// boilerplate (looked up under the stage) and the ticket block, after the role's own block.
+    /// A custom role that staffs a pipeline stage keeps the stage's tail — the workspace boilerplate
+    /// and the ticket block, after the role's own text — while its workspace context is the general
+    /// summary, the one a single non-agent model call receives, never the stage's own.
     #[tokio::test]
-    async fn a_staffed_custom_role_reads_the_stages_workspace_and_ticket() {
+    async fn a_staffed_custom_role_reads_the_general_workspace_context() {
         crate::util::test::init_test_stores().await;
-        let ws = crate::workspace::test_ws_named("/data/proj", "/data/proj");
+        let ws = crate::util::test::create_test_workspace("/data/proj", "staffed_general_ws").await;
+        let store = crate::workspace::store();
+        store
+            .set_general_context(&ws.name, "GENERAL-SUMMARY")
+            .await
+            .expect("seed the general summary");
+        store
+            .set_context(&ws.name, crate::Role::Analyst.as_str(), "ANALYST-SUMMARY")
+            .await
+            .expect("seed the stage's own summary");
         let launch = crate::Launch {
             role: crate::Role::Custom,
             name: "briefer".to_string(),
@@ -2302,7 +2319,7 @@ mod tests {
             &AccountTools::default(),
             "admin",
             Some(&launch),
-            Some(crate::Role::Analyst),
+            true,
         )
         .await;
 
@@ -2317,8 +2334,201 @@ mod tests {
             "the stage's workspace boilerplate is rendered: {body}"
         );
         assert!(
+            body.contains("GENERAL-SUMMARY"),
+            "the workspace context is the general summary: {body}"
+        );
+        assert!(
+            !body.contains("ANALYST-SUMMARY"),
+            "the stage's own summary is not the custom role's context: {body}"
+        );
+        assert!(
             body.contains("<current-ticket>") && body.contains("staffed_ticket"),
             "the stage's ticket block is rendered: {body}"
+        );
+        assert!(
+            body.contains(&load_prompt("context/version_control.md")),
+            "the rest of the stage is unchanged"
+        );
+    }
+
+    /// The workspace context a session receives follows the role that works, never the stage it
+    /// occupies: every shipped role reads its own discovered summary, a custom role — which has no
+    /// discovered context of its own — reads the general summary a single model call receives in
+    /// whichever stage it staffs, and a custom role outside a stage carries no context block at all.
+    #[tokio::test]
+    async fn the_working_role_chooses_the_workspace_context() {
+        crate::util::test::init_test_stores().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = crate::util::test::create_test_workspace(
+            &dir.path().to_string_lossy(),
+            "role_context_ws",
+        )
+        .await;
+        let store = crate::workspace::store();
+        store
+            .set_general_context(&ws.name, "GENERAL-SUMMARY")
+            .await
+            .expect("seed the general summary");
+        for role in [
+            crate::Role::Engineer,
+            crate::Role::Reviewer,
+            crate::Role::Qa,
+        ] {
+            store
+                .set_context(
+                    &ws.name,
+                    role.as_str(),
+                    &format!("{}-SUMMARY", role.as_str()),
+                )
+                .await
+                .expect("seed the role's summary");
+        }
+        let launch = crate::Launch {
+            role: crate::Role::Custom,
+            name: "briefer".to_string(),
+            identifier: None,
+            prompt: "You review it your own way.".to_string(),
+            tools: Vec::new(),
+            agent_id: "role_briefer".to_string(),
+            reply_to: None,
+            chain: None,
+            extract: None,
+        };
+        async fn rendered(
+            ws: &Workspace,
+            role: Role,
+            launch: Option<&crate::Launch>,
+            staffs_stage: bool,
+        ) -> String {
+            Session::build_context_messages(
+                ws,
+                &role,
+                &crate::work_unit::WorkUnit::Turn,
+                &AccountTools::default(),
+                "admin",
+                launch,
+                staffs_stage,
+            )
+            .await
+            .0
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+        }
+
+        // A shipped role reads its own summary, whatever stage it works.
+        for role in [
+            crate::Role::Engineer,
+            crate::Role::Reviewer,
+            crate::Role::Qa,
+        ] {
+            let body = rendered(&ws, role, None, false).await;
+            assert!(
+                body.contains(&format!("{}-SUMMARY", role.as_str())),
+                "{role:?} lost its own workspace summary: {body}"
+            );
+            assert!(
+                !body.contains("GENERAL-SUMMARY"),
+                "{role:?} read the general summary instead of its own: {body}"
+            );
+        }
+
+        // A custom role has no discovered context of its own, so it reads the general summary — and
+        // none of the stage summaries it used to be given.
+        let body = rendered(&ws, crate::Role::Custom, Some(&launch), true).await;
+        assert!(
+            body.contains("<workspace-context>") && body.contains("GENERAL-SUMMARY"),
+            "a custom role reads the general summary: {body}"
+        );
+        for role in [
+            crate::Role::Engineer,
+            crate::Role::Reviewer,
+            crate::Role::Qa,
+        ] {
+            assert!(
+                !body.contains(&format!("{}-SUMMARY", role.as_str())),
+                "a custom role read {role:?}'s summary instead of the general one: {body}"
+            );
+        }
+
+        // Outside a stage it carries no workspace context at all.
+        let outside = rendered(&ws, crate::Role::Custom, Some(&launch), false).await;
+        assert!(
+            !outside.contains("<workspace-context>") && !outside.contains("GENERAL-SUMMARY"),
+            "a custom role outside a stage carries no workspace context: {outside}"
+        );
+    }
+
+    /// A custom role's workspace context falls back to the file-derived context when the general
+    /// summary is absent — and a blank stored row counts as absent.
+    #[tokio::test]
+    async fn a_missing_general_summary_falls_back_to_the_file_derived_context() {
+        crate::util::test::init_test_stores().await;
+        let launch = crate::Launch {
+            role: crate::Role::Custom,
+            name: "briefer".to_string(),
+            identifier: None,
+            prompt: "You review it your own way.".to_string(),
+            tools: Vec::new(),
+            agent_id: "role_briefer".to_string(),
+            reply_to: None,
+            chain: None,
+            extract: None,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("README.md"), "FILE-DERIVED").unwrap();
+        let ws = crate::util::test::create_test_workspace(
+            &dir.path().to_string_lossy(),
+            "no_general_ws",
+        )
+        .await;
+        let body = |messages: Vec<ChatMessage>| {
+            messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let absent = body(
+            Session::build_context_messages(
+                &ws,
+                &crate::Role::Custom,
+                &crate::work_unit::WorkUnit::Turn,
+                &AccountTools::default(),
+                "admin",
+                Some(&launch),
+                true,
+            )
+            .await
+            .0,
+        );
+        assert!(
+            absent.contains("<workspace-context>") && absent.contains("FILE-DERIVED"),
+            "a missing general summary falls back to the file-derived context: {absent}"
+        );
+
+        crate::workspace::store()
+            .set_general_context(&ws.name, "  \n")
+            .await
+            .expect("seed a blank general row");
+        let blank = body(
+            Session::build_context_messages(
+                &ws,
+                &crate::Role::Custom,
+                &crate::work_unit::WorkUnit::Turn,
+                &AccountTools::default(),
+                "admin",
+                Some(&launch),
+                true,
+            )
+            .await
+            .0,
+        );
+        assert!(
+            blank.contains("<workspace-context>") && blank.contains("FILE-DERIVED"),
+            "a blank general row counts as absent: {blank}"
         );
     }
 
@@ -2354,7 +2564,7 @@ mod tests {
                     &AccountTools::new(is_admin, Vec::new()),
                     "admin",
                     (role == crate::Role::Custom).then_some(&launch),
-                    None,
+                    false,
                 )
                 .await;
                 let opening = &messages[0].content;
@@ -2408,7 +2618,7 @@ mod tests {
                     &AccountTools::new(is_admin, Vec::new()),
                     "admin",
                     (role == crate::Role::Custom).then_some(&launch),
-                    None,
+                    false,
                 )
                 .await;
                 let body = messages
@@ -2469,7 +2679,7 @@ mod tests {
             &AccountTools::default(),
             "admin",
             Some(&launch),
-            None,
+            false,
         )
         .await;
 
@@ -2520,7 +2730,7 @@ mod tests {
                 &AccountTools::default(),
                 "tester",
                 Some(launch),
-                None,
+                false,
             )
             .await
             .0
@@ -2682,7 +2892,7 @@ mod tests {
                 &AccountTools::default(),
                 user_name,
                 None,
-                None,
+                false,
             )
             .await
             .0
