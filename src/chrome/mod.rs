@@ -10,7 +10,8 @@
 //! and the CLI's own session record ([`cli_sessions`]) live here too. [`profile`] is the
 //! session-scoped Chrome profile pin: it resolves a caller-named profile the way the helper does,
 //! keeps every later call of that session on it, and turns the three profile conditions into
-//! distinct refusals.
+//! distinct refusals. [`leave_guard`] is the page-side script every call hands chrome-use, so a
+//! page the product drives never asks for the leave-page confirmation.
 //!
 //! ## The two clocks
 //!
@@ -57,6 +58,7 @@ pub(crate) mod cli_sessions;
 pub(crate) mod contract;
 pub(crate) mod files;
 pub(crate) mod forms;
+pub(crate) mod leave_guard;
 pub(crate) mod lock_json;
 pub(crate) mod profile;
 pub(crate) mod spawn;

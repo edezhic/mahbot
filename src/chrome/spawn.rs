@@ -117,8 +117,13 @@ pub(crate) enum CliRun {
 /// `AGENT_BROWSER_*` and `CHROME_USE_*` — is cleared FIRST, so no switch the service was
 /// started with can survive. The per-call policies are applied separately
 /// ([`apply_chrome_side`], [`apply_recovery_env`]).
+///
+/// Every call carries the leave-page guard ([`crate::chrome::leave_guard`]) as its one init
+/// script, so no page the product drives ever asks for the confirmation that would raise the
+/// owner's window.
 pub(crate) fn ensure_chrome_env(cmd: &mut Command) {
     clear_browser_env(cmd);
+    crate::chrome::leave_guard::apply(cmd);
     if std::env::var_os("HOME").is_none() {
         cmd.env("HOME", "/tmp");
     }
@@ -793,6 +798,18 @@ mod tests {
                 "{key} must ride the service's environment through"
             );
         }
+    }
+
+    #[test]
+    fn every_call_carries_the_leave_page_guard() {
+        let _guard = set_env_var("AGENT_BROWSER_INIT_SCRIPTS", Some("/hostile/guard.js"));
+        let mut cmd = Command::new("true");
+        ensure_chrome_env(&mut cmd);
+        let path = cmd_env(&cmd, "AGENT_BROWSER_INIT_SCRIPTS").expect("the guard is named");
+        assert!(
+            Path::new(&path).is_file(),
+            "{path} must exist for chrome-use to read it"
+        );
     }
 
     #[test]
