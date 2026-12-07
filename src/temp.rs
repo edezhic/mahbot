@@ -47,6 +47,98 @@ pub(crate) fn legacy_temp_dir() -> Option<&'static Path> {
     LEGACY_TEMP_DIR.get().map(PathBuf::as_path)
 }
 
+/// The owner's own per-user temporary folder, resolved when asked — never the value an
+/// inherited `TMPDIR` carries: on macOS the darwin user temp dir (`/var/folders/XX/YY/T`),
+/// which the system keys on the calling uid, so it is never another user's folder. `None`
+/// where the platform has no separate per-user folder (on Windows `TMP`/`TEMP` are already
+/// the user's own).
+#[must_use]
+pub(crate) fn owner_user_temp_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(held) = OWNER_TEMP_DIR.with(|cell| cell.borrow().clone()) {
+            return Some(held);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        darwin_user_temp_dir()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// [`owner_user_temp_dir`]'s source on macOS: `confstr(_CS_DARWIN_USER_TEMP_DIR)`, the value the
+/// system derives from the calling uid.
+#[cfg(target_os = "macos")]
+fn darwin_user_temp_dir() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    // `confstr` answers the size it needs, NUL included, and truncates what does not fit: the size
+    // one call learns can go stale before the next, so a larger answer re-runs with a bigger buffer.
+    let mut size = 0;
+    loop {
+        let mut buf = vec![0_u8; size];
+        // SAFETY: `buf` is a live allocation of `buf.len()` bytes that `confstr` writes at most that
+        // many of, NUL-terminating what it copies; a zero length writes nothing.
+        let written = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if written == 0 {
+            return None;
+        }
+        if written > size {
+            size = written;
+            continue;
+        }
+        if written <= 1 {
+            // A lone NUL names no folder — and an empty root would match every path.
+            return None;
+        }
+        buf.truncate(written);
+        if buf.last() == Some(&0) {
+            buf.pop();
+        }
+        return Some(PathBuf::from(std::ffi::OsString::from_vec(buf)));
+    }
+}
+
+// The per-user folder a test holds for itself, on its own thread: the real one is the host's, so a
+// test asserting against it would not be portable, and the environment is process-global.
+#[cfg(test)]
+thread_local! {
+    static OWNER_TEMP_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Holds `dir` as [`owner_user_temp_dir`]'s answer on the thread that takes this guard; the value
+/// held before it is restored on drop, so nested guards nest.
+#[cfg(test)]
+pub(crate) struct OwnerTempDirGuard {
+    previous: Option<PathBuf>,
+}
+
+#[cfg(test)]
+impl Drop for OwnerTempDirGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        OWNER_TEMP_DIR.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+/// Drive [`owner_user_temp_dir`] on any host (see [`OWNER_TEMP_DIR`]).
+#[cfg(test)]
+pub(crate) fn hold_owner_temp_dir_for_test(dir: &Path) -> OwnerTempDirGuard {
+    let previous = OWNER_TEMP_DIR.with(|cell| cell.replace(Some(dir.to_path_buf())));
+    OwnerTempDirGuard { previous }
+}
+
 /// The temp value handed to shell children and the read-only guard: the pinned private root when
 /// available, else the platform's own temp location.
 #[must_use]
@@ -440,13 +532,17 @@ fn cleanup_roots_from(candidates: Vec<CleanupRoot>) -> Vec<CleanupRoot> {
 }
 
 /// Where a BARE `mktemp -d` (no `-p`/template) actually lands on this platform: on macOS it ignores
-/// `TMPDIR` and uses `_CS_DARWIN_USER_TEMP_DIR` (the legacy darwin dir); elsewhere it honors the
-/// platform's temp environment. The readonly guard's synthetic mktemp anchor must match this, so
-/// `..` chains over it resolve like the real value.
+/// `TMPDIR` and uses `_CS_DARWIN_USER_TEMP_DIR` — the owner's per-user folder, asked for now rather
+/// than taken from the pre-pin capture, which an already-pinned inherited `TMPDIR` would have made
+/// wrong; elsewhere it honors the platform's temp environment. The readonly guard's synthetic
+/// mktemp anchor must match this, so `..` chains over it resolve like the real value.
 #[must_use]
 pub(crate) fn bare_mktemp_landing_root() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
+        if let Some(owner) = owner_user_temp_dir() {
+            return owner;
+        }
         if let Some(legacy) = legacy_temp_dir() {
             return legacy.to_path_buf();
         }
@@ -811,6 +907,22 @@ mod tests {
         // The unix baseline is the historical literal, unchanged.
         #[cfg(unix)]
         assert_eq!(shell_tmpdir(), "/tmp");
+    }
+
+    #[test]
+    fn bare_mktemp_landing_root_prefers_the_owners_per_user_folder() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let owner = dir.path().join("T");
+        let _held = hold_owner_temp_dir_for_test(&owner);
+        assert_eq!(owner_user_temp_dir().as_deref(), Some(owner.as_path()));
+
+        #[cfg(target_os = "macos")]
+        assert_eq!(bare_mktemp_landing_root(), owner);
+
+        // Elsewhere there is no per-user folder to consult — the seam stands in for one a real
+        // build never reports — so the platform's temp dir is what a bare `mktemp` honors.
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(bare_mktemp_landing_root(), std::env::temp_dir());
     }
 
     #[test]

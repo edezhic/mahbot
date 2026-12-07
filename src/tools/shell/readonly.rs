@@ -12,17 +12,32 @@
 //! every output redirect and every temp-gated mutator path against the tracked
 //! current directory and temp-variable bindings.
 //!
+//! A path a command acts on is judged by what it names ([`known_word`]): a literal is
+//! known as itself, a variable the same command bound to one word that cannot be an
+//! option is known as that word, and anything unset, inherited or computed is unknown.
+//! The directory change, a partly quoted path, the print-mode `sed` operand and the
+//! read-only git operand all read that one judgement.
+//!
+//! A `sed` spelling is judged by its script too: the `w`/`W`/`e` commands and the `w`/`e`
+//! flags of `s` write a file or run a command ([`sed_script_commands_write`]), and a script
+//! file (`-f`) is text the guard cannot read. The script is located wherever its flag sits —
+//! GNU getopt permutes, so a `-e` after an operand still supplies it.
+//!
 //! The verb comes from the tree's `command_name` field; substitution-formed
 //! verbs (`$(echo rm)`, backticks) are rejected except a variable bound earlier
 //! in the same invocation to a literal (`BIN=git; "$BIN" status`), whose value
 //! is re-validated through the full gate pipeline ([`resolve_var_command_word`]).
+//! A help or version request is the one spelling classified as not-a-write
+//! ([`is_help_or_version`]), and only for a verb the guard has no write rule for; a verb with a
+//! row is judged on its words, whatever the token.
 //! Known parser gaps (herestrings, extglob, unquoted `%(` in git --format, `<>`
 //! redirects, multiple heredocs per line, escaped `$()` in unquoted heredoc
 //! bodies, unterminated quotes/heredocs) over-reject fail-closed — denials hint
 //! the plainer spellings. Retained text-scanning helpers live in
 //! [`crate::tools::shell::scan`]; this module only uses word-level helpers on
 //! words reconstructed from the syntax tree. The Windows (cmd.exe) layer is
-//! [`windows`], an additive layer active only when [`ShellPlatform::Windows`].
+//! [`windows`], an additive layer active only when [`ShellPlatform::Windows`]; a
+//! spelling exempted for the unix verdicts stays refused there.
 //!
 //! # What the guard does not model: the environment the command runs in
 //!
@@ -44,7 +59,7 @@ use super::scan::{self, CdScan};
 // The platform whose shell runs the validated command string, read from the
 // module tree's single source ([`crate::tools::shell::SHELL_PLATFORM`]) — the
 // guard's own reading, like the engine's, is that one value.
-use super::{SHELL_PLATFORM, ShellPlatform};
+use super::{BSD_MKTEMP, SHELL_PLATFORM, ShellPlatform};
 
 mod windows;
 
@@ -61,6 +76,9 @@ pub enum ShellMode {
 /// tools, and prefix stripping covers the wrapper patterns (sudo, eval, exec).
 /// The trade-off accepts false negatives through indirection (`sh -c "rm -rf /"`,
 /// `python3 -c "...system('rm -rf /')"`) to keep legitimate read-only usage.
+/// The ownership and attribute family (`chmod`, `chown`, `chgrp`, `chattr`,
+/// `chflags`, `chcon`, `setfacl`, `setfattr`, `xattr`) is listed as a whole: each
+/// changes metadata of a path that may lie outside the temporary folder.
 const MUTATING_COMMANDS: &[&str] = &[
     "shred",
     "mkfifo",
@@ -76,9 +94,13 @@ const MUTATING_COMMANDS: &[&str] = &[
     "sftp",
     "chmod",
     "chown",
+    "chgrp",
     "chattr",
     "chflags",
+    "chcon",
     "setfacl",
+    "setfattr",
+    "xattr",
     "rsync",
     "unzip",
     "vim",
@@ -110,6 +132,10 @@ const MUTATING_COMMANDS: &[&str] = &[
     "brew",
     "port",
 ];
+
+/// The help and version requests a verb that writes nothing answers by printing. A verb the
+/// guard has a write rule for gets no such exemption — see [`is_help_or_version`].
+const HELP_VERSION_TOKENS: &[&str] = &["--help", "--version", "-h", "-V"];
 
 const GIT_SAFE_SUBCOMMANDS: &[&str] = &[
     "status",
@@ -157,6 +183,7 @@ const GIT_SAFE_SUBCOMMANDS: &[&str] = &[
     "tag",
     "show-ref",
     "ls-remote",
+    "notes",
 ];
 
 /// Git subcommands that always write — rejected regardless of flags; the
@@ -221,6 +248,8 @@ pub(super) struct CheckContext {
     pub(crate) temp_roots: Vec<std::path::PathBuf>,
     pub(crate) temp_vars: Vec<(String, String)>,
     pub(crate) platform: ShellPlatform,
+    /// Whether the host's `mktemp` is BSD's — see [`BSD_MKTEMP`]. A value, like `platform`.
+    pub(crate) bsd_mktemp: bool,
 }
 
 impl CheckContext {
@@ -232,23 +261,52 @@ impl CheckContext {
 
     /// [`Self::for_workspace`] with an explicit platform, so both platforms'
     /// verdicts are drivable from any host's test lane: a value, never a `cfg`.
+    /// The `mktemp` flavour is a separate axis — macOS and Linux are both unix — seeded from
+    /// [`BSD_MKTEMP`] and driven in tests through `bsd_mktemp`.
     pub(super) fn for_platform(workspace_root: &Path, platform: ShellPlatform) -> Self {
         Self {
             workspace_root: workspace_root.to_path_buf(),
             temp_roots: crate::tools::path::allowed_temp_roots(),
             temp_vars: crate::temp::shell_temp_vars(),
             platform,
+            bsd_mktemp: BSD_MKTEMP,
         }
     }
 }
 
-#[derive(Debug, Clone)]
-struct VarBinding {
-    /// Bound value; `None` = unknown but provably under a temp root (`NAME=$(mktemp -d)`).
-    value: Option<String>,
-    /// True when later expansions of this variable reject (fail-closed): set by a
-    /// non-temp binding, cleared by re-binding to a valid temp root.
-    poisoned: bool,
+/// A `mktemp` anchor: the synthetic path one level below the directory the call landed in,
+/// and whether that call made a directory. A word naming it outright carries it as its
+/// origin, which a literal spelling of the same text does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TempOrigin {
+    anchor: String,
+    dir: bool,
+}
+
+/// What a command determined a variable's value to be — the one judgement behind
+/// every path and operand rule (see [`known_word`]). A `$…` reference contributes the same
+/// value, so [`apply_reference`] reads this type too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BoundValue {
+    /// Exactly one word, fully expanded at assignment time. A `-`-leading value is
+    /// kept as written so a flag-position rule can judge it.
+    Word(String),
+    /// One word the command computed from another binding (`F="$X/snap"`): as known as the
+    /// word it came from where a path is judged, but never the literal a command word must
+    /// be (see [`resolve_var_command_word`]).
+    Derived(String),
+    /// Every iteration of a loop header bound to a literal (`for f in a b`).
+    Words(Vec<String>),
+    /// A fresh name a `mktemp` call made, or a loop word over temp paths: unknown, but
+    /// provably one level below the directory the anchor sits in.
+    Temp(TempOrigin),
+    /// An empty binding (`X=`, `unset X`).
+    Empty,
+    /// An unbound `$RANDOM`: one segment the command does not determine, accepted only
+    /// inside a temp prefix.
+    Opaque,
+    /// Not the command's to determine: computed, inherited, or several words.
+    Unknown,
 }
 
 /// Mutable state for one command string: the tracked cwd and temp bindings.
@@ -260,12 +318,15 @@ struct ValidationState<'a> {
     /// current-shell context. Construct parsers compare a part's count against the
     /// construct start: a leak into the parent shell resets outer tracking.
     cd_count: u64,
-    /// Tracked bindings: the session temp variables plus any variable assigned a
-    /// temp-root value (`SNAP=$(mktemp -d)`, `SNAP=/tmp/x`) in the chain.
-    vars: std::collections::HashMap<String, VarBinding>,
+    /// Tracked bindings: the session temp variables plus any variable the command
+    /// bound to a known word (`F=/tmp/x`, `c=HEAD`) or a `mktemp` anchor.
+    vars: std::collections::HashMap<String, BoundValue>,
     /// Directories provably created by an approved `mkdir` earlier in this chain
     /// (normalized): a later `cd` into one tracks even if it did not yet exist.
     created_dirs: std::collections::HashSet<std::path::PathBuf>,
+    /// How much of [`MAX_WALK_DEPTH`] this call stack has used: the parse trees it is inside
+    /// plus [`EVAL_LEVEL_COST`] per `eval` body re-parsed.
+    walk_depth: usize,
 }
 
 impl<'a> ValidationState<'a> {
@@ -273,13 +334,7 @@ impl<'a> ValidationState<'a> {
     fn new(ctx: &'a CheckContext) -> ValidationState<'a> {
         let mut vars = std::collections::HashMap::new();
         for (name, value) in &ctx.temp_vars {
-            vars.insert(
-                name.clone(),
-                VarBinding {
-                    value: Some(value.clone()),
-                    poisoned: false,
-                },
-            );
+            vars.insert(name.clone(), BoundValue::Word(value.clone()));
         }
         ValidationState {
             ctx,
@@ -287,6 +342,7 @@ impl<'a> ValidationState<'a> {
             cd_count: 0,
             vars,
             created_dirs: std::collections::HashSet::new(),
+            walk_depth: 0,
         }
     }
 
@@ -299,6 +355,7 @@ impl<'a> ValidationState<'a> {
             cd_count: self.cd_count,
             vars: self.vars.clone(),
             created_dirs: self.created_dirs.clone(),
+            walk_depth: self.walk_depth,
         }
     }
 }
@@ -346,6 +403,44 @@ pub(super) fn check_line_divergences(
 /// The parser gaps the guard over-rejects on both platforms: every command is
 /// read as bash, so a shape only cmd.exe accepts fails the same parse.
 const PARSE_GAP_EXAMPLES: &str = "herestrings, `<>` redirects, unquoted `%(` in git --format";
+
+/// The deepest nesting the recursive walk descends into, counted across `eval` re-parses: a
+/// parse-tree level and an `eval` level come out of this one budget, so a chain of bodies
+/// cannot multiply the bound the way two separate bounds did. The walker recurses once per
+/// level, so a deeper command would overflow the stack and take the whole call down; it is
+/// refused instead. No command an agent writes nests this far. The unrestricted mode has no
+/// recursive walk — cmd.exe's line scan is iterative — so it needs no such bound.
+const MAX_WALK_DEPTH: usize = 256;
+
+/// What one `eval` level costs from [`MAX_WALK_DEPTH`]: it re-enters the whole walk in this
+/// call stack, so a chain of bodies is bounded far below the tree bound.
+const EVAL_LEVEL_COST: usize = 16;
+
+/// The depth of `root`, counted with an explicit stack so the count itself cannot overflow. A
+/// tree already past [`MAX_WALK_DEPTH`] returns at once: the caller only needs to know it is
+/// over budget.
+fn tree_depth(root: Node) -> usize {
+    let mut stack = vec![(root, 1_usize)];
+    let mut deepest = 0;
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_WALK_DEPTH {
+            return depth;
+        }
+        deepest = deepest.max(depth);
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor).map(|child| (child, depth + 1)));
+    }
+    deepest
+}
+
+/// The refusal for a command that nests deeper than [`MAX_WALK_DEPTH`].
+fn too_deep_error(cmd: &str) -> String {
+    format!(
+        "⚠️ Read-only mode: the command nests too deeply to validate — rejected fail-closed.\n\
+         Command: `{cmd}`\n\
+         Suggestion: split it into several commands."
+    )
+}
 
 /// The rewrite worth asking for, per platform: cmd.exe runs none of the bash
 /// spellings the unix arm names, so one shared hint would name the other's syntax.
@@ -788,48 +883,137 @@ fn walk_command<'a>(
 /// basename ([`windows::dispatch_word`] folds `MAHBOT.EXE`/`mahbot.exe` onto it).
 const PRODUCT_BINARY: &str = env!("CARGO_PKG_NAME");
 
-/// The product binary's second words that only read — all a read-only shell may
-/// ask it for. Case-sensitive: `mahbot DEBUG` names no entry point (see
-/// [`check_product_segment`]).
-const PRODUCT_READ_ONLY_SUBCOMMANDS: &[&str] = &[
+/// The product binary's subcommands that only read, each named in full — never by its
+/// first word, so `mahbot config set` cannot ride in on `mahbot config reference`.
+/// Case-sensitive: `mahbot DEBUG` names no entry point (see
+/// [`check_product_segment`]). A help or version request is not listed: the CLI answers
+/// the bare one on either platform and a family's on unix, so [`check_product_segment`]
+/// judges it before the tables.
+const PRODUCT_READ_ONLY: &[&[&str]] = &[
     // The documented read-only query surface ([`crate::db::debug`]): a
     // read-only store query or a schema dump.
-    "debug",
+    &["debug"],
     // The product's own record, read by tail or byte range — the only way the
     // Assistant can read an unbounded file the reading tool refuses.
-    "trace",
+    &["trace"],
     // How this shell's own grep serving rewrites a search: a refused rewrite
     // silently falls back to system `grep` on unix, errors on Windows.
-    "__grep-engine",
+    &["__grep-engine"],
     // The product's environment read spawns its child dumper — prints, changes nothing.
-    "__env-dump",
-    "-h",
-    "--help",
-    "-V",
-    "--version",
+    &["__env-dump"],
 ];
+
+/// The two configuration families' print-only operations: a reference, the README, the
+/// effective settings read one or all at a time, the account and grant and custom-role
+/// listings, and the workspace profile read. Unix-only, so cmd.exe's verdict stays where
+/// it was.
+const PRODUCT_READ_ONLY_UNIX: &[&[&str]] = &[
+    &["config", "reference"],
+    &["config", "about"],
+    &["config", "get"],
+    &["config", "list"],
+    &["config", "list-users"],
+    &["config", "list-grants"],
+    &["config", "list-custom-roles"],
+    &["config", "profile"],
+    &["workspace", "reference"],
+    &["workspace", "list"],
+    &["workspace", "show"],
+    &["workspace", "board"],
+    &["workspace", "ticket"],
+    &["workspace", "profile"],
+];
+
+/// The shell words after a segment's command word, quotes and substitutions kept — the
+/// shared preamble of the mutator predicates. `None` when the segment has no
+/// command word.
+fn words_after_verb(segment: &str) -> Option<Vec<&str>> {
+    let words = scan::split_words_keeping_substitutions(segment);
+    let cmd_idx = super::find_first_command_word_index(&words)?;
+    Some(words[cmd_idx + 1..].to_vec())
+}
+
+/// [`words_after_verb`] without the redirect operators and their targets: the operand
+/// scan every mutator predicate shares.
+fn words_without_redirects(segment: &str) -> Option<Vec<&str>> {
+    let words = words_after_verb(segment)?;
+    let mut kept = Vec::with_capacity(words.len());
+    let mut skip_target = false;
+    for word in words {
+        if skip_target {
+            skip_target = false;
+            continue;
+        }
+        if let scan::TokenKind::Redirect { needs_target } = scan::classify_shell_token(word) {
+            skip_target = needs_target;
+            continue;
+        }
+        kept.push(word);
+    }
+    Some(kept)
+}
 
 /// The verdict for the product's own binary: only its read-only forms run.
 ///
 /// Its other command lines start it, change it or drive it — a launch that finds one running brings
-/// its window forward. `config`/`workspace` carry the owner's configuration and workspace
-/// authority, `send` dispatches the agents the owner's dispatch tool reaches, and the producing
-/// families ([`crate::cli::producing_families`]) make files with the owner's account — a read-only
-/// shell must not be a way around those roles' permissions. The `read` family has its own sentence
-/// below: it writes a folder, but what makes it a refusal is that a reading reaches any path.
-/// `second` is the word right after the verb (scanning the list would admit
-/// `mahbot foo debug`); `None` for a bare `mahbot`, a daemon launch, refused.
-/// `mahbot chrome …` is refused deliberately: the CLI drives the LIVE daemon,
-/// while the chrome tool works in a per-run namespace. `mahbot audio …` too:
-/// `speak` writes a file at a caller-named path, `transcribe` fetches a model.
-fn check_product_segment(segment: &str, second: Option<&str>) -> Result<(), String> {
-    if second.is_some_and(|word| PRODUCT_READ_ONLY_SUBCOMMANDS.contains(&word)) {
+/// its window forward. The `config`/`workspace` families' writing operations carry the owner's
+/// configuration and workspace authority, `send` dispatches the agents the owner's dispatch tool
+/// reaches, and the producing families ([`crate::cli::producing_families`]) make files with the
+/// owner's account — a read-only shell must not be a way around those roles' permissions. Each
+/// allowed form is named in full ([`PRODUCT_READ_ONLY`], plus [`PRODUCT_READ_ONLY_UNIX`] where
+/// cmd.exe keeps its refusal), so a writing sibling never rides in on a reading one. The `read`
+/// family has its own sentence below: it writes a folder, but what makes it a refusal is that a
+/// reading reaches any path.
+/// `mahbot chrome …` is refused deliberately: the CLI drives the LIVE daemon, while the
+/// chrome tool works in a per-run namespace. `mahbot audio …` too: `speak` writes a
+/// file at a caller-named path, `transcribe` fetches a model.
+fn check_product_segment(segment: &str, state: &ValidationState) -> Result<(), String> {
+    let Some(words) = words_after_verb(segment) else {
+        return Ok(());
+    };
+    let rest: Vec<String> = words.iter().map(|word| shell_word(word)).collect();
+    // The bare binary's own request prints and exits whatever follows it — the CLI has
+    // always answered `mahbot --version` on either platform.
+    if rest
+        .first()
+        .is_some_and(|word| HELP_VERSION_TOKENS.contains(&word.as_str()))
+    {
+        return Ok(());
+    }
+    // A family's request is answered the same way — `mahbot config set --help` writes
+    // nothing — but a help token the preceding flag would swallow as its value is not a
+    // request (`--title --help` creates a document titled `--help`), so the word before it
+    // must not be a flag, and a `--` ends the options. This is the product's rule (its last
+    // word); an external verb's first argument is [`is_help_or_version`]'s. Unix-only, like
+    // the families' read-only operations: cmd.exe keeps the refusal it had.
+    let previous_is_flag = rest.len() >= 2 && rest[rest.len() - 2].starts_with('-');
+    if state.ctx.platform == ShellPlatform::Unix
+        && !previous_is_flag
+        && !rest.iter().any(|word| word == "--")
+        && rest
+            .last()
+            .is_some_and(|word| HELP_VERSION_TOKENS.contains(&word.as_str()))
+    {
+        return Ok(());
+    }
+    // Positional prefix match on the words right after the verb: scanning the list
+    // would admit `mahbot foo debug`.
+    let matches = |prefix: &&[&str]| {
+        rest.len() >= prefix.len() && prefix.iter().zip(&rest).all(|(want, got)| want == got)
+    };
+    // The families' read-only operations are unix-only, so cmd.exe keeps its refusal.
+    let platform_reads: &[&[&str]] = if state.ctx.platform == ShellPlatform::Unix {
+        PRODUCT_READ_ONLY_UNIX
+    } else {
+        &[]
+    };
+    if PRODUCT_READ_ONLY.iter().any(matches) || platform_reads.iter().any(matches) {
         return Ok(());
     }
     // A reading is not a production: the reader reaches any path and any http(s) address with the
     // owner's own authority — exactly the boundary a role's read restrictions draw — so a
     // read-only shell must not be a way around them.
-    if second == Some(crate::cli::READ_WORD) {
+    if rest.first().map(String::as_str) == Some(crate::cli::READ_WORD) {
         return reject(
             segment,
             &format!(
@@ -842,15 +1026,16 @@ fn check_product_segment(segment: &str, second: Option<&str>) -> Result<(), Stri
              product's record with `mahbot trace`.",
         );
     }
-    let allowed = PRODUCT_READ_ONLY_SUBCOMMANDS
+    let allowed = PRODUCT_READ_ONLY
         .iter()
-        .map(|word| format!("`{PRODUCT_BINARY} {word}`"))
+        .chain(platform_reads.iter())
+        .map(|prefix| format!("`{PRODUCT_BINARY} {}`", prefix.join(" ")))
         .collect::<Vec<_>>()
         .join(", ");
-    let called = second.map_or_else(
-        || format!("`{PRODUCT_BINARY}`"),
-        |word| format!("`{PRODUCT_BINARY} {word}`"),
-    );
+    let called = match rest.first() {
+        Some(word) => format!("`{PRODUCT_BINARY} {word}`"),
+        None => format!("`{PRODUCT_BINARY}`"),
+    };
     let producing = crate::cli::producing_families();
     reject(
         segment,
@@ -858,8 +1043,8 @@ fn check_product_segment(segment: &str, second: Option<&str>) -> Result<(), Stri
             "{called} is the product's own binary, and not one of its read-only forms ({allowed}). \
              Its other command lines start the product, change it or drive it: a launch that \
              finds one already running brings its window forward, its `config`/`workspace` \
-             families carry the owner's own configuration and workspace authority, its `send` \
-             family dispatches the agents its dispatch tool reaches, and \
+             families' writing operations carry the owner's own configuration and workspace \
+             authority, its `send` family dispatches the agents its dispatch tool reaches, and \
              its {producing} families run the assistant's own tools for them, making files with \
              the owner's own account (a picture or a video paid for through his provider account, \
              a document written where the caller says) — \
@@ -975,10 +1160,6 @@ fn check_words(
     let Some((cmd_idx, first_word, cmd_words)) = super::command_word_from_segment(&segment) else {
         return Ok(());
     };
-    // The word AFTER the verb word — the only position a subcommand can stand in,
-    // read positionally (a scan would admit `mahbot foo debug`); owned, since
-    // `segment` may be rebuilt below.
-    let verb_successor: Option<String> = cmd_words.get(cmd_idx + 1).map(|w| (*w).to_string());
     // A path-spelled verb dispatches on its basename (`'/usr/bin/git'` routes like
     // `git`), but a variable only resolves from the RAW word (`'$BIN'` is literal).
     let first_word = first_word.to_string();
@@ -1017,15 +1198,11 @@ fn check_words(
     // `GIT.EXE`), so its platform matches on the layer's verb key; unix stays exact.
     let first_word = windows::dispatch_word(state.ctx.platform, &verb_raw, first_word);
 
-    if first_word == "mktemp" {
-        return Ok(());
-    }
-
     // The product's own binary: only its read-only forms run (see
     // [`check_product_segment`]), judged on the folded dispatch basename, so a
     // path-spelled call is no way around the rule.
     if first_word == PRODUCT_BINARY {
-        return check_product_segment(&segment, verb_successor.as_deref());
+        return check_product_segment(&segment, state);
     }
 
     for check in MUTATOR_CHECKS {
@@ -1063,12 +1240,24 @@ fn check_words(
         {
             segment = segment_with_word_replaced(words, idx, "git");
         }
-        return check_git_segment(&segment);
+        // `git --version`/`--help` prints and exits. git is the one verb judged by a table of
+        // subcommands rather than a write row, so its request is read here; a help token
+        // further in the line is an operand. cmd.exe keeps every refusal it had.
+        if state.ctx.platform == ShellPlatform::Unix
+            && is_help_or_version(&words_after_verb(&segment).unwrap_or_default())
+        {
+            return Ok(());
+        }
+        return check_git_segment(&segment, state);
     }
 
     for check in FLAG_CHECKS {
         if first_word == check.verb && (check.predicate)(&segment, state) {
-            return reject(&segment, check.rejection, check.suggestion);
+            return reject(
+                &segment,
+                (check.rejection)(&segment, state),
+                check.suggestion,
+            );
         }
     }
 
@@ -1354,7 +1543,7 @@ fn validate_file_redirect<'a>(
         ));
     };
     let target_text = node_text(target, w);
-    if is_null_target(&target_text, state) {
+    if is_write_device(&target_text, state) {
         return Ok(());
     }
     if writes_outside_temp(&target_text, state) {
@@ -1363,14 +1552,44 @@ fn validate_file_redirect<'a>(
     Ok(())
 }
 
-/// The null device in the platform's own spelling: `/dev/null` on unix, cmd's
-/// `NUL` family on Windows — `/dev/null` is an ordinary path under cmd.exe.
-fn is_null_target(target: &str, state: &ValidationState) -> bool {
+/// The spellings that name a place an output lands with nothing written to the
+/// filesystem: unix `/dev/null`, `/dev/stdout`, `/dev/stderr` and the two output streams'
+/// `/dev/fd/1`–`/dev/fd/2`; cmd.exe's `NUL` family (`/dev/null` is an ordinary path
+/// there). Standard input is not one: reopening `/dev/stdin` for writing reopens what it
+/// points at, which can be an ordinary file. A higher `/dev/fd/N` is another descriptor,
+/// so it keeps the temp rule too.
+///
+/// Only a command that OPENS a path for output may name one. A command that removes,
+/// renames or changes the mode of a path keeps the temp rule, so `rm /dev/null`,
+/// `mv x /dev/null` and `touch /dev/null` stay refused.
+fn is_write_device(target: &str, state: &ValidationState) -> bool {
     if state.ctx.platform == ShellPlatform::Windows {
-        scan::is_null_device(target)
-    } else {
-        target == "/dev/null"
+        return scan::is_null_device(target);
     }
+    match known_word(target, state) {
+        Known::One(text) => {
+            matches!(text.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr")
+                || text
+                    .strip_prefix("/dev/fd/")
+                    .is_some_and(|n| matches!(n, "1" | "2"))
+        }
+        _ => false,
+    }
+}
+
+/// [`writes_outside_temp`] for a path a command OPENS for output on unix, where a write
+/// device is accepted: the value writes nothing to the filesystem. A word that expands to
+/// several fields is judged field by field, each on its own terms. Windows keeps every
+/// verdict it has — `NUL` is a device only for a redirect there.
+fn writes_outside_temp_or_device(word: &str, state: &ValidationState) -> bool {
+    word_writes_outside(word, state, is_write_device)
+}
+
+/// True when an output flag's value names standard output: the `-` sentinel curl and
+/// wget document for `-o`/`-O`. cmd.exe has no such sentinel.
+fn is_stdout_sentinel(word: &str, state: &ValidationState) -> bool {
+    state.ctx.platform == ShellPlatform::Unix
+        && matches!(known_word(word, state), Known::One(text) if text == "-")
 }
 
 fn disallowed_redirect_err(cmd: &str, target: &str, state: &ValidationState) -> String {
@@ -1381,7 +1600,7 @@ fn disallowed_redirect_err(cmd: &str, target: &str, state: &ValidationState) -> 
         )
     } else {
         (
-            "/dev/null, 2>&1, 1>&2, or paths under /tmp, /var/tmp, or the OS temp directory",
+            "`/dev/null`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/1`, `/dev/fd/2`, 2>&1, 1>&2, or paths under /tmp, /var/tmp, or the OS temporary folders",
             "pipe to a pager (e.g., `| less`) or use `| head` to limit output.",
         )
     };
@@ -1533,24 +1752,15 @@ fn minimal_body_scan(text: &str) -> Result<(), String> {
 
 /// Merge a construct part's state into the outer state: a cd here runs in the
 /// current shell, leaving the real CWD untrackable — reset fail-closed; and
-/// bindings are uncertain (the branch may not execute) — poison them.
+/// bindings are uncertain (the branch may not execute) — forget them.
 fn note_part_cd(part: &ValidationState, base: &mut ValidationState) {
     if part.cd_count != base.cd_count {
         base.cwd = None;
         base.cd_count = part.cd_count;
     }
-    for (name, pb) in &part.vars {
-        match base.vars.get(name) {
-            Some(bb) if !bb.poisoned && !pb.poisoned && bb.value == pb.value => {}
-            None | Some(_) => {
-                base.vars.insert(
-                    name.clone(),
-                    VarBinding {
-                        poisoned: true,
-                        value: pb.value.clone(),
-                    },
-                );
-            }
+    for (name, bound) in &part.vars {
+        if base.vars.get(name) != Some(bound) {
+            base.vars.insert(name.clone(), BoundValue::Unknown);
         }
     }
 }
@@ -1954,7 +2164,7 @@ fn walk_pipeline<'a>(
 }
 
 /// `declare`/`local`/`typeset`/`readonly`/`export` bind their assignments
-/// (`export TMPDIR=/etc` poisons TMPDIR). Option words and bare names do not
+/// (`export TMPDIR=/etc` re-binds it outside the temporary folder). Option words and bare names do not
 /// change bindings; non-identifier words are skipped by bash and left unbound.
 fn walk_declaration<'a>(
     node: Node,
@@ -2007,13 +2217,7 @@ fn walk_unset<'a>(
                 let text = node_text(child, w);
                 let name = scan::strip_quoted_word(&text);
                 if !name.starts_with('-') && !name.is_empty() {
-                    state.vars.insert(
-                        name.to_string(),
-                        VarBinding {
-                            value: Some(String::new()),
-                            poisoned: false,
-                        },
-                    );
+                    state.vars.insert(name.to_string(), BoundValue::Empty);
                 }
             }
             _ => {}
@@ -2044,24 +2248,11 @@ fn bind_assignments<'a>(
     Ok(())
 }
 
-/// Synthetic anchor path for a temp-tagged variable (`NAME=$(mktemp -d)`): the
-/// bare-mktemp landing root plus one level. Any `mktemp` result lives exactly one
-/// level below a temp root, so `..` chains over the anchor give the same verdict.
-/// The root is [`crate::temp::bare_mktemp_landing_root`] — bare `mktemp` on macOS
-/// ignores `TMPDIR` and lands in `/var/folders/.../T`, which `allowed_temp_roots()`
-/// keeps, so the anchor still resolves.
-fn temp_anchor_path(ctx: &CheckContext) -> String {
-    let root = crate::temp::bare_mktemp_landing_root();
-    // Fall back to the first allowed root when the landing root is not among them.
-    let root = if ctx.temp_roots.contains(&root) {
-        root
-    } else {
-        ctx.temp_roots
-            .first()
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-    };
-    format!("{}/{TEMP_ANCHOR_SEGMENT}", root.display())
+/// Synthetic anchor for a `mktemp` binding (`NAME=$(mktemp -d)`): the directory
+/// the call lands in plus one level. Any `mktemp` result lives exactly one level
+/// below that directory, so `..` chains over the anchor give the same verdict.
+fn temp_anchor_path(landing: &Path) -> PathBuf {
+    landing.join(TEMP_ANCHOR_SEGMENT)
 }
 
 const TEMP_ANCHOR_SEGMENT: &str = "__mahbot_temp__";
@@ -2073,6 +2264,14 @@ const OPAQUE_SEGMENT: &str = "__mahbot_opaque__";
 fn is_under_temp_prefix(out: &str, state: &ValidationState) -> bool {
     let p = Path::new(out);
     p.is_absolute() && crate::tools::path::is_path_under_roots(p, &state.ctx.temp_roots)
+}
+
+/// The folder BSD's `mktemp` uses when the command line names none: a bare call lands in the
+/// owner's per-user temp folder, which ignores `TMPDIR`. `None` when that place is not one the
+/// guard accepts.
+fn mktemp_landing_root(ctx: &CheckContext) -> Option<PathBuf> {
+    let root = crate::temp::bare_mktemp_landing_root();
+    ctx.temp_roots.contains(&root).then_some(root)
 }
 
 fn parse_var_ref(rest: &str) -> Option<(&str, usize)> {
@@ -2097,161 +2296,461 @@ fn parse_var_ref(rest: &str) -> Option<(&str, usize)> {
     Some((&after_dollar[..name.len()], name.len() + 1))
 }
 
-enum VarValue {
-    Concrete(String),
-    /// Unknown concrete value, provably under a temp root (`NAME=$(mktemp -d)`).
-    TempRoot,
-    /// Unbound variable — only `$RANDOM` is a safe opaque suffix after a temp
-    /// anchor; anything else fails closed.
-    Opaque,
-    /// Poisoned binding (bound to a non-temp path) — expansions reject.
-    Blocked,
+/// `Some((name, span, empty_takes_default, default))` for a `${NAME:-DEFAULT}`/
+/// `${NAME-DEFAULT}` reference. `:-` takes the default for an empty value too, which the
+/// caller must not read as an empty expansion. The default's own text is judged only for
+/// a variable the command binds (see [`reference`]); for an inherited one it can point
+/// anywhere.
+fn parse_default_ref(rest: &str) -> Option<(&str, usize, bool, &str)> {
+    if !rest.starts_with("${") {
+        return None;
+    }
+    let (content, next) = scan::substitution_span(rest, 0)?;
+    let name_end = content.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+    if name_end == 0 {
+        return None;
+    }
+    let after = &content[name_end..];
+    let (empty_takes_default, op_len) = if after.starts_with(":-") {
+        (true, 2)
+    } else if after.starts_with('-') && !after.starts_with("--") {
+        (false, 1)
+    } else {
+        return None;
+    };
+    Some((
+        &content[..name_end],
+        next,
+        empty_takes_default,
+        &content[name_end + op_len..],
+    ))
 }
 
-fn resolve_var(name: &str, state: &ValidationState) -> VarValue {
-    match name {
-        "PWD" => match state.vars.get(name) {
+/// The contribution of a `${NAME:-DEFAULT}` default: its own text when it is a simple
+/// literal, else unknown — a default carrying another expansion can point anywhere.
+fn default_text(default: &str) -> BoundValue {
+    if default.contains(['$', '`', '\\', '"', '\'', '}']) {
+        BoundValue::Unknown
+    } else {
+        BoundValue::Word(default.to_string())
+    }
+}
+
+/// The value the command determines for `$name`: the tracked cwd for `$PWD`, a
+/// binding the command made, else unknown — the guard reads no environment, so an
+/// inherited variable is never known.
+fn bound_value(name: &str, state: &ValidationState) -> BoundValue {
+    if name == "PWD" {
+        return match state.vars.get(name) {
             // Explicit assignment wins: `PWD=/etc` must not be masked by the tracked CWD.
-            Some(b) => {
-                if b.poisoned {
-                    VarValue::Blocked
-                } else {
-                    match &b.value {
-                        Some(v) => VarValue::Concrete(v.clone()),
-                        None => VarValue::TempRoot,
-                    }
-                }
-            }
+            Some(bound) => bound.clone(),
             None => match &state.cwd {
-                Some(cwd) => VarValue::Concrete(cwd.to_string_lossy().into_owned()),
-                None => VarValue::Blocked,
+                Some(cwd) => BoundValue::Word(cwd.to_string_lossy().into_owned()),
+                None => BoundValue::Unknown,
             },
-        },
-        "HOME" => VarValue::Blocked,
-        _ => match state.vars.get(name) {
-            None => VarValue::Opaque,
-            Some(VarBinding { poisoned: true, .. }) => VarValue::Blocked,
-            Some(VarBinding { value: None, .. }) => VarValue::TempRoot,
-            Some(VarBinding {
-                value: Some(v),
-                poisoned: false,
-            }) => VarValue::Concrete(v.clone()),
-        },
+        };
+    }
+    state.vars.get(name).cloned().unwrap_or(BoundValue::Unknown)
+}
+
+/// What a word names, as the command itself determines it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Known {
+    /// Exactly one field.
+    One(String),
+    /// Several fields, any of which may be the word's value at run time: a loop
+    /// variable bound to several literals, or an unquoted expansion carrying
+    /// whitespace. Never one path.
+    Many(Vec<String>),
+    /// No field at all (an unquoted expansion of an empty value).
+    Empty,
+    /// Not the command's to determine.
+    Unknown,
+}
+
+/// The `$…` reference at the start of `rest` (which begins with `$`) and what it
+/// contributes. `None` when `rest` carries no reference — a lone `$` is literal text.
+fn reference(rest: &str, state: &ValidationState) -> Option<(usize, BoundValue)> {
+    // ANSI-C and translated quoting: the escapes can spell any character.
+    if rest.starts_with("$'") || rest.starts_with("$\"") {
+        return Some((rest.len(), BoundValue::Unknown));
+    }
+    // The special parameters carry values this judgement does not model (`set -- -i`
+    // makes `$@` a flag).
+    if let Some(next) = rest[1..].chars().next()
+        && matches!(next, '@' | '*' | '?' | '!' | '#' | '0'..='9')
+    {
+        return Some((rest.len(), BoundValue::Unknown));
+    }
+    if let Some((name, span)) = parse_var_ref(rest) {
+        return Some((span, referenced(name, bound_value(name, state))));
+    }
+    if let Some((name, span, empty_takes_default, default)) = parse_default_ref(rest) {
+        let binding = bound_value(name, state);
+        // The default is taken only for a binding the command made whose value is empty
+        // under `:-`; an inherited variable's default can point anywhere, so it is unknown.
+        let empty = matches!(&binding, BoundValue::Empty)
+            || matches!(&binding, BoundValue::Word(text) if text.is_empty());
+        let contributed = if empty && empty_takes_default {
+            default_text(default)
+        } else {
+            referenced(name, binding)
+        };
+        return Some((span, contributed));
+    }
+    // `$(…)`, `$((…))`, `${NAME:+…}` — computed.
+    scan::substitution_span(rest, 0)
+        .is_some()
+        .then_some((rest.len(), BoundValue::Unknown))
+}
+
+/// A binding as the reference to it contributes: an unbound `$RANDOM` is one opaque segment
+/// rather than an unknown word.
+fn referenced(name: &str, binding: BoundValue) -> BoundValue {
+    match binding {
+        BoundValue::Unknown if name == "RANDOM" => BoundValue::Opaque,
+        binding => binding,
     }
 }
 
-/// Expand `$VAR`/`${VAR}` in `word` (nothing expands inside single quotes).
-/// Returns `None` (reject) when the expansion is unprovable: an unbound variable
-/// without a temp anchor, a poisoned variable, `$HOME`, `$PWD`-when-untracked, or
-/// a `..` escape segment after an opaque suffix. A temp-tagged variable expands to
-/// a synthetic anchor at real `mktemp` depth; `$RANDOM` after it is an opaque
-/// placeholder, and any other unbound variable fails closed.
-fn expand_vars(word: &str, single_quoted: bool, state: &ValidationState) -> Option<String> {
-    if single_quoted {
-        // No expansion inside single quotes — a literal `$` is not a valid temp path.
-        if word.contains('$') {
-            return None;
-        }
-        return Some(word.to_string());
+/// The one judgement of what a path a command acts on names: a literal is known as
+/// itself, a variable the same command bound to one word is known as that word, and
+/// anything else — unset, inherited, computed, or several words — is unknown. The
+/// directory change, the partly quoted path, the print-mode `sed` operand and the
+/// read-only git operand all read this.
+fn known_word(word: &str, state: &ValidationState) -> Known {
+    known_word_origin(word, state).0
+}
+
+/// [`known_word`] plus where the word came from: the `mktemp` binding whose anchor it names
+/// outright, when its whole value is that anchor reached through whole `.` segments and
+/// slashes (`cd "$T/"`). A literal spelling of the anchor's text carries no origin, and two
+/// bare `mktemp` calls share one anchor, so only the binding the word names is read.
+fn known_word_origin(word: &str, state: &ValidationState) -> (Known, Option<TempOrigin>) {
+    let word = word.trim();
+    if word.is_empty() {
+        return (Known::Empty, None);
     }
-    let mut out = String::with_capacity(word.len());
-    let mut opaque_from: Option<usize> = None;
+    let mut w = WordState {
+        candidates: vec![vec![String::new()]],
+        ..WordState::default()
+    };
+    let mut in_single = false;
+    let mut in_double = false;
     let mut i = 0;
     while i < word.len() {
         let rest = &word[i..];
-        if let Some(next) = rest.strip_prefix('\\') {
-            // Word-final backslash cannot resolve to a concrete path — reject.
-            let c = next.chars().next()?;
-            if matches!(c, '$' | '\\' | '`') {
-                out.push(c);
+        let c = rest.chars().next().expect("i < len");
+        if in_single {
+            if c == '\'' {
+                in_single = false;
             } else {
-                out.push('\\');
-                out.push(c);
+                w.push_char(c);
             }
-            i += 1 + c.len_utf8();
+            w.started = true;
+            i += c.len_utf8();
             continue;
         }
-        if let Some((name, len)) = parse_var_ref(rest) {
-            match resolve_var(name, state) {
-                VarValue::Concrete(text) => out.push_str(&text),
-                VarValue::TempRoot => out.push_str(&temp_anchor_path(state.ctx)),
-                VarValue::Opaque => {
-                    if name != "RANDOM" {
-                        return None;
-                    }
-                    if opaque_from.is_none() && !is_under_temp_prefix(&out, state) {
-                        return None;
-                    }
-                    if opaque_from.is_none() {
-                        opaque_from = Some(out.len());
-                    }
-                    out.push_str(OPAQUE_SEGMENT);
+        match c {
+            '\\' => {
+                // A word-final backslash cannot name a concrete path.
+                let Some(next) = rest[1..].chars().next() else {
+                    return (Known::Unknown, None);
+                };
+                // A backslash-newline is a line continuation: the shell removes both, so
+                // the word continues with the next line's text — `"/tmp/..\<newline>/etc"`
+                // names `/tmp/../etc`, whatever the quotes.
+                if next == '\n' {
+                    i += 2;
+                    continue;
                 }
-                VarValue::Blocked => return None,
+                // Outside double quotes a backslash escapes any character; inside, only
+                // these four lose it.
+                if !in_double || matches!(next, '$' | '\\' | '`' | '"') {
+                    w.push_char(next);
+                } else {
+                    w.push_char('\\');
+                    w.push_char(next);
+                }
+                w.started = true;
+                i += 1 + next.len_utf8();
             }
-            i += len;
-        } else {
-            let c = rest.chars().next().expect("i < len");
-            // An unescaped `$(`/backtick or an unparseable `${...}`
-            // (`${FOO:-../etc}`) has an unprovable output, so the word cannot
-            // resolve to a concrete path — fail-closed.
-            if c == '`'
-                || (c == '$'
-                    && rest
-                        .as_bytes()
-                        .get(1)
-                        .is_some_and(|b| matches!(*b, b'(' | b'{')))
-            {
-                return None;
+            // A single quote only opens quoting outside double quotes; inside them it is
+            // ordinary text, and a `$` after it still expands.
+            '\'' if !in_double => {
+                in_single = true;
+                w.started = true;
+                i += 1;
             }
-            out.push(c);
-            i += c.len_utf8();
+            '"' => {
+                in_double = !in_double;
+                w.started = true;
+                i += 1;
+            }
+            '`' => return (Known::Unknown, None),
+            '$' => {
+                let Some((span, contributed)) = reference(rest, state) else {
+                    w.push_char('$'); // a lone `$` is literal text
+                    w.started = true;
+                    i += 1;
+                    continue;
+                };
+                if let Some(known) = apply_reference(&mut w, contributed, in_double, state) {
+                    return (known, None);
+                }
+                i += span;
+            }
+            _ => {
+                w.push_char(c);
+                w.started = true;
+                i += c.len_utf8();
+            }
         }
     }
-    // The tail after the first opaque suffix is unverifiable: a `..` there fails closed.
-    if let Some(start) = opaque_from
-        && out[start..].split('/').any(|seg| seg == "..")
+    // The tail after the first opaque suffix is unverifiable: a `..` there escapes.
+    if let Some(start) = w.opaque_at
+        && w.candidates[0][0][start..]
+            .split('/')
+            .any(|seg| seg == "..")
     {
-        return None;
+        return (Known::Unknown, None);
     }
-    Some(out)
+    let origin = temp_origin(&w);
+    let mut fields: Vec<String> = w
+        .candidates
+        .iter()
+        .flatten()
+        .filter(|field| !field.is_empty())
+        .cloned()
+        .collect();
+    let known = match fields.len() {
+        // A quoted empty is a word; an unquoted empty expansion is no word at all.
+        0 if w.started => Known::One(String::new()),
+        0 => Known::Empty,
+        1 => Known::One(fields.remove(0)),
+        _ => Known::Many(fields),
+    };
+    (known, origin)
+}
+
+/// The `mktemp` binding origin of a finished word: the binding's anchor when the word's whole
+/// value is that anchor, reached through whole `.` segments and slashes (`"$T/"`, `"$T/."`).
+/// `"$T.."` names a different file, which the call never made, so a `cd` to it fails and the
+/// folder stays unknown.
+fn temp_origin(w: &WordState) -> Option<TempOrigin> {
+    let origin = w.temp_origin.as_ref()?;
+    let [fields] = &w.candidates[..] else {
+        return None;
+    };
+    let [field] = &fields[..] else {
+        return None;
+    };
+    let suffix = field.strip_prefix(origin.anchor.as_str())?;
+    let mut segments = suffix.split('/');
+    let reached = segments.next().is_some_and(str::is_empty)
+        && segments.all(|segment| segment.is_empty() || segment == ".");
+    reached.then(|| origin.clone())
+}
+
+/// The word being assembled: one candidate per expansion path, each a list of fields.
+#[derive(Default)]
+struct WordState {
+    /// A loop variable over `a b` gives two candidates; an unquoted expansion's
+    /// whitespace opens a new field in each, so the literal text on either side stays
+    /// with the field it touches (`--$c=x` with `c="a b"` is `--a` and `b=x`).
+    candidates: Vec<Vec<String>>,
+    /// Quoting or literal text opened a field: `""` is a word, `$X` with `X=` is none.
+    started: bool,
+    /// Where the unbound `$RANDOM` segment begins in the one open field.
+    opaque_at: Option<usize>,
+    /// The `mktemp` anchor inserted as the one field's whole start: only text this records
+    /// is a directory the command made.
+    temp_origin: Option<TempOrigin>,
+}
+
+/// The most candidates one word may carry and the most fields one candidate may hold:
+/// several expansions multiply and an unquoted one splits, so a word repeating a value would
+/// otherwise build their product. Past this many the word is no path any reading accepts, and
+/// it is judged unknown instead of being built.
+const MAX_WORD_PARTS: usize = 64;
+
+impl WordState {
+    /// Append literal text to the open field of every candidate.
+    fn push(&mut self, text: &str) {
+        for candidate in &mut self.candidates {
+            candidate
+                .last_mut()
+                .expect("a candidate has a field")
+                .push_str(text);
+        }
+    }
+
+    fn push_char(&mut self, c: char) {
+        let mut buf = [0; 4];
+        self.push(c.encode_utf8(&mut buf));
+    }
+}
+
+/// Apply one `$…` reference to the word being assembled. `Some` is the word's final
+/// verdict (an expansion that is not one known path).
+fn apply_reference(
+    w: &mut WordState,
+    contributed: BoundValue,
+    in_double: bool,
+    state: &ValidationState,
+) -> Option<Known> {
+    match contributed {
+        // Inside double quotes an expansion's whitespace is literal text.
+        BoundValue::Word(text) | BoundValue::Derived(text) if in_double => w.push(&text),
+        BoundValue::Word(text) | BoundValue::Derived(text) => {
+            // An unquoted expansion splits on its own whitespace: the first field joins
+            // the open one, the rest open new fields. An empty piece is a field boundary,
+            // not nothing — `f="a "; git diff $f--output=x` runs `git diff a --output=x` —
+            // so the split keeps them. The fields are bounded like the candidates, so a
+            // word repeating a many-field value cannot build work quadratic in its length.
+            let pieces: Vec<&str> = text.split(char::is_whitespace).collect();
+            if w.candidates
+                .iter()
+                .any(|candidate| candidate.len().saturating_add(pieces.len()) > MAX_WORD_PARTS)
+            {
+                return Some(Known::Unknown);
+            }
+            for candidate in &mut w.candidates {
+                let mut pieces = pieces.iter();
+                if let Some(first) = pieces.next() {
+                    candidate
+                        .last_mut()
+                        .expect("a candidate has a field")
+                        .push_str(first);
+                }
+                candidate.extend(pieces.map(|piece| (*piece).to_string()));
+            }
+        }
+        // The anchor is one path segment of text; its origin is kept only when it is the
+        // word's whole start, so a spelling that merely ends with the same text has none.
+        BoundValue::Temp(origin) => {
+            let at_start = w.candidates.len() == 1
+                && w.candidates[0].len() == 1
+                && w.candidates[0][0].is_empty();
+            w.push(&origin.anchor);
+            if at_start {
+                w.temp_origin = Some(origin);
+            }
+        }
+        BoundValue::Words(words) => {
+            if words.is_empty() || w.opaque_at.is_some() {
+                return Some(Known::Unknown);
+            }
+            // A loop variable is one word per iteration: each candidate carries the
+            // literal prefix and, later, the literal suffix.
+            if w.candidates.len().saturating_mul(words.len()) > MAX_WORD_PARTS {
+                return Some(Known::Unknown);
+            }
+            w.candidates = w
+                .candidates
+                .iter()
+                .flat_map(|candidate| {
+                    words.iter().map(move |word| {
+                        let mut fields = candidate.clone();
+                        fields
+                            .last_mut()
+                            .expect("a candidate has a field")
+                            .push_str(word);
+                        fields
+                    })
+                })
+                .collect();
+            w.started = true;
+        }
+        BoundValue::Empty => {}
+        BoundValue::Opaque => {
+            // A random segment can be neither `..` nor a path of its own: it stands only
+            // as one segment of a word that is otherwise a single literal temp path.
+            let [fields] = &mut w.candidates[..] else {
+                return Some(Known::Unknown);
+            };
+            let [field] = &mut fields[..] else {
+                return Some(Known::Unknown);
+            };
+            if !is_under_temp_prefix(field, state) {
+                return Some(Known::Unknown);
+            }
+            let at = field.len();
+            field.push_str(OPAQUE_SEGMENT);
+            w.opaque_at = Some(at);
+            w.started = true;
+        }
+        BoundValue::Unknown => return Some(Known::Unknown),
+    }
+    None
+}
+
+/// An unquoted expansion's text split on whitespace — bash's IFS field splitting.
+fn fields_of(text: &str) -> Vec<String> {
+    text.split(char::is_whitespace)
+        .filter(|field| !field.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Resolve a path word (mutator argument, redirect target, or flag value) into an
-/// absolute path: variable expansion, balanced quotes, and resolution against the
-/// tracked cwd. `None` when it cannot be safely resolved — unknown/poisoned
-/// variables, tilde paths (never under temp), unbalanced quotes, no tracked cwd.
+/// absolute path: the word's one known value, resolved against the tracked cwd.
+/// `None` when it is not exactly one known path — unknown or several values, a
+/// tilde, a relative glob, or no tracked cwd.
 fn resolve_path_word(word: &str, state: &ValidationState) -> Option<std::path::PathBuf> {
-    let word = word.trim();
-    if word.is_empty() || word.starts_with('~') {
+    let Known::One(text) = known_word(word, state) else {
+        return None;
+    };
+    resolve_known_path(&text, state)
+}
+
+/// [`resolve_path_word`] on an already-expanded value.
+fn resolve_known_path(text: &str, state: &ValidationState) -> Option<std::path::PathBuf> {
+    if text.is_empty() || text.starts_with('~') {
         return None;
     }
-    let (clean, single_quoted) =
-        scan::strip_outer_quotes(word).map_or((word, false), |(c, q)| (c, q));
-    let expanded = expand_vars(clean, single_quoted, state)?;
-    let p = Path::new(&expanded);
+    let p = Path::new(text);
     if p.is_absolute() {
         return Some(p.to_path_buf());
     }
     // Relative globs stay rejected — they could match workspace files.
-    if crate::tools::path::contains_glob(&expanded, false) {
+    if crate::tools::path::contains_glob(text, false) {
         return None;
     }
-    let cwd = state.cwd.as_ref()?;
-    Some(cwd.join(p))
+    Some(state.cwd.as_ref()?.join(p))
 }
 
-/// True when a path word resolves outside every allowed temp root (or cannot
-/// be proven under one) — the temp-write contract gate.
-fn writes_outside_temp(word: &str, state: &ValidationState) -> bool {
+/// True when a path word resolves outside every allowed temp root (or cannot be proven
+/// under one) — the temp-write contract gate. On unix a word that expands to several
+/// fields is judged field by field: an unquoted expansion is separate argv words, each of
+/// which the command acts on, so all of them must stay inside. `accepted` is the caller's
+/// per-field allowance on top of the temp rule (a write device, for a path the command
+/// opens for output).
+fn word_writes_outside(
+    word: &str,
+    state: &ValidationState,
+    accepted: fn(&str, &ValidationState) -> bool,
+) -> bool {
     if state.ctx.platform == ShellPlatform::Windows {
         // The cmd.exe path model: a drive-letter path is not a host `Path` on every host.
         return !windows::under_temp(word, state.ctx);
     }
-    let Some(p) = resolve_path_word(word, state) else {
-        return true;
-    };
-    !is_path_under_temp(&p, state.ctx)
+    let outside = |text: &str| !accepted(text, state) && text_writes_outside_temp(text, state);
+    match known_word(word, state) {
+        Known::One(text) => outside(&text),
+        Known::Many(fields) => fields.is_empty() || fields.iter().any(|field| outside(field)),
+        Known::Empty | Known::Unknown => true,
+    }
+}
+
+/// [`word_writes_outside`] with no allowance: the temp rule alone.
+fn writes_outside_temp(word: &str, state: &ValidationState) -> bool {
+    word_writes_outside(word, state, |_, _| false)
+}
+
+/// [`writes_outside_temp`] on one already-expanded value.
+fn text_writes_outside_temp(text: &str, state: &ValidationState) -> bool {
+    resolve_known_path(text, state).is_none_or(|path| !is_path_under_temp(&path, state.ctx))
 }
 
 fn is_path_under_temp(path: &std::path::Path, ctx: &CheckContext) -> bool {
@@ -2338,57 +2837,37 @@ fn bind_assignment_word(w: &str, state: &mut ValidationState) {
     apply_single_binding(name, value, state);
 }
 
-/// Bind a single `NAME=value` assignment. Any value that provably resolves under
-/// a temp root is tracked for path resolution (`SNAP=/tmp/x`); `NAME=$(mktemp -d)`
-/// binds a fresh temp root with an unknown value. A non-temp binding poisons the
-/// variable (fail-closed), a temp binding clears it. The stored value is the
-/// *resolved* path (expansion happens at assignment time).
+/// Bind a single `NAME=value` assignment to what the command itself made of the
+/// value: one word, a `mktemp` anchor, or an empty binding. A value computed from another
+/// expansion is a derived word — known where a path is judged, never a command word — and
+/// one that is several words or unprovable is unknown: the guard never guesses what a
+/// variable holds.
 fn apply_single_binding(name: &str, value: &str, state: &mut ValidationState) {
     let name = scan::strip_quoted_word(name);
-    // Strip balanced surrounding quotes from the value; a single-quoted value is a
-    // literal — no expansion, no substitution — so it can never be a temp binding.
+    if name.is_empty() || name.starts_with('-') {
+        return;
+    }
+    // A single-quoted value is literal text: no expansion, no substitution.
     let (clean, single_quoted) =
         scan::strip_outer_quotes(value).map_or((value, false), |(c, q)| (c, q));
-    if !single_quoted {
-        if let Some(binding) = mktemp_binding(clean, state) {
-            state.vars.insert(name.to_string(), binding);
-            return;
-        }
-        // Any other command substitution is unprovable. Resolving its raw text as a
-        // literal path would fabricate a temp value (`cd /tmp; SNAP=$(mktemp -d -p
-        // /tmp/nonexistent_x)`): mktemp errors, SNAP binds empty, the write escapes.
-        if substitution_body(clean).is_some() {
-            state.vars.insert(
-                name.to_string(),
-                VarBinding {
-                    value: Some(clean.to_string()),
-                    poisoned: true,
-                },
-            );
-            return;
-        }
+    if !single_quoted && let Some(binding) = mktemp_binding(clean, state) {
+        state.vars.insert(name.to_string(), binding);
+        return;
     }
-    let resolved = if !clean.is_empty() && !clean.starts_with('~') {
-        if single_quoted && clean.contains('$') {
-            None // literal `$` (e.g. `'$(mktemp -d)'`) never resolves under temp
-        } else {
-            resolve_path_word(clean, state)
-        }
+    let bound = if single_quoted {
+        BoundValue::Word(clean.to_string())
     } else {
-        None
+        match known_word_origin(value, state) {
+            // A value that is a `mktemp` anchor outright keeps the provenance: `U="$T"` names
+            // the directory the same call made.
+            (Known::One(_), Some(origin)) => BoundValue::Temp(origin),
+            (Known::One(word), None) if clean.contains(['$', '`']) => BoundValue::Derived(word),
+            (Known::One(word), None) => BoundValue::Word(word),
+            (Known::Empty, _) => BoundValue::Empty,
+            (Known::Many(_) | Known::Unknown, _) => BoundValue::Unknown,
+        }
     };
-    let under_temp = resolved
-        .as_ref()
-        .is_some_and(|p| is_path_under_temp(p, state.ctx));
-    state.vars.insert(
-        name.to_string(),
-        VarBinding {
-            value: Some(
-                resolved.map_or_else(|| clean.to_string(), |p| p.to_string_lossy().into_owned()),
-            ),
-            poisoned: !under_temp,
-        },
-    );
+    state.vars.insert(name.to_string(), bound);
 }
 
 fn substitution_body(value: &str) -> Option<&str> {
@@ -2397,109 +2876,230 @@ fn substitution_body(value: &str) -> Option<&str> {
         .or_else(|| value.strip_circumfix('`', '`'))
 }
 
-/// Detect a `NAME=$(mktemp ...)` assignment and return a temp-tagged binding
-/// (unknown value, provably under a temp root). `None` when the value is not an
-/// mktemp substitution or its landing directory is not provably under a temp
-/// root — the variable then poisons (fail-closed).
+/// Detect a `NAME=$(mktemp …)` assignment and return its binding: a fresh name under
+/// a temp root, unknown but provably one level below the directory the call lands in
+/// — `-p DIR`, the template's own directory, or where a bare `mktemp` lands. `dir` records a
+/// directory-creating call (`-d`). `None` when the call is not a provable `mktemp` under a temp
+/// root — the variable then binds unknown.
 ///
-/// The landing directory comes from `-p DIR` / `--tmpdir=DIR` or a positional
-/// template. `-p DIR` counts only when DIR provably exists (now, or via an earlier
-/// `mkdir`): mktemp never creates it, so a missing one errors and binds empty — a
-/// false temp anchor. A template counts only when it provably resolves under a
-/// temp root; absolute non-temp, relative and `-- <template>` forms fail closed.
-/// The space-separated `--tmpdir DIR` form is unprovable (GNU treats the value as
-/// a template, macOS as a directory) and fails closed.
-fn mktemp_binding(value: &str, state: &ValidationState) -> Option<VarBinding> {
+/// The landing directory must provably exist (now, or via an earlier `mkdir`): mktemp
+/// never creates it, so a missing one errors and binds empty — a false temp anchor. A
+/// template counts only when it resolves under a temp root, both flavours make a name from it
+/// (it ends in the random part, `XXXXXX`) and that name can exist.
+fn mktemp_binding(value: &str, state: &ValidationState) -> Option<BoundValue> {
     let inner = substitution_body(value)?;
     let mut words = inner.split_whitespace();
     if words.next()? != "mktemp" {
         return None;
     }
     let args: Vec<&str> = words.collect();
-    let mut target_dir: Option<&str> = None;
-    let mut template: Option<&str> = None;
-    let mut after_ddash = false;
+    let call = parse_mktemp(&args)?;
+    if let Some(template) = call.template {
+        let template = scan::strip_quoted_word(template);
+        if !template.ends_with("XXXXXX") || !template_name_fits(template) {
+            return None;
+        }
+    }
+    let MktempPlace::At(landing) = mktemp_place(&call, state) else {
+        return None;
+    };
+    Some(BoundValue::Temp(TempOrigin {
+        anchor: temp_anchor_path(&landing).to_string_lossy().into_owned(),
+        dir: call.dir,
+    }))
+}
+
+/// Whether the name a template makes can exist: a component past the filesystem's 255-byte
+/// limit cannot be created, so the call fails and binds nothing.
+fn template_name_fits(template: &str) -> bool {
+    Path::new(template)
+        .file_name()
+        .is_some_and(|name| name.len() <= 255)
+}
+
+/// What a `mktemp` command line says: where it makes its name (`-p`), from what template,
+/// whether the name is a directory (`-d`), and whether it creates anything at all (`-u`).
+struct MktempCall<'a> {
+    target_dir: Option<&'a str>,
+    template: Option<&'a str>,
+    dir: bool,
+    creates: bool,
+}
+
+/// Parse a `mktemp` command line's arguments. `None` for an option the guard does not model:
+/// the tables are an under-approximation of "harmless", so an unmodelled spelling refuses.
+///
+/// Where the name goes is read from `-p DIR` (attached as `-pDIR` too) and the positional
+/// template alone. `-t` and every other `--…` word are refused: the guard models only the short
+/// spellings below, and a name it cannot place must not be approved.
+///
+/// `-d`/`--directory` decides whether the name is a directory, `-q`/`--quiet` changes only what
+/// is printed, and `-u`/`--dry-run` makes no name at all, so a binding built on it is unknown.
+fn parse_mktemp<'a>(args: &[&'a str]) -> Option<MktempCall<'a>> {
+    let mut call = MktempCall {
+        target_dir: None,
+        template: None,
+        dir: false,
+        creates: true,
+    };
+    let mut options_ended = false;
     let mut i = 0;
     while i < args.len() {
-        let a = args[i];
-        if a == "--" {
-            after_ddash = true;
-            i += 1;
-            continue;
-        }
-        if !after_ddash {
-            if a == "-p" {
-                if i + 1 < args.len() {
-                    target_dir = Some(args[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                return None; // missing dir value → fail-closed
-            }
-            if a == "--tmpdir" {
-                return None;
-            }
-            if let Some(dir) = a.strip_prefix("--tmpdir=") {
-                target_dir = Some(dir);
+        let arg = args[i];
+        if !options_ended {
+            if arg == "--" {
+                options_ended = true;
                 i += 1;
                 continue;
             }
-            if a == "-t" {
-                if i + 1 < args.len() {
-                    i += 2;
-                    continue;
-                }
-                return None;
+            if arg == "-p" {
+                call.target_dir = Some(*args.get(i + 1)?);
+                i += 2;
+                continue;
             }
-            if matches!(a, "-d" | "-q" | "-u" | "--dry-run" | "--quiet") {
+            // `-pDIR` is one word to getopt on both flavours.
+            if let Some(dir) = arg.strip_prefix("-p").filter(|rest| !rest.is_empty()) {
+                call.target_dir = Some(dir);
                 i += 1;
                 continue;
             }
-            if a.starts_with('-') {
-                return None;
+            match arg {
+                "-d" | "--directory" => {
+                    call.dir = true;
+                    i += 1;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    i += 1;
+                    continue;
+                }
+                // `-u` prints the name without making it, so a binding built on it is unknown.
+                "-u" | "--dry-run" => {
+                    call.creates = false;
+                    i += 1;
+                    continue;
+                }
+                _ if arg.starts_with('-') => return None,
+                _ => {}
             }
         }
-        if template.is_some() {
-            return None;
+        if call.template.is_some() {
+            return None; // a second template is a usage error
         }
-        template = Some(a);
+        call.template = Some(arg);
         i += 1;
     }
-    if let Some(t) = template {
-        let clean = scan::strip_quoted_word(t);
-        if !clean.ends_with("XXXXXX") {
-            return None;
-        }
-        let p = resolve_path_word(clean, state)?;
-        let parent = p.parent()?;
-        let parent_norm = crate::tools::path::normalize_path(parent);
-        if !is_path_under_temp(&p, state.ctx)
-            || !path_exists_or_created(parent, &parent_norm, state)
-        {
-            return None;
-        }
+    Some(call)
+}
+
+/// Where a `mktemp` call makes its name.
+enum MktempPlace {
+    /// The name is made here, and the place is one the guard accepts.
+    At(PathBuf),
+    /// The call creates nothing: `-u`.
+    Nothing,
+    /// The place is outside the accepted temp roots, or cannot be proven inside.
+    Unknown,
+}
+
+/// The place a `mktemp` call writes its name in: `-p DIR` (with the template under it), else
+/// the template's own directory, else where a bare `mktemp` lands. The place is the created
+/// name's parent, so a template that climbs out (`-p /tmp ../x.XXXXXX`) is outside temp; a
+/// template that does not end in `XXXXXX` is created as written by the BSD `mktemp` (GNU
+/// rejects it), so it is judged by where it names.
+///
+/// The two flavours disagree about an absolute template given with `-p` — GNU rejects it, BSD
+/// joins it — so the call may make no name at all (leaving the variable empty): unprovable.
+fn mktemp_place(call: &MktempCall, state: &ValidationState) -> MktempPlace {
+    if !call.creates {
+        return MktempPlace::Nothing;
     }
-    match target_dir {
-        None => Some(VarBinding {
-            value: None,
-            poisoned: false,
-        }),
-        Some(dir) => {
-            let clean = scan::strip_quoted_word(dir);
-            let raw = resolve_path_word(clean, state)?;
-            let normalized = crate::tools::path::normalize_path(&raw);
-            if is_path_under_temp(&normalized, state.ctx)
-                && path_exists_or_created(&raw, &normalized, state)
-            {
-                Some(VarBinding {
-                    value: None,
-                    poisoned: false,
-                })
-            } else {
-                None
+    let template = call.template.map(scan::strip_quoted_word);
+    if call.target_dir.is_some() && template.is_some_and(|t| Path::new(t).is_absolute()) {
+        return MktempPlace::Unknown;
+    }
+    let created = match (call.target_dir, template) {
+        (Some(dir_word), template) => {
+            let Some(dir) = temp_dir_under_temp(dir_word, state) else {
+                return MktempPlace::Unknown;
+            };
+            match template {
+                Some(t) => dir.join(t),
+                None => return MktempPlace::At(dir),
             }
         }
+        // A template names its own path.
+        (None, Some(t)) => {
+            let Some(created) = resolve_path_word(t, state) else {
+                return MktempPlace::Unknown;
+            };
+            created
+        }
+        // The bare call makes a name from the flavour's own default template in the temp
+        // folder.
+        (None, None) => {
+            let Some(root) = temp_name_root(state) else {
+                return MktempPlace::Unknown;
+            };
+            return MktempPlace::At(root);
+        }
+    };
+    created.parent().map_or(MktempPlace::Unknown, |parent| {
+        temp_dir_path(parent, state).map_or(MktempPlace::Unknown, MktempPlace::At)
+    })
+}
+
+/// The temp folder a bare `mktemp` makes its name in: BSD's uses the owner's per-user folder
+/// whatever `TMPDIR` says, while GNU's reads the `TMPDIR` the command itself set.
+fn temp_name_root(state: &ValidationState) -> Option<PathBuf> {
+    if state.ctx.bsd_mktemp {
+        mktemp_landing_root(state.ctx)
+    } else {
+        tmpdir_root(state)
     }
+}
+
+/// The `$TMPDIR` a `mktemp` call reads its name under: the value the command itself set, else
+/// the session's own pinned value. `None` when the command sets one the guard cannot place —
+/// a file, a `mktemp` name, several words — the name then lands where it cannot prove.
+fn tmpdir_root(state: &ValidationState) -> Option<PathBuf> {
+    match state.vars.get("TMPDIR") {
+        Some(BoundValue::Word(text) | BoundValue::Derived(text)) => {
+            temp_dir_path(Path::new(text), state)
+        }
+        Some(_) => None,
+        None => temp_dir_path(Path::new(&crate::temp::shell_tmpdir()), state),
+    }
+}
+
+/// True when a `mktemp` invocation writes its name outside the accepted temp roots: `-p DIR`
+/// and a template that names a path write where they name, and only a bare call and a template
+/// under a temp root land in one.
+fn mktemp_rejects(segment: &str, _verb: &str, state: &ValidationState) -> bool {
+    let Some(words) = words_without_redirects(segment) else {
+        return true;
+    };
+    let Some(call) = parse_mktemp(&words) else {
+        return true;
+    };
+    !matches!(
+        mktemp_place(&call, state),
+        MktempPlace::At(_) | MktempPlace::Nothing
+    )
+}
+
+/// A directory a `mktemp` call creates its name in, when it is provably under a temp root
+/// and reachable: `mktemp` never creates it, so a missing one errors and binds empty — a
+/// false temp anchor.
+fn temp_dir_path(raw: &Path, state: &ValidationState) -> Option<std::path::PathBuf> {
+    let normalized = crate::tools::path::normalize_path(raw);
+    (is_path_under_temp(&normalized, state.ctx) && path_exists_or_created(raw, &normalized, state))
+        .then_some(normalized)
+}
+
+/// [`temp_dir_path`] for a word the command may have quoted or bound.
+fn temp_dir_under_temp(word: &str, state: &ValidationState) -> Option<std::path::PathBuf> {
+    temp_dir_path(&resolve_path_word(word, state)?, state)
 }
 
 /// A `cd`/`mktemp` target is provably reachable when the raw path resolves
@@ -2529,8 +3129,8 @@ fn process_cd_words(words: &[&str], cd_idx: usize, verb: &str, state: &mut Valid
         state.cwd = None;
         return;
     }
-    let (target, next) = match scan::cd_target_after_options(words, cd_idx + 1) {
-        CdScan::Target(target, next) => (target, next),
+    let next = match scan::cd_target_after_options(words, cd_idx + 1) {
+        CdScan::Target(_, next) => next,
         CdScan::Bare | CdScan::BadOption => {
             state.cwd = None;
             return;
@@ -2543,56 +3143,44 @@ fn process_cd_words(words: &[&str], cd_idx: usize, verb: &str, state: &mut Valid
         state.cwd = None;
         return;
     }
-    if target.starts_with('/') {
-        let p = std::path::PathBuf::from(target);
-        if is_path_under_temp(&p, state.ctx) {
-            // Track only when the directory exists or was provably created by
-            // `mkdir` earlier in this chain. A nonexistent target — or one
-            // whose raw path has a missing prefix component (`/tmp/a/../b`
-            // with `a` absent) — fails the `cd` at runtime and a chained
-            // write would land in the real CWD (fail-closed).
-            let normalized = crate::tools::path::normalize_path(&p);
-            state.cwd = if path_exists_or_created(&p, &normalized, state) {
-                Some(p)
-            } else {
-                None
-            };
-        } else {
-            // Filesystem existence checks are expected and acceptable;
-            // a nonexistent target fails the command, so
-            // tracking resets fail-closed.
-            state.cwd = if p.is_dir() { Some(p) } else { None };
+    // The tracked folder moves only when the change resolves to exactly one known
+    // path; an empty, multi-field or unknown expansion leaves it unknown, because
+    // the shell can land anywhere (an unquoted empty `cd` goes home). The raw word is
+    // judged, not the scan's unquoted one: quoting decides whether an empty is a move.
+    let Some((path, made_dir)) = cd_target(words[next - 1], state) else {
+        state.cwd = None;
+        return;
+    };
+    let normalized = crate::tools::path::normalize_path(&path);
+    if !is_path_under_temp(&normalized, state.ctx) {
+        // A target outside the accepted roots is tracked only when it exists: a
+        // nonexistent one fails the `cd` and the real CWD stays where it was.
+        state.cwd = path.is_dir().then_some(path);
+        return;
+    }
+    // Under a temp root a failed `cd` leaves the real CWD one level shallower, where a
+    // `..` chain escapes, so the target must exist or have been made by this command.
+    state.cwd =
+        (made_dir || path_exists_or_created(&path, &normalized, state)).then_some(normalized);
+}
+
+/// The `cd` target as the command determines it, and whether the command itself
+/// created it as a directory (`mktemp -d`) — a temp anchor is unknown by name but
+/// provably a directory the command made. A value that begins with `-` is not a target:
+/// `cd` reads it as an option and lands in the home folder, whatever the folder is called.
+fn cd_target(target: &str, state: &ValidationState) -> Option<(std::path::PathBuf, bool)> {
+    let (known, origin) = known_word_origin(target, state);
+    match known {
+        // A quoted empty word is not a move: every shell stays where it is (`cd ""`),
+        // unlike an unquoted empty expansion, which goes home.
+        Known::One(text) if text.is_empty() => state.cwd.clone().map(|cwd| (cwd, false)),
+        Known::One(text) if !text.starts_with('-') => {
+            let path = resolve_known_path(&text, state)?;
+            // The created name reached through a trailing slash or a `.` segment
+            // (`cd "$T/"`) is the directory the `mktemp` call made.
+            Some((path, origin.is_some_and(|origin| origin.dir)))
         }
-    } else {
-        // Relative cd under a tracked temp cwd tracks iff the target — after
-        // expansion — resolves under a temp root that exists or was `mkdir`-created.
-        // A nonexistent target fails the cd at runtime, leaving the real CWD one
-        // level shallower, so a `..` chained write could climb past the temp root.
-        // `~`/`-` never resolve under temp; unresolvable targets reject.
-        let Some(cwd) = &state.cwd else {
-            state.cwd = None;
-            return;
-        };
-        if !is_path_under_temp(cwd, state.ctx) {
-            state.cwd = None;
-            return;
-        }
-        if target.starts_with('~') || target == "-" {
-            state.cwd = None;
-            return;
-        }
-        let Some(resolved) = resolve_path_word(target, state) else {
-            state.cwd = None;
-            return;
-        };
-        let normalized = crate::tools::path::normalize_path(&resolved);
-        state.cwd = if is_path_under_temp(&normalized, state.ctx)
-            && path_exists_or_created(&resolved, &normalized, state)
-        {
-            Some(normalized)
-        } else {
-            None
-        };
+        _ => None,
     }
 }
 
@@ -2614,7 +3202,15 @@ fn handle_eval_body(body_words: &[&str], state: &mut ValidationState) -> Result<
     if decoded.trim().is_empty() {
         return Ok(());
     }
-    parse_and_walk(&decoded, state)
+    // Each `eval` level re-parses and walks its body in this same call stack, so it spends a
+    // share of the walk's nesting budget: a chain of bodies cannot multiply the tree bound.
+    if state.walk_depth + EVAL_LEVEL_COST > MAX_WALK_DEPTH {
+        return Err(too_deep_error(&decoded));
+    }
+    state.walk_depth += EVAL_LEVEL_COST;
+    let walked = parse_and_walk(&decoded, state);
+    state.walk_depth -= EVAL_LEVEL_COST;
+    walked
 }
 
 /// Parse `text` with the bash grammar the guard reads every command with: `Err`
@@ -2639,6 +3235,19 @@ fn parse_and_walk(text: &str, state: &mut ValidationState) -> Result<(), String>
     if root.has_error() {
         return Err(parse_error(text, state.ctx.platform));
     }
+    let depth = tree_depth(root);
+    if state.walk_depth + depth > MAX_WALK_DEPTH {
+        return Err(too_deep_error(text));
+    }
+    state.walk_depth += depth;
+    let walked = walk_tree(root, text, state);
+    state.walk_depth -= depth;
+    walked
+}
+
+/// Walk one parsed tree — [`parse_and_walk`]'s body, which has charged the tree's depth to
+/// the nesting budget.
+fn walk_tree(root: Node, text: &str, state: &mut ValidationState) -> Result<(), String> {
     // The Windows whole-line divergences (a comment, an unquoted `;`, a heredoc)
     // are refused here, once for the whole command string and in every nesting
     // position: the layer decides them in this scan rather than in the walker
@@ -2693,29 +3302,75 @@ fn record_mkdir_targets(segment: &str, state: &mut ValidationState) {
     }
 }
 
-/// Temp-binding for a for-loop variable: only when every static prefix of the
-/// header word list provably resolves under a temp root (`for f in /tmp/*.db`)
-/// is the variable temp-bound; a non-temp prefix (`for db in ~/.mahbot/db/*.db`)
-/// leaves it unbound (existing fail-closed semantics apply).
-fn loop_var_binding(words: &[String], state: &ValidationState) -> Option<VarBinding> {
+/// The for-loop variable's binding: a temp anchor when every header word is a temp path
+/// by its own text (`for f in /tmp/*.db`), otherwise the literals when every field of every
+/// iteration cannot be an option (`for f in a b`). Each value is bound field by field, because
+/// an unquoted `$f` splits a value that carries whitespace at the use site; a quoted use of
+/// such a value is refused with it. Anything else leaves the variable unbound.
+fn loop_var_binding(words: &[String], state: &ValidationState) -> Option<BoundValue> {
     if words.is_empty() {
         return None;
     }
-    words
-        .iter()
-        .all(|w| {
-            let prefix = w.find(['*', '?', '[']).map_or(w.as_str(), |g| &w[..g]);
-            if prefix.is_empty() {
-                return false;
-            }
-            resolve_path_word(prefix, state).is_some_and(|p| {
-                is_path_under_temp(&crate::tools::path::normalize_path(&p), state.ctx)
-            })
-        })
-        .then_some(VarBinding {
-            value: None,
-            poisoned: false,
-        })
+    if let Some(dir) = temp_loop_dir(words, state) {
+        return Some(BoundValue::Temp(TempOrigin {
+            anchor: temp_anchor_path(&dir).to_string_lossy().into_owned(),
+            dir: false,
+        }));
+    }
+    let mut literals = Vec::with_capacity(words.len());
+    for word in words {
+        // Every iteration is one field: an unquoted `$f` splits a literal that carries
+        // whitespace, and any field that could be an option leaves the variable unbound.
+        let fields = match known_word(word, state) {
+            Known::One(text) => fields_of(&text),
+            Known::Many(list) => list.iter().flat_map(|text| fields_of(text)).collect(),
+            Known::Empty | Known::Unknown => return None,
+        };
+        if fields.is_empty() || fields.iter().any(|field| field.starts_with('-')) {
+            return None;
+        }
+        literals.extend(fields);
+    }
+    Some(BoundValue::Words(literals))
+}
+
+/// The directory every loop word's matches sit in, when all of them are temp globs: a glob
+/// leaves its last component partial, so the match is one segment under that component's
+/// directory (a trailing `/` closes it). `None` for a glob-free word — its own value is the
+/// path, so the loop binds literals instead — and for globs in different directories: one
+/// anchor cannot stand for two depths, and a deeper one would let a `..` chain climb past
+/// where the real path does.
+fn temp_loop_dir(words: &[String], state: &ValidationState) -> Option<std::path::PathBuf> {
+    let mut common: Option<std::path::PathBuf> = None;
+    for word in words {
+        let glob_at = word.find(['*', '?', '['])?;
+        let prefix = &word[..glob_at];
+        if prefix.is_empty() {
+            return None;
+        }
+        // A relative word is a literal the loop binds, not a temp path by name:
+        // `for f in a -i` makes `$f` an option on its second iteration.
+        let Known::One(text) = known_word(prefix, state) else {
+            return None;
+        };
+        if !Path::new(&text).is_absolute() {
+            return None;
+        }
+        let path = crate::tools::path::normalize_path(&resolve_known_path(&text, state)?);
+        if !is_path_under_temp(&path, state.ctx) {
+            return None;
+        }
+        let dir = if prefix.ends_with('/') {
+            path
+        } else {
+            path.parent()?.to_path_buf()
+        };
+        match &common {
+            Some(existing) if *existing != dir => return None,
+            _ => common = Some(dir),
+        }
+    }
+    common
 }
 
 /// Classification of a command verb word: provably literal (with the literal text)
@@ -2918,24 +3573,27 @@ pub(super) fn classify_verb_word(w: &str) -> VerbClass<'_> {
 }
 
 /// Resolve a variable-formed command word (`"$BIN"`, `$BIN`, `${BIN}`) to a
-/// provably literal command name. Only bindings whose value is a single plain
-/// substitution-free word count; substitution-derived, transitive, whitespace- or
-/// glob-bearing and unknown bindings stay unprovable. This adds no capability
-/// beyond indirection over a literal, which is accepted today.
+/// provably literal command name. Only a binding whose value is a single plain
+/// substitution-free word the command wrote out counts; a value it derived from another
+/// expansion (`Y="$X"`), a substitution-derived one, and whitespace- or glob-bearing and
+/// unknown bindings stay unprovable. This adds no capability beyond indirection over a
+/// literal, which is accepted today.
 fn resolve_var_command_word(word: &str, state: &ValidationState) -> Option<String> {
     // Strip one balanced outer quote pair; the remainder must be exactly one bare
     // variable reference. Single-quoted `'$BIN'` is literal text — it resolves not.
     let Some((content, false)) = scan::strip_outer_quotes(word) else {
         return None;
     };
-    let value = state.vars.get(pure_var_name(content)?)?.value.as_deref()?;
+    let BoundValue::Word(value) = state.vars.get(pure_var_name(content)?)? else {
+        return None;
+    };
     if value.is_empty()
         || value.contains(['$', '`', '\\', '\'', '"', '*', '?', '['])
         || value.chars().any(char::is_whitespace)
     {
         return None;
     }
-    Some(value.to_string())
+    Some(value.clone())
 }
 
 /// Resolve a verb word the shared classifier calls unprovable: on Unix as a
@@ -3037,8 +3695,16 @@ struct MutatorCheck {
     suggestions: (Suggestion, Suggestion),
 }
 
-fn scratch_rejects(segment: &str, _verb: &str, state: &ValidationState) -> bool {
-    !scratch_paths_under_temp(segment, state)
+/// A `tee` operand is a path the command OPENS for output, so a write device is
+/// accepted; `touch` and `mkdir` change metadata or make a directory and keep the
+/// temp rule.
+fn scratch_rejects(segment: &str, verb: &str, state: &ValidationState) -> bool {
+    let outside: fn(&str, &ValidationState) -> bool = if verb == "tee" {
+        writes_outside_temp_or_device
+    } else {
+        writes_outside_temp
+    };
+    !scratch_paths_under_temp(segment, state, outside)
 }
 
 /// True when a temp mutator writes outside temp; `cp` only needs its
@@ -3046,6 +3712,22 @@ fn scratch_rejects(segment: &str, _verb: &str, state: &ValidationState) -> bool 
 /// into temp is allowed; copying into the workspace stays blocked).
 fn temp_rejects(segment: &str, verb: &str, state: &ValidationState) -> bool {
     !temp_mutator_paths_under_temp(segment, verb, state)
+}
+
+/// True when the verb's first argument is a help or version request, which a command answers by
+/// printing whatever follows it (`ls --help -a`). A help token further in the line may be an
+/// operand — `curl -o --help URL` creates a file named `--help`.
+///
+/// Only the git dispatch reads this: every other verb with a write rule is judged on its words
+/// alone, because the guard cannot know what a verb's option letters mean on every platform
+/// (`mv -h` renames, `tar -h` follows a symlink, `unzip -V` extracts). The product's own binary
+/// reads its *last* word as a request instead, so [`check_product_segment`] has its own rule and
+/// neither replaces the other.
+fn is_help_or_version(rest: &[&str]) -> bool {
+    let Some(token) = rest.first() else {
+        return false;
+    };
+    HELP_VERSION_TOKENS.contains(&shell_word(token).as_str())
 }
 
 /// Read-only inspection commands, in this platform's own spellings: the tables are
@@ -3066,10 +3748,22 @@ fn inspect_alternatives(platform: ShellPlatform) -> &'static str {
 fn temp_path_hint(platform: ShellPlatform) -> &'static str {
     match platform {
         ShellPlatform::Unix => {
-            "name the temp location literally (a path under `/tmp`, `/var/tmp` or the OS temp directory, or a directory bound with `NAME=$(mktemp -d)` and referenced as `$NAME`)."
+            "name the temp location literally (a path under `/tmp`, `/var/tmp` or the OS temporary folders, or a directory bound with `NAME=$(mktemp -d)` and referenced as `$NAME`)."
         }
         ShellPlatform::Windows => {
             "name the temp location absolutely — its literal spelling, or `%TMP%`/`%TEMP%` (double-quoted when it carries a space)."
+        }
+    }
+}
+
+/// How to name the directory a `mktemp` call makes its name in. It is its own hint only on
+/// Windows, where the generic one offers `%TMP%`/`%TEMP%` — a spelling the `mktemp` place
+/// model reads as a literal path.
+fn mktemp_hint(platform: ShellPlatform) -> &'static str {
+    match platform {
+        ShellPlatform::Unix => temp_path_hint(platform),
+        ShellPlatform::Windows => {
+            "name the daemon temp root as a literal absolute path with `-p DIR` — a `%TMP%`/`%TEMP%` operand is not read here."
         }
     }
 }
@@ -3080,7 +3774,7 @@ fn temp_path_hint(platform: ShellPlatform) -> &'static str {
 fn temp_path_or_alternatives_hint(platform: ShellPlatform) -> &'static str {
     match platform {
         ShellPlatform::Unix => {
-            "use a path under `/tmp`, `/var/tmp` or the OS temp directory, or use read-only alternatives (`cat`, `head`, `tail`, `ls`, `file`, `stat`)."
+            "use a path under `/tmp`, `/var/tmp` or the OS temporary folders, or use read-only alternatives (`cat`, `head`, `tail`, `ls`, `file`, `stat`)."
         }
         ShellPlatform::Windows => {
             "use a path under the daemon temp root (its literal spelling, or `%TMP%`/`%TEMP%`), or use read-only alternatives (`type`, `dir`, `findstr`, `more`)."
@@ -3088,8 +3782,8 @@ fn temp_path_or_alternatives_hint(platform: ShellPlatform) -> &'static str {
     }
 }
 
-/// Temp-gated mutator dispatch, iterated in order by [`check_words`]:
-/// scratch mutators (tee/touch/mkdir), temp mutators (cp/mv/rm/…), then the
+/// Temp-gated mutator dispatch, iterated in order by [`check_words`]: scratch
+/// mutators (tee/touch/mkdir), temp mutators (cp/mv/rm/…), `mktemp`, then the
 /// unconditional mutators (always rejected).
 const MUTATOR_CHECKS: &[MutatorCheck] = &[
     MutatorCheck {
@@ -3105,6 +3799,12 @@ const MUTATOR_CHECKS: &[MutatorCheck] = &[
         suggestions: (temp_path_hint, temp_path_or_alternatives_hint),
     },
     MutatorCheck {
+        verbs: &["mktemp"],
+        rejects: Some(mktemp_rejects),
+        rejection: "`mktemp` is refused in this spelling — the guard models only a bare call, `-p DIR` and a positional template, and the name must land inside the temp folders.",
+        suggestions: (mktemp_hint, mktemp_hint),
+    },
+    MutatorCheck {
         verbs: MUTATING_COMMANDS,
         rejects: None,
         rejection: "`{verb}` is not allowed — it modifies the workspace.",
@@ -3117,7 +3817,9 @@ const MUTATOR_CHECKS: &[MutatorCheck] = &[
 struct FlagCheck {
     verb: &'static str,
     predicate: fn(&str, &ValidationState) -> bool,
-    rejection: &'static str,
+    /// The refusal. A row whose refusal has more than one reason computes which applies
+    /// ([`sed_rejection`]); the rest state their one reason.
+    rejection: fn(&str, &ValidationState) -> &'static str,
     /// Suggestion text. Fixed, unlike [`MutatorCheck::suggestions`]: a flag row
     /// names only the verb the agent itself invoked (plus the neutral `<temp>`
     /// placeholder), so it reads the same on both platforms.
@@ -3130,72 +3832,57 @@ const FLAG_CHECKS: &[FlagCheck] = &[
     FlagCheck {
         verb: "sed",
         predicate: has_sed_mutation,
-        rejection: "`sed` in-place editing (`-i`/`-I`/`--in-place`) is not allowed outside temp directories — it modifies files in-place.",
-        suggestion: "use `sed` without in-place flags to output to stdout, e.g. `sed 's/a/b/' file`, or use `-i` with a path under the temp location.",
+        rejection: sed_rejection,
+        suggestion: "use `sed` without in-place flags to output to stdout, e.g. `sed 's/a/b/' file`, or use `-i` with a path under the temp location; a script must only print (no `w`/`W`/`e`, and no script file given with `-f`).",
     },
     FlagCheck {
         verb: "awk",
         predicate: has_inplace,
-        rejection: "`awk -i inplace` is not allowed — it edits files in-place.",
+        rejection: |_, _| "`awk -i inplace` is not allowed — it edits files in-place.",
         suggestion: "use `awk` without `-i inplace` to output to stdout, e.g. `awk '{print $1}' file`, or use `-i inplace` with a path under the temp location.",
     },
     FlagCheck {
         verb: "dd",
         predicate: has_dd_mutation,
-        rejection: "`dd of=...` is not allowed outside temp directories — it writes a file.",
+        rejection: |_, _| "`dd of=...` is not allowed outside temp directories — it writes a file.",
         suggestion: "use `dd of=<temp>/...` to write a file under the temp location; to read the file back, use a read-only inspection command.",
     },
     FlagCheck {
         verb: "curl",
         predicate: has_curl_mutation,
-        rejection: "`curl` with output flags is not allowed outside temp directories.",
+        rejection: |_, _| "`curl` with output flags is not allowed outside temp directories.",
         suggestion: "use `curl` without output flags to display content in stdout, or use `curl -o <temp>/...` to save under the temp location.",
     },
     FlagCheck {
         verb: "tar",
         predicate: is_tar_mutating,
-        rejection: "`tar` is only allowed in list mode (`-t`/`--list`, including dash-less forms like `tar tzf`) — extraction/creation modifies files.",
+        rejection: |_, _| "`tar` is only allowed in list mode (`-t`/`--list`, including dash-less forms like `tar tzf`) — extraction/creation modifies files.",
         suggestion: "use `tar -tzf archive.tar.gz` (or `tar tzf` / `tar --list`) to list archive contents; extraction is not allowed, even into temp directories.",
     },
     FlagCheck {
         verb: "base64",
         predicate: has_base64_mutation,
-        rejection: "`base64` with output flags is not allowed outside temp directories.",
+        rejection: |_, _| "`base64` with output flags is not allowed outside temp directories.",
         suggestion: "use `base64` without output flags to print to stdout, or `base64 -o <temp>/...` to save under the temp location.",
     },
     FlagCheck {
         verb: "wget",
         predicate: has_wget_mutation,
-        rejection: "`wget` with output flags is not allowed outside temp directories.",
+        rejection: |_, _| "`wget` with output flags is not allowed outside temp directories.",
         suggestion: "use `wget -O <temp>/...` to save the download under the temp location — without an output flag `wget` always writes into the current directory.",
     },
 ];
 
-/// Collect all non-flag, non-redirect, non-heredoc path-like arguments from a command
-/// segment, so temp-gated mutators see every real path argument. Skips shell flags,
-/// redirect operators and their targets, and self-contained redirect tokens.
+/// Collect all non-flag path-like arguments from a command segment, so temp-gated
+/// mutators see every real path argument. Skips shell flags and redirect tokens.
 fn non_flag_path_args(segment: &str) -> Vec<String> {
-    let words = scan::split_words_keeping_substitutions(segment);
-    let Some(cmd_idx) = super::find_first_command_word_index(&words) else {
-        return vec![];
-    };
-    let mut args = Vec::new();
-    let mut skip_redirect_target = false;
-    for w in &words[cmd_idx + 1..] {
-        if skip_redirect_target {
-            skip_redirect_target = false;
-            continue;
-        }
-        if w.starts_with('-') {
-            continue;
-        }
-        if let scan::TokenKind::Redirect { needs_target } = scan::classify_shell_token(w) {
-            skip_redirect_target = needs_target;
-            continue;
-        }
-        args.push(w.to_string());
-    }
-    args
+    words_without_redirects(segment).map_or_else(Vec::new, |words| {
+        words
+            .into_iter()
+            .filter(|word| !word.starts_with('-'))
+            .map(str::to_string)
+            .collect()
+    })
 }
 
 /// True when a path argument contains a `$` variable that failed to resolve —
@@ -3207,9 +3894,16 @@ fn has_unresolved_var_path(segment: &str, state: &ValidationState) -> bool {
         .any(|p| p.contains('$') && resolve_path_word(p, state).is_none())
 }
 
-fn scratch_paths_under_temp(segment: &str, state: &ValidationState) -> bool {
+/// True when every path argument of a mutator stays inside a temp root, judged by
+/// `outside` — the temp rule, or the same rule with a write device accepted for a path the
+/// command opens for output.
+fn scratch_paths_under_temp(
+    segment: &str,
+    state: &ValidationState,
+    outside: fn(&str, &ValidationState) -> bool,
+) -> bool {
     let paths = non_flag_path_args(segment);
-    !paths.is_empty() && paths.iter().all(|p| !writes_outside_temp(p, state))
+    !paths.is_empty() && paths.iter().all(|path| !outside(path, state))
 }
 
 /// True when a temp mutator's path arguments all resolve under an allowed
@@ -3220,25 +3914,26 @@ fn temp_mutator_paths_under_temp(segment: &str, first_word: &str, state: &Valida
     if first_word == "cp" {
         return cp_destination_under_temp(segment, state);
     }
-    scratch_paths_under_temp(segment, state)
+    scratch_paths_under_temp(segment, state, writes_outside_temp)
 }
 
-/// Identify the `cp` destination: the value of
-/// `-t`/`--target-directory`, or the last non-flag path argument. With no
-/// identifiable destination the command is rejected.
+/// Identify the `cp` destination: the value of `-t`/`--target-directory` (and, on unix,
+/// its GNU abbreviations and the attached `-tDIR`), or the last non-flag path argument.
+/// With no identifiable destination the command is rejected.
 fn cp_destination_under_temp(segment: &str, state: &ValidationState) -> bool {
-    let words = scan::split_words_keeping_substitutions(segment);
-    let Some(cmd_idx) = super::find_first_command_word_index(&words) else {
+    let Some(rest) = words_after_verb(segment) else {
         return false;
     };
-    let rest = &words[cmd_idx + 1..];
-
-    if let Some(val) = output_flag_value(
-        rest,
-        &["-t", "--target-directory"],
-        Some("--target-directory="),
-    ) {
-        return !writes_outside_temp(val, state);
+    let unix = state.ctx.platform == ShellPlatform::Unix;
+    for (i, word) in rest.iter().enumerate() {
+        let Some(target) = cp_target_directory(word, unix) else {
+            continue;
+        };
+        let dest = match target {
+            TargetValue::Attached(value) => Some(value),
+            TargetValue::Next => rest.get(i + 1).copied(),
+        };
+        return dest.is_some_and(|dest| !writes_outside_temp_or_device(dest, state));
     }
     let Some(dest) = rest.iter().rfind(|w| {
         !w.starts_with('-')
@@ -3249,7 +3944,55 @@ fn cp_destination_under_temp(segment: &str, state: &ValidationState) -> bool {
     }) else {
         return false;
     };
-    !writes_outside_temp(dest, state)
+    !writes_outside_temp_or_device(dest, state)
+}
+
+/// Where a `cp` destination flag takes its value: the next word, or attached to the flag.
+enum TargetValue<'a> {
+    Next,
+    Attached(&'a str),
+}
+
+/// The `cp` destination flag: `-t`/`--target-directory` on both platforms, and (unix) the
+/// GNU abbreviations of `--target-directory`, the attached `-tDIR`, and a short-option
+/// cluster carrying `t` (`-vt DIR`) — the letters before it are flags. `S` requires a value
+/// and `Z` takes an optional attached one, so text after either is that option's value, not a
+/// `t`.
+fn cp_target_directory(word: &str, unix: bool) -> Option<TargetValue<'_>> {
+    if word == "-t" || word == "--target-directory" {
+        return Some(TargetValue::Next);
+    }
+    if let Some(value) = word.strip_prefix("--target-directory=") {
+        return Some(TargetValue::Attached(value));
+    }
+    if !unix {
+        return None;
+    }
+    if let Some(letters) = word
+        .strip_prefix('-')
+        .filter(|letters| !letters.is_empty() && !letters.starts_with('-'))
+    {
+        for (at, letter) in letters.char_indices() {
+            match letter {
+                't' => {
+                    let value = &letters[at + 1..];
+                    return Some(if value.is_empty() {
+                        TargetValue::Next
+                    } else {
+                        TargetValue::Attached(value)
+                    });
+                }
+                'S' | 'Z' => return None,
+                _ => {}
+            }
+        }
+        return None;
+    }
+    let (name, attached) = word
+        .split_once('=')
+        .map_or((word, None), |(name, value)| (name, Some(value)));
+    (name.len() >= 3 && "--target-directory".starts_with(name))
+        .then(|| attached.map_or(TargetValue::Next, TargetValue::Attached))
 }
 
 fn word_has_substitution(w: &str) -> bool {
@@ -3515,11 +4258,21 @@ fn has_cluster_char(command: &str, mutation: &[char], value_taking: &[char]) -> 
 
 /// Is `w` a `sed` in-place flag candidate at the flag position?
 ///
-/// Position-aware and fail-closed: a word counts only when it could reach argv as
-/// `-i`/`-I`/`--in-place` (or a cluster carrying `i`/`I`). The old scan took any
-/// word matching an unprovable pattern, rejecting benign print-mode sed
-/// (`sed -n "$(grep -n pat f),+25p" file`). `state` resolves bound values.
+/// This is the possibility model: a word counts when it could reach argv as
+/// `-i`/`-I`/`--in-place` (or a cluster carrying `i`/`I`), whether or not the guard can
+/// resolve its value. [`sed_verdict`] pairs it with [`sed_flag`]'s slot model.
+///
+/// Position-aware and fail-closed: a word the command itself determines is judged by its
+/// value — [`SedFlag`] reports the flag it resolved and a print-mode operand (`$TMPDIR/x`,
+/// `for f in a b … $f`) cannot be the flag — so only an unprovable word is judged here, by
+/// what it could become (`sed -n "$(grep -n pat f),+25p" file` could be `-i` with that affix
+/// as its backup suffix, so it stays refused).
 fn sed_inplace_candidate(w: &str, state: &ValidationState) -> bool {
+    // Unix only: cmd.exe expands no `$`, so a Windows spelling keeps the verdict it has.
+    if state.ctx.platform == ShellPlatform::Unix && !matches!(known_word(w, state), Known::Unknown)
+    {
+        return false;
+    }
     let p = shell_word(w);
 
     if p.starts_with('-') {
@@ -3556,11 +4309,10 @@ fn sed_inplace_candidate(w: &str, state: &ValidationState) -> bool {
     }
 
     // Whole-word substitution with an unprovable value:
-    //  - quoted with literal affixes: judged per case below — a bare `grep -n`
-    //    producer (output never starts with `-`), or a leading bare var that
-    //    provably expands empty with an address-shaped affix, is accepted;
-    //  - quoted PURE expansion: position unprovable (it could BE `-i`) — reject
-    //    unless a bound literal proves otherwise;
+    //  - quoted with literal affixes: judged per case below — a leading bare var with
+    //    an address-shaped affix, or a leading echo of literal text, keeps the word an
+    //    operand;
+    //  - quoted PURE expansion: position unprovable (it could BE `-i`) — reject;
     //  - unquoted: position unprovable — reject.
     if word_has_substitution(w) || contains_bare_var(w) {
         let Some((inner, single)) = scan::strip_outer_quotes(w) else {
@@ -3572,15 +4324,10 @@ fn sed_inplace_candidate(w: &str, state: &ValidationState) -> bool {
         if !fully_quoted {
             return true; // unquoted expansion word: position unprovable
         }
-        if let Some(name) = pure_var_name(inner) {
-            // Pure `"$X"`/`${X}`: the bound value occupies the whole word.
-            // Substitution-derived (`X=$(...)`), transitive (`X=-i; Y="$X"`),
-            // and mktemp bindings store unprovable raw text (containing `$`)
-            // or no value — reject; only plain literal values are decidable.
-            return match state.vars.get(name).and_then(|b| b.value.as_deref()) {
-                Some(v) if !v.contains(['$', '`']) => var_value_is_inplace_flag(v),
-                _ => true,
-            };
+        if pure_var_name(inner).is_some() {
+            // Every binding the command made is resolved above; what is left is
+            // unset or inherited, and its value could BE `-i`.
+            return true;
         }
         if is_pure_special_var(inner) {
             return true; // `"$@"`/`"$*"`/`"$?"`… — value unprovable (`set -- -i`)
@@ -3588,38 +4335,22 @@ fn sed_inplace_candidate(w: &str, state: &ValidationState) -> bool {
         if scan::substitution_span(inner, 0).is_some_and(|(_, end)| end == inner.len()) {
             return true; // pure `"$(...)"`/backtick: value unprovable
         }
-        // Literal affixes around a LEADING expansion: a provable leading value is
-        // checked combined with the affix. An unprovable leading SUBSTITUTION is
-        // tolerated only when its output provably never starts with `-` (bare
-        // `grep -n`) AND the affix is address-shaped or empty (the output can be
-        // empty, leaving the affix as the whole word). For bare variables only the
-        // affix shape decides: an address/range shape (digit, `,`, `/`, `+`, `'`,
-        // `{`) keeps `"$D/src/lib.rs"` an operand, any other rest is a candidate.
-        // An expansion that does not lead the word cannot make it dash-leading.
+        // Literal affixes around a LEADING expansion: a leading substitution whose output
+        // is provably one literal echo keeps the word an operand ([`sed_echo_fold`]); any
+        // other producer's output is unprovable, so the word could be `-i` with a suffix
+        // (`sed -n "$(grep -n pat f),+25p"` stays refused). For an unbound bare variable
+        // only the affix shape decides: an address/range shape (digit, `,`, `/`, `+`,
+        // `'`, `{`) keeps `"$D/src/lib.rs"` an operand. An expansion that does not lead
+        // the word cannot make it dash-leading.
         if let Some((name, rest)) = leading_bare_var(inner) {
-            return match state
-                .vars
-                .get(name)
-                .and_then(|b| b.value.as_deref())
-                .filter(|v| !v.is_empty())
-            {
-                // Plain literal: the binding layer may have path-resolved it
-                // (`D=-i` stores `<cwd>/-i`), so the component-aware test
-                // applies to the combined word.
-                Some(v) if !v.contains(['$', '`']) => {
-                    var_value_is_inplace_flag(&format!("{v}{rest}"))
-                }
-                // Substitution-derived/poisoned raw values still contain `$`
-                // — unprovable, and they could deliver a dash-leading value.
-                Some(_) => true,
-                // Unbound or bound empty: the expansion provably expands empty, so the
-                // REST leads. A leading substitution routes to
-                // `sed_producer_affix_is_operand`; otherwise an address/range rest stays
-                // an operand, while any other rest could ride in a flag → candidate.
-                None => match scan::substitution_span(rest, 0) {
-                    Some((body, end)) => !sed_producer_affix_is_operand(body, &rest[end..]),
-                    None => !sed_affix_starts_address(rest),
-                },
+            // A variable the command bound to a value the judgement could not resolve
+            // is unprovable, and it could deliver a dash-leading value.
+            if state.vars.get(name) == Some(&BoundValue::Unknown) {
+                return true;
+            }
+            return match scan::substitution_span(rest, 0) {
+                Some(_) => true, // a substitution after the variable: output unprovable
+                None => !sed_affix_starts_address(rest),
             };
         }
         if let Some((body, end)) = scan::substitution_span(inner, 0) {
@@ -3628,8 +4359,8 @@ fn sed_inplace_candidate(w: &str, state: &ValidationState) -> bool {
                 // The fold is a literal field prefix (no path resolution), so
                 // the plain flag test applies.
                 Some(folded) => literal_word_is_inplace_flag(&format!("{folded}{rest}")),
-                // Unprovable leading expansion: `sed_producer_affix_is_operand` decides.
-                None => !sed_producer_affix_is_operand(body, rest),
+                // Any other producer's output is unprovable.
+                None => true,
             };
         }
         return false; // no leading expansion: the word cannot become dash-leading
@@ -3695,99 +4426,6 @@ fn sed_affix_starts_address(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_digit() || matches!(c, ',' | '/' | '+' | '\'' | '{'))
 }
 
-/// True when the command substitution `body` provably produces non-dash-leading
-/// output: plain `grep` (any leading path) with at least one `-n`/`--line-number`
-/// and NO other dash-leading token (so `--`, value-taking flags consuming the `-n`,
-/// `--label=` forging, recursion and flag clusters all reject). This is the sound
-/// form of the accepted `sed -n "$(grep -n pat f),+25p"` allowance. Callers must
-/// still require an address-shaped/empty affix — the output can be EMPTY, leaving
-/// the affix as the whole word (`"$(grep -n nomatch f)-i"` → `-i`). Accepted
-/// residuals: literal `$`/backtick inside double quotes; any other producer is
-/// unprovable → false.
-fn sed_body_outputs_line_numbers(body: &str) -> bool {
-    // A quoted word preceding the producer hides the real command
-    // (`'foo' grep -n pat f` runs `foo`, not `grep`) → reject.
-    if body.trim_start().starts_with(['\'', '"']) {
-        return false;
-    }
-    // Scan the body, erasing quoted spans (literal argv text, not shell structure).
-    // A span starting with `-` is an option-shaped word (`-e` consumes the `-n`); in
-    // double quotes `$`/backtick are live expansions; in single quotes they are
-    // literal. Unquoted `$`/backtick reject; unbalanced quotes are unprovable.
-    let mut residual = String::with_capacity(body.len());
-    let mut open_quote: Option<char> = None;
-    let mut quoted = String::new();
-    for c in body.chars() {
-        match open_quote {
-            Some(q) => {
-                if c == q {
-                    open_quote = None;
-                    if quoted.starts_with('-') || (q == '"' && quoted.contains(['$', '`'])) {
-                        return false;
-                    }
-                    quoted.clear();
-                } else {
-                    quoted.push(c);
-                }
-                residual.push(' ');
-            }
-            None if c == '\'' || c == '"' => {
-                open_quote = Some(c);
-                residual.push(' ');
-            }
-            None => residual.push(c),
-        }
-    }
-    if open_quote.is_some() {
-        return false; // unbalanced quotes → unprovable
-    }
-
-    // Any residual shell structure (expansions, separators/pipes/redirects,
-    // parens, newline) makes the output unprovable.
-    if residual.chars().any(|c| {
-        matches!(
-            c,
-            '$' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '\n'
-        )
-    }) {
-        return false;
-    }
-    let toks: Vec<&str> = residual.split_whitespace().collect();
-    let Some(first) = toks.first().copied() else {
-        return false;
-    };
-    if first.rsplit('/').next() != Some("grep") {
-        return false;
-    }
-    // Beyond the producer word: at least one `-n`/`--line-number` and nothing
-    // else dash-leading (subsumes `--`, value-taking flags consuming the
-    // `-n`, `--label=` output-prefix forging, recursion, flag clusters).
-    let mut saw_n = false;
-    for t in &toks[1..] {
-        match *t {
-            "-n" | "--line-number" => saw_n = true,
-            t if t.starts_with('-') => return false,
-            _ => {}
-        }
-    }
-    saw_n
-}
-
-/// Shared tolerance predicate: a producer whose output never starts with `-`
-/// (`grep -n`) plus an address-shaped/empty affix keeps the word an operand. The
-/// affix check is mandatory even behind a proven producer — output can be empty.
-fn sed_producer_affix_is_operand(body: &str, affix: &str) -> bool {
-    sed_body_outputs_line_numbers(body) && (affix.is_empty() || sed_affix_starts_address(affix))
-}
-
-/// Same test over a stored variable VALUE: the binding layer path-resolves
-/// relative raw values against the tracked cwd (`X=-i` stores `<cwd>/-i`), so
-/// the raw `-`-leading spelling survives as a path component. Any dash-leading
-/// component carrying `i`/`I` counts as the flag (fail-closed).
-fn var_value_is_inplace_flag(value: &str) -> bool {
-    value.split('/').any(literal_word_is_inplace_flag)
-}
-
 /// Fold a whole-word substitution to its provable output when the word is exactly
 /// one span echoing literal tokens ([`sed_echo_fold`] tolerates `-i`-style tokens,
 /// so a provable `-i` rejects and `echo -n` does not). `None` otherwise.
@@ -3806,52 +4444,618 @@ fn sed_echo_fold(body: &str) -> Option<String> {
     echo_token_fold(body, EchoDashes::Allow)
 }
 
-/// Check if `sed` has an in-place flag in a way that mutates files outside temp.
-/// When all file operands after the flag are under temp, returns `false` (allow).
-fn has_sed_mutation(command: &str, state: &ValidationState) -> bool {
+/// Why a `sed` spelling may write outside temp, or `None` when it may not — the one walk
+/// the flag check and its refusal both read.
+///
+/// Two judgements read this one argv: [`SedFlag`] resolves what each word supplies and which
+/// word carries the in-place flag, and [`sed_inplace_candidate`] adds the words the guard
+/// cannot resolve, which could still reach argv as the flag. Neither replaces the other: a new
+/// `sed` option changes the slot table, a new way of spelling an unprovable word the
+/// possibility model.
+///
+/// The two sed flavours disagree about a bare `-i`: BSD takes the next word as the
+/// backup suffix, GNU as the script. The guard assumes neither — it collects the file
+/// operands under BOTH readings and refuses unless every one of them is under temp,
+/// so a wrong guess about the machine's sed cannot let a write through.
+fn sed_verdict(command: &str, state: &ValidationState) -> Option<&'static str> {
     let parts: Vec<&str> = scan::split_words_keeping_substitutions(command);
-    // In-place flag position ([`sed_inplace_candidate`]): any single-dash flag
-    // containing `i`/`I` (-i, -iSUFFIX, -I, clusters), or GNU `--in-place[=SUFFIX]`
-    // at any unique abbreviation (`--i`). Over-rejection is intentional: attached
-    // `-e`/`-f`/`-l` args containing `i` and operands named like flags reject too.
-    // `$'...'` tokens with escapes are unprovable candidates. Unlike awk's `-i`
-    // OPERAND gate, a substitution is not rejected just for being one.
-    let i_pos = parts
+    let verb_idx = super::find_first_command_word_index(&parts)?;
+    let parts = &parts[verb_idx + 1..];
+    // An ambiguous long option could take a value or supply the script, so the word
+    // after it cannot be placed: refuse the command.
+    let Some(flags) = parts
         .iter()
-        .position(|part| sed_inplace_candidate(part, state));
-    let Some(i_pos) = i_pos else {
-        return false; // no in-place flag → not a sed mutation
+        .map(|part| sed_flag(part, state))
+        .collect::<Option<Vec<SedFlag>>>()
+    else {
+        return Some(SED_UNRESOLVED_WHY);
     };
-
-    // Collect file operands after -i: flags and, before the first absolute-path
-    // operand, non-absolute tokens (sed expressions, backup extensions) are
-    // skipped; afterwards every non-flag token is a file operand (multi-file).
-    // The absolute check normalizes quoted paths, so `/`-addressed scripts are
-    // classified as operands — accepted fail-closed over-rejection.
-    let mut file_operands: Vec<&str> = Vec::new();
-    let mut seen_file_operand = false;
-
-    for part in &parts[i_pos + 1..] {
-        if part.starts_with('-') {
-            continue; // skip flags like -n, -e, -e 'expr'
+    // The script's own commands are part of what the spelling does: `w`/`W` write a file
+    // and `e` runs a command, whatever the operands are.
+    if sed_script_writes(parts, &flags, state) {
+        return Some(SED_SCRIPT_WHY);
+    }
+    // In-place flag position: a word [`SedFlag`] resolved as the flag, or one it cannot
+    // resolve but which could reach argv as one ([`sed_inplace_candidate`]) — any
+    // single-dash flag containing `i`/`I` (-i, -iSUFFIX, -I, clusters), or GNU
+    // `--in-place[=SUFFIX]` at any unique abbreviation (`--i`). Over-rejection is
+    // intentional: attached `-e`/`-f`/`-l` args containing `i` and operands named like
+    // flags reject too.
+    let i_pos = parts.iter().enumerate().position(|(i, part)| {
+        flags[i].in_place != InPlace::None || sed_inplace_candidate(part, state)
+    })?;
+    // Both sed flavours are unix programs, so the slot accounting is a unix reading;
+    // cmd.exe keeps the historical absolute-path collection, and no Windows verdict moves.
+    let mut operands = if state.ctx.platform == ShellPlatform::Unix {
+        let suffix_slots = usize::from(flags[i_pos].in_place != InPlace::Suffixed);
+        let mut operands = sed_file_operands(parts, &flags, i_pos, 0);
+        if suffix_slots > 0 {
+            operands.extend(sed_file_operands(parts, &flags, i_pos, suffix_slots));
         }
-        if seen_file_operand {
-            file_operands.push(part);
+        operands
+    } else {
+        sed_absolute_file_operands(parts, i_pos)
+    };
+    // An empty operand (`sed -i '' …`) is not a path either reading writes.
+    operands.retain(|operand| !shell_word(operand).is_empty());
+    // A flag the command carries is reported as one; a word that could expand to a flag
+    // is not a flag the spelling has.
+    let why = if shell_word(parts[i_pos]).starts_with('-') {
+        SED_FLAG_WHY
+    } else {
+        SED_OPERAND_WHY
+    };
+    if operands.is_empty() {
+        return Some(why); // in-place flag without a file operand → reject (conservative)
+    }
+    operands
+        .iter()
+        .any(|p| writes_outside_temp(p, state))
+        .then_some(why)
+}
+
+fn has_sed_mutation(command: &str, state: &ValidationState) -> bool {
+    sed_verdict(command, state).is_some()
+}
+
+const SED_SCRIPT_WHY: &str = "`sed` may not run a script that writes a file or runs a command (`w`/`W`/`e`, the `w`/`e` flags of `s`, or a script file given with `-f`).";
+const SED_FLAG_WHY: &str = "`sed` may not edit files in-place outside temp directories — it carried an in-place flag (`-i`/`-I`/`--in-place`).";
+const SED_OPERAND_WHY: &str = "`sed` may not edit files in-place outside temp directories — an operand could expand to an in-place flag (`-i`/`-I`/`--in-place`).";
+const SED_UNRESOLVED_WHY: &str = "`sed` may not edit files in-place outside temp directories — an option it cannot resolve could be an in-place flag or take the script's place.";
+
+/// True when a `sed` spelling's own script writes a file or runs a command: the `w`/`W`/`e`
+/// commands and the `w`/`e` flags of `s` ([`sed_script_commands_write`]), and a script file
+/// (`-f`), whose text the guard cannot read.
+///
+/// The whole word list is read: GNU getopt permutes, so a `-e`/`-f` after an operand still
+/// supplies the script, and the operands before it are files.
+fn sed_script_writes(parts: &[&str], flags: &[SedFlag], state: &ValidationState) -> bool {
+    // An explicit script anywhere makes every operand a file.
+    let explicit = flags.iter().any(SedFlag::supplies_script);
+    // A bare `-i` takes the next word as its backup suffix on BSD and not on GNU, so a word
+    // there may be a suffix (any text) or the script. Both readings are judged.
+    let mut bare_inplace = false;
+    let mut script_seen = false;
+    let mut options_ended = false;
+    let mut i = 0;
+    while i < parts.len() {
+        let word = shell_word(parts[i]);
+        let flag = &flags[i];
+        if !options_ended && word == "--" {
+            options_ended = true;
+            i += 1;
             continue;
         }
-        // Before the first file operand: skip non-absolute tokens (sed expression
-        // like 's/a/b/' or backup extension like .bak for `-i .bak`).
-        if Path::new(&shell_word(part)).is_absolute() || is_unprovable_flag_token(part) {
-            seen_file_operand = true;
-            file_operands.push(part);
+        if !options_ended && flag.option {
+            match &flag.script {
+                SedScript::File => return true,
+                SedScript::Next => {
+                    let Some(script) = parts.get(i + 1) else {
+                        return true;
+                    };
+                    if sed_script_word_writes(script, state, Reading::Exact) {
+                        return true;
+                    }
+                }
+                SedScript::Attached(script) => {
+                    if sed_script_word_writes(script, state, Reading::Exact) {
+                        return true;
+                    }
+                }
+                SedScript::None => {}
+            }
+            bare_inplace |= flag.in_place == InPlace::Bare;
+            i += if flag.takes_next { 2 } else { 1 };
+            continue;
+        }
+        // A non-flag word is the positional script — unless an explicit `-e`/`-f` supplies
+        // the script, which leaves every operand a file.
+        if explicit || script_seen {
+            i += 1;
+            continue;
+        }
+        // A word the command expands to an option is an option, not the script.
+        if matches!(known_word(parts[i], state), Known::One(value) if value.starts_with('-')) {
+            i += 1;
+            continue;
+        }
+        script_seen = true;
+        let reading = if bare_inplace {
+            Reading::Lenient
+        } else {
+            Reading::Exact
+        };
+        if sed_script_word_writes(parts[i], state, reading) {
+            return true;
+        }
+        // A bare `-i` may have taken this word as its backup suffix, leaving the next word
+        // as the script.
+        if bare_inplace
+            && parts
+                .get(i + 1)
+                .is_some_and(|next| sed_script_word_writes(next, state, Reading::Lenient))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// How strictly a word in a script position is read. A word that may be a backup suffix is
+/// arbitrary text: only one that reads as a script carrying `w`/`W`/`e` refuses the command.
+#[derive(Clone, Copy)]
+enum Reading {
+    Exact,
+    Lenient,
+}
+
+/// True when the script `word` supplies writes a file or runs a command. A word the command
+/// does not determine is the script under [`Reading::Exact`], so it may be a `w`/`e` script
+/// this guard cannot read: it refuses. In a suffix position the word may be arbitrary
+/// backup-suffix text instead, and the next word carries the script, so it is not read here.
+fn sed_script_word_writes(word: &str, state: &ValidationState, reading: Reading) -> bool {
+    match known_word(word, state) {
+        Known::One(script) => sed_script_commands_write(&script, reading),
+        Known::Many(fields) => fields
+            .iter()
+            .any(|field| sed_script_commands_write(field, reading)),
+        Known::Unknown => {
+            // A word the command does not determine, in the script position and unable to be
+            // the in-place flag, is the script itself: it may be a `w`/`e` script the guard
+            // cannot read, so it refuses. A word that could be the flag is judged by that
+            // rule, and a word in a suffix position may be arbitrary suffix text instead.
+            !matches!(reading, Reading::Lenient) && !sed_inplace_candidate(word, state)
+        }
+        Known::Empty => false,
+    }
+}
+
+/// True when a `sed` script writes a file or runs a command: the `w`/`W`/`e` commands and
+/// the `w`/`e` flags of `s`. A script this scanner cannot follow counts as one under
+/// [`Reading::Exact`]: `sed` refuses a script it cannot parse, so an unreadable word in a
+/// suffix position writes nothing.
+fn sed_script_commands_write(script: &str, reading: Reading) -> bool {
+    let lenient = matches!(reading, Reading::Lenient);
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0;
+    loop {
+        i = skip_sed_space(&chars, i);
+        match chars.get(i) {
+            None => return false,
+            Some(';' | '\n' | '{' | '}') => {
+                i += 1;
+                continue;
+            }
+            Some('#') => {
+                while chars.get(i).is_some_and(|c| *c != '\n') {
+                    i += 1;
+                }
+                continue;
+            }
+            Some(_) => {}
+        }
+        // One address, optionally a second after a comma, then `!`, then the command.
+        let mut at = i;
+        while let Some(after) = skip_sed_address(&chars, skip_sed_space(&chars, at)) {
+            at = skip_sed_space(&chars, after);
+            if chars.get(at) != Some(&',') {
+                break;
+            }
+            at += 1;
+        }
+        if chars.get(at) == Some(&'!') {
+            at += 1;
+        }
+        at = skip_sed_space(&chars, at);
+        let Some(&command) = chars.get(at) else {
+            return false;
+        };
+        i = at + 1;
+        match command {
+            'w' | 'W' | 'e' => return true,
+            // `s/…/…/flags`: the `w` and `e` flags write and execute like the commands.
+            's' | 'y' => {
+                let Some(delimiter) = chars.get(i).copied() else {
+                    return !lenient;
+                };
+                let Some(after) = skip_sed_delimited(&chars, i + 1, delimiter)
+                    .and_then(|after| skip_sed_delimited(&chars, after, delimiter))
+                else {
+                    return !lenient;
+                };
+                i = after;
+                while let Some(&flag) = chars.get(i) {
+                    match flag {
+                        'w' | 'e' => return true,
+                        'g' | 'p' | 'i' | 'I' | 'm' | 'M' | '0'..='9' => i += 1,
+                        _ => break,
+                    }
+                }
+            }
+            // The rest of the line is the command's own text, never a command.
+            'a' | 'i' | 'c' => {
+                while chars.get(i).is_some_and(|c| *c != '\n') {
+                    i += 1;
+                }
+            }
+            // A filename or label ends at the line or a `;`.
+            'r' | 'R' | 'b' | 't' | 'T' | ':' | 'v' => {
+                while chars.get(i).is_some_and(|c| !matches!(c, '\n' | ';')) {
+                    i += 1;
+                }
+            }
+            'q' | 'Q' | 'l' => {
+                while chars.get(i).is_some_and(char::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            'p' | 'P' | 'd' | 'D' | 'g' | 'G' | 'h' | 'H' | 'x' | 'n' | 'N' | 'z' | 'F' | 'f'
+            | '{' | '}' | '=' => {}
+            // Not a command this scanner knows: `sed` rejects the script, so it writes
+            // nothing — but a word in the script position proper is judged as one.
+            _ => return !lenient,
         }
     }
+}
 
-    if file_operands.is_empty() {
-        return true; // in-place flag without file operand → reject (conservative)
+/// The space a sed script allows around an address and before a command.
+fn skip_sed_space(chars: &[char], mut i: usize) -> usize {
+    while chars.get(i).is_some_and(|c| matches!(c, ' ' | '\t')) {
+        i += 1;
     }
+    i
+}
 
-    file_operands.iter().any(|p| writes_outside_temp(p, state))
+/// The index after the delimiter-terminated run starting at `start` (`/re/`, `\%re%`).
+/// `None` when it is unterminated.
+fn skip_sed_delimited(chars: &[char], mut i: usize, delimiter: char) -> Option<usize> {
+    while let Some(&c) = chars.get(i) {
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        i += 1;
+        if c == delimiter {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The index after a sed address at `i`, or `None` when the char there starts no address.
+fn skip_sed_address(chars: &[char], mut i: usize) -> Option<usize> {
+    match chars.get(i)? {
+        '/' => skip_sed_delimited(chars, i + 1, '/'),
+        '\\' => {
+            let delimiter = *chars.get(i + 1)?;
+            skip_sed_delimited(chars, i + 2, delimiter)
+        }
+        '0'..='9' => {
+            while chars.get(i).is_some_and(char::is_ascii_digit) {
+                i += 1;
+            }
+            // `first~step`.
+            if chars.get(i) == Some(&'~') {
+                i += 1;
+                while chars.get(i).is_some_and(char::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            Some(i)
+        }
+        '$' => Some(i + 1),
+        '+' | '~' => {
+            i += 1;
+            while chars.get(i).is_some_and(char::is_ascii_digit) {
+                i += 1;
+            }
+            Some(i)
+        }
+        _ => None,
+    }
+}
+
+/// The `sed` refusal names the rule it is about: a script that writes, a flag the spelling
+/// carries, an option the guard cannot resolve, or an operand that could expand to a flag.
+fn sed_rejection(command: &str, state: &ValidationState) -> &'static str {
+    sed_verdict(command, state).unwrap_or(SED_FLAG_WHY)
+}
+
+/// The pre-slot operand collection cmd.exe keeps: skip flags and, before the first
+/// absolute path, non-absolute tokens; afterwards every non-flag token is a file operand.
+fn sed_absolute_file_operands<'a>(parts: &[&'a str], i_pos: usize) -> Vec<&'a str> {
+    let mut operands = Vec::new();
+    let mut seen_file_operand = false;
+    for part in &parts[i_pos + 1..] {
+        if part.starts_with('-') {
+            continue;
+        }
+        if seen_file_operand {
+            operands.push(*part);
+            continue;
+        }
+        if Path::new(&shell_word(part)).is_absolute() || is_unprovable_flag_token(part) {
+            seen_file_operand = true;
+            operands.push(*part);
+        }
+    }
+    operands
+}
+
+/// The words after the in-place flag that a sed reading writes, skipping flags and
+/// their values: `extra_slots` is how many non-flag words that reading spends before
+/// the first file (the BSD backup suffix), plus the positional script unless an
+/// explicit `-e`/`-f` supplies it.
+fn sed_file_operands<'a>(
+    parts: &[&'a str],
+    flags: &[SedFlag],
+    i_pos: usize,
+    extra_slots: usize,
+) -> Vec<&'a str> {
+    let explicit_script = flags.iter().any(SedFlag::supplies_script);
+    let mut slots = extra_slots + usize::from(!explicit_script);
+    let mut operands = Vec::new();
+    let mut options_ended = false;
+    let mut i = i_pos + 1;
+    while i < parts.len() {
+        let word = shell_word(parts[i]);
+        if !options_ended && word == "--" {
+            options_ended = true;
+            i += 1;
+            continue;
+        }
+        if !options_ended && flags[i].option {
+            i += if flags[i].takes_next { 2 } else { 1 };
+            continue;
+        }
+        if slots > 0 {
+            slots -= 1;
+        } else {
+            operands.push(parts[i]);
+        }
+        i += 1;
+    }
+    operands
+}
+
+/// What one `sed` word supplies, read from the first letter that decides its cluster:
+/// `e`/`f` supply the script, `l` takes a value, and `i`/`I` end the cluster with the
+/// in-place flag's own backup suffix (`-ie` is in-place with suffix `e`, not `-i -e`).
+#[derive(Default)]
+struct SedFlag {
+    /// The word reaches argv as an option — as written, or as the value the command binds
+    /// it to (`F=-f; sed "$F" …`).
+    option: bool,
+    script: SedScript,
+    /// The in-place flag the word carries, if any.
+    in_place: InPlace,
+    /// The word takes the following word as its value. Only a bare flag does: a value
+    /// attached to it (`-l80`, `-e's/a/b/'`) is the flag's own, never the next word.
+    takes_next: bool,
+}
+
+/// The in-place flag a `sed` word carries, and whether its backup suffix is attached.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum InPlace {
+    #[default]
+    None,
+    /// `-i`/`-I`/`--in-place` alone: BSD reads the next word as the backup suffix.
+    Bare,
+    /// The suffix is attached (`-i.bak`, `--in-place=.bak`), never the next word.
+    Suffixed,
+}
+
+impl SedFlag {
+    /// True when the word supplies a script, so the first operand is a file.
+    fn supplies_script(&self) -> bool {
+        !matches!(self.script, SedScript::None)
+    }
+}
+
+/// The script a `sed` word supplies.
+#[derive(Default)]
+enum SedScript {
+    /// The word supplies no script.
+    #[default]
+    None,
+    /// The script is carried inside the word (`-e's/a/b/'`, `--expression=…`).
+    Attached(String),
+    /// The script is the following word (`-e`, `-f`).
+    Next,
+    /// The script lives in a file (`-f`, `--file`), whose text the guard cannot read.
+    File,
+}
+
+/// The GNU `sed` long options: `(name, supplies the script, takes a value)`. The whole
+/// set is listed because an abbreviation resolves only against a complete table —
+/// `--exp` is `--expression`, and resolving against a partial list would read the
+/// script's word as a file.
+const SED_LONG_OPTIONS: &[(&str, bool, bool)] = &[
+    ("--expression", true, true),
+    ("--file", true, true),
+    ("--in-place", false, false),
+    ("--line-length", false, true),
+    ("--quiet", false, false),
+    ("--silent", false, false),
+    ("--regexp-extended", false, false),
+    ("--debug", false, false),
+    ("--sandbox", false, false),
+    ("--posix", false, false),
+    ("--separate", false, false),
+    ("--unbuffered", false, false),
+    ("--null-data", false, false),
+    ("--zero-terminated", false, false),
+    ("--binary", false, false),
+    ("--follow-symlinks", false, false),
+    ("--copy", false, false),
+    ("--help", false, false),
+    ("--version", false, false),
+];
+
+/// The one option in `names` that `name` spells exactly or abbreviates uniquely. `None`
+/// when no option matches or several do — an abbreviation is resolved only against a
+/// complete table, and an unresolved one is never read as a known option.
+fn resolve_long_name<'a>(name: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    if !name.starts_with("--") || name.len() < 3 {
+        return None;
+    }
+    let mut found: Option<&str> = None;
+    let mut ambiguous = false;
+    for option in names {
+        if option == name {
+            return Some(option);
+        }
+        if option.starts_with(name) {
+            if found.is_some() {
+                ambiguous = true;
+            } else {
+                found = Some(option);
+            }
+        }
+    }
+    if ambiguous { None } else { found }
+}
+
+/// Resolve a long option against a complete `table` of `(name, first, second)`: an exact
+/// name, or an abbreviation of exactly one name.
+fn resolve_long_option<'a>(
+    name: &str,
+    table: &'a [(&'a str, bool, bool)],
+) -> Option<(&'a str, bool, bool)> {
+    let resolved = resolve_long_name(name, table.iter().map(|(option, _, _)| *option))?;
+    table
+        .iter()
+        .find(|(option, _, _)| *option == resolved)
+        .map(|(option, first, second)| (*option, *first, *second))
+}
+
+/// `None` for a `sed` long option the table cannot resolve (ambiguous or unknown) — the
+/// caller refuses the command.
+///
+/// This is the slot model: which word reaches argv as an option and what it supplies
+/// (`-e`'s script, `-f`'s file, `-l`'s value) for the operand accounting. Whether a word
+/// could be the in-place flag at all — including one whose value the guard cannot resolve —
+/// is [`sed_inplace_candidate`]'s judgement; [`sed_verdict`] says how the two divide the
+/// work.
+///
+/// A word the command determines is read as the value it expands to (`F=-f; sed "$F" p` is
+/// `sed -f p`, whose script is a file the guard cannot read). The option's name is read from
+/// the quote-stripped word (`--'in-place'` is `--in-place`), while the text it carries is
+/// read from the word as written: a script's backslashes are part of it (`-e's/a\/b/c/'`).
+fn sed_flag(raw: &str, state: &ValidationState) -> Option<SedFlag> {
+    let known = known_word(raw, state);
+    // A word the command expands to several fields puts them in argv one by one, so one of
+    // them can be the in-place flag: the slot model reads it as the flag.
+    if let Known::Many(fields) = &known
+        && fields
+            .iter()
+            .any(|field| literal_word_is_inplace_flag(field))
+    {
+        return Some(SedFlag {
+            in_place: InPlace::Bare,
+            ..SedFlag::default()
+        });
+    }
+    let word = match known {
+        Known::One(text) if text.starts_with('-') => text,
+        _ => shell_word(raw),
+    };
+    if word == "--" {
+        return Some(SedFlag::default());
+    }
+    if word.starts_with("--") {
+        let (name, attached) = word
+            .split_once('=')
+            .map_or((word.as_str(), None), |(name, _)| (name, Some(())));
+        // Ambiguous, or a name the complete table does not hold: refuse.
+        let (resolved, supplies_script, takes_value) = resolve_long_option(name, SED_LONG_OPTIONS)?;
+        let value = attached.map(|()| {
+            if raw.starts_with("--") {
+                raw.split_once('=').map_or("", |(_, value)| value)
+            } else {
+                word.split_once('=').map_or("", |(_, value)| value)
+            }
+        });
+        let in_place = match (resolved == "--in-place", value.is_some()) {
+            (true, true) => InPlace::Suffixed,
+            (true, false) => InPlace::Bare,
+            (false, _) => InPlace::None,
+        };
+        return Some(SedFlag {
+            option: true,
+            script: if !supplies_script {
+                SedScript::None
+            } else if resolved == "--file" {
+                SedScript::File
+            } else {
+                value.map_or(SedScript::Next, |script| {
+                    SedScript::Attached(script.to_string())
+                })
+            },
+            in_place,
+            takes_next: takes_value && value.is_none(),
+        });
+    }
+    // `word` cannot start with `--` here: that spelling was resolved above.
+    let Some(cluster) = word.strip_prefix('-') else {
+        return Some(SedFlag::default());
+    };
+    if cluster.is_empty() {
+        return Some(SedFlag::default()); // a lone `-` is a file operand
+    }
+    // The deciding letter is the first of `e`/`f`/`l`/`i`/`I`, read once from the word as
+    // written so an attached value keeps its escapes. No quote or backslash is one of those
+    // letters, so both readings of the word agree on which letter it is.
+    let written = if raw.starts_with('-') {
+        raw
+    } else {
+        word.as_str()
+    };
+    let Some(at) = written.find(['e', 'f', 'l', 'i', 'I']) else {
+        return Some(SedFlag {
+            option: true,
+            ..SedFlag::default()
+        });
+    };
+    let letter = written.as_bytes()[at];
+    let rest = &written[at + 1..];
+    let in_place = match (matches!(letter, b'i' | b'I'), rest.is_empty()) {
+        (true, true) => InPlace::Bare,
+        (true, false) => InPlace::Suffixed,
+        (false, _) => InPlace::None,
+    };
+    Some(SedFlag {
+        option: true,
+        script: match letter {
+            b'e' if rest.is_empty() => SedScript::Next,
+            b'e' => SedScript::Attached(rest.to_string()),
+            b'f' => SedScript::File,
+            _ => SedScript::None,
+        },
+        in_place,
+        takes_next: in_place == InPlace::None && rest.is_empty(),
+    })
 }
 
 /// Check if `awk -i inplace` is present. The flag position must be literal `-i` or
@@ -3900,7 +5104,7 @@ fn has_dd_mutation(command: &str, state: &ValidationState) -> bool {
     let parts: Vec<&str> = scan::split_words_keeping_substitutions(command);
     for w in &parts {
         if let Some(val) = dd_of_value(w) {
-            if writes_outside_temp(&val, state) {
+            if writes_outside_temp_or_device(&val, state) {
                 return true;
             }
         } else if word_could_form_token_or_bare_var(w, "of=") {
@@ -3920,12 +5124,15 @@ const CURL_VALUE_TAKING: &[char] = &[
 
 /// Output-flag family for one tool: single-dash chars that unconditionally
 /// write to CWD (`-O`), the temp-gated `-o` output char, value-taking chars,
-/// and long flags that unconditionally write to CWD.
+/// long flags that unconditionally write to CWD, long flags naming an output
+/// directory, and whether `-` as the value means standard output.
 struct OutputFlagSpec {
     always_blocked_short: &'static [char],
     output_short: char,
     value_taking: &'static [char],
     always_blocked_long: &'static [&'static str],
+    output_dir_long: &'static [&'static str],
+    stdout_sentinel: bool,
 }
 
 const CURL_OUTPUT_FLAGS: OutputFlagSpec = OutputFlagSpec {
@@ -3933,6 +5140,8 @@ const CURL_OUTPUT_FLAGS: OutputFlagSpec = OutputFlagSpec {
     output_short: 'o',
     value_taking: CURL_VALUE_TAKING,
     always_blocked_long: &["--remote-name", "--remote-name-all"],
+    output_dir_long: &["--output-dir"],
+    stdout_sentinel: true,
 };
 
 const BASE64_OUTPUT_FLAGS: OutputFlagSpec = OutputFlagSpec {
@@ -3940,12 +5149,61 @@ const BASE64_OUTPUT_FLAGS: OutputFlagSpec = OutputFlagSpec {
     output_short: 'o',
     value_taking: &['i', 'b'],
     always_blocked_long: &[],
+    output_dir_long: &[],
+    stdout_sentinel: false,
 };
 
+/// What a long output option does: names an output file, names the directory the output
+/// is placed in, or always writes into the current directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputLong {
+    File,
+    Dir,
+    AlwaysBlocked,
+}
+
+/// Resolve a long option against the gate's known output options: an exact name, or a
+/// unique abbreviation of one. The whole set must be consulted — `--output` is an exact
+/// name *and* a prefix of `--output-dir` — so an abbreviation is taken only when the set
+/// yields exactly one candidate.
+fn output_long_option(name: &str, spec: &OutputFlagSpec) -> Option<OutputLong> {
+    let option = resolve_long_name(
+        name,
+        std::iter::once("--output")
+            .chain(spec.output_dir_long.iter().copied())
+            .chain(spec.always_blocked_long.iter().copied()),
+    )?;
+    if option == "--output" {
+        Some(OutputLong::File)
+    } else if spec.output_dir_long.contains(&option) {
+        Some(OutputLong::Dir)
+    } else {
+        Some(OutputLong::AlwaysBlocked)
+    }
+}
+
+/// True when an output flag's value writes outside temp: a write device
+/// ([`is_write_device`]) and — where the tool documents it — the `-` stdout sentinel
+/// write nothing to the filesystem.
+fn output_value_writes_outside(
+    value: &str,
+    stdout_sentinel: bool,
+    state: &ValidationState,
+) -> bool {
+    if state.ctx.platform == ShellPlatform::Unix
+        && stdout_sentinel
+        && is_stdout_sentinel(value, state)
+    {
+        return false;
+    }
+    writes_outside_temp_or_device(value, state)
+}
+
 /// Check if a curl/base64-style command has output flags that write outside temp.
-/// Every output flag is evaluated — curl adds a CWD write per URL with `-O` while
-/// taking the first `-o`, base64 the last, so any outside-temp write is fail-closed.
-/// `-O`/`--remote-name*` always write to CWD; `-o`/`--output` are temp-gated.
+/// Every output flag is evaluated — curl assigns one `-o` per URL, so a spelling that
+/// names several output files writes all of them, and base64 keeps the last. `-O`/
+/// `--remote-name*` always write to CWD; `-o`/`--output` are temp-gated, and
+/// `--output-dir` is the directory curl prepends to them.
 /// Long flags match after shell normalization, so quoted spellings are seen;
 /// `$'...'` tokens with escapes are unprovable candidates. A substitution word that
 /// could form an output flag is rejected UNCONDITIONALLY (contrast
@@ -3963,20 +5221,44 @@ fn has_output_mutation(command: &str, state: &ValidationState, spec: &OutputFlag
         return true;
     }
 
+    // `--output-dir` only places a file that `-o`/`--output` names; on its own it writes
+    // nothing, so its targets are judged only once a file output flag is seen.
+    let mut file_output = false;
+    let mut dir_targets: Vec<String> = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         let w = shell_word(part);
-        if spec.always_blocked_long.contains(&w.as_str()) {
-            return true;
+        if !w.starts_with("--") {
+            continue;
         }
-        if let Some(path) = w.strip_prefix("--output=") {
-            if writes_outside_temp(path, state) {
-                return true;
+        let (name, value) = w
+            .split_once('=')
+            .map_or((w.as_str(), None), |(name, value)| (name, Some(value)));
+        let Some(kind) = output_long_option(name, spec) else {
+            continue;
+        };
+        match kind {
+            OutputLong::AlwaysBlocked => return true,
+            OutputLong::Dir => {
+                if let Some(target) = value
+                    .map(str::to_string)
+                    .or_else(|| parts.get(i + 1).map(|next| shell_word(next)))
+                {
+                    // The directory is a place the output file is opened under, so a write
+                    // device there writes nothing either.
+                    dir_targets.push(target);
+                }
             }
-        } else if w == "--output"
-            && let Some(next) = parts.get(i + 1)
-            && writes_outside_temp(next, state)
-        {
-            return true;
+            OutputLong::File => {
+                file_output = true;
+                let target = value
+                    .map(str::to_string)
+                    .or_else(|| parts.get(i + 1).map(|next| shell_word(next)));
+                if target.is_some_and(|target| {
+                    output_value_writes_outside(&target, spec.stdout_sentinel, state)
+                }) {
+                    return true;
+                }
+            }
         }
     }
     // ANSI-C `$'...'`/`$"..."` tokens with escapes are unprovable flag
@@ -4001,12 +5283,15 @@ fn has_output_mutation(command: &str, state: &ValidationState, spec: &OutputFlag
                 return true;
             }
             if c == spec.output_short {
+                file_output = true;
                 let path = if k + 1 < b.len() {
                     &p[k + 1..]
                 } else {
                     parts.get(i + 1).copied().unwrap_or("")
                 };
-                if !path.is_empty() && writes_outside_temp(path, state) {
+                if !path.is_empty()
+                    && output_value_writes_outside(path, spec.stdout_sentinel, state)
+                {
                     return true;
                 }
                 break; // -o value consumed (attached or next token)
@@ -4018,7 +5303,10 @@ fn has_output_mutation(command: &str, state: &ValidationState, spec: &OutputFlag
         }
     }
 
-    false
+    file_output
+        && dir_targets
+            .iter()
+            .any(|target| output_value_writes_outside(target, false, state))
 }
 
 /// Check if curl has output flags that write outside temp (see
@@ -4030,9 +5318,12 @@ fn has_curl_mutation(command: &str, state: &ValidationState) -> bool {
 }
 
 /// Check if `wget` output flags write outside temp: `-O`/`--output-document` and
-/// `-P`/`--directory-prefix` are allowed under temp. Without output flags wget
-/// writes to CWD → always blocked. A substitution that could form a flag rejects
-/// unconditionally (same contract as [`has_output_mutation`]).
+/// `-P`/`--directory-prefix` are allowed under temp, and `-`/a write device writes
+/// nothing. A later `-O` overrides an earlier one, so that spelling is judged by the
+/// one that takes effect — but one that names both standard output and a file is
+/// judged by the file. Without an output flag wget writes to CWD → blocked. A
+/// substitution that could form a flag rejects unconditionally (same contract as
+/// [`has_output_mutation`]).
 fn has_wget_mutation(command: &str, state: &ValidationState) -> bool {
     let parts: Vec<&str> = scan::split_words_keeping_substitutions(command);
 
@@ -4043,25 +5334,144 @@ fn has_wget_mutation(command: &str, state: &ValidationState) -> bool {
         return true;
     }
 
-    // -O/--output-document and -P/--directory-prefix (space and = forms):
-    // allowed when the path is under temp.
-    if let Some(path) = output_flag_value(
-        &parts,
-        &["-O", "--output-document"],
-        Some("--output-document="),
-    ) {
-        return writes_outside_temp(path, state);
+    // A log file (`-o`/`--output-file`, `-a`/`--append-output`) is another place wget
+    // opens for output; an attached short value (`-o/etc/log`, `-qo/etc/log`) counts too.
+    // cmd.exe keeps the reading it had: a flag is a word of its own, and a long option is
+    // matched by its exact name.
+    let unix = state.ctx.platform == ShellPlatform::Unix;
+    let mut logs: Vec<String> = wget_short_values(&parts, 'o', unix);
+    logs.extend(wget_short_values(&parts, 'a', unix));
+    let mut documents: Vec<String> = wget_short_values(&parts, 'O', unix);
+    let mut dirs: Vec<String> = wget_short_values(&parts, 'P', unix);
+    for (i, part) in parts.iter().enumerate() {
+        let w = shell_word(part);
+        let (name, attached) = w
+            .split_once('=')
+            .map_or((w.as_str(), None), |(name, value)| (name, Some(value)));
+        let Some(kind) = wget_output_long(name, unix) else {
+            continue;
+        };
+        let Some(target) = attached
+            .map(str::to_string)
+            .or_else(|| parts.get(i + 1).map(|next| (*next).to_string()))
+        else {
+            continue;
+        };
+        match kind {
+            WgetOutput::Log => logs.push(target),
+            WgetOutput::Document => documents.push(target),
+            WgetOutput::Dir => dirs.push(target),
+        }
     }
-    if let Some(path) = output_flag_value(
-        &parts,
-        &["-P", "--directory-prefix"],
-        Some("--directory-prefix="),
-    ) {
-        return writes_outside_temp(path, state);
+    if logs
+        .iter()
+        .any(|value| output_value_writes_outside(value, true, state))
+    {
+        return true;
+    }
+
+    // wget documents the same `-` stdout sentinel for `-O` that curl does. Which values
+    // can take effect: unix keeps the last, unless it is standard output or a device —
+    // then a file named anywhere still refuses. cmd.exe keeps its any-document verdict,
+    // so no Windows refusal moves.
+    if !documents.is_empty() {
+        let judged: &[String] = if state.ctx.platform == ShellPlatform::Unix
+            && !documents.last().is_some_and(|value| {
+                is_write_device(value, state) || is_stdout_sentinel(value, state)
+            }) {
+            &documents[documents.len() - 1..]
+        } else {
+            &documents
+        };
+        return judged
+            .iter()
+            .any(|value| output_value_writes_outside(value, true, state));
+    }
+    if !dirs.is_empty() {
+        return dirs.iter().any(|value| writes_outside_temp(value, state));
     }
 
     // No known output flag → wget would write to CWD with URL's filename
     true
+}
+
+/// What a `wget` long output option names.
+#[derive(Clone, Copy)]
+enum WgetOutput {
+    /// A log file: another place wget opens for output.
+    Log,
+    /// The downloaded document.
+    Document,
+    /// The directory the document is placed in.
+    Dir,
+}
+
+/// `wget`'s long output options, resolved by unique abbreviation against this table (on
+/// unix — cmd.exe matches the exact name only). A word that is no output option is another
+/// flag and is left to wget.
+const WGET_OUTPUT_LONG: &[(&str, WgetOutput)] = &[
+    ("--append-output", WgetOutput::Log),
+    ("--directory-prefix", WgetOutput::Dir),
+    ("--output-document", WgetOutput::Document),
+    ("--output-file", WgetOutput::Log),
+];
+
+fn wget_output_long(name: &str, abbreviate: bool) -> Option<WgetOutput> {
+    let resolved = if abbreviate {
+        resolve_long_name(name, WGET_OUTPUT_LONG.iter().map(|(name, _)| *name))?
+    } else {
+        name
+    };
+    WGET_OUTPUT_LONG
+        .iter()
+        .find(|(known, _)| *known == resolved)
+        .map(|(_, kind)| *kind)
+}
+
+/// The `wget` short flags whose value is the rest of the cluster (or the next word).
+const WGET_VALUE_SHORT: &[char] = &[
+    'e', 'i', 'l', 'o', 'O', 'P', 't', 'T', 'U', 'w', 'Y', 'A', 'R', 'D', 'I', 'X', 'B', 'Q',
+];
+
+/// Every value of a `wget` short flag `letter`, attached (`-O/tmp/a`) or as the next word
+/// (`-O /tmp/a`), including inside a boolean cluster (`-qO/tmp/a`). A preceding
+/// value-taking letter owns the rest of the cluster, so its text is not read as `letter`.
+/// With `allow_attached` off (cmd.exe) the flag is a word of its own and its value is the
+/// next word, so no spelling gains an allowance the platform did not have.
+fn wget_short_values(parts: &[&str], letter: char, allow_attached: bool) -> Vec<String> {
+    let mut values = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let word = shell_word(part);
+        let Some(cluster) = word.strip_prefix('-').filter(|rest| !rest.starts_with('-')) else {
+            continue;
+        };
+        if !allow_attached && (cluster.len() != letter.len_utf8() || !cluster.starts_with(letter)) {
+            continue;
+        }
+        let mut found = None;
+        for (at, c) in cluster.char_indices() {
+            if c == letter {
+                found = Some(at);
+                break;
+            }
+            if WGET_VALUE_SHORT.contains(&c) {
+                break; // the rest of the cluster is this flag's value
+            }
+        }
+        let Some(at) = found else {
+            continue;
+        };
+        let value = &cluster[at + letter.len_utf8()..];
+        if value.is_empty() {
+            if let Some(next) = parts.get(i + 1) {
+                // The raw word: each platform's own reader strips its quoting.
+                values.push((*next).to_string());
+            }
+        } else {
+            values.push(value.to_string());
+        }
+    }
+    values
 }
 
 /// Characters that are non-operation tar flags (format/output modifiers).
@@ -4098,97 +5508,163 @@ const TAR_EXEC_LONG_OPTIONS: &[&str] = &[
 /// and must fall through to the generic handling instead.
 const TAR_BENIGN_LONG_OPTIONS: &[&str] = &["--checkpoint"];
 
-/// Check if tar is using only `-t`/`--list` (list) mode, including BSD/GNU dash-less
-/// clusters (`tar tzf f`). This is the **whitelist** for [`is_tar_mutating`]'s
-/// negative detection: add new safe/list-only operations (e.g. `--diff`) here rather
-/// than blacklist checks there.
-fn is_tar_list_only(command: &str, state: &ValidationState) -> bool {
+/// What one `tar` spelling names, parsed once for the read-only check.
+#[derive(Default)]
+struct TarSpelling {
+    /// Operation letters, in order (`t`, `c`, `x`, …).
+    operations: Vec<char>,
+    /// The archive `-f`/`--file` points at. `-f` consumes its value even when it starts
+    /// with a dash, so a list spelling is judged by what tar actually reads.
+    archive: Option<String>,
+    /// The archive was attached to the `f` in the same cluster (`-tf-`): list mode has
+    /// never accepted that spelling, and keeps refusing it.
+    archive_attached: bool,
+    /// A long option runs a program or rewrites the archive: every reading refuses it.
+    exec: bool,
+    /// A short flag that consumes the next word (`-C`, `-T`, `-X`, `-b`, `-H`).
+    value_short: bool,
+}
+
+/// Parse a `tar` command line: its operation letters, the archive it names, and whether a
+/// program-running or value-taking flag appears. The list-only check reads this parse.
+fn tar_spelling(command: &str, state: &ValidationState) -> Option<TarSpelling> {
     let parts: Vec<&str> = scan::split_words_keeping_substitutions(command);
     // Locate the tar verb: the first word whose shell-delivered form is `tar` or ends
     // with `/tar` — or, on cmd.exe, a spelling the Windows layer's verb key reads as
     // `tar` (`TAR.EXE`). A drive-letter spelling loses its backslashes in the bash
     // parse, so no verb is found and the check refuses fail-closed. `env`/`sudo`/
     // assignment prefixes may precede it.
-    let Some(verb_idx) = parts.iter().position(|w| {
+    let verb_idx = parts.iter().position(|w| {
         let p = shell_word(w);
         p == "tar"
             || p.ends_with("/tar")
             || (state.ctx.platform == ShellPlatform::Windows
                 && windows::verb_key(&p).is_some_and(|key| key == "tar"))
-    }) else {
-        return false; // no tar verb found — reject (conservative)
-    };
-
-    let mut saw_list = false;
+    })?;
+    let mut spelling = TarSpelling::default();
+    // The archive is only read by the unix list-mode check; cmd.exe keeps its
+    // historical reading of `-f` (a format flag), so no Windows verdict moves.
+    let unix = state.ctx.platform == ShellPlatform::Unix;
+    let mut pending_file = false;
+    let mut skip_value = false;
+    let mut options_ended = false;
     for (i, part) in parts.iter().enumerate() {
         if i <= verb_idx {
             continue; // the verb and any prefix words before it
         }
         let p = shell_word(part);
-        // Exec/mutating long options reject even alongside a list operation: exact
-        // matches plus ≥4-char GNU abbreviations, benign prefixes exempted.
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if pending_file {
+            spelling.archive = Some(p.clone());
+            pending_file = false;
+            continue;
+        }
+        if options_ended {
+            continue; // a member name — nothing is written
+        }
+        if p == "--" {
+            options_ended = true;
+            continue;
+        }
         let name = p.split('=').next().unwrap_or(&p);
-        if !TAR_BENIGN_LONG_OPTIONS.contains(&name)
-            && (TAR_EXEC_LONG_OPTIONS.contains(&name)
-                || (name.len() >= 4 && TAR_EXEC_LONG_OPTIONS.iter().any(|o| o.starts_with(name))))
-        {
-            return false;
+        if name == "--create" {
+            spelling.operations.push('c');
+            continue;
         }
-        // --list records a list operation, but keep scanning: every later
-        // operation-letter word must also be exactly "t" (`tar --list -x` rejects).
+        if let Some(value) = p.strip_prefix("--file=") {
+            if unix {
+                spelling.archive = Some(value.to_string());
+            }
+            continue;
+        }
+        if p == "--file" || p == "-f" {
+            pending_file = unix;
+            continue;
+        }
         if p == "--list" {
-            saw_list = true;
+            spelling.operations.push('t');
             continue;
         }
-        if p.starts_with('-') && !p.starts_with("--") {
-            if p.len() == 2 && TAR_SAFE_CHARS.contains(&p.chars().nth(1).unwrap()) {
-                continue;
-            }
-            let ops: String = p
-                .chars()
-                .skip(1) // skip leading '-'
-                .filter(|c| !TAR_SAFE_CHARS.contains(c))
-                .collect();
-            if !ops.is_empty() {
-                if ops != "t" {
-                    return false;
-                }
-                saw_list = true;
-            }
+        // Exec/mutating long options reject even alongside a list operation.
+        if p.starts_with("--") {
+            let exec = TAR_EXEC_LONG_OPTIONS.contains(&name)
+                || (name.len() >= 4 && TAR_EXEC_LONG_OPTIONS.iter().any(|o| o.starts_with(name)));
+            spelling.exec |= exec && !TAR_BENIGN_LONG_OPTIONS.contains(&name);
             continue;
         }
-        // Dash-less operation cluster: only the word right after the tar verb, only if
-        // non-empty and ASCII lowercase. Filtering safe chars must leave exactly "t"
-        // (`tar tzf f`); no operation left (`tar f x.tar`) is not provably list.
-        if i == verb_idx + 1 && !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase()) {
-            let ops: String = p.chars().filter(|c| !TAR_SAFE_CHARS.contains(c)).collect();
-            if !ops.is_empty() {
-                if ops != "t" {
-                    return false;
+        // A dash cluster, or the BSD/GNU dash-less one right after the verb (`tar tzf f`).
+        let cluster = if let Some(cluster) = p.strip_prefix('-') {
+            Some(cluster)
+        } else if i == verb_idx + 1 && !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase()) {
+            Some(p.as_str())
+        } else {
+            None
+        };
+        let Some(cluster) = cluster else {
+            continue; // a member name or pattern — nothing is written
+        };
+        let mut chars = cluster.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                'f' if unix => {
+                    let rest: String = chars.collect();
+                    if rest.is_empty() {
+                        pending_file = true;
+                    } else {
+                        spelling.archive = Some(rest);
+                        spelling.archive_attached = true;
+                    }
+                    break;
                 }
-                saw_list = true;
+                'C' | 'T' | 'X' | 'b' | 'H' => {
+                    spelling.value_short = true;
+                    if chars.as_str().is_empty() {
+                        skip_value = true;
+                    }
+                    break;
+                }
+                c if TAR_SAFE_CHARS.contains(&c) => {}
+                c => spelling.operations.push(c),
             }
         }
-        // Other long options (`--diff`, `--exclude`, `--checkpoint`, …) and
-        // non-operation operands contribute no operation letters; they fall
-        // through without setting saw_list (the documented unknown-long-option
-        // residual, minus the exec/mutating list above).
     }
-    saw_list
+    Some(spelling)
 }
 
-/// Check if `tar` is in mutating mode (i.e., will extract/create).
+/// Check if tar is using only `-t`/`--list` (list) mode, including BSD/GNU dash-less
+/// clusters (`tar tzf f`). This is the **whitelist** for [`is_tar_mutating`]'s
+/// negative detection: add new safe/list-only operations (e.g. `--diff`) here rather
+/// than blacklist checks there.
+fn is_tar_list_only(spelling: &TarSpelling) -> bool {
+    !spelling.exec
+        && !spelling.value_short
+        && !spelling.archive_attached
+        // A list whose `-f` value looks like an option (`tar -t -f -x`) is not a spelling
+        // this rule introduced; leave its historical refusal in place.
+        && !spelling
+            .archive
+            .as_deref()
+            .is_some_and(|archive| archive.starts_with('-') && archive != "-")
+        && !spelling.operations.is_empty()
+        && spelling.operations.iter().all(|c| *c == 't')
+}
+
+/// Check if `tar` is in mutating mode (i.e., will extract/create a file).
 ///
 /// # Negative detection strategy
 ///
 /// Unlike the positive-detection [`FLAG_CHECKS`] entries, this returns `true` when
 /// the command is *not* explicitly list-only: tar combines short flags into strings
 /// (`-xvf`, `-czf`), so enumerating mutating flags is impractical, and the
-/// `!is_tar_list_only()` fallback catches all of them. New mutating operations need
-/// no change; new safe ones (`--diff`) go to [`is_tar_list_only`], and positive
-/// blacklist checks here would be dead code masked by the fallback.
+/// `!is_tar_list_only()` fallback catches all of them.
 fn is_tar_mutating(command: &str, state: &ValidationState) -> bool {
-    !is_tar_list_only(command, state)
+    let Some(spelling) = tar_spelling(command, state) else {
+        return true;
+    };
+    !is_tar_list_only(&spelling)
 }
 
 /// Check if `base64` writes output outside temp (see [`has_output_mutation`]).
@@ -4520,10 +5996,15 @@ fn check_git_scoped_flags(trimmed: &str, base: &str, words: &[&str]) -> Result<(
 }
 
 /// Reject `--output` on any git subcommand — it writes the command's output to a
-/// file. The unprovable-span rejection doubles as the blanket substitution net.
-/// `--output-indicator-*` do not write and are exempt — the literal prefix only, the
-/// fail-closed checks still run on what follows. Runs before the read-form allowlist.
-fn check_git_output_flag(trimmed: &str, subcommand: &str) -> Result<(), String> {
+/// file — and a variable operand that could expand into one. The unprovable-span
+/// rejection doubles as the blanket substitution net. `--output-indicator-*` do not
+/// write and are exempt — the literal prefix only, the fail-closed checks still run on
+/// what follows. Runs before the read-form allowlist.
+fn check_git_output_flag(
+    trimmed: &str,
+    subcommand: &str,
+    state: &ValidationState,
+) -> Result<(), String> {
     if subcommand.starts_with("config") {
         return Ok(());
     }
@@ -4531,10 +6012,7 @@ fn check_git_output_flag(trimmed: &str, subcommand: &str) -> Result<(), String> 
     let is_remote = words.first().is_some_and(|w| shell_word(w) == "remote");
     if words.iter().any(|w| {
         let p = shell_word(w);
-        p == "--output"
-            || p.starts_with("--output=")
-            || word_could_form_token(w, "--output", "--output-indicator")
-            || (!is_remote && contains_bare_var(w))
+        p == "--output" || p.starts_with("--output=")
     }) {
         return reject(
             trimmed,
@@ -4542,7 +6020,42 @@ fn check_git_output_flag(trimmed: &str, subcommand: &str) -> Result<(), String> 
             "drop the flag; to capture the output, redirect it to a file under the daemon temp root (`git diff > <temp>/out`).",
         );
     }
+    // A variable operand is refused only when its value is unknown or could be an
+    // option: `git log $c` with `c=HEAD` set by the same command names a revision,
+    // while `git log --$c` with `c=output=/etc/x` becomes `--output=/etc/x`. The rule
+    // also covers a substitution word, whose value is never the command's to determine.
+    if !is_remote && let Some(word) = words.iter().find(|w| git_operand_could_be_option(w, state)) {
+        return reject(
+            trimmed,
+            &format!(
+                "the operand `{}` is an expansion whose value is unknown or could be an option — \
+                 an output option such as `--output` would write a file.",
+                shell_word(word)
+            ),
+            "name the revision literally, or set the variable to one word in the same command (`c=HEAD; git log $c`).",
+        );
+    }
     Ok(())
+}
+
+/// True when a git operand word is an expansion whose value is unknown, several, or a
+/// `-`-leading word — the ways it could become an output option. A word the command itself
+/// binds to one non-option word is as known as that word; a plain literal is what it is,
+/// and a `$'…\…'` escape is unreadable.
+fn git_operand_could_be_option(word: &str, state: &ValidationState) -> bool {
+    if !contains_bare_var(word) && !word_has_substitution(word) {
+        return is_unprovable_flag_token(word);
+    }
+    // Unix only: cmd.exe expands no `$`, so a Windows operand keeps the verdict it has.
+    if state.ctx.platform != ShellPlatform::Unix {
+        return true;
+    }
+    match known_word(word, state) {
+        Known::One(text) => text.starts_with('-'),
+        Known::Many(words) => words.iter().any(|text| text.starts_with('-')),
+        Known::Empty => false,
+        Known::Unknown => true,
+    }
 }
 
 /// Reject git invocations that can execute programs via flag/config/env channels
@@ -4699,7 +6212,7 @@ fn check_git_read_only_extensions(trimmed: &str, subcommand: &str) -> Option<Res
     }
 }
 
-fn check_git_segment(segment: &str) -> Result<(), String> {
+fn check_git_segment(segment: &str, state: &ValidationState) -> Result<(), String> {
     let trimmed = segment.trim();
     let subcommand = extract_git_subcommand(trimmed);
 
@@ -4713,7 +6226,7 @@ fn check_git_segment(segment: &str) -> Result<(), String> {
     }
 
     // `--output` file-write vector — before the extension allowlist (stash read forms bypass it).
-    check_git_output_flag(trimmed, &subcommand)?;
+    check_git_output_flag(trimmed, &subcommand, state)?;
 
     if let Some(result) = check_git_read_only_extensions(trimmed, &subcommand) {
         return result;
@@ -4737,8 +6250,10 @@ fn check_git_segment(segment: &str) -> Result<(), String> {
             "⚠️ Read-only mode: the `git {subcommand}` subcommand is not allowed — it may mutate the repository.\n\
              Command: `{trimmed}`\n\
              Allowed git subcommands for read-only mode: status, log, diff, show, blame, branch, tag, remote,\n\
-             stash list/show, show-ref, ls-remote, submodule status, config reads, rebase --show-current,\n\
-             and other inspection-only commands. Suggestion: use these for repository exploration."
+             stash list/show, notes list/show, show-ref, ls-remote, submodule status, config reads,\n\
+             rebase --show-current, and other inspection-only commands. A variable operand is allowed when\n\
+             the same command binds it to one word that cannot be an option (`c=HEAD; git log $c`).\n\
+             Suggestion: use these for repository exploration."
         ));
     }
 
@@ -4749,6 +6264,7 @@ fn check_git_segment(segment: &str) -> Result<(), String> {
         Some("remote") => {
             check_git_subcommand_mutation(&subcommand, GIT_REMOTE_MUTATIONS)?;
         }
+        Some("notes") => check_git_notes(&subcommand, state)?,
         Some("hash-object") => {
             // git hash-object -w writes the object to the database; without -w it only
             // computes the hash. `-w` may appear anywhere, alone or clustered (`-wt`);
@@ -4798,36 +6314,19 @@ fn check_git_segment(segment: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn flag_value<'a>(parts: &'a [&'a str], flag: &str) -> Option<&'a str> {
-    parts.windows(2).find_map(|w| {
-        if w[0] == flag {
-            let val = w[1];
-            if val.starts_with('-') && val != "-" {
-                None
-            } else {
-                Some(val)
-            }
-        } else {
-            None
-        }
-    })
-}
-
-fn flag_value_equals<'a>(parts: &'a [&'a str], prefix: &str) -> Option<&'a str> {
-    parts.iter().find_map(|p| p.strip_prefix(prefix))
-}
-
-/// Value of the first of `flags` found in space-separated form, falling back
-/// to the `=` form of `equals_prefix` when set.
-fn output_flag_value<'a>(
-    parts: &'a [&'a str],
-    flags: &[&str],
-    equals_prefix: Option<&str>,
-) -> Option<&'a str> {
-    flags
-        .iter()
-        .find_map(|f| flag_value(parts, f))
-        .or_else(|| equals_prefix.and_then(|p| flag_value_equals(parts, p)))
+/// `git notes` reads in its `list`/`show` operations (bare `git notes` is `list`);
+/// every other operation adds, edits or removes a note.
+fn check_git_notes(subcommand: &str, state: &ValidationState) -> Result<(), String> {
+    // The list/show allowance is a unix reading; cmd.exe keeps its refusal.
+    if state.ctx.platform != ShellPlatform::Unix {
+        return Err(git_mutation_rejection("notes"));
+    }
+    let words = scan::split_words_keeping_substitutions(subcommand);
+    match words.get(1).map(|word| shell_word(word)) {
+        None => Ok(()),
+        Some(operation) if matches!(operation.as_str(), "list" | "show") => Ok(()),
+        Some(operation) => Err(git_mutation_rejection(&format!("notes {operation}"))),
+    }
 }
 
 #[cfg(test)]
@@ -4858,6 +6357,16 @@ mod tests {
             // production context uses.
             temp_vars: crate::temp::shell_temp_vars(),
             platform: ShellPlatform::Unix,
+            bsd_mktemp: BSD_MKTEMP,
+        }
+    }
+
+    /// [`test_ctx`] with the `mktemp` flavour pinned, so a row can assert both flavours from
+    /// any host.
+    fn test_ctx_mktemp(bsd_mktemp: bool) -> CheckContext {
+        CheckContext {
+            bsd_mktemp,
+            ..test_ctx()
         }
     }
 
@@ -4884,6 +6393,17 @@ mod tests {
             } else {
                 assert_rejected(command);
             }
+        }
+    }
+
+    fn run_cases_on(ctx: &CheckContext, cases: &[(&str, bool)]) {
+        for &(command, allowed) in cases {
+            assert_eq!(
+                check_command(command, ctx).is_ok(),
+                allowed,
+                "expected {} for: `{command}`",
+                if allowed { "ALLOW" } else { "REJECT" }
+            );
         }
     }
 
@@ -5297,7 +6817,6 @@ mod tests {
     #[test]
     fn sed_print_mode_regressions() {
         let cases = [
-            ("sed -n \"$(grep -n pat file),+25p\" file", true),
             ("sed -n '1,25p' \"$D/src/lib.rs\"", true),
             // pure quoted expansions occupy the whole word — position
             // unprovable unless the bound value proves otherwise
@@ -5321,61 +6840,24 @@ mod tests {
             ("sed \"$D-i\" file", false),
             ("D=$(mktemp -d); sed -n '1,25p' \"$D/src/lib.rs\"", true),
             ("D=-i; sed -n '1,25p' \"${D}/src/lib.rs\"", false),
-            // an unprovable leading substitution is tolerated only when its
-            // output never starts with `-` (a bare `grep -n` producer)
-            // AND the affix is address-shaped/empty — otherwise any affix
-            // could ride a dash-leading value into a flag
+            // a substitution leading the word is tolerated only when it is a
+            // provable literal echo; any other producer's output is unprovable,
+            // and with a literal affix it could be `-i` plus that suffix
             ("sed \"$(printf '%s' -i)foo\" file", false),
             ("sed \"$D$(echo -i)/src\" file", false),
-            // a provable non-line-numbered producer is rejected even with an
-            // address-shaped affix (they combine into `-i`+suffix)
-            ("sed \"$(printf '%s' -i),+25p\" 's/l/L/' t.txt", false),
-            ("sed \"$(printf '%s' -i)/src\" 's/l/L/' t.txt", false),
-            ("sed \"$(printf '%s' -i)5\" 's/l/L/' t.txt", false),
-            // the producer output can be EMPTY (no matches), so a dash-led
-            // or expansion-led affix becomes the whole word even behind a
-            // proven producer
-            (
-                "sed \"$(grep -n nomatch file)-i\" 's/a/b/' notes.txt",
-                false,
-            ),
-            ("X=; sed \"$X$(grep -n nomatch f)-i\" 's/a/b/' f", false),
-            ("sed \"$(grep -n pat file)$(echo -i)\" 's/a/b/' f", false),
-            // the producer body must be a bare `grep -n` with no other
-            // dash-leading token: a value-taking flag can consume the `-n`
-            // (`-e -n`), `--label=` can forge the output prefix, recursion
-            // prints dash-leading paths, and rg's path prefixes are unprovable
-            ("sed \"$(grep -e -n file)+25p\" 's/a/b/' t", false),
-            ("sed \"$(grep --label=-i -n pat f)+25p\" 's/a/b/' t", false),
-            ("sed \"$(grep -rn pat f)+25p\" 's/a/b/' t", false),
-            // a quoted option word is still one argv word: `'-e'` consumes
-            // the `-n` just like an unquoted one; rg's path prefixes and
-            // nested expansions stay unprovable
-            ("sed \"$(grep '-e' -n pat)+25p\" 's/a/b/' t", false),
-            ("sed \"$(grep '-f' -n patfile)+25p\" 's/a/b/' t", false),
+            ("sed -n \"$(grep -n pat file),+25p\" file", false),
             ("sed -n \"$(rg -n pat file),+25p\"", false),
             ("sed -n \"$(grep -n \"$pat\" file),+25p\"", false),
-            // single-quoted `$`/backtick are literal (regex anchors stay
-            // usable); a quoted word with leading whitespace is an operand,
-            // not an option
-            ("sed -n \"$(grep -n 'cost$' file),+25p\"", true),
-            ("sed -n \"$(grep -n ' -e' file),+25p\"", true),
-            ("sed -n \"$('foo' grep -n pat file),+25p\"", false),
-            // a dash-led affix becomes the flag when the leading expansion
-            // yields an EMPTY-bound value (the var vanishes, the affix leads)
+            ("sed -n \"$(grep pat file),+25p\"", false),
+            ("X=; sed -n '1,25p' \"$X$(grep -n pat file),+25p\"", false),
+            ("sed \"$(grep -n pat file)-i\" 's/a/b/' notes.txt", false),
+            ("X=; sed \"$X$(grep -n nomatch f)-i\" 's/a/b/' f", false),
+            ("sed \"$(grep -n pat file)$(echo -i)\" 's/a/b/' f", false),
             ("X=; sed \"$X$(echo -i)foo\" 's/l/L/' t.txt", false),
             ("X=; sed \"$X$(echo -i)/src\" 's/l/L/' t.txt", false),
             // an empty-bound var behaves like unbound: a literal address
             // affix stays an operand
             ("X=; sed -n '1,25p' \"$X/src/lib.rs\"", true),
-            // ... but a substitution-leading rest is judged by whether it
-            // provably yields non-dash-leading output with an
-            // address-shaped/empty suffix
-            ("X=; sed -n '1,25p' \"$X$(grep -n pat file),+25p\"", true),
-            ("sed -n \"$(grep pat file),+25p\"", false),
-            // quoted metacharacters inside the producer body stay a single
-            // pattern arg
-            ("sed -n \"$(grep -n '(a|b)' file),+25p\"", true),
             ("set -- -i; sed \"$@\" 's/a/b/' file", false),
             ("X=$(echo -i); sed \"$X\" 's/a/b/' file", false),
             ("X=-i; Y=\"$X\"; sed \"$Y\" 's/a/b/' file", false),
@@ -5732,7 +7214,45 @@ mod tests {
 
     #[test]
     fn mktemp_allowed() {
-        let cases = [("mktemp", true), ("mktemp -t mahbot.XXXXXX", true)];
+        let cases = [
+            ("mktemp", true),
+            ("mktemp -d", true),
+            ("mktemp -d -p /tmp", true),
+            ("mktemp /tmp/x.XXXXXX", true),
+            ("mktemp --directory /tmp/x.XXXXXX", true),
+            // `-u` creates nothing.
+            ("mktemp -u /etc/x.XXXXXX", true),
+            // The macOS `mktemp` creates a template without the `XXXXXX` random part as
+            // written, so it is judged by where it names; GNU rejects the same spelling.
+            ("mktemp -p /tmp plain", true),
+            ("mktemp /tmp/mb_abc", true),
+            ("mktemp /etc/passwd", false),
+            ("mktemp -p /etc plain", false),
+            // A name made where it is written: `-p DIR` and a template that names a path are
+            // writes of their own.
+            ("mktemp -p /etc x.XXXXXX", false),
+            ("mktemp /etc/x.XXXXXX", false),
+            ("mktemp x.XXXXXX", false),
+            // The attached `-p` spelling is one word to getopt.
+            ("mktemp -p/tmp x.XXXXXX", true),
+            // An absolute template with `-p` is rejected by GNU and joined by BSD: the call
+            // may create nothing, so it is unprovable.
+            ("mktemp -d -p /tmp /tmp/tpl.XXXXXX", false),
+            // An option the guard does not model refuses: `-t`, `--tmpdir` and every other
+            // long spelling except the ones it reads (`--directory`, `--quiet`, `--dry-run`).
+            ("mktemp -t mahbot.XXXXXX", false),
+            ("mktemp -d -t x.XXXXXX", false),
+            ("mktemp -t../x.XXXXXX", false),
+            ("mktemp -d --tmpdir /tmp/tpl.XXXXXX", false),
+            ("mktemp --tmpdir=/etc x.XXXXXX", false),
+            ("mktemp --unknown x.XXXXXX", false),
+            // Two templates name two names, one of them where the command line does not
+            // place it.
+            ("mktemp a.XXXXXX b.XXXXXX", false),
+            ("mktemp -d ./x.XXXXXX -t p", false),
+            // A verb that can write gets no help or version exemption.
+            ("mktemp -V", false),
+        ];
 
         run_cases(&cases);
     }
@@ -6023,13 +7543,14 @@ mod tests {
         run_cases(&cases);
     }
 
-    /// The product's own binary is judged by its own rule: only its read-only
-    /// second words run, everything else — a bare launch, the chrome frontend,
-    /// the configuration, workspace, producing and reading families, the OpenRouter
-    /// provider benchmark — is refused. The second word is read POSITIONALLY, so
-    /// `mahbot foo debug` is a refusal too, and the comparison is case-sensitive
-    /// on every platform (the binary's command table is too, so `mahbot DEBUG`
-    /// names no entry point rather than querying). The path-spelled
+    /// The product's own binary is judged by its own rule: only its read-only forms
+    /// run, each named in full, everything else — a bare launch, the chrome frontend,
+    /// the writing operations of the configuration and workspace families, the
+    /// producing and reading families, the OpenRouter provider benchmark — is
+    /// refused. The words after the verb are matched positionally, so `mahbot foo
+    /// debug` and `mahbot config set` are refusals too, and the comparison is
+    /// case-sensitive on every platform (the binary's command table is too, so
+    /// `mahbot DEBUG` names no entry point rather than querying). The path-spelled
     /// row is the spelling this shell's own grep rewrite carries, so it must keep working.
     #[cfg(unix)]
     #[test]
@@ -6093,7 +7614,6 @@ mod tests {
     /// literally. Variable forms reach the guard at two sites — the verb
     /// resolution (site 1, plain `"$BIN" ...`) and the stripped first-command
     /// word (site 2, `env HOME=/tmp/x "$BIN" ...`). Substitution-derived,
-    /// transitive (`Y="$X"` where the stored value still contains `$X`),
     /// unbound, loop-variable, and whitespace/glob-bearing bindings all stay fail-closed.
     #[test]
     fn variable_command_word_bindings() {
@@ -6110,7 +7630,10 @@ mod tests {
             ("BIN=rm; \"$BIN\" -rf /tmp/x", true),
             ("\"$BIN\" --list", false),                     // unbound
             ("BIN=$(which cargo); \"$BIN\" --list", false), // substitution-derived
-            ("X=rm; Y=\"$X\"; \"$Y\" --version", false),    // transitive (poisoned var)
+            // A transitive binding is not a literal the guard runs: `Y="$X"` is as known as
+            // `$X` where a path is judged, but a command word must be one the command wrote
+            // out.
+            ("X=rm; Y=\"$X\"; \"$Y\" --version", false),
             ("BIN=rm; \"$BIN\" -rf /__mahbot_readonly_test_ws__", false), // resolved mutator, non-temp
             ("BIN=touch; \"$BIN\" /__mahbot_readonly_test_ws__/x", false), // resolved scratch mutator
             ("BIN=git; \"$BIN\" -c diff.external=/bin/echo status", false), // resolved git still gated
@@ -6341,7 +7864,10 @@ mod tests {
             // sed -i with -e flag
             ("sed -i -e 's/a/b/' /tmp/file", true),
             ("sed -i -e 's/a/b/' /etc/passwd", false),
-            ("sed -i .bak 's/a/b/' /tmp/file", true),
+            // A separate non-empty suffix reads as the script under GNU sed, so the
+            // words after it could be file operands there — refused because the two
+            // readings disagree and one of them is outside temp.
+            ("sed -i .bak 's/a/b/' /tmp/file", false),
             ("sed -i .bak 's/a/b/' /etc/passwd", false),
             ("sed -ix 's/a/b/' /tmp/file", true),
             ("sed -ix 's/a/b/' /etc/passwd", false),
@@ -6374,8 +7900,8 @@ mod tests {
             ("sed $\"\\x2di\" 's/a/b/' /etc/passwd", false), // locale quoting → over-rejected
             // $'...' operands with escapes count as operands (may be a path)
             ("sed -i 's/a/b/' $'\\x2fetc\\x2fpasswd' /tmp/file", false),
-            ("sed -e's/x/i/' file", false), // attached -e script arg
-            ("sed -- -info.txt", false),    // operand literally named like a -i flag
+            ("sed -e's/x/i/' file", true), // an attached `-e` script, not an in-place flag
+            ("sed -- -info.txt", false),   // operand literally named like a -i flag
             // Quote-wrapped operands (normalized for the absolute check)
             ("sed -i 's/a/b/' '/tmp/file'", true),
             ("sed -i 's/a/b/' '/etc/passwd' /tmp/file", false), // mixed
@@ -6462,6 +7988,21 @@ mod tests {
         }
         for &(_, why, suggestion) in GIT_ALWAYS_MUTATE {
             assert!(!why.is_empty() && !suggestion.is_empty());
+        }
+        // `mktemp` reads no shell variable, so its hints must not offer the `%TMP%` spelling
+        // as an alternative the place model would resolve.
+        let mktemp_row = MUTATOR_CHECKS
+            .iter()
+            .find(|check| check.verbs.contains(&"mktemp"))
+            .expect("mktemp row");
+        let (education, fallback) = mktemp_row.suggestions;
+        for platform in [ShellPlatform::Unix, ShellPlatform::Windows] {
+            for hint in [education(platform), fallback(platform)] {
+                assert!(
+                    !hint.contains("or `%TMP%`"),
+                    "mktemp hint offers an unexpanded spelling: {hint}"
+                );
+            }
         }
     }
 
@@ -6773,6 +8314,35 @@ mod tests {
         run_cases(&cases);
     }
 
+    /// `cp`'s destination flag is recognised in every spelling, including the
+    /// `--target-dir` abbreviation and an attached `-tDIR`.
+    #[test]
+    fn cp_target_directory_acceptance() {
+        let cases = [
+            ("cd /tmp && cp --target-dir=/etc/x src", false),
+            ("cd /tmp && cp --target-dir=/tmp/d src", true),
+            ("cd /tmp && cp --target-directory=/etc/x src", false),
+            ("cd /tmp && cp -t/etc/x src", false),
+            ("cd /tmp && cp -t/tmp/d src", true),
+            ("cd /tmp && cp -t /etc/x src", false),
+            ("cd /tmp && cp -t /tmp/d src", true),
+            ("cd /tmp && cp --target=/etc/x src", false),
+            ("cd /tmp && cp --target=/tmp/d src", true),
+            ("cd /tmp && cp --target /etc/x src", false),
+            ("cd /tmp && cp --target /tmp/d src", true),
+            ("cd /tmp && cp --target-dir /etc/x src", false),
+            // A short-option cluster carrying `t`: the letters before it are flags, while
+            // `S`/`Z` take the rest of the word as their own value, which may be the `t`.
+            ("cd /tmp && cp -vt /etc/x src", false),
+            ("cd /tmp && cp -vt /tmp/d src", true),
+            ("cd /tmp && cp -avt/tmp/d src", true),
+            ("cd /tmp && cp -vt/etc/x src", false),
+            ("cd /tmp && cp -St /etc/x src", true),
+        ];
+
+        run_cases(&cases);
+    }
+
     #[test]
     fn cwd_tracking_acceptance() {
         let cases = [
@@ -6792,6 +8362,12 @@ mod tests {
                 true,
             ),
             ("cd /tmp && cd .. && touch f", false),
+            // A quoted empty word is not a move — every shell stays where it is — while an
+            // unquoted empty expansion goes home.
+            ("cd /tmp && cd \"\" && touch f", true),
+            ("cd \"\" && touch f", false),
+            ("X=; cd /tmp && cd \"$X\" && touch f", true),
+            ("X=; cd $X && touch f", false),
             ("cd /tmp && cd ../etc && touch f", false),
             ("cd /tmp && cd ../../../etc && touch f", false),
             ("cd /tmp && cd /etc && cd src && touch f", false),
@@ -6808,7 +8384,62 @@ mod tests {
             ("cd .. && touch f", false),
             ("cd - && touch f", false),
             ("cd && touch f", false),
-            ("cd $TMPDIR && touch f", false),
+            // A directory change through a variable the product pins or the command
+            // binds is as known as the path itself.
+            ("cd $TMPDIR && touch f", true),
+            ("cd \"$TMPDIR\" && touch f", true),
+            ("cd ${TMPDIR:-/tmp} && touch f", true),
+            ("cd ${UNBOUND_DIR:-/tmp} && touch f", false),
+            // `:-` takes its default for an empty binding, and that default is judged by
+            // its own text.
+            ("X=; cd ${X:-/tmp} && touch f", true),
+            ("X=; cd ${X:-/etc} && touch f", false),
+            // A multi-field expansion is not one path: the folder becomes unknown.
+            ("X=\"/tmp /etc\"; cd $X && touch f", false),
+            ("T=$(mktemp -d) && cd \"$T\" && touch f", true),
+            ("T=$(mktemp -d) && cd $T && touch f", true),
+            ("T=$(mktemp -d) && cd ${T} && touch f", true),
+            ("T=$(mktemp -d) && cd \"$T\" && touch ../x", true),
+            // The created name reached through a trailing slash is the same directory.
+            ("T=$(mktemp -d) && cd \"$T/\" && touch f", true),
+            ("T=$(mktemp -d) && cd $T/ && touch f", true),
+            ("T=$(mktemp -d) && cd \"$T/.\" && touch f", true),
+            // Only whole `.` segments and slashes reach the created name: `"$T.."` is a
+            // different file the call never made, so the `cd` fails and the folder is
+            // unknown.
+            ("T=$(mktemp -d) && cd \"$T..\" && touch f", false),
+            ("T=$(mktemp -d) && cd \"$T.\" && touch f", false),
+            ("T=$(mktemp -d) && cd \"$T/...\" && touch f", false),
+            ("T=$(mktemp -d) && cd \"$T/../x\" && touch f", false),
+            ("T=$(mktemp) && cd \"$T/\" && touch f", false), // a plain temp file is not a directory
+            ("T=$(mktemp) && cd \"$T\" && touch f", false),  // a plain temp file is not a directory
+            ("T=$(mktemp -d -p /tmp) && cd \"$T\" && touch f", true),
+            // A template names its own directory, and `-p DIR` puts the name inside DIR.
+            (
+                "T=$(mktemp -d /tmp/tpl.XXXXXX) && cd \"$T\" && touch f",
+                true,
+            ),
+            (
+                "T=$(mktemp -d -p /tmp tpl.XXXXXX) && cd \"$T\" && touch f",
+                true,
+            ),
+            // mktemp errors on a template without `XXXXXX` or a missing directory: the
+            // variable binds empty and the write would escape.
+            (
+                "T=$(mktemp -d -p /tmp notatemplate) && cd \"$T\" && touch f",
+                false,
+            ),
+            (
+                "T=$(mktemp -d -p /tmp/nonexistent_x tpl.XXXXXX) && cd \"$T\" && touch f",
+                false,
+            ),
+            (
+                "mkdir -p /tmp/sub && T=$(mktemp -d -p /tmp/sub) && cd \"$T\" && touch ../x",
+                true,
+            ),
+            ("T=$(mktemp -d -p /etc) && cd \"$T\" && touch f", false),
+            ("D=/tmp && cd \"$D\" && touch f", true),
+            ("D=sub && cd \"$D\" && touch f", false), // relative, not under temp
             ("cd ~ && touch f", false),
             ("cd /tmp && pushd /tmp && touch f", false),
             ("cd /tmp && popd && touch f", false),
@@ -6894,9 +8525,729 @@ mod tests {
             ),
             ("cd /tmp && eval cd /tmp && echo hi > out.txt", true),
             ("cd /tmp && command cd -L -- /tmp && touch f", true),
+            // Two bare `mktemp` calls share one anchor, so the binding the word names is
+            // what decides whether the `cd` lands in a directory the command made.
+            ("A=$(mktemp -d); B=$(mktemp); cd \"$B\"; touch f", false),
+            ("A=$(mktemp); B=$(mktemp -d); cd \"$B\"; touch f", true),
+            ("A=$(mktemp -d); B=$(mktemp); cd \"$A\"; touch f", true),
+            // `-t` and the print-and-exit options are unmodelled, so the call binds nothing:
+            // the variable stays empty and the `cd` does not move.
+            ("T=$(mktemp -d -t x.XXXXXX); cd \"$T\" && touch f", false),
+            ("T=$(mktemp -d -t); cd $T && touch f", false),
+            (
+                "T=$(mktemp -d --version); cd \"$T\" && echo hi > src/main.rs",
+                false,
+            ),
+            ("T=$(mktemp -d -V); cd \"$T\" && touch f", false),
+            // An absolute template with `-p` is rejected by GNU and joined by BSD: the call
+            // may make no name, so the binding is unknown.
+            (
+                "T=$(mktemp -d -p /tmp /tmp/tpl.XXXXXX); cd \"$T\" && touch f",
+                false,
+            ),
+            // A template ending in the random part both flavours read is made under `-p`'s
+            // directory, which the guard resolves like any other word.
+            (
+                "T=$(mktemp -d -p /tmp x.XXXXXX); cd \"$T\" && touch f",
+                true,
+            ),
+            (
+                "T=$(mktemp -d -p \"$TMPDIR\" x.XXXXXX); cd \"$T\" && touch f",
+                true,
+            ),
+            ("T=$(mktemp -d -p \"$TMPDIR\"); cd \"$T\" && touch f", true),
+            // Two templates name two names, one of them where the command line does not
+            // place it: the binding is unknown.
+            (
+                "T=$(mktemp -d /tmp/a.XXXXXX b.XXXXXX); cd \"$T\" && touch f",
+                false,
+            ),
+            // A value that is a `mktemp` anchor outright keeps the provenance: the second
+            // variable names the directory the same call made.
+            ("T=$(mktemp -d); U=\"$T\"; cd \"$U\" && touch f", true),
+            (
+                "T=$(mktemp -d); U=\"$T\"; U2=\"$U\"; cd \"$U2\" && touch f",
+                true,
+            ),
+        ];
+        run_cases(&cases);
+
+        // A template naming a component the filesystem cannot create makes the call fail and
+        // bind nothing, so its anchor must not be trusted: the `cd` does not move and the
+        // write would land in the workspace.
+        let too_long = "a".repeat(256);
+        assert_rejected(&format!(
+            "T=$(mktemp -d /tmp/{too_long}.XXXXXX); cd \"$T\" && touch f"
+        ));
+    }
+
+    /// The two `mktemp` flavours differ in where a bare call makes its name: BSD's uses the
+    /// owner's per-user folder and ignores `TMPDIR`, GNU's reads the `TMPDIR` the command
+    /// itself set. Both flavours are asserted, so the host decides nothing.
+    #[test]
+    fn mktemp_flavour_dependent_forms() {
+        let bsd = [(
+            "export TMPDIR=/__mahbot_readonly_test_ws__; T=$(mktemp -d); cd \"$T\" && touch f",
+            true,
+        )];
+        run_cases_on(&test_ctx_mktemp(true), &bsd);
+        let gnu = [
+            (
+                "export TMPDIR=/__mahbot_readonly_test_ws__; T=$(mktemp -d); cd \"$T\" && touch f",
+                false,
+            ),
+            (
+                "export TMPDIR=/tmp; T=$(mktemp -d); cd \"$T\" && touch f",
+                true,
+            ),
+            // A `mktemp` name, or a file's name, is not a directory to make one in.
+            ("T=$(mktemp -d); TMPDIR=\"$T\"; mktemp -d", false),
+            ("T=$(mktemp); export TMPDIR=\"$T\"; mktemp -d", false),
+        ];
+        run_cases_on(&test_ctx_mktemp(false), &gnu);
+    }
+
+    /// The synthetic anchor is not on disk: only a word that came from the binding is the
+    /// directory the call made, never a literal spelling of the anchor's text.
+    #[test]
+    fn temp_anchor_text_is_not_a_created_directory() {
+        let anchor = temp_anchor_path(&crate::tools::path::normalize_path(
+            &crate::temp::bare_mktemp_landing_root(),
+        ));
+        assert_rejected(&format!(
+            "T=$(mktemp -d); cd \"{}\"; touch f",
+            anchor.display()
+        ));
+    }
+
+    /// A loop over temp paths is anchored at the directory its words name, so a `..` chain
+    /// is judged at the depth the real path has.
+    #[test]
+    fn loop_temp_anchor_matches_the_word_depth() {
+        let cases = [
+            ("for f in /tmp/a; do touch \"$f/../x\"; done", true),
+            ("for f in /tmp/a; do touch \"$f/../../x\"; done", false),
+            // A glob-free word binds its own value, so a directory is judged as itself.
+            ("for f in /tmp; do touch \"$f/x\"; done", true),
+            ("for f in /tmp/; do touch \"$f/x\"; done", true),
+            ("for f in /tmp; do touch \"$f/../x\"; done", false),
+            ("for f in /var/tmp/a; do touch \"$f/../../x\"; done", false),
+            ("for f in /tmp/*.db; do touch \"$f/../x\"; done", true),
+            // A glob over a pinned temp variable is resolved before its directory is taken.
+            ("for f in $TMPDIR/*.db; do touch \"$f/../x\"; done", true),
+            (
+                "for f in \"$TMPDIR\"/*.db; do touch \"$f/../x\"; done",
+                true,
+            ),
+            ("for f in /var/tmp/*; do touch \"$f/../../x\"; done", false),
+            // Two directories cannot share one anchor, so the words bind as literals.
+            (
+                "for f in /tmp/a /var/tmp/b; do touch \"$f/../x\"; done",
+                true,
+            ),
+        ];
+        run_cases(&cases);
+    }
+
+    /// An unquoted expansion is several argv words, so a mutator — like a `sed` operand —
+    /// judges each field, with the literal text on either side of it kept.
+    #[test]
+    fn multi_field_mutator_operands_are_judged_field_by_field() {
+        let cases = [
+            ("cd /tmp && for f in a b; do touch $f; done", true),
+            (
+                "cd /tmp && for f in a /etc/passwd; do touch $f; done",
+                false,
+            ),
+            ("cd /tmp && X=\"a b\"; touch $X", true),
+            ("cd /tmp && X=\"a /etc/passwd\"; touch $X", false),
+            ("cd /tmp && X=\"a b\"; echo hi > $X", true),
+            ("cd /tmp && X=\"a /etc/passwd\"; echo hi > $X", false),
+            ("cd /tmp && for f in a b; do touch \"$f\".log; done", true),
+        ];
+        run_cases(&cases);
+    }
+
+    /// A path is judged by what it names, not by where its quote sits: a partly
+    /// quoted path resolves like the unquoted one, and one that climbs out of the
+    /// temporary folder stays refused.
+    #[test]
+    fn partly_quoted_path_acceptance() {
+        let cases = [
+            ("echo hi > \"$TMPDIR\"/f", true),
+            ("echo hi > \"$TMPDIR/f\"", true),
+            ("cd /tmp && cp x \"$TMPDIR\"/", true),
+            ("cd /tmp && touch \"$TMPDIR\"/f", true),
+            // The quoted expansion must not hide a `..` escape.
+            ("cd /tmp && echo hi > \"$TMPDIR\"/../../outside", false),
+            ("cd /tmp && echo hi > \"$TMPDIR\"/../../outside/f", false),
+            // A backslash-newline is a line continuation, not path text: the shell joins
+            // the lines before the word is formed, so the climb is judged as written.
+            ("touch \"/tmp/..\\\n/etc/passwd\"", false),
+            ("touch \"/tmp/..\\\n\"/etc/passwd", false),
+            ("cd /tmp && touch \"f\\\nile\"", true),
+            ("touch \"/tmp\\\n/f\"", true),
+            ("touch \"/tmp\"/f", true),
+            ("touch \"/etc\"/passwd", false),
+            // A single quote inside double quotes is ordinary text: the expansion after it
+            // still expands, so its `..` is part of the judged path.
+            (
+                "mkdir \"/tmp/f'\"; X=/../../../__mahbot_readonly_test_ws__/x; echo hi > \"/tmp/f'$X\"",
+                false,
+            ),
+            ("mkdir \"/tmp/f'\"; X=/x; echo hi > \"/tmp/f'$X\"", true),
         ];
 
         run_cases(&cases);
+    }
+
+    /// An in-place edit naming a relative file after a `cd` into the temporary folder:
+    /// both sed readings must agree that every file they could write is inside.
+    #[test]
+    fn sed_inplace_relative_after_cd_acceptance() {
+        let cases = [
+            ("cd /tmp && sed -i '' 's/a/b/' f", true),
+            ("cd /tmp && sed -i 's/a/b/' f", true),
+            ("cd /tmp && sed -i.bak 's/a/b/' f", true),
+            ("cd /tmp && sed -i '' -e 's/a/b/' f", true),
+            ("cd /tmp && sed -i '' 's/a/b/' f1 f2", true),
+            // Relative to the workspace, not to a temporary folder.
+            ("sed -i '' 's/a/b/' f", false),
+            ("cd /tmp && sed -i '' 's/a/b/' /etc/passwd", false),
+            // A separate non-empty suffix reads as the script under GNU sed, so both
+            // readings' operands are judged: inside the temporary folder they all stay
+            // there, and relative to the workspace one of them is outside.
+            ("cd /tmp && sed -i .bak 's/a/b/' f", true),
+            ("sed -i .bak 's/a/b/' f", false),
+            // A loop variable is one word per iteration: every iteration inside the
+            // temporary folder writes nothing outside.
+            ("cd /tmp && for f in a b; do sed -i 's/x/y/' $f; done", true),
+            (
+                "cd /tmp && for f in a /etc/passwd; do sed -i 's/x/y/' $f; done",
+                false,
+            ),
+            // Whitespace an unquoted expansion contributes after the loop variable is a
+            // field boundary: `$f$g` is `a` and `/etc/passwd`, not one path.
+            (
+                "cd /tmp && g=\" /etc/passwd\" && for f in a; do sed -i 's/x/y/' $f$g; done",
+                false,
+            ),
+            (
+                "cd /tmp && g=\" b\" && for f in a; do sed -i 's/x/y/' $f$g; done",
+                true,
+            ),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// A `sed` flag with its value attached does not consume the next word, so a file
+    /// named there is judged rather than swallowed as the flag's value.
+    #[test]
+    fn sed_attached_flag_value_acceptance() {
+        let cases = [
+            ("sed -i -e's/a/b/' /etc/passwd /tmp/x", false),
+            ("cd /tmp && sed -i -fscript.sed /etc/passwd f", false),
+            // A script file is text the guard cannot read: the spelling is refused whether
+            // or not its files are inside the temporary folder.
+            ("cd /tmp && sed -i -fscript.sed f", false),
+            // `-l80` supplies its own value; with no explicit script the next word is the
+            // script, so only `/tmp/b` is a file.
+            ("sed -i -l80 /etc/a /tmp/b", true),
+            ("sed -i -e's/a/b/' -l80 /etc/a /tmp/b", false),
+            ("sed -i -e's/a/b/' -le /etc/a /tmp/b", false),
+            ("sed -i -e's/a/b/' /tmp/f", true),
+            ("sed -i --expression='s/a/b/' /tmp/f", true),
+            ("sed -i --expression 's/a/b/' /etc/passwd", false),
+            // A long-option abbreviation is resolved against the whole table: `--exp` is
+            // `--expression`, so the next word is its script, not the file.
+            ("sed --exp 's/a/b/' -i /etc/passwd /tmp/x", false),
+            ("sed -i --expr='s/a/b/' /tmp/f", true),
+            ("sed -i --exp 's/a/b/' /tmp/f", true),
+            // A script file supplied through a bound word is still a script file: the word
+            // the command determines is `-f`, so the next word is the file, not a script.
+            ("F=-f; sed \"$F\" /tmp/p", false),
+            ("F=--file; sed -i \"$F\" /tmp/p /tmp/f", false),
+            ("E=-e; sed -i \"$E\" 's/a/b/' /tmp/f", true),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// A print-mode `sed` operand the command itself determines cannot be the in-place
+    /// flag; one whose value is unknown still could be.
+    #[test]
+    fn sed_print_mode_known_operand_acceptance() {
+        let cases = [
+            ("sed -n '1,120p' $TMPDIR/x", true),
+            ("sed -n '1,120p' \"$TMPDIR/x\"", true),
+            ("sed -n '1,5p' $TMPDIR/x", true),
+            ("c=HEAD; sed -n '1,5p' $c", true),
+            ("sed -n '1,5p' $c", false),
+            ("for f in a b; do sed -n '1,5p' $f; done", true),
+            ("for f in a -i; do sed -n '1,5p' $f; done", false),
+            // A relative literal is a word the loop binds, never a temp anchor — even
+            // when the tracked folder happens to be the temporary one.
+            (
+                "cd /tmp && for f in a -i; do sed -n '1,5p' $f /etc/passwd; done",
+                false,
+            ),
+            // A literal that field-splits into an option is not a safe iteration either.
+            ("for f in \"a -i\"; do sed -n '1,5p' $f; done", false),
+            // A range computed by the same command from literals is known.
+            ("for r in 1,5p 6,10p; do sed -n $r $TMPDIR/x; done", true),
+            // A range produced by another command is not: its output can start with `-`.
+            ("sed -n \"$(grep -n x f | cut -d: -f1),+40p\" f", false),
+            ("sed -n \"$(grep -n x f),+40p\" f", false),
+            // A glob can expand to several files, which grep then prefixes with a name.
+            ("sed -n \"$(grep -n x *),+40p\" f", false),
+            // `:-` takes its default for an empty binding, and that default could be `-i`;
+            // `-` keeps the empty value, so the word contributes no flag.
+            ("X=; sed ${X:--i} 's/a/b/' f", false),
+            ("X=; sed ${X-foo} 's/a/b/' f", true),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// The `w`/`W`/`e` commands of a `sed` script write a file and run a command, so a
+    /// spelling carrying them is not a read — and a script file is text the guard cannot
+    /// read at all.
+    #[test]
+    fn sed_script_writing_or_executing_rejection() {
+        let cases = [
+            ("sed -n 'w /etc/passwd' f", false),
+            ("sed -n '/x/w /etc/passwd' f", false),
+            ("sed 's/a/b/w /etc/passwd' f", false),
+            ("sed 's/a/b/we' f", false),
+            ("sed '1e touch /etc/x' f", false),
+            ("sed 's/a/b/e' f", false),
+            ("sed -e 'w /etc/x' f", false),
+            ("sed --expression='w /etc/x' f", false),
+            ("sed -f script.sed f", false),
+            // GNU getopt permutes, so a script-supplying flag after the first operand is
+            // still an option — and the operands before it are files.
+            ("sed p -e 'w /etc/x' f", false),
+            ("sed p -f /tmp/s.sed f", false),
+            ("sed 's/a/b/' -e 'w /etc/x' f", false),
+            ("sed p -e 's/a/b/' f", true),
+            // A script that only prints is not a write, whatever its text.
+            ("sed -n '1,120p' f", true),
+            ("sed -n '/new/p' f", true),
+            ("sed 's/new/old/' f", true),
+            ("sed -n 'y/w/W/' f", true),
+            ("sed -n 'p;d' f", true),
+            ("sed -n '1{h;x}' f", true),
+            // A word in a suffix position is judged as the script only when it reads as
+            // one: a backup suffix is arbitrary text.
+            ("cd /tmp && sed -i .bak 's/a/b/' f", true),
+            ("cd /tmp && sed -i '~' 's/a/b/' f", true),
+            ("sed -i 'w /etc/passwd' f", false),
+        ];
+
+        run_cases(&cases);
+        let err = check_command("sed -n 'w /etc/passwd' f", &test_ctx()).unwrap_err();
+        assert!(
+            err.contains("script that writes a file or runs a command"),
+            "expected the script rule, got: {err}"
+        );
+    }
+
+    /// The guard never panics and never builds unbounded work for one word, whatever text
+    /// it is handed: every shape below is judged, and each bound — the candidate and field
+    /// cap, the walk depth a tree and its `eval` bodies may reach — refuses instead of
+    /// building or walking past it.
+    #[test]
+    fn pathological_input_is_judged_not_panicked() {
+        let ctx = test_ctx();
+        let deep =
+            |open: &str, close: &str| format!("{}x{}", open.repeat(1000), close.repeat(1000));
+        // Shapes no parser, word walker or script reader may trip over.
+        for input in [
+            "\\",
+            "$",
+            "\"",
+            "'",
+            "`",
+            "$(",
+            "${",
+            "$'",
+            "$\"",
+            "\\\n",
+            "touch \\",
+            "touch \"\\",
+            "cd ",
+            "sed -i '",
+            "sed -n 'w",
+            "git log --",
+            "tar -",
+            "mktemp -",
+            "mahbot ",
+            "touch /tmp/\u{1F600}",
+            "touch \"/tmp/файл\\\n/../x\"",
+        ] {
+            // The verdict is the guard's business; not crashing is the contract.
+            let _ = check_command(input, &ctx);
+        }
+        for input in [
+            // A two-field expansion repeated multiplies the candidates past the cap, and a
+            // single word carrying many fields past the field cap.
+            format!("for f in a b; do touch {}; done", "$f".repeat(64)),
+            format!("X=\"a b\"; touch {}", "$X".repeat(4096)),
+            // Every field is inside temp, so only the field cap refuses this one.
+            format!("X=\"{}\"; touch $X", "/tmp/a ".repeat(70)),
+            // Nested substitutions and an `eval` chain past the walk's budget.
+            deep("$(echo ", ")"),
+            format!("{}echo hi", "eval ".repeat(1000)),
+        ] {
+            assert!(check_command(&input, &ctx).is_err(), "not refused: {input}");
+        }
+        let err = check_command(&deep("( ", " )"), &ctx).expect_err("refused");
+        assert!(err.contains("nests too deeply"), "{err}");
+        // One budget bounds both nestings, so an `eval` chain spends it from inside the tree
+        // that carries it: this tree and this chain each pass alone, and only their sum is
+        // refused.
+        let wrap = |evals: usize| {
+            format!(
+                "{}(eval '{}echo hi'){}",
+                "( ".repeat(30),
+                "eval ".repeat(evals),
+                " )".repeat(30)
+            )
+        };
+        let ctx = test_ctx();
+        assert!(check_command(&wrap(10), &ctx).is_ok());
+        // The service runs the guard on a 2 MiB tokio worker, so the bound has to hold there.
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let err = check_command(&wrap(15), &ctx).expect_err("refused");
+                assert!(err.contains("nests too deeply"), "{err}");
+            })
+            .expect("spawn")
+            .join()
+            .expect("a nested eval chain is refused, not walked");
+    }
+
+    /// A word is walked by characters, so text in any script cannot crash the judgement.
+    #[test]
+    fn non_ascii_words_are_judged_by_characters() {
+        let cases = [
+            ("touch '/tmp/файл'", true),
+            ("cd '/tmp' && touch 'файл'", true),
+            ("cd /tmp && touch 'файл'", true),
+            ("sed -n '/## Итог/,/^$/p' f", true),
+            ("sed -n 's/файл/x/p' f", true),
+            ("rm '/etc/файл'", false),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// The null device and the standard streams are a place a command may OPEN for
+    /// output — never a path it removes, renames or changes the mode of.
+    #[test]
+    fn write_device_acceptance() {
+        let cases = [
+            ("echo hi > /dev/null", true),
+            ("echo hi > /dev/stdout", true),
+            ("echo hi > /dev/stderr", true),
+            ("cat f > /dev/fd/2", true),
+            ("cat f > /dev/fd/1", true),
+            // A higher descriptor is another fd, not an output stream — and standard
+            // input is not one either: reopening it can reopen an ordinary file.
+            ("cat f > /dev/fd/3", false),
+            ("echo hi > /dev/stdin", false),
+            ("echo hi > /dev/fd/0", false),
+            ("tee /dev/null", true),
+            ("tee /dev/stderr", true),
+            ("dd if=x of=/dev/null", true),
+            ("cp x /dev/null", true),
+            ("curl -o /dev/null https://example.com", true),
+            ("curl -o - https://example.com", true),
+            ("curl --output /dev/stderr https://example.com", true),
+            ("curl -o /dev/fd/2 https://example.com", true),
+            ("wget -O /dev/null https://example.com", true),
+            ("wget -O - https://example.com", true),
+            // A word that expands to several fields is judged field by field, and a device
+            // field is accepted like a temp one.
+            ("X=\"/tmp/f /dev/null\"; tee $X", true),
+            ("X=\"/tmp/f /dev/null\"; cp x $X", true),
+            ("X=\"/tmp/f /etc/passwd\"; tee $X", false),
+            // `zip` keeps the temp rule whatever its archive is opened on.
+            ("zip /dev/null f", false),
+            ("zip /etc/out.zip f", false),
+            ("curl -o /dev/tty https://example.com", false),
+            ("rm /dev/null", false),
+            ("mv x /dev/null", false),
+            ("touch /dev/null", false),
+            ("mkdir /dev/null", false),
+            ("chmod 777 /dev/null", false),
+            ("sed -i 's/a/b/' /dev/null", false),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// The owner's own per-user temp folder is a temp root of the guard — resolved at need,
+    /// the same answer the reading tool uses — while another user's folder of that shape is
+    /// not one. The seam keeps the case off the host it runs on.
+    #[test]
+    fn owner_per_user_temp_folder_is_a_temp_root() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let owner = dir.path().join("T");
+        std::fs::create_dir_all(&owner).expect("owner temp dir");
+        let _held = crate::temp::hold_owner_temp_dir_for_test(&owner);
+        // The folder is the guard's own root, which the surrounding temp dir would hide if
+        // only the under-check were asserted.
+        assert!(
+            crate::tools::path::allowed_temp_roots().contains(&owner),
+            "the owner's per-user temp folder is a temp root of its own"
+        );
+        // Another user's per-user folder has the same shape and is not the owner's.
+        let ctx = CheckContext::for_platform(
+            Path::new("/__mahbot_readonly_test_ws__"),
+            ShellPlatform::Unix,
+        );
+        assert!(
+            check_command("touch /var/folders/zz/zzz/T/f", &ctx).is_err(),
+            "another user's per-user folder is not a temp root"
+        );
+    }
+
+    /// A command whose output flags override one another is judged by the one that takes
+    /// effect — but a spelling that names both standard output and a file is judged by
+    /// the file.
+    #[test]
+    fn output_flag_override_acceptance() {
+        let cases = [
+            ("wget -O /tmp/a https://example.com", true),
+            ("wget -O /etc/a -O /tmp/b https://example.com", true),
+            ("wget -O /tmp/a -O /etc/b https://example.com", false),
+            ("wget -O /etc/a -O - https://example.com", false),
+            ("wget -O - -O /tmp/b https://example.com", true),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// A long output option is resolved against the whole set, so an abbreviation of
+    /// `--output-dir` is not read as the value-less `--output`; a log file is a place a
+    /// command opens for output too.
+    #[test]
+    fn output_flag_abbreviation_acceptance() {
+        let cases = [
+            (
+                "cd /tmp && curl -o f --output-d /etc https://example.com",
+                false,
+            ),
+            (
+                "cd /tmp && curl -o f --output-d /tmp https://example.com",
+                true,
+            ),
+            // `--output-dir` on its own places no file, so it writes nothing; with `-o` it
+            // names where the file lands.
+            ("curl --output-dir=/etc https://example.com", true),
+            ("curl --output-dir=/tmp https://example.com", true),
+            (
+                "cd /tmp && curl -o f --output-dir=/etc https://example.com",
+                false,
+            ),
+            ("curl --output=/etc/x https://example.com", false),
+            ("curl --output=/tmp/x https://example.com", true),
+            ("wget -O /tmp/a -o /etc/log https://example.com", false),
+            ("wget -O /tmp/a -o /tmp/log https://example.com", true),
+            // An attached short value is the flag's own, in a cluster too.
+            ("wget -O /tmp/a -o/etc/log https://example.com", false),
+            ("wget -O /tmp/a -qo/etc/log https://example.com", false),
+            ("wget -O /tmp/a -o/tmp/log https://example.com", true),
+            ("wget -O/tmp/a https://example.com", true),
+            ("wget -O/tmp/a -O/etc/x https://example.com", false),
+            // A long output option resolves by unique abbreviation, so a log flag cannot
+            // hide behind one.
+            (
+                "wget --output-f=/etc/log -O /tmp/a https://example.com",
+                false,
+            ),
+            (
+                "wget --output-f=/tmp/log -O /tmp/a https://example.com",
+                true,
+            ),
+            (
+                "wget -O /tmp/a --append-o /etc/log https://example.com",
+                false,
+            ),
+            (
+                "wget -O /tmp/a --output-doc=/etc/x https://example.com",
+                false,
+            ),
+            // `-P` only places the document, and `-O` names it outright: with `-O` the
+            // prefix is inert.
+            (
+                "wget -O /tmp/a --directory-p=/etc https://example.com",
+                true,
+            ),
+            ("wget --directory-p=/etc https://example.com", false),
+            ("wget --directory-p=/tmp https://example.com", true),
+            // `--output` is ambiguous between the document and the file: wget rejects it,
+            // so the word is not read as either.
+            ("wget -O /tmp/a --output https://example.com", true),
+            // A write device is a place the output is opened under, so it writes nothing.
+            (
+                "cd /tmp && curl --output-dir=/dev/null -o f https://example.com",
+                true,
+            ),
+            (
+                "cd /tmp && curl --output-dir=/etc -o f https://example.com",
+                false,
+            ),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// A help or version request is answered by printing only for a verb the guard has no
+    /// write rule for; a verb with a row is judged on its words, whatever the token.
+    #[test]
+    fn help_version_acceptance() {
+        let cases = [
+            // A verb the guard has no write rule for answers the request by printing, and the
+            // request is its first argument, whatever follows it.
+            ("ls --help", true),
+            ("ls --help -a", true),
+            ("git --version", true),
+            ("cargo --version", true),
+            // A help token further in the line may be an operand.
+            ("curl -o --help URL", false),
+            // A verb with a write rule gets no exemption: the guard cannot know what its
+            // option letters mean on every platform, so `mv -h` (renames), `tar -h` (follows
+            // a symlink), `unzip -V` (extracts) and the harmless `cp --help` are all judged
+            // on their words.
+            ("cp --help", false),
+            ("mv -h /workspace/f /tmp/", false),
+            ("tar -h", false),
+            ("unzip -V archive.zip", false),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// The product's own read-only subcommands, each named in full in the dashed spelling
+    /// its command line accepts.
+    #[test]
+    fn product_read_only_acceptance() {
+        let cases = [
+            ("mahbot config reference", true),
+            ("mahbot config about", true),
+            ("mahbot config list", true),
+            ("mahbot config get chat_model", true),
+            ("mahbot config list-users", true),
+            ("mahbot config list-grants", true),
+            ("mahbot config list-custom-roles", true),
+            ("mahbot config profile", true),
+            ("mahbot workspace reference", true),
+            ("mahbot workspace board", true),
+            ("mahbot workspace ticket --ticket-id w-1", true),
+            ("mahbot workspace profile", true),
+            ("mahbot workspace profile --workspace w-1", true),
+            ("mahbot config set chat_model x", false),
+            ("mahbot config list_users", false),
+            ("mahbot config", false),
+            ("mahbot workspace", false),
+            // A help or version request the CLI answers by printing, whatever family.
+            ("mahbot --help", true),
+            ("mahbot -h", true),
+            ("mahbot --version", true),
+            ("mahbot config --help", true),
+            ("mahbot config -h", true),
+            ("mahbot workspace -h", true),
+            ("mahbot config set -- --help", false),
+            // A help token the preceding flag would swallow as its value is not a request.
+            ("mahbot config set --help", true),
+            ("mahbot workspace show -h", true),
+            ("mahbot document create --title --help", false),
+            ("mahbot config set --name --help", false),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// A read-only git command's variable operand is refused only when its value is
+    /// unknown or could be an option; a value the command sets counts as known.
+    #[test]
+    fn git_variable_operand_acceptance() {
+        let cases = [
+            ("c=HEAD; git log $c", true),
+            ("c=HEAD; git show $c:path", true),
+            ("c=main; git diff $c -- .", true),
+            ("for c in HEAD main; do git log $c; done", true),
+            ("git log $c", false),
+            ("git show $c:path", false),
+            // A value that is harmless standing alone, but dash-leading once expanded.
+            ("c=output=/etc/x; git log --$c", false),
+            ("for c in --output=/etc/x; do git log $c; done", false),
+            ("git log --output=/etc/x", false),
+            // The literal prefix is part of the first field: `--$c` is `--output=/etc/x`.
+            ("c=\"output=/etc/x \"; git diff --$c", false),
+            ("for f in output=/etc/x; do git diff --$f; done", false),
+            // So is the literal suffix: `$f--output=/etc/x` is a field of its own.
+            ("f=\"a \"; git diff $f--output=/etc/x", false),
+            // A quoted space is not a field boundary: `$f"b -c"` is `a` and `b -c`.
+            ("f=\"a \"; git diff $f\"b -c\"", true),
+            // The braced spelling is the same variable.
+            ("c=HEAD; git log ${c}", true),
+            ("git log ${c}", false),
+            ("c=output=/etc/x; git log --${c}", false),
+            // Whitespace an unquoted expansion contributes after the loop variable is a
+            // field boundary: `$f$g` is `a` and `--output=/etc/x`.
+            (
+                "g=\" --output=/etc/x\"; for f in a; do git diff $f$g; done",
+                false,
+            ),
+            ("g=\" b\"; for f in a; do git diff $f$g; done", true),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// The refusal says which rule it is about: a variable operand refused because it
+    /// could be an option does not claim an output option is present.
+    #[test]
+    fn git_operand_refusal_names_its_own_rule() {
+        let err = check_command("git log $c", &test_ctx()).unwrap_err();
+        assert!(
+            err.contains("could be an option"),
+            "expected the operand rule, got: {err}"
+        );
+        assert!(
+            !err.contains("`--output` is not allowed"),
+            "the operand rule must not claim an output flag is present: {err}"
+        );
+    }
+
+    /// A `sed` refusal because an operand could expand to `-i` must not claim the flag is
+    /// present.
+    #[test]
+    fn sed_operand_refusal_names_its_own_rule() {
+        let err = check_command("sed -n $x /etc/passwd", &test_ctx()).unwrap_err();
+        assert!(
+            err.contains("an operand could expand to an in-place flag"),
+            "expected the operand rule, got: {err}"
+        );
+        assert!(
+            !err.contains("it carried an in-place flag"),
+            "the operand rule must not claim an in-place flag is present: {err}"
+        );
+        let err = check_command("sed --bogus 's/a/b/' /etc/passwd", &test_ctx()).unwrap_err();
+        assert!(
+            err.contains("an option it cannot resolve"),
+            "expected the option rule, got: {err}"
+        );
+        let err = check_command("sed -i 's/a/b/' /etc/passwd", &test_ctx()).unwrap_err();
+        assert!(
+            err.contains("it carried an in-place flag"),
+            "expected the flag rule, got: {err}"
+        );
     }
 
     #[test]
@@ -6923,6 +9274,10 @@ mod tests {
             ("cd /tmp && cd -@ /tmp && touch f", false),
             ("cd /tmp && cd -x /tmp && touch f", false),
             ("cd /tmp && cd -P-L /tmp && touch f", false),
+            // A bound value that begins with a dash is an option to `cd`, not a folder:
+            // the real cd lands in the home folder whatever the folder is called.
+            ("D=-P && cd \"$D\" && touch f", false),
+            ("D=-P && cd $D && touch f", false),
         ];
 
         run_cases(&cases);
@@ -6999,6 +9354,18 @@ mod tests {
         run_cases(&cases);
     }
 
+    /// `git notes` reads by listing or showing; adding, editing or removing notes writes.
+    #[test]
+    fn git_notes_read_only_acceptance() {
+        let cases = [
+            ("git notes list", true),
+            ("git notes show HEAD", true),
+            ("git notes add -m x", false),
+        ];
+
+        run_cases(&cases);
+    }
+
     #[test]
     fn cargo_read_only_acceptance() {
         let cases = [
@@ -7066,15 +9433,58 @@ mod tests {
         run_cases(&cases);
     }
 
-    /// `NAME=$(mktemp -d)` / backtick spellings bind a fresh temp root with an
-    /// unknown concrete value; writes via `$NAME` resolve under that root.
-    /// Non-temp and unknown bindings poison the variable (fail-closed);
-    /// temp re-binds clear the poison.
+    /// The spelling allowances that once sat outside the temp rule are gone: a mutating verb
+    /// is refused whatever its first word or output mode says, while the pre-existing forms
+    /// (a temp path, a help or version request, tar list mode) stay allowed.
+    #[test]
+    fn out_of_scope_allowances_are_gone() {
+        let cases = [
+            ("brew list", false),
+            ("brew info git", false),
+            ("npm ls", false),
+            ("pip show requests", false),
+            ("kill -0 1234", false),
+            ("kill -l", false),
+            ("unzip -l a.zip", false),
+            ("patch --dry-run < x.diff", false),
+            ("rsync -a ws/f /tmp/d", false),
+            ("chmod 755 /tmp/x", false),
+            ("chown user /tmp/x", false),
+            ("chgrp staff /tmp/x", false),
+            ("chattr -i /tmp/x", false),
+            ("chflags nouchg /tmp/x", false),
+            ("chcon -t tmp_t /tmp/x", false),
+            ("setfacl -m u:user:r /tmp/f", false),
+            ("setfattr -n user.x -v y /tmp/f", false),
+            ("xattr -w user.x y /tmp/f", false),
+            ("tar -cf - .", false),
+            ("tar -cf /dev/null .", false),
+            ("gzip -c f", false),
+            ("zstd -dc f", false),
+            ("zip /dev/null f", false),
+            ("make -n", false),
+            // The forms that were allowed before the removed allowances still are.
+            ("tar -tzf a.tar.gz", true),
+            ("tar tzf f", true),
+            ("gzip -c /tmp/f", true),
+            ("zip /tmp/out.zip /tmp/f", true),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// `NAME=$(mktemp -d)` / backtick spellings bind a fresh name under a temp root
+    /// with an unknown concrete value; writes via `$NAME` resolve under that root.
+    /// A non-temp word resolves outside it, and an unknown binding fails closed.
     #[test]
     #[expect(clippy::too_many_lines)] // data-driven test battery
     fn temp_var_binding_acceptance() {
         let cases = [
             ("SNAP=$(mktemp -d)\ntouch \"$SNAP/f\"", true),
+            // A dry run creates nothing, so the binding is unknown and the `cd` is untracked.
+            ("T=$(mktemp -u -d); cd \"$T\" && touch f", false),
+            ("T=$(mktemp --dry-run -d); cd \"$T\" && touch f", false),
+            ("T=$(mktemp -d); cd \"$T\" && touch f", true),
             ("SNAP=$(mktemp -d)\necho hi > \"$SNAP/out\"", true),
             ("SNAP=$(mktemp -d)\ncp /etc/passwd \"$SNAP/out\"", true),
             ("SNAP=$(mktemp -d)\nmkdir -p \"$SNAP/a/b\"", true),
@@ -7158,18 +9568,13 @@ mod tests {
             // the variable would bind empty, so no temp anchor.
             ("SNAP=$(mktemp -d /tmp/foo)\ntouch \"$SNAP/f\"", false),
             ("SNAP=$(mktemp -d /tmp/foo.XX)\ntouch \"$SNAP/f\"", false),
-            // mktemp -p/--tmpdir to a provably existing temp dir binds; to a
+            // mktemp -p to a provably existing temp dir binds; to a
             // non-temp dir does not. mktemp never creates the -p directory,
             // so a nonexistent one makes it error at runtime and bind the
             // variable empty — the chained write would land outside every
             // temp root (false temp anchor), so it fails closed.
             ("SNAP=$(mktemp -d -p /tmp)\ntouch \"$SNAP/f\"", true),
-            ("SNAP=$(mktemp -d --tmpdir=/tmp)\ntouch \"$SNAP/f\"", true),
             ("SNAP=$(mktemp -d -p /etc)\ntouch \"$SNAP/f\"", false),
-            (
-                "SNAP=$(mktemp -d --tmpdir=/__mahbot_readonly_test_ws__)\ntouch \"$SNAP/f\"",
-                false,
-            ),
             (
                 "SNAP=$(mktemp -d -p /tmp/nonexistent_x)\ntouch \"$SNAP/f\"",
                 false,
@@ -7179,18 +9584,9 @@ mod tests {
                 false,
             ),
             (
-                "SNAP=$(mktemp -d --tmpdir=/tmp/nonexistent_x)\ntouch \"$SNAP/f\"",
-                false,
-            ),
-            (
                 "mkdir -p /tmp/snapdir; SNAP=$(mktemp -d -p /tmp/snapdir)\ntouch \"$SNAP/f\"",
                 true,
             ),
-            // The space-separated `--tmpdir DIR` form is not provable (GNU
-            // optional-arg semantics error there; macOS joins DIR as a
-            // template under /tmp) → fail-closed.
-            ("SNAP=$(mktemp -d --tmpdir /tmp)\ntouch \"$SNAP/f\"", false),
-            ("SNAP=$(mktemp -d --tmpdir /etc)\ntouch \"$SNAP/f\"", false),
             (
                 "SNAP=$(mktemp -d --suffix=.foo /tmp/x.XXXXXX)\ntouch \"$SNAP/f\"",
                 false,
@@ -7215,14 +9611,6 @@ mod tests {
             ("cd /tmp; SNAP=$(mktemp -d -p /etc); touch $SNAP/f", false),
             (
                 "cd /tmp; SNAP=$(mktemp -d /etc/foo.XXXXXX); touch $SNAP/f",
-                false,
-            ),
-            (
-                "cd /tmp; SNAP=$(mktemp -d --tmpdir /tmp); touch $SNAP/f",
-                false,
-            ),
-            (
-                "cd /tmp; SNAP=$(mktemp -d --tmpdir=/tmp/nonexistent_x); touch $SNAP/f",
                 false,
             ),
             (
@@ -7255,10 +9643,6 @@ mod tests {
             ("cd /tmp; touch `mktemp -d -p /etc`/f", false),
             ("cd /tmp; SNAP=$(mktemp -d); touch $SNAP/f", true),
             ("cd /tmp; SNAP=$(mktemp -d -p /tmp); touch $SNAP/f", true),
-            (
-                "cd /tmp; SNAP=$(mktemp -d --tmpdir=/tmp); touch $SNAP/f",
-                true,
-            ),
             // A single-quoted `$(...)` is a literal, not a substitution: it
             // never binds a temp root. A substitution embedded in a larger
             // value is unprovable too — fail-closed.
@@ -7274,6 +9658,19 @@ mod tests {
             ("echo hi > /tmp/${FOO:-../etc}/f", false),
             ("cd /tmp; touch /tmp/${FOO//x/../etc}/f", false),
             ("cd /tmp; echo hi > \"/tmp/${FOO:-../etc}/f\"", false),
+        ];
+
+        run_cases(&cases);
+    }
+
+    /// A quoted literal is one word, including through an indirect binding.
+    #[test]
+    fn quoted_literal_binding_acceptance() {
+        let cases = [
+            ("X=\"/tmp/a b\"; touch \"$X\"", true),
+            ("X=\"/tmp/a b\"; F=\"$X\"; touch \"$F\"", true),
+            ("X=/tmp/a; F=\"$X\"; touch \"$F\"", true),
+            ("X=\"/etc/a b\"; F=\"$X\"; touch \"$F\"", false),
         ];
 
         run_cases(&cases);

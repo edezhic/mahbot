@@ -572,15 +572,69 @@ pub(crate) fn closed_area(relative: &Path) -> Option<&'static str> {
     None
 }
 
-/// The canonical allowed temp/scratch roots (shared by the read-path allowlists and the
-/// read-only shell guard).
-#[must_use]
-pub(crate) fn allowed_temp_roots() -> Vec<PathBuf> {
-    ALLOWED_TEMP_ROOTS.clone()
+/// The owner's own per-user temp folder in the spellings it appears under: the lexical one
+/// (`/var/folders/…`) and, where the filesystem resolves it elsewhere, its canonical twin
+/// (`/private/var/folders/…`). Keyed on the calling uid, not on `TMPDIR`.
+struct OwnerTempFolders {
+    lexical: PathBuf,
+    canonical: Option<PathBuf>,
 }
 
+impl OwnerTempFolders {
+    /// The folder as the platform answers it now, so the answer is never a captured one.
+    fn resolve() -> Option<Self> {
+        let lexical = crate::temp::owner_user_temp_dir()?;
+        let canonical = std::fs::canonicalize(&lexical)
+            .ok()
+            .filter(|canonical| *canonical != lexical);
+        Some(Self { lexical, canonical })
+    }
+
+    /// Both spellings, without repeating a root the list already holds.
+    fn push_roots(self, roots: &mut Vec<PathBuf>) {
+        for root in [Some(self.lexical), self.canonical].into_iter().flatten() {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        is_path_under_roots(path, std::slice::from_ref(&self.lexical))
+            || self
+                .canonical
+                .as_ref()
+                .is_some_and(|canonical| is_path_under_roots(path, std::slice::from_ref(canonical)))
+    }
+
+    /// Whether `path` is the folder itself, in either spelling — not merely nested under it.
+    fn is_spelling(&self, path: &Path) -> bool {
+        paths_same_or_canonical(path, &self.lexical)
+            || self
+                .canonical
+                .as_ref()
+                .is_some_and(|canonical| paths_same_or_canonical(path, canonical))
+    }
+}
+
+/// The canonical temp/scratch roots the read-only shell guard judges a path against, with the
+/// owner's own per-user temp folder resolved at each call rather than captured once in the
+/// `LazyLock`: it is keyed on the calling uid, not on `TMPDIR`. The read path resolves it at
+/// need ([`is_path_in_extra_allowed`]).
+#[must_use]
+pub(crate) fn allowed_temp_roots() -> Vec<PathBuf> {
+    let mut roots = ALLOWED_TEMP_ROOTS.clone();
+    if let Some(owner) = OwnerTempFolders::resolve() {
+        owner.push_roots(&mut roots);
+    }
+    roots
+}
+
+/// Whether `path` is readable by the allowlist alone: [`EXTRA_READ_ALLOWED`], or the owner's own
+/// per-user temp folder, resolved here so no caller has to hold the answer.
 fn is_path_in_extra_allowed(path: &Path) -> bool {
     is_path_under_roots(path, &EXTRA_READ_ALLOWED)
+        || OwnerTempFolders::resolve().is_some_and(|owner| owner.contains(path))
 }
 
 /// Whether two paths refer to the same file or directory: direct structural equality, else
@@ -597,9 +651,10 @@ fn paths_same_or_canonical(a: &Path, b: &Path) -> bool {
 
 /// Whether `path` is an OS temp directory root (not merely nested under temp).
 ///
-/// Deliberately permissive: it accepts every spelling any platform uses for the temp
-/// location, while the daemon's own temp environment (`crate::temp`) holds only the names
-/// this platform pins.
+/// Deliberately permissive about spellings — `std::env::temp_dir()`, the temp environment
+/// variables and the unix literals — but the macOS per-user folder is accepted only for the
+/// owner: its path is keyed on the calling uid, so another user's `/var/folders/XX/YY/T` is that
+/// user's scratch area, never ours.
 fn is_os_temp_root(path: &Path) -> bool {
     let check_path = crate::util::expand_tilde(&path.to_string_lossy());
 
@@ -623,15 +678,11 @@ fn is_os_temp_root(path: &Path) -> bool {
                 return true;
             }
         }
-        // macOS per-user temp root: /var/folders/XX/YY/T
-        let lossy = check_path.to_string_lossy();
-        let parts: Vec<&str> = lossy.trim_start_matches('/').split('/').collect();
-        if parts.len() == 5 && parts[0] == "var" && parts[1] == "folders" && parts[4] == "T" {
-            return true;
-        }
     }
 
-    false
+    // The macOS per-user temp root (`/var/folders/XX/YY/T`), the owner's own only. Another
+    // user's folder is keyed on their uid, so it never matches.
+    OwnerTempFolders::resolve().is_some_and(|owner| owner.is_spelling(&check_path))
 }
 
 /// Format a spill filename with a random 4-digit hex identifier.
@@ -1104,10 +1155,11 @@ static ALLOWED_TEMP_ROOTS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
     // Explicit spill directory (usually under `temp_dir()`; documents intent).
     add_path_with_canonical(&mut dirs, std::env::temp_dir().join(".agent"));
     // The legacy (pre-pin) OS temp dir — captured before the daemon pinned the temp
-    // environment to the private root: on macOS the darwin user temp dir, where bare
-    // `mktemp -d` STILL lands, and on Windows the user's own temp directory. The read
-    // allowlist and the cleaner's scan roots (`crate::temp`) use this same value, so the
-    // guard's coverage stays as broad as before the pin.
+    // environment to the private root: on Windows the user's own temp directory, and on
+    // macOS whatever `TMPDIR` held before the pin (the per-user folder unless an already
+    // pinned `TMPDIR` was inherited; `crate::temp::owner_user_temp_dir` is the authoritative
+    // per-user answer). The read allowlist and the cleaner's scan roots (`crate::temp`) use
+    // this same value, so the guard's coverage stays as broad as before the pin.
     if let Some(legacy) = crate::temp::legacy_temp_dir() {
         add_path_with_canonical(&mut dirs, legacy.to_path_buf());
         add_path_with_canonical(&mut dirs, legacy.join(".agent"));
@@ -1620,6 +1672,22 @@ mod tests {
         );
     }
 
+    /// The owner folder is resolved at each call, not captured when the `LazyLock` first ran: a
+    /// value the seam changes between calls is visible on the next one.
+    #[test]
+    fn allowed_temp_roots_resolves_the_owner_folder_at_each_call() {
+        let first = TempDir::new().expect("tempdir");
+        let second = TempDir::new().expect("tempdir");
+
+        let held = crate::temp::hold_owner_temp_dir_for_test(first.path());
+        assert!(allowed_temp_roots().contains(&first.path().to_path_buf()));
+        drop(held);
+
+        let _held = crate::temp::hold_owner_temp_dir_for_test(second.path());
+        assert!(allowed_temp_roots().contains(&second.path().to_path_buf()));
+        assert!(!allowed_temp_roots().contains(&first.path().to_path_buf()));
+    }
+
     #[test]
     fn check_path_read_allowed_all_cases() {
         struct Case {
@@ -1628,8 +1696,9 @@ mod tests {
             allowed: bool,
         }
 
-        let tmp = TempDir::new().expect("tempdir");
-        let workspace = tmp.path().to_path_buf();
+        // A workspace root outside every temp root: a `TempDir` sits under the per-user temp
+        // folder, which is a temp root of its own, so a spill there is readable by design.
+        let workspace = PathBuf::from("/mahbot-test-workspace");
 
         let mut cases: Vec<Case> = Vec::new();
 
@@ -1674,26 +1743,8 @@ mod tests {
             );
         }
 
-        // macOS per-user temp path (/var/folders/xx/yy/T/…) must be detected as a temp-root
-        // spill even when it doesn't match the at-test-time temp_dir() (/private/var/…).
-        // Inline rather than table-driven because it relies on the Unix-specific
-        // /var/folders/… detection and a #[cfg(unix)] table push() would be awkward.
-        #[cfg(unix)]
-        {
-            let mac_spill = PathBuf::from("/var/folders/xx/yy/T/.agent/spill_cd34.txt");
-            assert!(
-                check_path_read_allowed(
-                    &mac_spill.to_string_lossy(),
-                    &workspace,
-                    PathAccess::Allowlisted
-                )
-                .is_ok(),
-                "macOS-shaped spill path should be allowed"
-            );
-        }
-
-        // Non-temp spill-shaped path outside the workspace must be rejected. Inline for the
-        // same reason as the macOS-spill block above.
+        // Non-temp spill-shaped path outside the workspace must be rejected. Inline rather than
+        // table-driven because it relies on the Unix-only spelling.
         #[cfg(unix)]
         {
             let outside = PathBuf::from("/usr/local/.agent/spill_ab12.txt");
@@ -1707,6 +1758,74 @@ mod tests {
                 "non-temp spill-shaped path should be rejected"
             );
         }
+    }
+
+    /// The per-user temp folder is the owner's own: the same spill shape is readable under the
+    /// folder the seam reports and refused under any other. The value is driven through the seam
+    /// so the verdict never depends on the host's real folder.
+    #[test]
+    fn only_the_owners_per_user_temp_folder_is_readable() {
+        let dir = TempDir::new().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let owner = PathBuf::from("/var/folders/aa/bb/T");
+        let _held = crate::temp::hold_owner_temp_dir_for_test(&owner);
+
+        assert!(is_os_temp_root(&owner), "the owner's folder is a temp root");
+        let own_spill = owner.join(".agent/spill_cd34.txt");
+        assert!(
+            check_path_read_allowed(
+                &own_spill.to_string_lossy(),
+                &workspace,
+                PathAccess::Allowlisted
+            )
+            .is_ok(),
+            "a spill under the owner's own per-user temp folder is readable"
+        );
+        let own_file = owner.join("scratch.txt");
+        assert!(
+            check_path_read_allowed(
+                &own_file.to_string_lossy(),
+                &workspace,
+                PathAccess::Allowlisted
+            )
+            .is_ok(),
+            "an ordinary file under the owner's own per-user temp folder is readable"
+        );
+
+        let other_user = PathBuf::from("/var/folders/xx/yy/T");
+        assert!(
+            !is_os_temp_root(&other_user),
+            "another user's per-user folder is not a temp root of ours"
+        );
+        let other_spill = other_user.join(".agent/spill_cd34.txt");
+        assert!(
+            check_path_read_allowed(
+                &other_spill.to_string_lossy(),
+                &workspace,
+                PathAccess::Allowlisted
+            )
+            .is_err(),
+            "the same shape under another user's folder is refused"
+        );
+    }
+
+    /// The read tool checks a path before and after canonicalizing it, so the owner folder has to
+    /// match in both spellings — on macOS `/var/folders/…` is `/private/var/folders/…` once
+    /// resolved. A symlinked spelling keeps this independent of the host's real folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_owner_temp_folder_matches_in_both_spellings() {
+        let dir = TempDir::new().expect("tempdir");
+        let real = dir.path().join("T");
+        std::fs::create_dir(&real).expect("owner temp dir");
+        let spelled = dir.path().join("T-link");
+        std::os::unix::fs::symlink(&real, &spelled).expect("symlink");
+        let _held = crate::temp::hold_owner_temp_dir_for_test(&spelled);
+
+        let canonical = std::fs::canonicalize(&real).expect("canonical");
+        assert_ne!(canonical, spelled, "the two spellings must differ here");
+        assert!(is_path_in_extra_allowed(&spelled.join("f")));
+        assert!(is_path_in_extra_allowed(&canonical.join("f")));
     }
 
     #[test]

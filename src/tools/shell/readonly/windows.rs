@@ -5,7 +5,7 @@
 //! leading `/` token is a path operand, not a switch. The layer closes both directions: destructive
 //! cmd.exe verbs are refused, the legitimate Windows spellings (`%TEMP%\scratch`, `> NUL`, `del/q`)
 //! are admitted; the null device and the temp roots are dispatched by platform in the shared file
-//! (`is_null_target`, `writes_outside_temp`). Unix verdicts and their tests are untouched: the
+//! (`is_write_device`, `writes_outside_temp`). Unix verdicts and their tests are untouched: the
 //! shared dispatch calls this layer once per command string ([`check_line`], which scans the whole
 //! tree) and, behind its own platform branch, per command segment ([`check_segment`]).
 //!
@@ -1021,7 +1021,7 @@ mod tests {
     use super::*;
     use crate::tools::shell::readonly::{
         CheckContext, ShellPlatform, ValidationState, check_command, check_line_divergences,
-        is_null_target,
+        is_write_device,
     };
     use std::path::Path;
 
@@ -1073,6 +1073,33 @@ mod tests {
             check_command(cmd, &ctx).is_err(),
             "expected REJECT but got ALLOW for: `{cmd}`"
         );
+    }
+
+    /// The attached and abbreviated readings of `wget`'s output flags are unix-only: cmd.exe
+    /// keeps the verdicts its separated, exact-name reading gave it.
+    #[test]
+    fn wget_attached_output_flags_stay_refused() {
+        for command in [
+            r"wget -O%TEMP%\f https://example.com",
+            r"wget -qO%TEMP%\f https://example.com",
+            r"wget --output-doc=%TEMP%\f https://example.com",
+        ] {
+            assert_rejected(command);
+        }
+        ok(r#"wget -O "%TEMP%\f" https://example.com"#);
+    }
+
+    /// A refusal's list of allowed forms matches the verdict on the platform it is printed on:
+    /// the unix family reads are not advertised where cmd.exe refuses them.
+    #[test]
+    fn product_refusal_lists_only_the_platforms_allowed_forms() {
+        let ctx = win_ctx();
+        let err = check_command("mahbot config set", &ctx).unwrap_err();
+        assert!(
+            !err.contains("config reference") && !err.contains("workspace board"),
+            "the unix-only reads must not be advertised: {err}"
+        );
+        assert!(err.contains("mahbot debug"), "{err}");
     }
 
     #[test]
@@ -1843,8 +1870,8 @@ mod tests {
     fn unix_platform_verdicts_never_use_the_windows_rules() {
         let unix = CheckContext::for_platform(Path::new("/__ws__"), ShellPlatform::Unix);
         let state = ValidationState::new(&unix);
-        assert!(!is_null_target("NUL", &state));
-        assert!(!is_null_target("nul:", &state));
+        assert!(!is_write_device("NUL", &state));
+        assert!(!is_write_device("nul:", &state));
         assert!(check_command("echo hi > NUL", &unix).is_err());
         assert!(check_command("tar -xf a.tar", &unix).is_err());
         assert!(check_command("TAR -xf a.tar", &unix).is_ok());
@@ -1858,5 +1885,36 @@ mod tests {
         assert!(check_command("echo a # b", &unix).is_ok());
         // A heredoc is ordinary bash: only Windows refuses the `<<`.
         assert!(check_command("cat <<EOF\nbody\nEOF", &unix).is_ok());
+    }
+    /// The unix exemptions added for the read-only spellings must not reach a Windows
+    /// verdict: the tables the two platforms share are not a licence to allow a spelling
+    /// cmd.exe would run differently.
+    #[test]
+    fn unix_exemptions_never_reach_a_windows_verdict() {
+        for command in [
+            "gzip -c f",
+            "zstd -dc f",
+            "tar -cf - .",
+            "tar -t -f -x",
+            "chmod 755 src",
+            "rsync -a src dst",
+            "kill -0 1234",
+            "brew list",
+            "npm ls",
+            "cp --help",
+            "curl -o NUL https://example.com",
+            "wget -O NUL https://example.com",
+            "git log $c",
+            "git notes list",
+            "mahbot config list",
+            "mahbot workspace board",
+            "mahbot config --help",
+            "mahbot workspace show -h",
+            "sed -n '1,5p' $TMPDIR/x",
+            "sed -i 's/a/b/' %TEMP%\\f",
+            "cp -t%TMP%\\d src",
+        ] {
+            assert_rejected(command);
+        }
     }
 }

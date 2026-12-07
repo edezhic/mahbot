@@ -95,6 +95,11 @@ pub(super) const SHELL_PLATFORM: ShellPlatform = if cfg!(windows) {
     ShellPlatform::Unix
 };
 
+/// Whether the `mktemp` this build runs against is BSD's (macOS) or GNU's: they disagree about
+/// `-t` (a prefix vs no value) and about where a bare call lands. Read as a value by
+/// `readonly::CheckContext`, like [`SHELL_PLATFORM`].
+pub(super) const BSD_MKTEMP: bool = cfg!(target_os = "macos");
+
 /// Named once so the spawn side ([`build_shell_command`]) and the GUI Shell page's terminal cannot
 /// start different programs.
 pub(crate) const WINDOWS_COMMAND_INTERPRETER: &str = "cmd.exe";
@@ -2519,8 +2524,8 @@ impl ShellTool {
                 anyhow::bail!("{rejection}");
             }
             if let Some(rewritten) = grep_serve.rewritten.as_deref() {
-                // The engine verb is one of the product binary's read-only second words
-                // (`readonly::PRODUCT_READ_ONLY_SUBCOMMANDS`), so the rewrite passes validation; on
+                // The engine verb is one of the product binary's read-only forms
+                // (`readonly::PRODUCT_READ_ONLY`), so the rewrite passes validation; on
                 // the off chance one does not (an argument spelling the rule refuses), `exec_str`
                 // keeps the reading it was seeded with, and on Windows the refusal below reports
                 // it.
