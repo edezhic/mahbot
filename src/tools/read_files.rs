@@ -1,4 +1,5 @@
-//! The command line's read: one reading, delivered to a folder of its own.
+//! The command line's read: one reading, delivered to a folder of its own — and the same reading
+//! for one `ask` turn, delivered to the conversation instead.
 //!
 //! The reading is the tool's own ([`super::read::reading`]) — the same detection, the same
 //! conversion and the same words — with no picture cap, so the whole text and every picture the
@@ -6,6 +7,10 @@
 //! for it, every picture the reading produced is already in the folder, and a picture of a file
 //! the caller read (a raster's own source) is copied in beside it. The answer lists what was
 //! written, with the folder named once when the listing itself would not fit.
+//!
+//! [`TurnReader`] delivers the same reading into a conversation: one scratch area for a whole
+//! `ask`, its pictures handed over as the payloads a user turn attaches, and the area removed
+//! behind it.
 //!
 //! Not a second reader: nothing here decides what a file is or what it says.
 
@@ -165,6 +170,113 @@ fn answer(partial: bool, text: String) -> crate::tools::ToolAnswer {
     }
 }
 
+/// One turn's file, read the way the command line's `read` reads it: the whole text and every
+/// picture the reading yields — no per-document picture cap and no text budget, because the caller
+/// named the file and gets its reading. The pictures are the payloads the model gets, so the caller
+/// can attach them to a user turn.
+pub(crate) struct TurnReading {
+    pub(crate) text: String,
+    pub(crate) pictures: Vec<crate::tools::ImagePayload>,
+}
+
+/// The scratch area and browser session one `ask` conversation reads its turn files through — one
+/// of each for the whole conversation, and neither made until a turn actually names a file, so a
+/// conversation of literal text touches nothing.
+pub(crate) struct TurnReader {
+    scratch: tokio::sync::OnceCell<PathBuf>,
+    chrome: tokio::sync::OnceCell<std::sync::Arc<crate::tools::chrome::ChromeRunSessions>>,
+}
+
+impl TurnReader {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            scratch: tokio::sync::OnceCell::new(),
+            chrome: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// Read one turn's file. Every `@` that is not a readable file is refused here — missing, a
+    /// directory, a glob, a device — because a turn names a file and nothing else.
+    pub(crate) async fn read(&self, ws: &Workspace, path: &Path) -> anyhow::Result<TurnReading> {
+        let meta = tokio::fs::metadata(path).await.with_context(|| {
+            format!(
+                "{} could not be read as a file — a turn's `@` names a file, not a folder or a glob",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            anyhow::bail!(
+                "{} is not a file — a turn's `@` names a file, not a folder, a device or a glob",
+                path.display()
+            );
+        }
+        let scratch = self
+            .scratch
+            .get_or_try_init(|| async {
+                let root = crate::tools::shell::agent_temp_dir().unwrap_or_else(std::env::temp_dir);
+                crate::util::create_unique_dir(&root, "ask")
+                    .await
+                    .with_context(|| {
+                        format!("failed to create a scratch area in {}", root.display())
+                    })
+            })
+            .await?;
+        let chrome = self
+            .chrome
+            .get_or_init(|| async { crate::tools::chrome::ChromeRunSessions::ephemeral() })
+            .await;
+        let ask = super::read::Ask {
+            path: path
+                .to_str()
+                .with_context(|| format!("{} is not a UTF-8 path", path.display()))?,
+            wanted: crate::document::Wanted::Default,
+            range: crate::document::UnitRange {
+                start: None,
+                limit: None,
+            },
+        };
+        let reading = super::read::reading(
+            ws,
+            &ask,
+            super::path::PathAccess::Unrestricted,
+            chrome,
+            scratch,
+            super::read::Delivery::Attach,
+        )
+        .await?;
+        if reading.partial {
+            anyhow::bail!("{} could not be read whole", path.display());
+        }
+        let mut text = reading.text;
+        for line in reading.notes.iter().chain(reading.recovery_note.iter()) {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
+        }
+        let (pictures, unattached) = super::read::attach(reading.pictures).await;
+        if unattached > 0 {
+            anyhow::bail!(
+                "{unattached} picture(s) of {} could not be encoded, so the turn cannot carry them",
+                path.display()
+            );
+        }
+        Ok(TurnReading { text, pictures })
+    }
+
+    /// Remove the scratch area and stop any browser session a reading opened, so nothing is left
+    /// where the caller could see it.
+    pub(crate) async fn close(self) {
+        if let Some(chrome) = self.chrome.into_inner() {
+            chrome.stop_sessions().await;
+        }
+        if let Some(scratch) = self.scratch.into_inner() {
+            let _ = tokio::fs::remove_dir_all(scratch).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +379,39 @@ mod tests {
                 .iter()
                 .all(|path| path.is_absolute() && path.exists() && path.starts_with(&folder)),
             "{marked:?}"
+        );
+    }
+
+    /// A turn's reading is the whole document: more pictures than a conversation's per-document cap
+    /// allows, because only the request-wide limit binds a turn.
+    #[tokio::test]
+    async fn a_turn_reading_carries_the_whole_document() {
+        crate::util::test::init_test_stores().await;
+        let pages = crate::session::SUMMARIZATION_IMAGE_COUNT + 2;
+        let fixture = docx_with_images(DOCX_BODY, pages);
+        let (dir, ws) = temp_workspace(&[("report.docx", &fixture)]);
+        let reader = TurnReader::new();
+        let reading = reader
+            .read(&ws, &dir.path().join("report.docx"))
+            .await
+            .expect("a document is read");
+        reader.close().await;
+        assert_eq!(
+            reading.pictures.len(),
+            pages,
+            "every picture the reading yields, past any per-document cap"
+        );
+        assert!(
+            reading.text.contains("First paragraph") && reading.text.contains("Second paragraph"),
+            "{}",
+            reading.text
+        );
+        assert!(
+            reading
+                .pictures
+                .iter()
+                .all(|picture| picture.data_uri.starts_with("data:image/")),
+            "every picture is a payload the message layer attaches"
         );
     }
 

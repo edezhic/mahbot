@@ -314,11 +314,11 @@ impl ChromeRunSessions {
     /// The tracker a caller with no run of its own — the command line, an automation check — opens
     /// its sessions under: an ephemeral namespace, so the product's orphan sweep reclaims it if the
     /// caller is killed, and [`Self::stop_sessions`] closes it when the caller is done. Each call
-    /// gets its own, so two concurrent address reads never share a page to interleave on.
+    /// gets its own, so two concurrent reads never share a page to interleave on.
     pub(crate) fn ephemeral() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             namespace: format!(
-                "{}read-{:016x}-",
+                "{}cli-{:016x}-",
                 crate::chrome::CLI_EPHEMERAL_PREFIX,
                 rand::random::<u64>()
             ),

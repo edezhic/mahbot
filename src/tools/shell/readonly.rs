@@ -961,9 +961,9 @@ fn words_without_redirects(segment: &str) -> Option<Vec<&str>> {
 /// reaches, and the producing families ([`crate::cli::producing_families`]) make files with the
 /// owner's account — a read-only shell must not be a way around those roles' permissions. Each
 /// allowed form is named in full ([`PRODUCT_READ_ONLY`], plus [`PRODUCT_READ_ONLY_UNIX`] where
-/// cmd.exe keeps its refusal), so a writing sibling never rides in on a reading one. The `read`
-/// family has its own sentence below: it writes a folder, but what makes it a refusal is that a
-/// reading reaches any path.
+/// cmd.exe keeps its refusal), so a writing sibling never rides in on a reading one. Two commands
+/// have sentences of their own below: the `read` family, whose reading reaches any path, and `ask`,
+/// which buys a model request.
 /// `mahbot chrome …` is refused deliberately: the CLI drives the LIVE daemon, while the
 /// chrome tool works in a per-run namespace. `mahbot audio …` too: `speak` writes a
 /// file at a caller-named path, `transcribe` fetches a model.
@@ -1024,6 +1024,20 @@ fn check_product_segment(segment: &str, state: &ValidationState) -> Result<(), S
             ),
             "read a file with the read tool, the stores' own data with `mahbot debug`, and the \
              product's record with `mahbot trace`.",
+        );
+    }
+    // `ask` spends the owner's money and reaches the network: a read-only shell must not buy a
+    // model request.
+    if rest.first().map(String::as_str) == Some(crate::ask::OPERATION) {
+        return reject(
+            segment,
+            &format!(
+                "`{PRODUCT_BINARY} {}` spends money and reaches the network: it sends a \
+                 conversation to the model provider on the owner's own account, so a read-only \
+                 shell must not be a way to buy a model request.",
+                crate::ask::OPERATION
+            ),
+            "do not send a model request from a read-only shell; leave it to the assistant.",
         );
     }
     let allowed = PRODUCT_READ_ONLY
@@ -7584,6 +7598,8 @@ mod tests {
             // address with the owner's own authority, so a read-only shell must not
             // be a way around a role's read restrictions.
             ("mahbot read --path /tmp/x.txt", false),
+            // `ask` is refused for its own reason: it buys a model request.
+            ("mahbot ask --turn user:hi", false),
             ("mahbot image gen --prompt a cat", false),
             ("mahbot video gen --prompt a cat", false),
             (
@@ -7606,6 +7622,22 @@ mod tests {
         ];
 
         run_cases(&cases);
+    }
+
+    /// `ask` is refused for its own reason — it spends money and reaches the network — and its
+    /// help is still the product's own free text.
+    #[cfg(unix)]
+    #[test]
+    fn the_ask_command_is_refused_for_spending_money() {
+        let ctx = test_ctx();
+        let reason = check_command("mahbot ask --turn user:hi", &ctx)
+            .expect_err("a model request is not read-only");
+        assert!(
+            reason.contains("spends money and reaches the network"),
+            "{reason}"
+        );
+        assert!(reason.contains("`mahbot ask`"), "{reason}");
+        ok("mahbot ask -h");
     }
 
     /// A variable bound earlier in the invocation to a literal can stand in as

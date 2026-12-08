@@ -25,6 +25,8 @@ pub mod jobs;
 pub(crate) mod launch;
 // The `extract` schema of `send`: the answer comes back as JSON matching it.
 pub(crate) mod extract;
+// `mahbot ask`: one conversation, one answer, from the command line.
+pub(crate) mod ask;
 
 // Where parallel participants' answers are merged into one verdict.
 pub(crate) mod consensus;

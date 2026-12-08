@@ -16,8 +16,9 @@
 //! branch or role launch ([`crate::Launch`]), a manager envelope
 //! ([`crate::agent::message_router::AgentJob`]), a worker round's row (`jobs.extract`) — so a step
 //! resumed after a restart still knows what was asked of it and runs the transformation again. That
-//! is not a promise of JSON: the transformation is fail-open, so a replay can still forward the
-//! answer unchanged.
+//! is not a promise of JSON: for a handover the transformation is fail-open, so a replay can still
+//! forward the answer unchanged. `mahbot ask` is the one caller that asked for JSON and is told it
+//! did not get it: it calls [`transform`] itself, and a failure there is the command's own.
 //!
 //! The transformation runs where the step ran: the model and provider recorded for the step's
 //! conversation ([`crate::session::SessionStore::get_provider`]), so its cost does not depend on
@@ -45,8 +46,8 @@ pub(crate) const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// every `items` node adds one.
 pub(crate) const MAX_DEPTH: usize = 8;
 
-/// The longest a whole transformation may take: when it is reached the attempts end and the step's
-/// whole answer is forwarded unchanged.
+/// The longest a whole transformation may take: when it is reached the attempts end and the caller
+/// decides — a handover forwards the whole answer, `ask` fails.
 pub(crate) const DEADLINE: Duration = Duration::from_mins(5);
 
 /// The purpose this transformation records — in `llm_requests` and in Running Agents.
@@ -210,14 +211,18 @@ pub(crate) struct StepContext<'a> {
     pub parent: Option<ParentKey>,
 }
 
-/// Turn one finished answer into JSON matching `extract`, or `None` when it cannot be produced.
+/// Turn one finished answer into JSON matching `extract`. `Err` is the reason it could not be
+/// produced; the caller decides whether that is fatal (`ask`) or a forward of the prose (a
+/// handover, via [`answer_as_json`]).
 ///
-/// Fail-open by design: the caller forwards the whole answer unchanged, so a failed transformation
-/// never loses the step's work and never fails a chain. The call is bounded by its own attempt
-/// budget ([`crate::retry::RetryPolicy::extract`]) and [`DEADLINE`]; a reply cut short by the
-/// output limit ends it (re-asking cannot succeed), and a re-ask tells the model what was wrong
-/// with its previous reply.
-async fn transform(extract: &Extract, step: &StepContext<'_>, answer: &str) -> Option<String> {
+/// The call is bounded by its own attempt budget ([`crate::retry::RetryPolicy::extract`]) and
+/// [`DEADLINE`]; a reply cut short by the output limit ends it (re-asking cannot succeed), and a
+/// re-ask tells the model what was wrong with its previous reply.
+pub(crate) async fn transform(
+    extract: &Extract,
+    step: &StepContext<'_>,
+    answer: &str,
+) -> Result<String> {
     // Visible for the whole call, so Running Agents shows it under its own purpose.
     let _visible = crate::agent::registry::NON_AGENT_CALLS.register(
         PURPOSE,
@@ -263,7 +268,7 @@ async fn transform(extract: &Extract, step: &StepContext<'_>, answer: &str) -> O
         deadline: Some(DEADLINE),
         validator_class: crate::retry::FailureClass::SchemaMismatch,
     };
-    match crate::agent::extraction::retry_extract_structured_with(
+    let value = crate::agent::extraction::retry_extract_structured_with(
         &[],
         &prompt,
         &request,
@@ -272,30 +277,14 @@ async fn transform(extract: &Extract, step: &StepContext<'_>, answer: &str) -> O
         rules,
     )
     .await
-    {
-        Ok(value) => match serde_json::to_string(&value) {
-            Ok(text) => Some(text),
-            Err(e) => {
-                tracing::warn!(error = %e, "the extracted answer could not be written as JSON");
-                None
-            }
-        },
-        Err(e) => {
-            tracing::warn!(
-                purpose = PURPOSE,
-                workspace = step.workspace,
-                error = %e,
-                "the answer could not be turned into JSON matching its schema — forwarding it whole",
-            );
-            None
-        }
-    }
+    .map_err(|e| anyhow::Error::new(e).context("the extraction did not converge"))?;
+    serde_json::to_string(&value).context("the extracted answer could not be written as JSON")
 }
 
-/// The answer to deliver: the schema's JSON when it came back as one, else the whole answer forwarded
-/// unchanged. A transformation that fails forwards the whole answer, so a step's work is never lost
-/// and a chain never fails because of it. A turn that produced no answer spends no transformation
-/// call — the existing rules for an empty answer apply unchanged.
+/// The answer to deliver: the schema's JSON when it came back as one, else the whole answer
+/// forwarded unchanged. A transformation that fails forwards the whole answer, so a step's work is
+/// never lost and a chain never fails because of it. A turn that produced no answer spends no
+/// transformation call — the existing rules for an empty answer apply unchanged.
 pub(crate) async fn answer_as_json(
     extract: Option<&Extract>,
     step: &StepContext<'_>,
@@ -304,9 +293,18 @@ pub(crate) async fn answer_as_json(
     let Some(extract) = extract.filter(|_| !answer.trim().is_empty()) else {
         return answer.to_string();
     };
-    transform(extract, step, answer)
-        .await
-        .unwrap_or_else(|| answer.to_string())
+    match transform(extract, step, answer).await {
+        Ok(json) => json,
+        Err(e) => {
+            tracing::warn!(
+                purpose = PURPOSE,
+                workspace = step.workspace,
+                error = %e,
+                "the answer could not be turned into JSON matching its schema — forwarding it whole",
+            );
+            answer.to_string()
+        }
+    }
 }
 
 /// Whether a node's keyword set is one this product can enforce.
@@ -894,6 +892,37 @@ mod tests {
         assert!(
             sent.contains(canonical.trim_matches('"')),
             "the schema is rendered into the same turn: {sent}"
+        );
+    }
+
+    /// The handover's transformation is fail-open: when the answer cannot be turned into JSON the
+    /// whole answer is forwarded unchanged — never lost, and never a failed step.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_failed_transformation_forwards_the_whole_answer() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let mut fake = crate::util::test::FakeProvider::new();
+        for _ in 0..3 {
+            fake = fake.ok("not json");
+        }
+        let _provider_guard = crate::util::test::install_fake_provider(std::sync::Arc::new(fake));
+        let schema = schema(json!({
+            "type": "object",
+            "properties": { "a": { "type": "string" } },
+            "required": ["a"]
+        }));
+        let step = StepContext {
+            role: crate::Role::Worker,
+            workspace: "ws",
+            conversation: None,
+            parent: None,
+        };
+        assert_eq!(
+            answer_as_json(Some(&schema), &step, "the whole answer").await,
+            "the whole answer"
         );
     }
 

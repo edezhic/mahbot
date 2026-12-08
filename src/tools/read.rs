@@ -201,28 +201,36 @@ fn cannot_be_shown(display: &str, wanted: Wanted) -> Vec<String> {
     }
 }
 
-/// How a reading is delivered. The two differ in more than the picture cap: a conversation's text
-/// is bounded by the tool output budget and a long listing is a spilled preview, while the command
-/// line writes the whole text and every picture into a folder. The mode is named, so a future
-/// uncapped conversation or capped command line cannot silently flip three behaviours.
+/// How a reading is delivered. Three named modes, so a future uncapped conversation or capped
+/// command line cannot silently flip one of the three behaviours it fixes: the picture cap, the
+/// text budget, and whether pictures are written to disk.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Delivery {
     /// A conversation's answer: at most `picture_cap` pictures attached, bounded text.
     Conversation { picture_cap: usize },
-    /// The command line's folder: every picture, the whole text.
+    /// The command line's folder: every picture, the whole text, each picture written to disk.
     Files,
+    /// `ask`: every picture attached, the whole text, and only what the reader must write (a
+    /// document's pages) written at all.
+    Attach,
 }
 
 impl Delivery {
-    /// The picture cap a conversation applies; the command line has none.
+    /// The picture cap a conversation applies; the two uncapped deliveries have none.
     pub(super) fn picture_cap(self) -> Option<usize> {
         match self {
             Self::Conversation { picture_cap } => Some(picture_cap),
-            Self::Files => None,
+            Self::Files | Self::Attach => None,
         }
     }
 
-    /// Whether this delivery writes files rather than attaching pictures to a conversation.
+    /// Whether the text is bounded by the tool output budget (and a long listing spilled).
+    pub(super) fn bounded_text(self) -> bool {
+        matches!(self, Self::Conversation { .. })
+    }
+
+    /// Whether this delivery needs every picture on disk rather than as a payload the caller
+    /// attaches.
     pub(super) fn writes_files(self) -> bool {
         matches!(self, Self::Files)
     }
@@ -304,7 +312,7 @@ async fn resolved(
     if meta.is_dir() {
         // A conversation's listing must fit the tool output budget, so a long one is spilled; the
         // command line writes the whole listing into a file and is bounded by nothing.
-        let text = list_directory(path, !delivery.writes_files()).await?;
+        let text = list_directory(path, delivery.bounded_text()).await?;
         return Ok(listing_reading(
             &display,
             text,
@@ -1228,7 +1236,7 @@ impl ReadTool {
 
 /// The payloads a reading's pictures become, and how many could not be encoded. A picture that
 /// cannot be encoded is counted rather than failing the call, because the file itself was read.
-async fn attach(pictures: Vec<Picture>) -> (Vec<crate::tools::ImagePayload>, usize) {
+pub(super) async fn attach(pictures: Vec<Picture>) -> (Vec<crate::tools::ImagePayload>, usize) {
     let mut payloads = Vec::with_capacity(pictures.len());
     let mut unattached = 0usize;
     for picture in pictures {

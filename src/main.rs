@@ -998,6 +998,13 @@ fn main() -> Result<()> {
             std::process::exit(rt.block_on(mahbot::run_chrome_cli(&command_line_args())));
         }
 
+        // One model request from the command line, carried out inside the running product. Its own
+        // front end: it judges its own syntax and answer streams, and never opens a store.
+        EntryPoint::Ask => {
+            let rt = command_line_runtime()?;
+            std::process::exit(rt.block_on(mahbot::cli::run_ask(&command_line_args())));
+        }
+
         // `mahbot <family> …`, every family `mahbot::cli::FAMILIES` publishes: frontends onto
         // the product's own tools. The operations run IN the instance, and this process never
         // opens one of its stores.

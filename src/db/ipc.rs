@@ -17,9 +17,9 @@
 //! The compatibility rule is why the operation rides the old frame: an operation frame carries a
 //! magic `store` value — the generation its family declares ([`CALL_STORE`] /
 //! [`CALL_STORE_BASE`] / [`CALL_STORE_VIDEO`] / [`CALL_STORE_PHOTO`] / [`CALL_STORE_SETTINGS`] /
-//! [`CALL_STORE_SEND_FOLDER`] / [`CALL_STORE_PROFILE_STAGES`] / [`CALL_STORE_READ`], and the
-//! served-but-superseded [`CALL_STORE_PROFILE_STAFFING`], plus the retired
-//! [`CALL_STORE_SEND_CHAIN`] / [`CALL_STORE_SEND`] / [`CALL_STORE_WORKSPACE_PROFILE`]) —
+//! [`CALL_STORE_SEND_FOLDER`] / [`CALL_STORE_PROFILE_STAGES`] / [`CALL_STORE_READ`] /
+//! [`CALL_STORE_ASK`], and the served-but-superseded [`CALL_STORE_PROFILE_STAFFING`], plus the
+//! retired [`CALL_STORE_SEND_CHAIN`] / [`CALL_STORE_SEND`] / [`CALL_STORE_WORKSPACE_PROFILE`]) —
 //! never a store name, so a product that does not know it parses the frame as a diagnostic query
 //! and refuses it as an unknown store: an honest "this product does not serve that here" rather
 //! than a protocol complaint. A new frame type could be parsed as something else and answered
@@ -39,7 +39,8 @@
 //! bounded. The two paths are bounded apart: a query answers to [`crate::db::read_limit`] (one
 //! command-wide budget covering the wait, the answer and the retries), the operation channel to
 //! [`ipc_bound_timeout`]. The operation surface is the command line's own: a tool is served by name
-//! only when a [`crate::cli`] family fronts it.
+//! only when a [`crate::cli`] family fronts it, and the one command with no tool behind it (`ask`)
+//! is served on its own branch by that name ([`crate::ask`]).
 //!
 //! Write enforcement is the store's own. The statement forms a read-only connection refuses
 //! ([`crate::db::reader_refusal`]) are refused whichever path serves the query: on a store that
@@ -266,6 +267,12 @@ pub(crate) const CALL_STORE_PROFILE_STAGES: &str = "cli13";
 /// frame is refused as an unknown store: nothing ran, the environment's class.
 pub(crate) const CALL_STORE_READ: &str = "cli14";
 
+/// The value the `ask` command carries — the one command this build added that is not a tool: the
+/// instance serves it on its own branch, before the toolset is consulted. A product built before it
+/// serves no such operation, so the frame is refused as an unknown store: nothing ran, the
+/// environment's class.
+pub(crate) const CALL_STORE_ASK: &str = "cli15";
+
 /// Every protocol value this build serves — one per generation of the command line's surface,
 /// including the ones only a frontend one build behind still sends.
 pub(crate) const CALL_STORES: &[&str] = &[
@@ -281,6 +288,7 @@ pub(crate) const CALL_STORES: &[&str] = &[
     CALL_STORE_PROFILE_STAFFING,
     CALL_STORE_PROFILE_STAGES,
     CALL_STORE_READ,
+    CALL_STORE_ASK,
 ];
 
 /// The store value a second launch's frame names: not a store, and nothing is queried — the frame
@@ -291,7 +299,8 @@ pub(crate) const CALL_STORES: &[&str] = &[
 /// be brought forward — the honest answer.
 const RAISE_STORE: &str = "raise";
 
-/// One command-line operation: the tool the frontend addressed and its arguments.
+/// One command-line operation: the name the frontend addressed — a tool, or the one command with
+/// no tool behind it (`ask`) — and its arguments.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CallRequest {
     pub tool: String,
@@ -308,11 +317,18 @@ pub(crate) struct CallRequest {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CallOutcome {
     Done,
-    /// The tool carried it out in part; its own answer names what did not succeed. A failure for
-    /// the caller, whose answer is printed all the same.
+    /// The answer is only part of what was asked for — a tool carried it out in part, or a model
+    /// stopped at its output limit — and its own answer says which part. A failure for the caller,
+    /// whose answer is printed all the same.
     Partial,
-    /// The product refused it: the tool returned an error and nothing was carried out.
+    /// The product refused it: the tool returned an error and nothing was carried out. Its answer
+    /// is the product's own words, printed on the answer stream.
     Refused,
+    /// The operation was taken on and did not go through, and `answer` is the reason rather than a
+    /// result: a frontend prints it on its diagnostic stream, with nothing on its answer stream.
+    /// `ask` uses it for every failure that has no answer to print; the schema's own `usage:`
+    /// refusal is `Refused`, and a cut answer is `Partial`.
+    Failed,
     /// The product could not take it at all right now (still starting, or shutting down) and
     /// nothing ran, so a caller MAY retry it safely — it MAY be served later.
     NotAccepted,
@@ -348,6 +364,15 @@ impl CallReply {
     pub(crate) fn refused(answer: impl Into<String>) -> Self {
         Self {
             outcome: CallOutcome::Refused,
+            answer: answer.into(),
+        }
+    }
+
+    /// The operation was taken on and did not go through; `answer` is the reason, for the caller's
+    /// diagnostic stream.
+    pub(crate) fn failed(answer: impl Into<String>) -> Self {
+        Self {
+            outcome: CallOutcome::Failed,
             answer: answer.into(),
         }
     }
@@ -1243,6 +1268,12 @@ mod tests {
         .unwrap();
         assert_eq!(operation["store"], CALL_STORE_SETTINGS);
         assert_eq!(operation["call"]["tool"], "workspace");
+    }
+
+    /// `ask` is not a family, so no registry test pins its generation: this is that pin.
+    #[test]
+    fn the_ask_generation_is_served() {
+        assert!(CALL_STORES.contains(&CALL_STORE_ASK));
     }
 
     /// The client's classification of one reply frame. A `not_accepted` reply

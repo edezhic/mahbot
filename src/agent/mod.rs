@@ -2530,7 +2530,7 @@ struct PreparedAssistantTurn {
 /// think-tag-only content — are consciously in class: the continuation carries just the
 /// nudge, and a silent `Ok("")` now resolves there or fails the turn safely (never CoT-as-text).
 #[must_use]
-fn is_reasoning_only_stop(response: &ChatResponse) -> bool {
+pub(crate) fn is_reasoning_only_stop(response: &ChatResponse) -> bool {
     response.tool_calls.is_empty() && response.text.as_deref().is_none_or(|t| t.trim().is_empty())
 }
 

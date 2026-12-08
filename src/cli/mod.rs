@@ -75,6 +75,11 @@ Usage:
   mahbot read [flags]    Read a file, a folder or an http(s) address with the RUNNING
                          product's own reader — its text, its pictures, or both, in a
                          folder of their own
+  mahbot ask --turn <role>:<content> [--turn …] [--extract <schema>]
+                         One conversation, one answer, from the command line — no
+                         session, no agent, no tools; the turns are sent in the order
+                         given, and --extract asks for the answer as JSON matching a
+                         schema
   mahbot image gen [flags]
                          Produce a picture with the RUNNING product's picture tool
   mahbot video gen [flags]
@@ -1931,6 +1936,9 @@ pub enum EntryPoint {
     Audio,
     /// `mahbot chrome` — the browser-automation command.
     Chrome,
+    /// `mahbot ask` — one conversation, one answer, from the command line. Not a family: its
+    /// operation is not a tool.
+    Ask,
     /// One of the command-line families ([`FAMILIES`]).
     Family(Cli),
 }
@@ -1966,13 +1974,16 @@ pub fn entry_point(word: Option<&str>) -> Option<EntryPoint> {
         Some("bench-openrouter") => EntryPoint::BenchOpenRouter,
         Some("audio") => EntryPoint::Audio,
         Some("chrome") => EntryPoint::Chrome,
+        Some(crate::ask::OPERATION) => EntryPoint::Ask,
         Some(word) => EntryPoint::Family(family(word)?),
     })
 }
 
-/// Whether this command line fronts `tool` by name. The instance serves an
-/// operation only for a tool a family fronts, so the surface reachable through
+/// Whether this command line fronts `tool` by name. The instance serves a TOOL by
+/// name only for a tool a family fronts, so the tool surface reachable through
 /// the channel is exactly these frontends — never the owner's whole toolset.
+/// `ask` is a command with no tool behind it and is served on its own branch, so
+/// it is not a tool name here ([`crate::ask::OPERATION`]).
 pub(crate) fn fronts_tool(tool: &str) -> bool {
     family_tools().any(|fronted| fronted == tool)
 }
@@ -2142,7 +2153,7 @@ fn take_value(
         FlagKind::Destination => *output_dir = Some(value.to_string()),
         FlagKind::Value => {
             let held = match file {
-                Some(file) => text_from_file(flag, file)?,
+                Some(file) => text_from_file(&flag_spelling(flag.arg), file)?,
                 None => value.to_string(),
             };
             args.insert(arg, serde_json::Value::String(held));
@@ -2382,8 +2393,7 @@ const MAX_VALUE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// a pipe (`--prompt @<fifo>`) would hold the command forever and an endless device
 /// (`--prompt @/dev/zero`) would read until memory ran out. That is the caller's
 /// own misuse, and the reason names the FLAG and never the path.
-fn value_file_text(flag: &Flag, file: &str, what: &str) -> Result<String, String> {
-    let spelling = flag_spelling(flag.arg);
+fn value_file_text(spelling: &str, file: &str, what: &str) -> Result<String, String> {
     let unusable = |why: &str| {
         format!(
             "flag '--{spelling}' names a file that {why}; '@<file>' must name a file holding {what}"
@@ -2408,8 +2418,8 @@ fn value_file_text(flag: &Flag, file: &str, what: &str) -> Result<String, String
 /// The text the file a value flag's `@<file>` form names holds, without one
 /// trailing line break — a file's last newline is the file's, not the value's. A
 /// file it cannot use is misuse, and the reason names the FLAG, never the path.
-fn text_from_file(flag: &Flag, file: &str) -> Result<String, String> {
-    let text = value_file_text(flag, file, "the value")?;
+fn text_from_file(spelling: &str, file: &str) -> Result<String, String> {
+    let text = value_file_text(spelling, file, "the value")?;
     Ok(text
         .strip_suffix('\n')
         .map_or(text.as_str(), |rest| {
@@ -2422,7 +2432,7 @@ fn text_from_file(flag: &Flag, file: &str) -> Result<String, String> {
 /// holds; a file it cannot use is misuse, the reason naming the FLAG, not the path.
 fn json_from_file(flag: &Flag, file: &str) -> Result<serde_json::Value, String> {
     let spelling = flag_spelling(flag.arg);
-    let text = value_file_text(flag, file, "the value")?;
+    let text = value_file_text(&spelling, file, "the value")?;
     serde_json::from_str(&text).map_err(|_| {
         format!(
             "flag '--{spelling}' names a file that does not hold the value; '@<file>' must \
@@ -2435,7 +2445,7 @@ fn json_from_file(flag: &Flag, file: &str) -> Result<serde_json::Value, String> 
 /// holds — a JSON array of strings, and nothing else.
 fn list_entries_from_file(flag: &Flag, file: &str) -> Result<Vec<serde_json::Value>, String> {
     let spelling = flag_spelling(flag.arg);
-    let text = value_file_text(flag, file, "the entries as a JSON array")?;
+    let text = value_file_text(&spelling, file, "the entries as a JSON array")?;
     match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(serde_json::Value::Array(entries))
             if entries.iter().all(serde_json::Value::is_string) =>
@@ -2779,7 +2789,7 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
     let (mut parsed, flags) = match family.surface {
         Surface::Operations(operations) => {
             let Some(named) = args.first().map(String::as_str) else {
-                return misuse(family, "no operation was given");
+                return misuse(family.word, "no operation was given");
             };
             if grammar::is_help(named) {
                 crate::util::print_stdout(&family_help(family));
@@ -2789,7 +2799,7 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
                 .iter()
                 .find(|operation| operation_word(family, operation) == named)
             else {
-                return misuse(family, &format!("unknown operation '{named}'"));
+                return misuse(family.word, &format!("unknown operation '{named}'"));
             };
             match parse_flags(operation.action, named, operation.flags, &args[1..]) {
                 Ok(Tail::Call(parsed)) => {
@@ -2811,7 +2821,7 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
                     crate::util::print_stdout(&operation_help(family, operation));
                     return Exit::Ok.code();
                 }
-                Err(reason) => return misuse(family, &reason),
+                Err(reason) => return misuse(family.word, &reason),
             }
         }
         // The family word IS the operation and the tool takes no `action`, so the
@@ -2824,7 +2834,7 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
                 crate::util::print_stdout(&family_help(family));
                 return Exit::Ok.code();
             }
-            Err(reason) => return misuse(family, &reason),
+            Err(reason) => return misuse(family.word, &reason),
         },
     };
     let tool = family.tool;
@@ -2839,12 +2849,12 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
     // there, and a place it cannot write into is misuse, judged before the probe.
     let output_dir = match destination(flags, &parsed) {
         Ok(dir) => dir,
-        Err(reason) => return misuse(family, &reason),
+        Err(reason) => return misuse(family.word, &reason),
     };
 
     // These commands act ON the running product and cannot run otherwise, so the
     // storage root and the instance lock are settled before anything is sent.
-    let root = match running_root(family).await {
+    let root = match running_root(family.word).await {
         Ok(root) => root,
         Err(code) => return code,
     };
@@ -2876,13 +2886,12 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
 /// seconds the replacement needs — so it is ridden out over the window the channel
 /// itself uses (`MAHBOT_IPC_BOUND_TIMEOUT_SECS`), and only a window that stays
 /// free is reported as nothing running.
-async fn running_root(family: &Family) -> Result<std::path::PathBuf, i32> {
+async fn running_root(word: &str) -> Result<std::path::PathBuf, i32> {
     let root = match crate::config::default_config_dir() {
         Ok(root) => root,
         Err(e) => {
             crate::util::print_stderr(&format!(
-                "mahbot {}: cannot resolve the storage root: {e:#}",
-                family.word
+                "mahbot {word}: cannot resolve the storage root: {e:#}"
             ));
             return Err(Exit::Environment.code());
         }
@@ -2894,18 +2903,16 @@ async fn running_root(family: &Family) -> Result<std::path::PathBuf, i32> {
             InstanceLockState::Held => return Ok(root),
             InstanceLockState::Free if std::time::Instant::now() >= deadline => {
                 crate::util::print_stderr(&format!(
-                    "mahbot {}: no instance is running against {} — these commands act on the \
+                    "mahbot {word}: no instance is running against {} — these commands act on the \
                      running product: start mahbot and try again",
-                    family.word,
                     root.display()
                 ));
                 return Err(Exit::Environment.code());
             }
             InstanceLockState::Unknown(e) if std::time::Instant::now() >= deadline => {
                 crate::util::print_stderr(&format!(
-                    "mahbot {}: cannot tell whether a mahbot instance holds {} ({e}) — an \
+                    "mahbot {word}: cannot tell whether a mahbot instance holds {} ({e}) — an \
                      operation is only ever sent to a running product, so none was sent",
-                    family.word,
                     root.display()
                 ));
                 return Err(Exit::Environment.code());
@@ -2920,10 +2927,215 @@ async fn running_root(family: &Family) -> Result<std::path::PathBuf, i32> {
 
 /// Report a misuse on STDERR and hand back its class: the reason, then the line
 /// that says how to see the right form. Nothing was sent and nothing judged.
-fn misuse(family: &Family, reason: &str) -> i32 {
-    crate::util::print_stderr(&format!("mahbot {}: {reason}", family.word));
-    crate::util::print_stderr(&format!("run 'mahbot {} -h' for usage.", family.word));
+fn misuse(word: &str, reason: &str) -> i32 {
+    crate::util::print_stderr(&format!("mahbot {word}: {reason}"));
+    crate::util::print_stderr(&format!("run 'mahbot {word} -h' for usage."));
     Exit::Usage.code()
+}
+
+/// What an `ask` command line turned out to be.
+enum AskTail {
+    Help,
+    Call(serde_json::Value),
+}
+
+/// Run `mahbot ask`, returning the process exit code. It is its own front end: it judges its own
+/// syntax ([`parse_ask`]) and its own answer streams ([`ask_verdict`]), and carries the call to the
+/// running product over the same channel every family uses.
+pub async fn run_ask(args: &[String]) -> i32 {
+    let parsed = match parse_ask(args) {
+        Ok(AskTail::Help) => {
+            crate::util::print_stdout(&ask_help());
+            return Exit::Ok.code();
+        }
+        Ok(AskTail::Call(args)) => args,
+        Err(reason) => return misuse(crate::ask::OPERATION, &reason),
+    };
+    let root = match running_root(crate::ask::OPERATION).await {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let call = CallRequest {
+        tool: crate::ask::OPERATION.to_string(),
+        args: parsed,
+        output_dir: None,
+    };
+    let decision = ask_verdict(
+        crate::db::ipc::ipc_call_with_wait(&root, &call, crate::db::ipc::CALL_STORE_ASK).await,
+    );
+    if let Some(answer) = decision.answer {
+        crate::util::print_stdout(&answer);
+    }
+    if let Some(diagnostic) = decision.diagnostic {
+        crate::util::print_stderr(&diagnostic);
+    }
+    decision.code.code()
+}
+
+/// Parse `mahbot ask`'s own command line. Its `--turn` is bespoke — the value always begins with a
+/// role and a colon, and the ordinary list file form does not apply — so this command judges its
+/// own syntax rather than borrowing a family parser. `--extract` keeps the ordinary `@<file>` form,
+/// whose unreadable file is this command's misuse.
+fn parse_ask(tokens: &[String]) -> Result<AskTail, String> {
+    let mut turns: Vec<crate::ask::AskTurn> = Vec::new();
+    let mut extract: Option<String> = None;
+    let mut rest = tokens.iter();
+    while let Some(token) = rest.next() {
+        let (name, inline) = match grammar::read_token(token)? {
+            grammar::Token::Help => return Ok(AskTail::Help),
+            grammar::Token::Flag { name, inline } => (name, inline),
+        };
+        let value = match inline {
+            Some(value) => value.to_string(),
+            None => rest
+                .next()
+                .cloned()
+                .ok_or_else(|| grammar::flag_value_missing(name))?,
+        };
+        match name {
+            "turn" => turns.push(turn_of(&value)?),
+            "extract" => {
+                if extract.is_some() {
+                    return Err(grammar::repeated_flag(name));
+                }
+                extract = Some(schema_of(&value, name)?);
+            }
+            other => return Err(grammar::unknown_flag(other, crate::ask::OPERATION)),
+        }
+    }
+    if turns.is_empty() {
+        return Err(
+            "no turns were given — one conversation is at least one `--turn <role>:<content>`"
+                .to_string(),
+        );
+    }
+    let args = crate::ask::AskArgs { turns, extract };
+    Ok(AskTail::Call(serde_json::to_value(args).map_err(|e| {
+        format!("the arguments could not be written for the product: {e}")
+    })?))
+}
+
+/// One `--turn` value: the role, a colon, then literal text or `@<file>`. Only the FIRST colon
+/// separates them, so a content may hold colons freely. A relative path resolves where this command
+/// runs, never against the running product's own directory; `./@…` is the escape for literal text
+/// that itself begins with `@`.
+fn turn_of(value: &str) -> Result<crate::ask::AskTurn, String> {
+    let (role, content) = value.split_once(':').ok_or_else(|| {
+        "a `--turn` value is '<role>:<content>' — the role (system, user or assistant), a colon, \
+         then the content"
+            .to_string()
+    })?;
+    if crate::ask::turn_role(role).is_none() {
+        return Err(format!(
+            "'{role}' is not a turn's role — the roles are {}",
+            crate::ask::TURN_ROLES
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if content.is_empty() {
+        return Err("a `--turn` content is empty — give it text or `@<file>`".to_string());
+    }
+    let (text, file) = if let Some(literal) = content.strip_prefix("./@") {
+        (Some(format!("@{literal}")), None)
+    } else if let Some(file) = content.strip_prefix('@') {
+        (None, Some(caller_address_or_path(file)))
+    } else {
+        (Some(content.to_string()), None)
+    };
+    Ok(crate::ask::AskTurn {
+        role: role.to_string(),
+        text,
+        file,
+    })
+}
+
+/// `--extract`'s value: the schema text, or `@<file>` naming a file that holds it — the ordinary
+/// flag file form. An unreadable file is this command's misuse, unlike a turn's `@`, whose
+/// unreadable file is the product's refusal. `flag` is the spelling the refusal names.
+fn schema_of(value: &str, flag: &str) -> Result<String, String> {
+    if let Some(literal) = value.strip_prefix("./@") {
+        return Ok(format!("@{literal}"));
+    }
+    match value.strip_prefix('@') {
+        Some(file) => text_from_file(flag, file),
+        None => Ok(value.to_string()),
+    }
+}
+
+/// `ask`'s own reading of one attempt. [`verdict`] already puts an answer on stdout whatever its
+/// outcome and a reason with no answer on stderr; the one difference is the cut answer's
+/// diagnostic, which names the cut instead of the generic "carried out only in part".
+fn ask_verdict(attempt: CallAttempt) -> Verdict {
+    let cut =
+        matches!(&attempt, CallAttempt::Answered(reply) if reply.outcome == CallOutcome::Partial);
+    let mut decision = verdict(crate::ask::OPERATION, attempt);
+    if cut {
+        decision.diagnostic = Some(
+            "mahbot ask: the model stopped at its output limit, so the answer above is cut and is \
+             not the whole answer"
+                .to_string(),
+        );
+    }
+    decision
+}
+
+/// `mahbot ask -h`: one conversation, one answer, its own streams and exit classes. It states the
+/// shared contract, the shared exit classes and the shared output block, so no two helps word the
+/// skeleton differently, and adds the sentences only `ask` needs.
+fn ask_help() -> String {
+    let mut out =
+        String::from("mahbot ask — one conversation, one answer, from the command line\n");
+    out.push_str(&running_contract_help(""));
+    out.push_str(
+        "\nUsage: mahbot ask --turn <role>:<content> [--turn <role>:<content> ...] \
+         [--extract <schema>]\n\n\
+         One model request, with no session, no agent, no tools and no saved transcript. The \
+         answer is printed on standard output. The turns are sent in the order given, and that \
+         order IS the conversation.\n",
+    );
+    out.push_str(
+        "\nFlags:\n  \
+         --turn <role>:<content>  One turn — the role (system, user or assistant), a colon, then \
+         the content. Repeat it for each turn, in order; only the first colon separates the role \
+         from the content. The content is literal text, or `@<file>` naming a file the product's \
+         own reader reads — its text, and every picture the reading yields. A picture is attached \
+         only in a user turn: a picture in a system or assistant turn is refused. A video becomes \
+         its transcript and its frame grids, never a video. Write `./@…` for literal text that \
+         itself begins with `@`; a content that does not begin with `@` is literal even when it \
+         names an existing file. This flag takes no file form of its own.\n  \
+         --extract <schema>       A JSON schema, inline or as `@<file>`: the finished answer is \
+         turned into a JSON document matching it by a separate model call. When that document \
+         cannot be produced the command fails rather than printing the prose answer.\n  \
+         -h, --help               Print this help and exit\n",
+    );
+    out.push_str(
+        "\nModel:\n  Always the worker model slot; there is no flag to choose another. The call \
+         uses the product's ordinary retry ladder and per-attempt idle timeout, and it is not \
+         cancelled when this command is interrupted.\n",
+    );
+    out.push_str(
+        "\nPaths:\n  A `@` path in a turn is resolved where this command runs — a relative one in \
+         the directory it was run in, and `~` against your home directory — never against the \
+         running product's own working directory. `--extract @<file>` is the ordinary flag file \
+         form and is read here; an unreadable one is this command's misuse, while an unreadable \
+         turn file is the product's refusal.\n",
+    );
+    out.push_str(exit_class_help());
+    out.push_str(
+        "\nEvery failure leaves standard output empty and its reason on standard error, so a \
+         caller reading a pipe can tell an answer from a failure. Two exceptions, both printed on \
+         standard output: a schema the product refuses is its own `usage:` sentence, and an answer \
+         cut at the model's output limit is printed with the cut reported on standard error.\n",
+    );
+    out.push_str(OUTPUT_HELP);
+    out.push_str(
+        "\nThis command writes no files: a picture a reading yields is held for the request and \
+         written nowhere you can see.\n",
+    );
+    out
 }
 
 /// The directory this call's produced files go into, or `None` when it needs none. The destination is
@@ -3097,6 +3309,14 @@ fn verdict(word: &str, attempt: CallAttempt) -> Verdict {
                 diagnostic: None,
                 code: Exit::Failed,
             },
+            // A reason rather than a result: nothing to print on the answer stream. Only `ask`
+            // produces it, and it reads exactly as its own verdict would — the reason on stderr,
+            // nothing on stdout, the failed class.
+            CallOutcome::Failed => Verdict {
+                answer: None,
+                diagnostic: Some(format!("mahbot {word}: {}", reply.answer)),
+                code: Exit::Failed,
+            },
             // A product that did not take the operation on: `Unavailable` reaches the
             // caller as the instance answered it (an unrestricted socket, a failed or
             // unfinished boot, whose sentence says whether a retry may help), and
@@ -3210,10 +3430,12 @@ mod tests {
             entry_point(Some("chrome")),
             Some(EntryPoint::Chrome)
         ));
+        assert!(matches!(entry_point(Some("ask")), Some(EntryPoint::Ask)));
         for word in [
             "paused",
             "audio",
             "chrome",
+            "ask",
             "debug",
             "trace",
             "bench-openrouter",
@@ -4235,6 +4457,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `ask` is its own front end, so it is outside [`FAMILIES`] — but its help carries the same
+    /// contract, the same exit classes and its own usage line and flag rows.
+    #[test]
+    fn the_ask_help_states_its_contract() {
+        let help = ask_help();
+        assert_help_contract(&help, false);
+        for required in [
+            "Usage: mahbot ask --turn <role>:<content>",
+            "--turn <role>:<content>",
+            "--extract <schema>",
+            "-h, --help",
+        ] {
+            assert!(
+                help.contains(required),
+                "'{required}' is missing from:\n{help}"
+            );
         }
     }
 
@@ -5411,6 +5652,179 @@ mod tests {
                 family(&args[0]).unwrap_or_else(|| panic!("'{}' must be a family word", args[0]));
             let code = run(cli, &args[1..]).await;
             assert_eq!(code, Exit::Usage.code(), "{invocation:?}");
+        }
+    }
+
+    fn ask_tokens(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(ToString::to_string).collect()
+    }
+
+    /// The arguments one `ask` command line carries, read back as the instance reads them — so the
+    /// two sides of the contract are checked against each other.
+    fn ask_call(tokens: &[&str]) -> crate::ask::AskArgs {
+        match parse_ask(&ask_tokens(tokens)) {
+            Ok(AskTail::Call(args)) => {
+                serde_json::from_value(args).expect("the arguments are the instance's")
+            }
+            _ => panic!("{tokens:?} must parse into a call"),
+        }
+    }
+
+    /// `--turn` keeps the order and the role, and only the first colon separates them.
+    #[test]
+    fn ask_parses_ordered_turns_with_their_roles() {
+        let args = ask_call(&[
+            "--turn",
+            "system:be brief",
+            "--turn",
+            "user:what is 2:30 in minutes?",
+            "--turn",
+            "assistant:the answer",
+        ]);
+        assert_eq!(args.turns.len(), 3);
+        assert_eq!(args.turns[0].role, "system");
+        assert_eq!(args.turns[0].text.as_deref(), Some("be brief"));
+        assert_eq!(args.turns[1].role, "user");
+        assert_eq!(
+            args.turns[1].text.as_deref(),
+            Some("what is 2:30 in minutes?"),
+            "only the first colon separates the role from the content"
+        );
+        assert_eq!(args.turns[2].role, "assistant");
+        assert_eq!(args.turns[2].text.as_deref(), Some("the answer"));
+        assert!(args.turns.iter().all(|turn| turn.file.is_none()));
+        assert!(args.extract.is_none());
+    }
+
+    /// The misuse this command judges itself is refused before anything is sent.
+    #[test]
+    fn ask_misuse_is_refused_before_anything_is_sent() {
+        for tokens in [
+            &[][..],
+            &["--turn", "nobody:hello"][..],
+            &["--turn", "user"][..],
+            &["--turn", "user:"][..],
+            // A non-repeating option given twice.
+            &[
+                "--turn",
+                "user:hi",
+                "--turn",
+                "user:again",
+                "--extract",
+                "{}",
+                "--extract",
+                "{}",
+            ][..],
+            // The list file form is not inherited: the value must begin with a role.
+            &["--turn", "@turns.json"][..],
+            &["--nope", "x"][..],
+        ] {
+            assert!(
+                parse_ask(&ask_tokens(tokens)).is_err(),
+                "{tokens:?} must be refused"
+            );
+        }
+    }
+
+    /// A literal content that begins with `@` is written with the existing escape, and a content
+    /// that does not begin with `@` stays literal.
+    #[test]
+    fn ask_reads_the_file_form_and_its_escape() {
+        let args = ask_call(&[
+            "--turn",
+            "user:./@not-a-file",
+            "--turn",
+            "user:plain text",
+            "--turn",
+            "user:@notes.md",
+        ]);
+        assert_eq!(args.turns[0].text.as_deref(), Some("@not-a-file"));
+        assert_eq!(args.turns[1].text.as_deref(), Some("plain text"));
+        let expected = std::env::current_dir()
+            .expect("a working directory")
+            .join("notes.md");
+        assert_eq!(
+            args.turns[2].file.as_deref(),
+            Some(expected.to_string_lossy().as_ref()),
+            "a relative `@` resolves where the command runs"
+        );
+    }
+
+    /// `--extract` takes the ordinary `@<file>` form, and an unreadable file is this command's
+    /// misuse (unlike a turn's `@`, whose unreadable file is the product's refusal).
+    #[test]
+    fn ask_reads_the_schema_from_a_file_and_refuses_an_unreadable_one() {
+        let dir = tempfile::TempDir::new().expect("a temp directory");
+        let schema = dir.path().join("schema.json");
+        std::fs::write(&schema, "{\"type\":\"object\"}\n").expect("the schema is written");
+        let args = ask_call(&[
+            "--turn",
+            "user:hi",
+            "--extract",
+            &format!("@{}", schema.display()),
+        ]);
+        assert_eq!(args.extract.as_deref(), Some("{\"type\":\"object\"}"));
+        assert!(
+            parse_ask(&ask_tokens(&[
+                "--turn",
+                "user:hi",
+                "--extract",
+                &format!("@{}", dir.path().join("gone.json").display()),
+            ]))
+            .is_err(),
+            "an unreadable schema file is this command's misuse"
+        );
+    }
+
+    /// Only the schema's own refusal prints on stdout; every other failure is on stderr.
+    #[test]
+    fn ask_verdict_splits_the_streams() {
+        let refused = ask_verdict(CallAttempt::Answered(CallReply::refused(
+            "usage: bad schema",
+        )));
+        assert_eq!(refused.answer.as_deref(), Some("usage: bad schema"));
+        assert_eq!(refused.diagnostic, None);
+        assert_eq!(refused.code, Exit::Failed);
+
+        let failed = ask_verdict(CallAttempt::Answered(CallReply::failed(
+            "the model refused",
+        )));
+        assert_eq!(failed.answer, None);
+        assert_eq!(
+            failed.diagnostic.as_deref(),
+            Some("mahbot ask: the model refused")
+        );
+        assert_eq!(failed.code, Exit::Failed);
+
+        let cut = ask_verdict(CallAttempt::Answered(CallReply::partial("cut text")));
+        assert_eq!(cut.answer.as_deref(), Some("cut text"));
+        assert!(
+            cut.diagnostic
+                .as_deref()
+                .is_some_and(|line| line.contains("cut")),
+            "a cut answer is reported as cut: {:?}",
+            cut.diagnostic
+        );
+        assert_eq!(cut.code, Exit::Failed);
+
+        let too_old = ask_verdict(CallAttempt::TooOld);
+        assert_eq!(too_old.code, Exit::Environment);
+        assert!(
+            too_old
+                .diagnostic
+                .as_deref()
+                .is_some_and(|line| line.contains("older"))
+        );
+    }
+
+    /// The help needs no instance, and misuse is judged before one is probed.
+    #[tokio::test]
+    async fn ask_answers_help_and_misuse_without_an_instance() {
+        for tokens in [&["-h"][..], &["--help"][..]] {
+            assert_eq!(run_ask(&ask_tokens(tokens)).await, Exit::Ok.code());
+        }
+        for tokens in [&[][..], &["--turn", "nobody:x"][..]] {
+            assert_eq!(run_ask(&ask_tokens(tokens)).await, Exit::Usage.code());
         }
     }
 }

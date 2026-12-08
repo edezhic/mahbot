@@ -2,9 +2,9 @@
 //! line. The endpoint hands over a [`CallRequest`] and gets back a [`CallReply`]. The operation
 //! runs on the very tool an agent's assistant calls, in the owner's own workspace and with the
 //! owner's own toolset, so the frontend has no rules of its own to keep in step with the product's.
-//! The `read` family is served apart: its answer is a folder, not a conversation
-//! ([`crate::tools::read_files::write_for_command_line`]), so it runs before the toolset is
-//! consulted.
+//! Two commands are served apart: `read`'s answer is a folder, not a conversation
+//! ([`crate::tools::read_files::write_for_command_line`]), and `ask` is one model request with no
+//! tool behind it ([`crate::ask`]) — both run before the toolset is consulted.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -43,6 +43,13 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
                  ran; try again once it is up",
             );
         }
+    }
+
+    // `ask` is not a tool: the command line is its only way in, so it is served on its own branch
+    // before the toolset is consulted. The front end sends the protocol value this build added for
+    // it, so an older product refuses the frame as an unknown store before reaching here.
+    if call.tool == crate::ask::OPERATION {
+        return execute_ask(&call).await;
     }
 
     // Only a tool a frontend publishes is served by name: the owner's whole toolset must not be
@@ -140,6 +147,19 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
     );
 
     reply(outcome)
+}
+
+/// Serve `ask`: one model request from the command line, on the worker model slot. No `tool_calls`
+/// row is written — `ask` is not a tool, and its accounting is the `llm_requests` row the call
+/// records.
+async fn execute_ask(call: &CallRequest) -> CallReply {
+    let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
+    match carry_out(&ws, crate::ask::run(&ws, &call.args)).await {
+        Ok(crate::ask::Answer::Done(text)) => CallReply::done(text),
+        Ok(crate::ask::Answer::Cut(text)) => CallReply::partial(text),
+        Ok(crate::ask::Answer::Refused(text)) => CallReply::refused(text),
+        Ok(crate::ask::Answer::Failed(reason)) | Err(reason) => CallReply::failed(reason),
+    }
 }
 
 /// Serve the `read` family: the same reading the read tool does, with the caller's destination and

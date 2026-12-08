@@ -85,8 +85,8 @@ pub(super) async fn reading(
         picture_cap: delivery.picture_cap(),
     };
     // A conversation's answer must fit the tool output budget, so a text that would not is
-    // spilled; the command line writes the whole text into a file and is bounded by nothing.
-    let bounded = !delivery.writes_files();
+    // spilled; the two uncapped deliveries get the whole text.
+    let bounded = delivery.bounded_text();
     Ok(Some(
         match crate::document::convert_document_file(&res.path, &name, out_dir, &request).await {
             DocOutcome::Text {
