@@ -1,5 +1,7 @@
-//! Nightly memory inventory: once a night, per account, ask the admin Assistant to trim a
-//! personal memory file that has outgrown the workspace file limit.
+//! Nightly memory inventory: once a night, per account, ask that account's Assistant to tidy a
+//! personal memory file that has grown past the tidy trigger — well below the ceiling at which
+//! the render starts cutting it, so the nudge arrives while the memory still reaches the
+//! assistant whole.
 //!
 //! At most one asking per account per local day (the day is recorded BEFORE the ask, so a crash
 //! cannot ask twice), and accounts are asked one at a time — each queued turn is awaited before the
@@ -24,9 +26,6 @@ const TURN_START_WAIT: Duration = Duration::from_secs(30);
 const TURN_WAIT: Duration = Duration::from_mins(10);
 
 const TURN_POLL: Duration = Duration::from_secs(5);
-
-/// Prompt asset holding the notice posted to the assistant.
-const NOTICE_ASSET: &str = "memory_inventory_notice.md";
 
 pub async fn run_memory_inventory_loop() {
     loop {
@@ -71,10 +70,10 @@ async fn inventory_pass() {
         let Some(memory) = read_memory(&user).await else {
             continue;
         };
-        // The render trims a file section before measuring it, so the trigger
-        // measures the same text the context does.
+        // The render trims a file section before measuring it, so measure the
+        // same text.
         let memory = memory.trim();
-        if !crate::prompt::exceeds_workspace_file_limit(memory) {
+        if !crate::prompt::memory_tidy_due(memory) {
             continue;
         }
 
@@ -87,13 +86,9 @@ async fn inventory_pass() {
         info!(
             user = %user,
             chars = memory.chars().count(),
-            "Memory inventory: asking the assistant to clean up"
+            "Memory inventory: asking the assistant to tidy its memory"
         );
-        crate::agent::message_router::post_assistant_notice(
-            &agent_id,
-            &user,
-            crate::prompt::load_prompt(NOTICE_ASSET),
-        );
+        crate::agent::message_router::post_assistant_notice(&agent_id, &user, notice(memory));
         if !wait_for_turn(&agent_id).await {
             return;
         }
@@ -105,6 +100,36 @@ async fn inventory_pass() {
 async fn read_memory(user: &str) -> Option<String> {
     let path = crate::users::personal_workspace_path(user).join(crate::prompt::MEMORY_FILE);
     tokio::fs::read_to_string(path).await.ok()
+}
+
+/// The notice for a memory that renders as `memory`. The asset holds three sections in order —
+/// the opening for a memory that still renders whole, the opening for one past the ceiling, and
+/// the body both share (a test holds it to that). A missing section costs the notice a
+/// paragraph, never its delivery.
+fn notice(memory: &str) -> String {
+    // The render trims a file section before measuring it; measure and count the same text.
+    let memory = memory.trim();
+    let sections = crate::prompt::load_prompt_sections("memory_inventory_notice.md");
+    let opening = if crate::prompt::memory_renders_whole(memory) {
+        sections.first()
+    } else {
+        sections.get(1)
+    };
+    let body = sections.get(2);
+    crate::prompt::substitute(
+        &format!(
+            "{}\n\n{}",
+            opening.map_or("", String::as_str),
+            body.map_or("", String::as_str)
+        ),
+        &[
+            ("{{memory_chars}}", &memory.chars().count().to_string()),
+            (
+                "{{ceiling_chars}}",
+                &crate::prompt::MAX_MEMORY_FILE_CHARS.to_string(),
+            ),
+        ],
+    )
 }
 
 /// Wait until the assistant's queued turn is over, so the next account is asked
@@ -134,5 +159,40 @@ async fn wait_for_turn(agent_id: &str) -> bool {
             );
             return true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The asset keeps the shape `notice` reads: two openings and one shared body.
+    #[test]
+    fn the_notice_asset_has_two_openings_and_one_body() {
+        assert_eq!(
+            crate::prompt::load_prompt_sections("memory_inventory_notice.md").len(),
+            3
+        );
+    }
+
+    /// The notice states the memory's real size and the regime it is in — whole up to the
+    /// ceiling, cut past it — so it never contradicts the truncation marker in the same turn.
+    #[test]
+    fn the_notice_tells_the_truth_for_each_regime() {
+        let whole = notice(&"a".repeat(15_000));
+        assert!(whole.contains("15000 characters"), "{whole}");
+        assert!(whole.contains("still reaches you whole"), "{whole}");
+        assert!(whole.contains("20000"), "{whole}");
+        assert!(!whole.contains("only its first"), "{whole}");
+
+        // The boundary is the render's own: 20,000 still whole, 20,001 cut.
+        assert!(notice(&"a".repeat(20_000)).contains("still reaches you whole"));
+        assert!(notice(&"a".repeat(20_001)).contains("only its first 20000"));
+
+        let cut = notice(&"a".repeat(25_000));
+        assert!(cut.contains("25000 characters"), "{cut}");
+        assert!(cut.contains("only its first 20000"), "{cut}");
+        assert!(cut.contains("`read`"), "{cut}");
+        assert!(!cut.contains("still reaches you whole"), "{cut}");
     }
 }

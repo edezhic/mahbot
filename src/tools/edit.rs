@@ -1242,6 +1242,31 @@ mod tests {
         }
     }
 
+    /// The memory's render ceiling is not a write ceiling: a memory larger than what reaches the
+    /// assistant is still written whole, and only the render cuts it.
+    #[tokio::test]
+    async fn a_memory_past_its_render_ceiling_is_still_writable() {
+        let dir = TempDir::new().unwrap();
+        let memory = "a".repeat(crate::prompt::MAX_MEMORY_FILE_CHARS + 1);
+
+        let result = EditTool::confined()
+            .execute(
+                &test_ws(dir.path()),
+                json!({"path": "MEMORY.md", "new_string": memory}),
+            )
+            .await;
+        assert!(
+            result.is_ok(),
+            "a memory past the render ceiling is still writable: {result:?}"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(dir.path().join("MEMORY.md"))
+                .await
+                .unwrap(),
+            memory
+        );
+    }
+
     #[tokio::test]
     async fn file_edit_blocks_dangerous_paths() {
         with_temp_workspace(&[], |dir| async move {

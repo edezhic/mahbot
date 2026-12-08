@@ -423,7 +423,8 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
         mahbot::workspace::run_nightly_check_loop(),
     );
     // Measures every account's memory file during the 3-4 AM window and asks the assistants
-    // whose file no longer fits their context to clean up, once a night each.
+    // whose memory has grown past the tidy trigger to organise it, well before the render
+    // ceiling starts cutting it, once a night each.
     spawn_cancellable(
         &mut tasks,
         &shutdown_token,

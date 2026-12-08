@@ -96,24 +96,34 @@ fn split_sections(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Append a named file section to the context string, with a markdown header and truncated
-/// content. Skips empty content.
-fn append_file_section(out: &mut String, name: &str, content: &str) {
+/// Append a named file section to the context string, with a markdown header and content cut at
+/// `limit` characters. Skips empty content.
+fn append_file_section(out: &mut String, name: &str, content: &str, limit: usize) {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return;
     }
     let _ = writeln!(out, "--- {name} ---\n");
-    push_truncated(out, trimmed);
+    push_truncated(out, trimmed, limit);
 }
 
 /// The account's personal memory — a continuity record for its own Assistant only, never
 /// context for another role or another account.
 pub(crate) const MEMORY_FILE: &str = "MEMORY.md";
 
-/// How much of one workspace file a context render keeps, in characters (Unicode scalar
-/// values), not bytes.
+/// How much of a workspace context file a render keeps, in characters (Unicode scalar values),
+/// not bytes. The root [`MEMORY_FILE`] has a larger ceiling of its own —
+/// [`MAX_MEMORY_FILE_CHARS`].
 pub(crate) const MAX_WORKSPACE_FILE_CHARS: usize = 10_000;
+
+/// How much of the root [`MEMORY_FILE`] a context render keeps. A continuity record earns more
+/// room than the project files beside it, so it has a ceiling of its own.
+pub(crate) const MAX_MEMORY_FILE_CHARS: usize = 20_000;
+
+/// The nightly tidy-up ask fires once the memory is longer than this. Well below
+/// [`MAX_MEMORY_FILE_CHARS`], so the Assistant is asked to organise its memory while that memory
+/// still reaches it whole.
+pub(crate) const MEMORY_TIDY_TRIGGER_CHARS: usize = 10_000;
 
 const WORKSPACE_FILES: &[&str] = &[
     "README.md",
@@ -128,6 +138,17 @@ const WORKSPACE_FILES: &[&str] = &[
     ".github/copilot-instructions.md",
 ];
 
+/// The render ceiling for one context file: the root [`MEMORY_FILE`] has its own, larger one,
+/// and everything else keeps [`MAX_WORKSPACE_FILE_CHARS`] — a `.claude/rules/MEMORY.md` carries
+/// its directory in `name`, so only the root file matches.
+fn render_limit(name: &str) -> usize {
+    if name == MEMORY_FILE {
+        MAX_MEMORY_FILE_CHARS
+    } else {
+        MAX_WORKSPACE_FILE_CHARS
+    }
+}
+
 /// Build workspace context content from workspace files. `personal_memory` admits the
 /// [`MEMORY_FILE`] section: only the Assistant of the account whose personal folder this is
 /// passes `true`, so this builder never renders a continuity record for anyone else.
@@ -139,11 +160,11 @@ pub(crate) async fn build_workspace_context(workspace: &Path, personal_memory: b
         }
         let path = workspace.join(filename);
         if let Ok(raw) = tokio::fs::read_to_string(&path).await {
-            append_file_section(&mut out, filename, &raw);
+            append_file_section(&mut out, filename, &raw, render_limit(filename));
         }
     }
     for (rel_path, content) in discover_claude_rules(workspace).await {
-        append_file_section(&mut out, &rel_path, &content);
+        append_file_section(&mut out, &rel_path, &content, render_limit(&rel_path));
     }
     out
 }
@@ -234,25 +255,33 @@ fn format_local_timestamp(iso_str: &str) -> String {
     )
 }
 
-fn truncation_point(text: &str) -> Option<usize> {
-    text.char_indices()
-        .nth(MAX_WORKSPACE_FILE_CHARS)
-        .map(|(idx, _)| idx)
+fn truncation_point(text: &str, limit: usize) -> Option<usize> {
+    text.char_indices().nth(limit).map(|(idx, _)| idx)
 }
 
-pub(crate) fn exceeds_workspace_file_limit(text: &str) -> bool {
-    truncation_point(text).is_some()
+/// Whether the nightly tidy-up ask is due: the memory has grown past
+/// [`MEMORY_TIDY_TRIGGER_CHARS`]. Independent of the render ceiling — a memory that still
+/// reaches the assistant whole is asked about too.
+pub(crate) fn memory_tidy_due(memory: &str) -> bool {
+    memory.chars().count() > MEMORY_TIDY_TRIGGER_CHARS
 }
 
-fn push_truncated(out: &mut String, text: &str) {
-    if let Some(idx) = truncation_point(text) {
+/// Whether a memory of this text reaches the assistant whole rather than being cut at
+/// [`MAX_MEMORY_FILE_CHARS`]. The nightly notice asks the same question, so its claim and the
+/// truncation marker rendered in the same turn cannot disagree.
+pub(crate) fn memory_renders_whole(memory: &str) -> bool {
+    truncation_point(memory.trim(), MAX_MEMORY_FILE_CHARS).is_none()
+}
+
+fn push_truncated(out: &mut String, text: &str, limit: usize) {
+    if let Some(idx) = truncation_point(text, limit) {
         out.push_str(&text[..idx]);
         let _ = writeln!(
             out,
             "\n\n{}\n",
             substitute(
                 &load_prompt("context/truncation_notice.md"),
-                &[("{{max_chars}}", &MAX_WORKSPACE_FILE_CHARS.to_string())],
+                &[("{{max_chars}}", &limit.to_string())],
             ),
         );
     } else {
@@ -469,17 +498,90 @@ mod tests {
         );
     }
 
-    /// The context cut is also the nightly inventory's trigger: 10,000 characters render
-    /// whole, 10,001 do not, and the count is characters — a multi-byte file measures the same.
-    #[test]
-    fn the_file_limit_counts_characters() {
-        let fits = "ё".repeat(MAX_WORKSPACE_FILE_CHARS);
-        assert_eq!(
-            fits.len(),
-            MAX_WORKSPACE_FILE_CHARS * 2,
-            "two bytes per char"
+    /// The memory has a render ceiling of its own: 20,000 characters arrive whole, 20,001 are
+    /// cut, and the marker names the ceiling that applied to this file. The count is characters —
+    /// a multi-byte file measures the same.
+    #[tokio::test]
+    async fn the_memory_renders_whole_to_its_own_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join(MEMORY_FILE);
+
+        std::fs::write(&memory, "ё".repeat(20_000)).unwrap();
+        let ctx = build_workspace_context(dir.path(), true).await;
+        assert!(
+            ctx.contains(&"ё".repeat(20_000)),
+            "20,000 characters arrive whole"
         );
-        assert!(!exceeds_workspace_file_limit(&fits));
-        assert!(exceeds_workspace_file_limit(&format!("{fits}ё")));
+        assert!(
+            !ctx.contains("truncated at"),
+            "nothing is cut at the ceiling"
+        );
+
+        std::fs::write(&memory, "ё".repeat(20_001)).unwrap();
+        let ctx = build_workspace_context(dir.path(), true).await;
+        assert!(
+            ctx.contains(&"ё".repeat(20_000)),
+            "the first 20,000 characters arrive"
+        );
+        assert!(
+            ctx.contains("truncated at 20000 chars"),
+            "the marker names the memory's own ceiling: {ctx}"
+        );
+    }
+
+    /// Every other workspace file keeps the ordinary ceiling, and its marker names that ceiling
+    /// rather than the memory's.
+    #[tokio::test]
+    async fn other_workspace_files_keep_the_ordinary_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let readme = dir.path().join("README.md");
+
+        std::fs::write(&readme, "a".repeat(10_000)).unwrap();
+        let ctx = build_workspace_context(dir.path(), false).await;
+        assert!(
+            ctx.contains(&"a".repeat(10_000)),
+            "10,000 characters arrive whole"
+        );
+        assert!(!ctx.contains("truncated at"));
+
+        std::fs::write(&readme, "a".repeat(10_001)).unwrap();
+        let ctx = build_workspace_context(dir.path(), false).await;
+        assert!(
+            ctx.contains("truncated at 10000 chars"),
+            "the marker names the ordinary ceiling: {ctx}"
+        );
+    }
+
+    /// Only the root `MEMORY.md` gets the memory ceiling: a rules file that happens to carry the
+    /// same name is an ordinary file.
+    #[tokio::test]
+    async fn a_nested_memory_rule_keeps_the_ordinary_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join(".claude").join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join(MEMORY_FILE), "a".repeat(10_001)).unwrap();
+
+        let ctx = build_workspace_context(dir.path(), true).await;
+        assert!(
+            ctx.contains("truncated at 10000 chars"),
+            "a nested MEMORY.md keeps the ordinary ceiling: {ctx}"
+        );
+    }
+
+    /// The nightly trigger is its own number, and it sits inside the band where the memory still
+    /// renders whole: exactly 10,000 characters do not ask, 10,001 do.
+    #[test]
+    fn the_tidy_trigger_is_its_own_number() {
+        assert!(!memory_tidy_due(&"a".repeat(10_000)));
+        assert!(memory_tidy_due(&"a".repeat(10_001)));
+        assert!(memory_tidy_due(&"a".repeat(15_000)));
+        assert!(
+            MEMORY_TIDY_TRIGGER_CHARS < MAX_MEMORY_FILE_CHARS,
+            "the trigger sits below the memory ceiling"
+        );
+        assert!(
+            memory_renders_whole(&"a".repeat(15_000)),
+            "the nudge arrives while the memory still renders whole"
+        );
     }
 }
