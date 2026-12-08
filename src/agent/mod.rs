@@ -2975,6 +2975,7 @@ mod tests {
             },
             step: 1,
             next: Vec::new(),
+            suppressed: false,
         };
         let launch = crate::Launch {
             role: crate::Role::Custom,
@@ -3474,6 +3475,7 @@ mod tests {
                 reply_to_custom: None,
                 urgent: false,
                 extract: None,
+                suppressed: false,
             };
             let _ = tx.send(job);
 
@@ -6429,6 +6431,8 @@ mod tests {
             "round_wait_ws",
             None,
             Some(session),
+            None,
+            false,
         )
         .await;
     }

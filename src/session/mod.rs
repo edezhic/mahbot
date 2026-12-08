@@ -2224,6 +2224,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(transient_purge)]
     async fn message_count_ttl_cleanup_and_delete_remove_counts_with_sessions() {
         crate::util::test::init_test_stores().await;
 
@@ -2310,7 +2311,11 @@ mod tests {
     /// A transient session with durable work of its own is never purged, however old its traffic: a
     /// wait suspended by a pause or a restart has no live agent, and the maintainer has no roster
     /// row — the round or the result it is waiting for is what keeps its session alive.
+    /// The three purge tests share one key: a purge scans the whole store, so one running while a
+    /// sibling is still writing the row that protects its session deletes it out from under the
+    /// sibling's assertion.
     #[tokio::test]
+    #[serial_test::serial(transient_purge)]
     async fn a_suspended_waits_transient_session_survives_the_ttl_purge() {
         crate::util::test::init_test_stores().await;
         let conn = &store().conn;
@@ -2367,6 +2372,8 @@ mod tests {
             "ttl_ws",
             None,
             Some(&with_result),
+            None,
+            false,
         )
         .await;
 
@@ -2399,6 +2406,7 @@ mod tests {
     /// A transient session whose agent is live is never purged, however old its traffic: a stage
     /// or the maintainer waiting for its analysis keeps the session the result is delivered into.
     #[tokio::test]
+    #[serial_test::serial(transient_purge)]
     async fn a_live_agents_transient_session_survives_the_ttl_purge() {
         crate::util::test::init_test_stores().await;
         let agent_id = format!("ticket_{}", unique_key());
@@ -2677,6 +2685,7 @@ mod tests {
                     current: crate::launch::Step::worker(),
                     step: 1,
                     next: Vec::new(),
+                    suppressed: false,
                 }),
             )
             .await

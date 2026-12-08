@@ -75,6 +75,12 @@ impl Argument {
 /// `send`, and its command-line twin, declare it (see [`crate::tools::chain`]).
 pub(crate) const FOR_ARG: &str = "for";
 
+/// `send`'s delivery switch — the COMMAND LINE's own, the one argument no agent's copy of this tool
+/// has. Delivery is on by default and the switch turns it off: the result then reaches no
+/// conversation, no notice and no failure, and the id the dispatch printed is the only way to read
+/// the answer ([`crate::cli::jobs`]).
+pub(crate) const DELIVER_ARG: &str = "deliver";
+
 /// What one addressee takes besides the shared `message`: which argument, the note describing
 /// what it holds for that addressee, and whether the addressee cannot do without it.
 ///
@@ -565,6 +571,7 @@ impl SendTool {
         addressee: Addressee,
         task: &str,
         extract: Option<&crate::extract::Extract>,
+        suppressed: bool,
     ) -> Result<Option<crate::launch::Chain>> {
         let Some(raw) = args.get(FOR_ARG).filter(|value| !value.is_null()) else {
             return Ok(None);
@@ -588,7 +595,7 @@ impl SendTool {
         // whole call, so no step runs.
         super::chain::precheck(&current, &next).await?;
         Ok(Some(crate::launch::Chain {
-            id: super::chain::id_of(task, &current, &next),
+            id: super::chain::id_of(task, &current, &next, suppressed),
             task: task.to_string(),
             user: crate::agent::tool_user_name(),
             channel: crate::agent::tool_channel(),
@@ -599,7 +606,33 @@ impl SendTool {
             current,
             step: 1,
             next,
+            suppressed,
         }))
+    }
+
+    /// Whether this call asks that its result be delivered nowhere. The switch is the command
+    /// line's own — no agent's copy of this tool declares it, so a tool call carrying one is
+    /// refused rather than silently obeyed — and it is refused outright for an address whose answer
+    /// IS the work, whichever value it carries: there, suppressing delivery would suppress the work
+    /// itself, so the flag has nothing to decide.
+    fn suppressed(args: &serde_json::Value, addressee: Addressee) -> Result<bool> {
+        let Some(deliver) = args.get(DELIVER_ARG).filter(|value| !value.is_null()) else {
+            return Ok(false);
+        };
+        if !Self::command_line() {
+            anyhow::bail!("usage: `{DELIVER_ARG}` is not an argument of this tool");
+        }
+        if !addressee.returns_an_answer() {
+            anyhow::bail!(
+                "usage: `--{DELIVER_ARG}` is not an argument of the `{}` address — for it the \
+                 message is the work itself, so nothing would run",
+                addressee.as_str()
+            );
+        }
+        let deliver = deliver
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("usage: `--{DELIVER_ARG}` takes true or false"))?;
+        Ok(!deliver)
     }
 
     /// The description of one optional argument: what it holds for every addressee that takes
@@ -765,10 +798,13 @@ impl Tool for SendTool {
         }
         // The schema, when the call asks for one: read and validated whole before anything runs.
         let extract = self.extract(&args, addressee)?;
+        // The command line's delivery switch, read before anything is dispatched: an address that
+        // cannot honour it is refused here, with nothing run.
+        let suppressed = Self::suppressed(&args, addressee)?;
         // A chain replaces the per-addressee acknowledgement: one acknowledgement for the whole
         // chain, and only the final answer comes back.
         if let Some(chain) = self
-            .chain(&args, ws, addressee, message, extract.as_ref())
+            .chain(&args, ws, addressee, message, extract.as_ref(), suppressed)
             .await?
         {
             return super::chain::start(chain, ws, Self::answered_for()).await;
@@ -817,6 +853,7 @@ impl Tool for SendTool {
                         self.caller_role,
                         &job_id,
                         extract.as_ref(),
+                        suppressed,
                     )
                     .await?
                 } else {
@@ -835,11 +872,15 @@ impl Tool for SendTool {
                 let folder = place
                     .as_ref()
                     .map_or_else(|| ws.path.clone(), |p| p.path.clone());
+                let folder = folder.trim_end_matches(std::path::MAIN_SEPARATOR);
                 Ok(crate::jobs::acknowledged(
                     format!(
-                        "Work handed to a worker in {}; its report arrives as a <worker-report> \
-                         message.",
-                        folder.trim_end_matches(std::path::MAIN_SEPARATOR)
+                        "Work handed to a worker in {folder}{}",
+                        crate::jobs::arrival(
+                            suppressed,
+                            "its answer",
+                            Some("its report arrives as a <worker-report> message"),
+                        )
                     ),
                     id.as_deref(),
                 ))
@@ -861,6 +902,7 @@ impl Tool for SendTool {
                     crate::launch::BusyFolder::Refuse,
                     extract.as_ref(),
                     Self::answered_for(),
+                    suppressed,
                 )
                 .await
             }
@@ -907,12 +949,14 @@ impl Tool for SendTool {
                     }),
                     extract.clone(),
                     Self::answered_for(),
+                    suppressed,
                 )
                 .await?;
                 Ok(crate::jobs::acknowledged(
                     format!(
-                        "Message delivered to the manager of workspace '{}'.",
-                        project.name
+                        "Message handed to the manager of workspace '{}'{}",
+                        project.name,
+                        crate::jobs::arrival(suppressed, "its answer", None)
                     ),
                     id.as_deref(),
                 ))
@@ -941,6 +985,7 @@ impl Tool for SendTool {
                     crate::launch::BusyFolder::Refuse,
                     extract.as_ref(),
                     Self::answered_for(),
+                    suppressed,
                 )
                 .await
             }
@@ -2074,7 +2119,7 @@ mod tests {
         );
         // The round's row is its work, not a receipt: it is settled when the work ends, so the next
         // boot cannot run the round a second time.
-        let (status, _) = crate::util::test::record_row(&round_id)
+        let (status, _, _) = crate::util::test::record_row(&round_id)
             .await
             .expect("the finished round's row stays as the record of its handover");
         assert_eq!(
@@ -2395,6 +2440,178 @@ mod tests {
             )
             .await
             .expect("reclaim the owner's own message");
+    }
+
+    /// The delivery switch is refused for the addresses whose message IS the work: suppressing such
+    /// a result would suppress the work itself, and no record could hold an answer never produced.
+    /// For an address that answers, the switch is accepted — it is the result that is suppressed,
+    /// never the dispatch (the acknowledgement it produces is
+    /// [`a_suppressed_command_line_handover_delivers_nothing_back`]'s subject).
+    #[tokio::test]
+    async fn the_delivery_switch_is_refused_where_the_message_is_the_work() {
+        let ws = crate::workspace::test_ws("/tmp/test_ws_send_deliver_refusal");
+        let send = SendTool::admin(Role::Assistant);
+
+        let err = dispatch_command_line(
+            &send,
+            &ws,
+            json!({ "message": "x", "addressee": "assistant", "deliver": false }),
+        )
+        .await
+        .expect_err("the owner's own assistant cannot be told to deliver nothing");
+        assert!(
+            err.to_string().contains(DELIVER_ARG) && err.to_string().contains("assistant"),
+            "the refusal names the switch and the address: {err}"
+        );
+
+        let err = dispatch_command_line(
+            &send,
+            &ws,
+            json!({
+                "message": "x",
+                "addressee": "guest",
+                "name": "cli_deliver_guest",
+                "deliver": false,
+            }),
+        )
+        .await
+        .expect_err("a guest handover is one-way already — its message is the work");
+        assert!(
+            err.to_string().contains(DELIVER_ARG) && err.to_string().contains("guest"),
+            "the refusal names the switch and the address: {err}"
+        );
+
+        // The switch is refused whichever value it carries: for these addresses it has nothing to
+        // decide, so `--deliver=true` is the same mistake as `--deliver=false`.
+        let err = dispatch_command_line(
+            &send,
+            &ws,
+            json!({ "message": "x", "addressee": "assistant", "deliver": true }),
+        )
+        .await
+        .expect_err("the switch does not apply to the owner's own assistant at all");
+        assert!(err.to_string().contains(DELIVER_ARG), "{err}");
+
+        assert!(
+            crate::agent::CURRENT_TOOL_COMMAND_LINE
+                .scope(true, async {
+                    SendTool::suppressed(&json!({ "deliver": false }), Addressee::Worker)
+                })
+                .await
+                .expect("a worker's answer can be suppressed"),
+            "the switch is honoured for an address whose answer is delivered"
+        );
+    }
+
+    /// An agent's tool call cannot ask for suppression: the switch is the command line's own, and an
+    /// agent's answer has no other address to go to — so a call carrying it is refused, not obeyed.
+    #[tokio::test]
+    async fn an_agents_call_cannot_ask_for_suppression() {
+        let ws = crate::workspace::test_ws("/tmp/test_ws_send_agent_deliver");
+
+        let err = dispatch(
+            &SendTool::admin(Role::Assistant),
+            &ws,
+            json!({ "message": "x", "addressee": "worker", "deliver": false }),
+        )
+        .await
+        .expect_err("an agent's call has no delivery switch");
+        assert!(
+            err.to_string().contains(DELIVER_ARG),
+            "the refusal names the switch: {err}"
+        );
+    }
+
+    /// A suppressed command-line handover still hands the work over — the role's conversation gets
+    /// the message — while its acknowledgement promises no arrival, nothing is routed back to the
+    /// owner's assistant where a delivering run's answer would have arrived, and the record keeps
+    /// the caller's choice for whoever reads the id the acknowledgement printed. (The record's
+    /// settlement is `jobs`' own subject: driving the role's turn here would need a provider and the
+    /// agent registry, and the settlement path is the one `complete_job_with_envelope`'s tests pin.)
+    #[tokio::test]
+    #[serial_test::serial(provider, channel_registry, drain, handover_records)]
+    async fn a_suppressed_command_line_handover_delivers_nothing_back() {
+        crate::util::test::init_management_test_stores().await;
+        crate::custom_role::create(
+            "cli_suppress_role",
+            "you do the work",
+            &[],
+            crate::custom_role::CustomRoleBehavior::Continuous,
+        )
+        .await
+        .unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        // The command line's own workspace: the admin's personal one, where a handover that names
+        // no folder runs.
+        let caller = crate::workspace::test_ws_named(
+            home.path().to_str().unwrap(),
+            &crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME),
+        );
+        let assistant = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        let mut assistant_spy = Spy::register(&assistant);
+        let role_agent = crate::address::AgentAddress::custom_role("cli_suppress_role", None).id();
+        let mut role_spy = Spy::register(&role_agent);
+        let pending_before: std::collections::HashSet<String> =
+            crate::jobs::list_pending_jobs(&crate::session::store().conn)
+                .await
+                .expect("list pending")
+                .into_iter()
+                .map(|row| row.id)
+                .collect();
+
+        let ack = dispatch_command_line(
+            &SendTool::admin(Role::Assistant),
+            &caller,
+            json!({
+                "message": "do it quietly",
+                "addressee": "role",
+                "name": "cli_suppress_role",
+                "deliver": false,
+            }),
+        )
+        .await
+        .expect("the command line reaches a custom role");
+        assert!(
+            ack.contains("nothing is delivered"),
+            "the acknowledgement must not promise an arrival: {ack}"
+        );
+
+        // The work itself still goes: suppression is about the answer, never the message.
+        let handed = role_spy.next_job().await;
+        assert_eq!(handed.content, "do it quietly");
+        assert!(
+            handed.suppressed,
+            "the envelope carries the caller's choice into the run"
+        );
+        // Nothing is delivered back to the owner's assistant, and the record the acknowledgement
+        // printed carries the choice, so a restart cannot deliver it either.
+        assistant_spy.assert_nothing_routed();
+        let id = ack_job_id(&ack).expect("the acknowledgement names its record");
+        let suppressed = crate::session::store()
+            .conn
+            .query_optional(
+                "SELECT suppressed FROM jobs WHERE id = ?1",
+                crate::db::params![id.as_str()],
+                |row| row.get::<i64>(0),
+            )
+            .await
+            .expect("read the record row")
+            .expect("a record stands under the printed id");
+        assert_eq!(suppressed, 1, "the record keeps the caller's choice");
+
+        // Leave the shared store as the harness found it: the deferred envelopes are deleted,
+        // scoped by the snapshot taken before the dispatch.
+        for row in crate::jobs::list_pending_jobs(&crate::session::store().conn)
+            .await
+            .expect("list pending")
+        {
+            if !pending_before.contains(&row.id) {
+                crate::jobs::delete_pending_job(&crate::session::store().conn, &row.id)
+                    .await
+                    .expect("delete the harness's own envelope");
+            }
+        }
     }
 
     /// A round that dies in flight reports its failure where its report would have gone: the
@@ -3432,6 +3649,7 @@ mod tests {
                 Addressee::Worker,
                 "draft it",
                 None,
+                false,
             )
             .await
             .expect("the chain is usable")
@@ -3458,6 +3676,7 @@ mod tests {
                 Addressee::Worker,
                 "draft it",
                 None,
+                false,
             )
             .await
             .expect("the chain is usable")

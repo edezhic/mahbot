@@ -24,6 +24,14 @@ The Engineer dispatches a `worker` synchronously: the call returns the report, a
 
 A message to a continuous role is handled one at a time, in the order sent, so a second never overtakes the first. A one-off send starts a fresh agent right away and runs in parallel. The command line's handover is written down before the caller is answered.
 
+## The job id
+
+Every command-line dispatch that prints `(job <id>)` keeps a record for 24 hours: the state the work reached and the answer it produced. Read it with `mahbot jobs status --id <id>`, which works whether or not the product is running; `mahbot jobs reference` is that command's own text. An id printed for a run of several steps names the run rather than one step of it, so polling it reports the most recent run. The one-way `guest` address prints no id, because nothing will answer it.
+
+## Delivering the result
+
+The command line delivers a result by default and takes `--deliver=false` to suppress it. Nothing is delivered then — no notice, no new turn in any conversation, no failure — and the answer is readable only by the job id. It is refused for `assistant` and `guest`, where the message is the work itself: suppressing delivery there would suppress the work. A run of several steps suppresses only its final answer; the steps still hand on to each other.
+
 ## Refusals
 
 - A paused workspace: ticket rounds and launches wait there until it is resumed. A discovery pass and a research run's analysts keep running in it, and an analysis round the frozen stage already dispatched finishes — its result waits for the resume.
@@ -33,6 +41,6 @@ A message to a continuous role is handled one at a time, in the order sent, so a
 
 ## Result
 
-An acknowledgement naming where the work went — `Work handed to a worker in <folder>; its report arrives as a <worker-report> message.`, `Worker branch '<branch>' is on it in <folder>; …`, `Message delivered to the manager of workspace '<name>'.`, `custom role '<name>' launched on branch <agent> in <workspace>`, or the guest's one-way notice. Only a synchronous send returns the work's own result.
+An acknowledgement naming where the work went — `Work handed to a worker in <folder>; its report arrives as a <worker-report> message.`, `Worker branch '<branch>' is on it in <folder>; …`, `Message handed to the manager of workspace '<name>'.`, `custom role '<name>' launched on branch <agent> in <workspace>`, or the guest's one-way notice. Only a synchronous send returns the work's own result.
 
-Every command-line acknowledgement ends with `(job <id>)` — the id names the dispatch row the handover wrote (the `jobs` row, with the roster that names the conversation its answer arrives in), readable through `mahbot debug --db board`. The one-way `guest` address prints no id, because nothing will answer it.
+Every command-line acknowledgement ends with `(job <id>)` — the id `mahbot jobs status` reads (see "The job id"). A dispatch that asked for no delivery says so where the others promise an arrival, and the one-way `guest` address prints no id at all, because nothing will answer it.

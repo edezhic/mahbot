@@ -58,6 +58,9 @@ pub(crate) async fn spawn_implement_rows(
             chain: args.chain,
             // An ordinary round's row carries the schema, so a restart still transforms the answer.
             extract: args.extract,
+            // A caller that asked for no delivery: durable on the row, so the resume delivers
+            // nothing either.
+            suppressed: record.suppressed,
             ..Default::default()
         },
     )
@@ -74,6 +77,9 @@ struct RoundCaller<'a> {
     channel: &'a str,
     chain: Option<&'a crate::launch::Chain>,
     extract: Option<&'a crate::extract::Extract>,
+    /// The caller asked that the round's result be delivered nowhere — durable on its row, so the
+    /// resume that runs the round delivers nothing either.
+    suppressed: bool,
 }
 
 /// The COMMAND LINE's handover of a worker round.
@@ -94,6 +100,7 @@ pub(crate) async fn hand_over_worker_round(
     caller_role: Role,
     job_id: &str,
     extract: Option<&crate::extract::Extract>,
+    suppressed: bool,
 ) -> anyhow::Result<Option<String>> {
     // Read the caller's identity synchronously BEFORE the spawn (task-local contract): the
     // job row must carry the command line's own user and channel.
@@ -110,6 +117,7 @@ pub(crate) async fn hand_over_worker_round(
             channel: &channel,
             chain: None,
             extract,
+            suppressed,
         },
     )
     .await
@@ -137,6 +145,8 @@ pub(crate) async fn hand_over_chain_round(
             chain: Some(chain),
             // A chain step's schema travels on the step itself, which the hand-off clones on.
             extract: None,
+            // Only the chain's final answer is ever suppressed; a step runs and hands on.
+            suppressed: false,
         },
     )
     .await
@@ -161,6 +171,7 @@ async fn hand_over_round(
             delivery_name: &delivery.name,
             exec_dir: place.map(|ws| ws.path.as_str()),
             custom_launch: None,
+            suppressed: caller.suppressed,
         }),
         // No agent session behind the caller: no caller session pin, and the row write is not a
         // caller's retry (nothing is running yet).
@@ -784,7 +795,7 @@ mod tests {
         resume_implement_round(job_id, &ws, None).await;
         crate::agent::message_router::unregister_agent(&target);
 
-        let (status, _) = crate::util::test::record_row(job_id)
+        let (status, _, _) = crate::util::test::record_row(job_id)
             .await
             .expect("the round's row stays as the record of its handover");
         assert_eq!(

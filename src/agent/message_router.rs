@@ -126,6 +126,11 @@ pub struct AgentJob {
     /// the manager leg, which has no launch, carries it here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<crate::extract::Extract>,
+    /// The caller asked that this work's result be delivered nowhere: no notice, no turn, no
+    /// failure. Only the command line's `send` sets it, and the answer stays readable by the id
+    /// the dispatch printed. `#[serde(default)]` keeps a persisted envelope deliverable.
+    #[serde(default)]
+    pub suppressed: bool,
 }
 
 /// The conversation that asked for a forwarded reply — the asking branch's launch and
@@ -336,6 +341,7 @@ fn user_message_job(
         reply_to_custom: None,
         urgent: false,
         extract: None,
+        suppressed: false,
     }
 }
 
@@ -511,13 +517,16 @@ fn agent_message_job(
         reply_to_custom: asker,
         urgent: false,
         extract,
+        suppressed: false,
     }
 }
 
 /// Route an assistant agent's message into the workspace Manager's session
 /// ([`MessageKind::AgentMessage`]). A custom role's `asker` carries the asking branch,
 /// answered through [`route_manager_reply_to_custom`]; a non-custom caller's answer
-/// auto-delivers via [`route_manager_notify`].
+/// auto-delivers via [`route_manager_notify`]. `suppressed` is the command line's delivery choice,
+/// carried onto the job so the answer it produces reaches no conversation.
+#[expect(clippy::too_many_arguments)] // one positional argument per fact
 pub(crate) async fn route_agent_message_to_manager(
     content: String,
     workspace_name: String,
@@ -526,8 +535,10 @@ pub(crate) async fn route_agent_message_to_manager(
     asker: Option<Asker>,
     extract: Option<crate::extract::Extract>,
     answered_for: AnsweredFor,
+    suppressed: bool,
 ) -> anyhow::Result<Option<String>> {
-    let job = agent_message_job(content, workspace_name, &user_name, asker, extract);
+    let mut job = agent_message_job(content, workspace_name, &user_name, asker, extract);
+    job.suppressed = suppressed;
     hand_over(job, target, "agent message", answered_for).await
 }
 
@@ -560,6 +571,7 @@ pub(crate) async fn route_guest_message(
         reply_to_custom: None,
         urgent: false,
         extract: None,
+        suppressed: false,
     };
     hand_over(job, target, "guest message", answered_for)
         .await
@@ -720,6 +732,15 @@ fn take_turn_batch(waiting: &mut std::collections::VecDeque<AgentJob>) -> Vec<Ag
         Some(at) => waiting.drain(..=at).collect(),
         None => waiting.drain(..1).collect(),
     }
+}
+
+/// Split a validated batch by its delivery choice: what this turn answers, and what waits for a
+/// turn of its own. One turn answers its whole batch with one answer, so a suppressed handover must
+/// never ride a turn that exists for another reason — a batch that mixes the two choices is
+/// answered in two turns. The turn's own choice is the last item's, the urgent message it exists
+/// for.
+fn split_by_delivery(queued: Vec<AgentJob>, turn: bool) -> (Vec<AgentJob>, Vec<AgentJob>) {
+    queued.into_iter().partition(|item| item.suppressed == turn)
 }
 
 // Hold the turn about to start for the urgent messages announced before it: their cut was
@@ -952,7 +973,16 @@ async fn consumer_loop(
         let Some(job) = validated.pop() else {
             continue;
         };
-        let queued = validated;
+        // One turn answers its whole batch with one answer, and a suppressed handover must never
+        // ride a turn that exists for another reason. So a batch that mixes the two delivery
+        // choices is answered in two turns: this one takes the items whose choice matches the
+        // turn's own (the last item's — the urgent message the turn exists for), and the others go
+        // back to the front of the queue, in order, for a turn of their own.
+        let (queued, deferred) = split_by_delivery(validated, job.suppressed);
+        for item in deferred.into_iter().rev() {
+            waiting.push_front(item);
+        }
+        let suppressed = job.suppressed;
 
         debug!(
             agent_id = %agent_id,
@@ -1171,44 +1201,53 @@ async fn consumer_loop(
             fail_turn_outcomes(&agent, &job, &queued, &reason).await;
             // A custom role's failure produces no answer: deliver the durable failure notice to
             // the admin's Assistant — never the emoji, never anything to the owner. A worker
-            // branch's failure goes into the asking conversation, guarded the same way.
-            if role == Role::Custom {
-                if !agent.cut_short() {
-                    let name = job
-                        .custom_role
-                        .as_ref()
-                        .map(|c| c.name.as_str())
-                        .unwrap_or_default();
-                    let identifier = job
-                        .custom_role
-                        .as_ref()
-                        .and_then(|c| c.identifier.as_deref());
-                    let asker = asker_of(&job).await;
-                    route_custom_role_message(
-                        crate::prompt::load_prompt("custom_role_failure.md").trim(),
-                        name,
-                        &job.workspace_name,
-                        identifier,
-                        asker.as_ref(),
+            // branch's failure goes into the asking conversation, guarded the same way. A caller
+            // that asked for no delivery is told nothing here either: its record carries the
+            // failure, and that is the whole of what it asked to receive.
+            if !suppressed {
+                if role == Role::Custom {
+                    if !agent.cut_short() {
+                        let name = job
+                            .custom_role
+                            .as_ref()
+                            .map(|c| c.name.as_str())
+                            .unwrap_or_default();
+                        let identifier = job
+                            .custom_role
+                            .as_ref()
+                            .and_then(|c| c.identifier.as_deref());
+                        let asker = asker_of(&job).await;
+                        route_custom_role_message(
+                            crate::prompt::load_prompt("custom_role_failure.md").trim(),
+                            name,
+                            &job.workspace_name,
+                            identifier,
+                            asker.as_ref(),
+                        )
+                        .await;
+                    }
+                } else if let Some(launch) = worker_branch_launch(&job) {
+                    if !agent.cut_short() {
+                        route_worker_branch_message(
+                            crate::prompt::load_prompt("worker_failure.md").trim(),
+                            launch,
+                            &ws.path,
+                        )
+                        .await;
+                    }
+                }
+                // The emoji only for a UserMessage job whose agent truly failed; internal kinds get
+                // no feedback. A deliberate stop — a cancel, a drain or a workspace pause — emits
+                // nothing.
+                else if job.kind == MessageKind::UserMessage && !agent.cut_short() {
+                    deliver_unregistered_user_response(
+                        AGENT_FAILURE_EMOJI,
+                        &job,
+                        &role,
+                        &file_roots,
                     )
                     .await;
                 }
-            } else if let Some(launch) = worker_branch_launch(&job) {
-                if !agent.cut_short() {
-                    route_worker_branch_message(
-                        crate::prompt::load_prompt("worker_failure.md").trim(),
-                        launch,
-                        &ws.path,
-                    )
-                    .await;
-                }
-            }
-            // The emoji only for a UserMessage job whose agent truly failed; internal kinds get
-            // no feedback. A deliberate stop — a cancel, a drain or a workspace pause — emits
-            // nothing.
-            else if job.kind == MessageKind::UserMessage && !agent.cut_short() {
-                deliver_unregistered_user_response(AGENT_FAILURE_EMOJI, &job, &role, &file_roots)
-                    .await;
             }
             confirm_pending_delivery(&job).await;
             confirm_turn_delivery(&queued).await;
@@ -1267,51 +1306,61 @@ async fn consumer_loop(
         // Manager: a durable `<manager-message>` into the admin's Assistant, or back into the
         // asking branch. Custom role: `<custom-role-message>`. Worker branch: `<worker-report>`
         // into the asking conversation. Other roles: broadcast to the user's channel bindings,
-        // with the unregistered-user fallback.
-        match role {
-            Role::Manager => match job.reply_to_custom.clone() {
-                Some(reply) => {
-                    route_manager_reply_to_custom(&response, &job.workspace_name, &reply).await;
-                }
-                None => route_manager_notify(&response, &job.workspace_name).await,
-            },
-            Role::Custom => {
-                let launch = job.custom_role.as_ref();
-                let name = launch.map_or("", |c| c.name.as_str());
-                let identifier = launch.and_then(|c| c.identifier.as_deref());
-                let asker = asker_of(&job).await;
-                if !response.is_empty() {
-                    route_custom_role_message(
-                        &response,
-                        name,
-                        &job.workspace_name,
-                        identifier,
-                        asker.as_ref(),
-                    )
-                    .await;
-                }
-            }
-            // A Worker job reaches the consumer loop only as a worker branch (a plain worker
-            // sub-agent is run by the dispatching tool, never routed), so the launch is always
-            // there — reporting its absence rather than dropping the report silently.
-            Role::Worker => {
-                if let Some(launch) = worker_branch_launch(&job) {
-                    if !response.is_empty() {
-                        route_worker_branch_message(&response, launch, &ws.path).await;
+        // with the unregistered-user fallback. A caller that asked for no delivery gets none: the
+        // answer is on its record, and nothing reaches any conversation.
+        if !suppressed {
+            match role {
+                Role::Manager => match job.reply_to_custom.clone() {
+                    Some(reply) => {
+                        route_manager_reply_to_custom(&response, &job.workspace_name, &reply).await;
                     }
-                } else {
-                    error!(
-                        agent_id = %agent_id,
-                        "Message router: worker job carries no worker-branch launch — report dropped",
-                    );
-                }
-            }
-            _ => {
-                if users.is_empty() {
-                    deliver_unregistered_user_response(&response, &job, &role, &file_roots).await;
-                } else {
-                    deliver_single_user_response(&response, &users[0], &job, &role, &file_roots)
+                    None => route_manager_notify(&response, &job.workspace_name).await,
+                },
+                Role::Custom => {
+                    let launch = job.custom_role.as_ref();
+                    let name = launch.map_or("", |c| c.name.as_str());
+                    let identifier = launch.and_then(|c| c.identifier.as_deref());
+                    let asker = asker_of(&job).await;
+                    if !response.is_empty() {
+                        route_custom_role_message(
+                            &response,
+                            name,
+                            &job.workspace_name,
+                            identifier,
+                            asker.as_ref(),
+                        )
                         .await;
+                    }
+                }
+                // A Worker job reaches the consumer loop only as a worker branch (a plain worker
+                // sub-agent is run by the dispatching tool, never routed), so the launch is always
+                // there — reporting its absence rather than dropping the report silently.
+                Role::Worker => {
+                    if let Some(launch) = worker_branch_launch(&job) {
+                        if !response.is_empty() {
+                            route_worker_branch_message(&response, launch, &ws.path).await;
+                        }
+                    } else {
+                        error!(
+                            agent_id = %agent_id,
+                            "Message router: worker job carries no worker-branch launch — report dropped",
+                        );
+                    }
+                }
+                _ => {
+                    if users.is_empty() {
+                        deliver_unregistered_user_response(&response, &job, &role, &file_roots)
+                            .await;
+                    } else {
+                        deliver_single_user_response(
+                            &response,
+                            &users[0],
+                            &job,
+                            &role,
+                            &file_roots,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -1430,9 +1479,10 @@ async fn confirm_turn_delivery(queued: &[AgentJob]) {
 }
 
 /// The command-line handovers a turn answered: its own job and those of the messages it carried. One
-/// turn answers them all at once, so each record is settled with the same outcome — never with the
-/// answer itself, which the conversation holds; a handover's id is the id of the row it names, and
-/// the guarded write is what decides whether that row is still there.
+/// turn answers them all at once, so each record is settled with the same outcome and the same
+/// answer — the bare text that turn produced, after extraction and before the envelope its
+/// recipient's conversation receives. A handover's id is the id of the row it names, and the guarded
+/// write is what decides whether that row is still there.
 fn turn_record_ids<'a>(job: &'a AgentJob, queued: &'a [AgentJob]) -> Vec<&'a str> {
     queued
         .iter()
@@ -1443,18 +1493,19 @@ fn turn_record_ids<'a>(job: &'a AgentJob, queued: &'a [AgentJob]) -> Vec<&'a str
 
 /// Complete the records of the handovers this turn answered with its one answer. An ordinary turn
 /// settles the records whose ids it printed; only a recovery retry — the one turn that knows just
-/// its own agent id — settles by the conversation as well.
+/// its own agent id — settles by the conversation as well, with the same answer it delivered.
 async fn finish_turn_outcomes(agent_id: &str, job: &AgentJob, queued: &[AgentJob], answer: &str) {
     let state = if answer.trim().is_empty() {
         Outcome::Empty
     } else {
         Outcome::Done
     };
+    let answer = (state == Outcome::Done).then_some(answer);
     if job.kind == MessageKind::RecoveryRetry {
-        crate::jobs::settle_conversation(agent_id, state, None).await;
+        crate::jobs::settle_conversation(agent_id, state, None, answer).await;
     }
     for id in turn_record_ids(job, queued) {
-        crate::jobs::settle_record(id, state, None).await;
+        crate::jobs::settle_record_answered(id, state, answer).await;
     }
 }
 
@@ -1473,7 +1524,7 @@ async fn fail_turn_outcomes(
         Outcome::Failed
     };
     if job.kind == MessageKind::RecoveryRetry {
-        crate::jobs::settle_conversation(&agent.agent_id, state, Some(reason)).await;
+        crate::jobs::settle_conversation(&agent.agent_id, state, Some(reason), None).await;
     }
     for id in turn_record_ids(job, queued) {
         crate::jobs::settle_record(id, state, Some(reason)).await;
@@ -1490,6 +1541,12 @@ async fn report_unrunnable_branch(job: &AgentJob) {
         // The chain's failure IS the delivery, and `chain::fail` drops every row of the chain —
         // this step's pending envelope included.
         crate::tools::chain::fail(chain, "the step's folder no longer exists").await;
+        return;
+    }
+    // A caller that asked for no delivery is told nothing: the row is reclaimed and the failure
+    // stays where it happened.
+    if job.suppressed {
+        confirm_pending_delivery(job).await;
         return;
     }
     let Some(launch) = job.custom_role.as_ref() else {
@@ -1640,6 +1697,7 @@ fn admin_assistant_job(
         reply_to_custom: None,
         urgent: false,
         extract: None,
+        suppressed: false,
     }
 }
 
@@ -1699,6 +1757,7 @@ fn branch_job(
         reply_to_custom: None,
         urgent: false,
         extract: None,
+        suppressed: false,
     }
 }
 
@@ -2185,6 +2244,39 @@ mod tests {
         assert_eq!(contents(&take_turn_batch(&mut waiting)), ["later"]);
     }
 
+    /// One turn answers its whole batch with one answer, so a suppressed handover never rides a
+    /// turn that exists for another reason: the batch is split by delivery choice, and the group
+    /// that does not match the turn's own waits for a turn of its own.
+    #[test]
+    fn a_batch_is_split_by_its_delivery_choice() {
+        let job = |content: &str, suppressed: bool| {
+            let mut job = make_job(Role::Assistant, "ws", "alice", "gui");
+            job.content = content.to_string();
+            job.suppressed = suppressed;
+            job
+        };
+        let contents = |batch: &[AgentJob]| -> Vec<String> {
+            batch.iter().map(|job| job.content.clone()).collect()
+        };
+
+        // A delivering turn does not answer a suppressed handover queued behind it.
+        let (answered, deferred) =
+            split_by_delivery(vec![job("quiet", true), job("loud", false)], false);
+        assert_eq!(contents(&answered), ["loud"]);
+        assert_eq!(
+            contents(&deferred),
+            ["quiet"],
+            "the suppressed handover gets its own turn, where nothing is delivered"
+        );
+
+        // And a suppressed turn answers only its own: a delivering handover queued with it is
+        // never silenced by it.
+        let (answered, deferred) =
+            split_by_delivery(vec![job("loud", false), job("quiet", true)], true);
+        assert_eq!(contents(&answered), ["quiet"]);
+        assert_eq!(contents(&deferred), ["loud"]);
+    }
+
     #[tokio::test]
     #[serial_test::serial(drain)] // the hold observes the process-global drain flag
     async fn a_pending_announcement_holds_the_turn_for_its_message() {
@@ -2362,6 +2454,7 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         }
     }
 
@@ -2455,7 +2548,7 @@ mod tests {
 
         finish_turn_outcomes(&target, &job, &batch, "the answer").await;
         for id in settled {
-            let (status, _) = crate::util::test::record_row(id)
+            let (status, _, _) = crate::util::test::record_row(id)
                 .await
                 .expect("the handover opened one");
             assert_eq!(status, crate::outcome::Outcome::Done.as_str(), "{id}");
@@ -2475,7 +2568,7 @@ mod tests {
         }
         finish_turn_outcomes(&target, &job, &batch, "  \n").await;
         for id in settled {
-            let (status, _) = crate::util::test::record_row(id)
+            let (status, _, _) = crate::util::test::record_row(id)
                 .await
                 .expect("the handover opened one");
             assert_eq!(
@@ -2508,7 +2601,7 @@ mod tests {
         );
         fail_turn_outcomes(&agent, &job, &batch, "the turn failed").await;
         for id in settled {
-            let (status, reason) = crate::util::test::record_row(id)
+            let (status, reason, _) = crate::util::test::record_row(id)
                 .await
                 .expect("the handover opened one");
             assert_eq!(status, crate::outcome::Outcome::Failed.as_str(), "{id}");
@@ -2520,6 +2613,37 @@ mod tests {
                 .is_none(),
             "an id with no record is untouched"
         );
+    }
+
+    /// A recovery retry knows only its own conversation, and the answer it delivered is what the
+    /// handover's record keeps: a caller polling an id that was answered after a restart reads the
+    /// same text it received, never "finished without an answer".
+    #[serial_test::serial(handover_records)]
+    #[tokio::test]
+    async fn a_recovered_turn_settles_its_handover_with_the_answer_it_delivered() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let mut job = make_job(Role::Assistant, "recovery_ws", "alice", "cli");
+        job.kind = MessageKind::RecoveryRetry;
+        let target = crate::jobs::envelope_target(&job);
+        crate::jobs::open_handover_record("recovered_turn_job", &job, &target)
+            .await
+            .expect("the handover's record row");
+
+        finish_turn_outcomes(&target, &job, &[], "the recovered answer").await;
+
+        let (status, _, answer) = crate::util::test::record_row("recovered_turn_job")
+            .await
+            .expect("the handover's record stands");
+        assert_eq!(status, crate::outcome::Outcome::Done.as_str());
+        assert_eq!(
+            answer.as_deref(),
+            Some("the recovered answer"),
+            "the record keeps the text the caller received"
+        );
+        crate::jobs::delete_round_rows(&crate::session::store().conn, "recovered_turn_job")
+            .await
+            .expect("clean up this test's record");
     }
 
     /// A delivered step's schema does not outlive it: the conversation stops carrying one, so a
@@ -2668,6 +2792,7 @@ mod tests {
             },
             step: 1,
             next: Vec::new(),
+            suppressed: false,
         };
         let admin =
             crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME.to_owned()).id();
@@ -2685,6 +2810,7 @@ mod tests {
             crate::launch::BusyFolder::Chain(&chain),
             None,
             AnsweredFor::Nobody,
+            false,
         )
         .await
         .expect("the step is dispatched");
@@ -2721,7 +2847,7 @@ mod tests {
                 .is_err(),
             "a stopped step delivers nothing — the caller is never told of a failure",
         );
-        let (status, reason) = crate::util::test::record_row(&chain.id)
+        let (status, reason, _) = crate::util::test::record_row(&chain.id)
             .await
             .expect("the chain's record stands");
         assert_eq!(
@@ -2774,6 +2900,7 @@ mod tests {
             current: crate::launch::Step::worker(),
             step: 1,
             next: Vec::new(),
+            suppressed: false,
         };
         let admin =
             crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME.to_owned()).id();
@@ -2818,7 +2945,7 @@ mod tests {
                 .is_err(),
             "a stopped step delivers nothing — the caller is never told of a failure",
         );
-        let (status, reason) = crate::util::test::record_row(&chain.id)
+        let (status, reason, _) = crate::util::test::record_row(&chain.id)
             .await
             .expect("the chain's record stands");
         assert_eq!(
@@ -2917,7 +3044,7 @@ mod tests {
             .expect("read the envelope")
             .is_some();
         assert!(kept, "the envelope stays for the resume");
-        let (status, _) = crate::util::test::record_row("frozen_before_turn_job")
+        let (status, _, _) = crate::util::test::record_row("frozen_before_turn_job")
             .await
             .expect("the record stands");
         assert_eq!(
@@ -3060,6 +3187,7 @@ mod tests {
             },
             step: 1,
             next: Vec::new(),
+            suppressed: false,
         };
         crate::jobs::open_chain_record(&chain)
             .await
@@ -3100,7 +3228,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(stopped, "the queued step's record goes");
-        let (status, reason) = crate::util::test::record_row(&chain.id)
+        let (status, reason, _) = crate::util::test::record_row(&chain.id)
             .await
             .expect("the chain's record stands");
         assert_eq!(
@@ -3287,6 +3415,7 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         };
 
         deliver_single_user_response(
@@ -3833,6 +3962,7 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         };
 
         deliver_unregistered_user_response(

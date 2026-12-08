@@ -587,6 +587,9 @@ pub(crate) struct SpawnRecord<'a> {
     /// the envelope addressed to the custom branch. The WHOLE launch travels: a resumed turn opens
     /// its branch from it, so the prompt and tool subset are as load-bearing as the branch address.
     pub custom_launch: Option<&'a crate::Launch>,
+    /// The caller asked that the round's result be delivered nowhere. Only a fresh dispatch carries
+    /// it — a resume reads it back off the row it resumes.
+    pub suppressed: bool,
 }
 
 /// The single outcome form of the durable sync cores: `Terminal` wraps a produced result,
@@ -760,6 +763,7 @@ impl SyncDurableCore {
                 delivery_name: &ws.name,
                 exec_dir: None,
                 custom_launch: custom.as_ref(),
+                suppressed: false,
             }),
             caller_agent_id: caller_agent_id.as_deref(),
             fail_on_checkpoint_error: caller_agent_id.is_some(),
@@ -950,6 +954,7 @@ impl SyncDurableCore {
                         delivery_name: &delivery.name,
                         exec_dir,
                         custom_launch: custom.as_ref(),
+                        suppressed: false,
                     }),
                     caller_agent_id: None,
                     fail_on_checkpoint_error: false,
@@ -1021,6 +1026,8 @@ impl SyncDurableCore {
                 &delivery.name,
                 custom,
                 None,
+                result.as_deref().ok(),
+                false,
             )
             .await,
         )
@@ -1166,6 +1173,8 @@ impl SyncDurableCore {
                     &delivery.name,
                     custom,
                     caller.target_agent_id.as_deref(),
+                    None,
+                    caller.suppressed,
                 )
                 .await;
                 // Last look before the route, mirroring `spawn_dispatch`: a cancel landing
@@ -1244,6 +1253,8 @@ impl SyncDurableCore {
             &delivery.name,
             custom,
             caller.target_agent_id.as_deref(),
+            result.as_deref().ok(),
+            caller.suppressed,
         )
         .await;
         // A cancel landed while this resume ran: its result is never delivered —
@@ -1355,6 +1366,7 @@ impl SyncDurableCore {
                         reply_to_custom: None,
                         urgent: false,
                         extract: None,
+                        suppressed: false,
                     }
                 }
             };

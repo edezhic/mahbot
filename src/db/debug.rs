@@ -415,7 +415,6 @@ fn query_family(read: Read<'_>, family_id: &str, sql: &str, root: &Path) -> Resu
 /// program name,
 /// `args[1]` `"debug"`). `home_override` replaces the `~/.mahbot` storage-root resolution (tests
 /// with temporary roots, and the snapshot-copy procedure).
-#[expect(clippy::too_many_lines)] // one linear per-store walk: route, read, per-store failure
 async fn run_debug_with_args(args: Vec<String>, home_override: Option<PathBuf>) -> Result<()> {
     let tail: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
     // Help at any verb position prints the same usage. An exact `--help`/`-h` element anywhere in
@@ -472,17 +471,7 @@ async fn run_debug_with_args(args: Vec<String>, home_override: Option<PathBuf>) 
     // Routing hinges on whether an instance is the single-process writer right now: if it holds the
     // lock the CLI must NOT open the live store directly, so it goes through the debug IPC endpoint
     // (scoped to this location); otherwise a direct read-only open is safe.
-    // `instance_lock_state_settled` re-checks over a short window so a self-update handoff (the
-    // lock momentarily free between release and re-acquire) never falls through to a concurrent
-    // direct open. The third state refuses — see the fail-closed rule.
-    let route_via_channel = match crate::util::lock::instance_lock_state_settled(&mahbot_home) {
-        InstanceLockState::Held => true,
-        InstanceLockState::Free => false,
-        InstanceLockState::Unknown(e) => bail!(
-            "{}. Re-run when no instance is running.",
-            crate::util::lock::lock_state_unknown(&mahbot_home, &e)
-        ),
-    };
+    let route_via_channel = route_via_channel(&mahbot_home)?;
 
     // One read budget for the whole command, never reset per store (see [`crate::db::read_limit`]).
     let budget = Budget::start();
@@ -570,6 +559,24 @@ async fn ipc_query_readonly(
     Ok(resp)
 }
 
+/// Whether the running instance holds the store, so a read must go through its diagnostic channel
+/// instead of opening the file: the one routing decision every read-only client makes.
+///
+/// `instance_lock_state_settled` re-checks over a short window so a self-update handoff (the lock
+/// momentarily free between release and re-acquire) never falls through to a concurrent direct
+/// open. The third state is the fail-closed rule: an unknown lock state refuses, and nothing is
+/// opened.
+fn route_via_channel(root: &Path) -> Result<bool> {
+    match crate::util::lock::instance_lock_state_settled(root) {
+        InstanceLockState::Held => Ok(true),
+        InstanceLockState::Free => Ok(false),
+        InstanceLockState::Unknown(e) => bail!(
+            "{}. Re-run when no instance is running.",
+            crate::util::lock::lock_state_unknown(root, &e)
+        ),
+    }
+}
+
 /// Query a live store through the instance's debug IPC endpoint (used when it holds the location
 /// and the
 /// CLI must not open the store directly). `physical` is the store name the endpoint keys on.
@@ -587,6 +594,49 @@ async fn query_over_ipc(read: Read<'_>, root: &Path, physical: &str, sql: &str) 
         render_pipe_table(&resp.columns, rows, resp.truncated)
     };
     write_stdout(&out)
+}
+
+/// Run one read-only query against the CORE store and hand back its rows as text — the running
+/// instance's diagnostic channel when it holds the store, a direct read-only open when nothing
+/// does. The fail-closed unknown lock state is an error: nothing is opened.
+///
+/// This is the same routing [`run_debug_with_args`] makes for `--db core`, exposed for the
+/// command-line front ends that read one record rather than a query result ([`crate::cli::jobs`]):
+/// they get the store's own view without a second reader and without opening a live store behind
+/// the instance's back. A cell arrives as [`crate::db::format_cell`] prints it, so a caller that
+/// asks for one row sees exactly what `mahbot debug` would have shown it — NULL as an empty cell,
+/// a model control token masked.
+///
+/// The read budget is checked cooperatively on both routes, and `ending` says whether a wedged read
+/// is also cut by the process-ending watchdog: a command that answers once arms it the way
+/// [`query_over_ipc`] does, while a caller that polls a record for as long as it exists must not be
+/// killed by the budget of one of its polls ([`Ending::Cooperative`]) — a single attempt is already
+/// bounded by [`crate::db::read_limit::Read::remaining`].
+pub(crate) async fn query_core(
+    root: &Path,
+    sql: &str,
+    budget: &Budget,
+    ending: Ending,
+) -> Result<Vec<Vec<String>>> {
+    validate_read_only(sql)?;
+    if route_via_channel(root)? {
+        let read = Read::over_channel("core", budget);
+        let _watchdog = (ending == Ending::Watchdog)
+            .then(|| read.arm())
+            .transpose()?;
+        let resp = ipc_query_readonly(read, root, "core", sql).await?;
+        Ok(resp
+            .rows
+            .iter()
+            .map(|row| row.iter().map(ipc::WireValue::format).collect())
+            .collect())
+    } else {
+        let path = turso_mod::store_db_path(root, "core");
+        let read = Read::direct("core", budget);
+        open_and_read(read, &path, ending, |read, io, db, path| {
+            rows_readonly(read, io, db, sql, path)
+        })
+    }
 }
 
 /// Schema dump through the instance's debug IPC endpoint. One watchdog for the whole walk — the
@@ -729,6 +779,18 @@ fn open_and_query_readonly(read: Read<'_>, file_path: &Path, sql: &str) -> Resul
     write_stdout(&output)
 }
 
+/// How a direct read ends a read that never yields. A query that answers once is ended by the read
+/// limit's process-ending half; a record poll must not be, because the poll is the whole of what
+/// the caller asked for and its own exit codes say nothing about a wedged statement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// The watchdog: past the limit the process ends, which is what makes a wedged statement
+    /// reportable at all.
+    Watchdog,
+    /// The budget's cooperative half only: checked before and after, never armed.
+    Cooperative,
+}
+
 /// Open a store read-only and run `runner` against it. Used by the query and
 /// schema-dump paths and by the `--family` snapshot route, so every direct read
 /// shares one open+limit stack. The watchdog is armed before the open and covers
@@ -746,8 +808,29 @@ fn open_and_run_readonly<T>(
         &Path,
     ) -> Result<T>,
 ) -> Result<T> {
+    open_and_read(read, file_path, Ending::Watchdog, runner)
+}
+
+/// [`open_and_run_readonly`] with the caller's choice of [`Ending`].
+fn open_and_read<T>(
+    read: Read<'_>,
+    file_path: &Path,
+    ending: Ending,
+    runner: impl FnOnce(
+        Read<'_>,
+        &std::sync::Arc<dyn turso::core::IO>,
+        &std::sync::Arc<turso::core::Database>,
+        &Path,
+    ) -> Result<T>,
+) -> Result<T> {
     guard_panics(|| {
-        let _watchdog = read.arm()?;
+        let _watchdog = match ending {
+            Ending::Watchdog => Some(read.arm()?),
+            Ending::Cooperative => {
+                read.check()?;
+                None
+            }
+        };
         let (io, db) = open_readonly(file_path, turso_mod::experimental_database_opts())?;
         let out = runner(read, &io, &db, file_path)?;
         // A read that came back past the limit is not an answer.
@@ -780,11 +863,26 @@ fn execute_query_readonly(
     sql: &str,
     db_path: &Path,
 ) -> Result<String> {
+    let (columns, rows, has_more) = table_readonly(read, io, conn, sql, db_path)?;
+    Ok(render_pipe_table(&columns, rows, has_more))
+}
+
+/// One statement's answer from an opened store: its column names, its rows as [`format_core_row`]
+/// prints them, and whether the row cap cut the set. The one place a read-only statement is
+/// prepared, stepped and capped, so the pipe table [`execute_query_readonly`] renders and the bare
+/// rows [`rows_readonly`] returns can never disagree about what the store said.
+fn table_readonly(
+    read: Read<'_>,
+    io: &std::sync::Arc<dyn turso::core::IO>,
+    conn: &std::sync::Arc<turso::core::Connection>,
+    sql: &str,
+    db_path: &Path,
+) -> Result<(Vec<String>, Vec<Vec<String>>, bool)> {
     let mut stmt = prepare_readonly(conn, sql, db_path)?;
 
     let col_count = stmt.num_columns();
     if col_count == 0 {
-        return Ok(String::new());
+        return Ok((Vec::new(), Vec::new(), false));
     }
 
     let column_names: Vec<String> = (0..col_count)
@@ -794,7 +892,20 @@ fn execute_query_readonly(
         format_core_row(row, col_count)
     })?;
 
-    Ok(render_pipe_table(&column_names, rows, has_more))
+    Ok((column_names, rows, has_more))
+}
+
+/// [`table_readonly`]'s rows alone, from a store opened read-only: what a caller that reads one
+/// record by id wants, with the column names and the truncation verdict left behind.
+fn rows_readonly(
+    read: Read<'_>,
+    io: &std::sync::Arc<dyn turso::core::IO>,
+    db: &std::sync::Arc<turso::core::Database>,
+    sql: &str,
+    db_path: &Path,
+) -> Result<Vec<Vec<String>>> {
+    let conn = connect_readonly(db, db_path)?;
+    Ok(table_readonly(read, io, &conn, sql, db_path)?.1)
 }
 
 /// SQL selecting a store's user tables: `type='table'`, with real DDL, and not

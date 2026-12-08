@@ -1314,6 +1314,7 @@ async fn notify_ticket(ctx: &TransitionCtx<'_, '_>) {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         },
         &agent_id,
         "ticket-notify",

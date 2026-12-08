@@ -27,7 +27,7 @@
 //! if it can still be pending on a database that has run a 0.10.x build. The
 //! two halves select different entries, and confusing them is how a column,
 //! table or default disappears from an installation that has not yet reached
-//! the newest release. The catalog holds twelve entries:
+//! the newest release. The catalog holds:
 //!
 //! - `24` / `26` — the core and logs baselines. They always stay: they are what
 //!   a fresh install is built from, and the upgrade half alone would retire
@@ -70,6 +70,8 @@
 //!   [`JOBS_TARGET_AGENT_INDEX`]), arriving with the same release.
 //! - `93` — the `mcp_servers` table, the MCP connection records (see [`MCP_SERVERS_TABLE`]),
 //!   arriving with the same release.
+//! - `94` — the answer a handover's record keeps and whether its result may be delivered (see
+//!   [`run_add_record_answer`]), arriving with the same release.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -96,7 +98,8 @@
 //! - `92` — the `jobs.target_agent_id` index a waiting stage's poll plans on; no shipped build
 //!   records it.
 //! - `93` — the `mcp_servers` table; no shipped build records it.
-//! - Next id: `94`.
+//! - `94` — a record's stored answer and its delivery choice; no shipped build records it.
+//! - Next id: `95`.
 //!
 //! Retired, and never to be reused:
 //!
@@ -367,7 +370,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     round_profile  TEXT,
     reason         TEXT,
     chain_steps    INTEGER,
-    target_agent_id TEXT
+    target_agent_id TEXT,
+    answer         TEXT,
+    suppressed     INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS agents (
     job_id     TEXT REFERENCES jobs(id) ON DELETE CASCADE,
@@ -798,11 +803,10 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
-/// Sixteen entries, split by the module header's rule: the fresh-install half is
-/// `24` and `26`; the upgrade half is `79`–`85` and `87`–`93` — the entries that can still be
-/// pending on a store that has run a 0.10.x build. `69` and `86` are retired (see the module
-/// header) and are never reused. The header also carries the id → release record and the retired
-/// ids.
+/// Split by the module header's rule: the fresh-install half is `24` and `26`; the upgrade half is
+/// `79`–`85` and `87`–`94` — the entries that can still be pending on a store that has run a 0.10.x
+/// build. `69` and `86` are retired (see the module header) and are never reused. The header also
+/// carries the id → release record and the retired ids.
 ///
 /// - `24` builds the full core schema; on an existing store every statement is
 ///   `IF NOT EXISTS`, so it is a strict no-op.
@@ -834,6 +838,7 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 ///   by (see [`run_add_jobs_target_agent_id`]).
 /// - `92` indexes that column for the wait's poll (see [`JOBS_TARGET_AGENT_INDEX`]).
 /// - `93` creates `mcp_servers`, the MCP connection records (see [`MCP_SERVERS_TABLE`]).
+/// - `94` adds a record's stored answer and its delivery choice (see [`run_add_record_answer`]).
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -914,6 +919,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "93",
         target: TargetDb::Core,
         body: MigrationBody::Sql(MCP_SERVERS_TABLE),
+    },
+    Migration {
+        id: "94",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_record_answer),
     },
 ];
 
@@ -1059,6 +1069,25 @@ async fn run_add_chain_columns(conn: &Connection) -> anyhow::Result<()> {
 
 fn add_extract_columns(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(run_add_extract_columns(conn))
+}
+
+fn add_record_answer(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_add_record_answer(conn))
+}
+
+/// Entry `94`: the answer a handover's record keeps and whether its result may be delivered at all.
+///
+/// `answer` is the bare text the addressee's recipient would have received — after extraction,
+/// before any envelope — stored when the record settles so `mahbot jobs status` can read it back by
+/// the id the dispatch printed. This DELIBERATELY reverses an earlier decision to keep answers out
+/// of the record (see [`crate::jobs::settle_where`]): a script that started a job has no other
+/// addressable place to read its outcome, and reading the board store directly is what the product
+/// must never ask of one. `suppressed` records that the caller asked for no delivery at all, so no
+/// restart path can deliver a result the caller refused. The baseline (`24`) already declares both,
+/// so on a fresh install this body is an existence-probe no-op.
+async fn run_add_record_answer(conn: &Connection) -> anyhow::Result<()> {
+    add_column_if_missing(conn, "jobs", "answer", "TEXT").await?;
+    add_column_if_missing(conn, "jobs", "suppressed", "INTEGER NOT NULL DEFAULT 0").await
 }
 
 fn add_jobs_target_agent_id(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -1431,6 +1460,8 @@ mod tests {
                 "reason",
                 "chain_steps",
                 "target_agent_id",
+                "answer",
+                "suppressed",
             ],
         ),
         (
@@ -1838,7 +1869,8 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89", "91", "92", "93"
+                "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89", "91", "92", "93",
+                "94"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \

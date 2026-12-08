@@ -46,15 +46,28 @@ use crate::tools::delegation::Provenance;
 use crate::tools::send::{Addressee, Argument, FOR_ARG};
 use crate::util::UnwrapPoison as _;
 
-/// The chain's id, derived from the call itself: the task and every address it names. A re-issued
-/// call computes the same id, so while the chain it started is still in flight it resumes that
-/// chain instead of starting a second one.
+/// The marker a suppressed chain's identity carries, so a suppressed call and a delivering one are
+/// two different chains. Length-prefixed where it enters the hash, like every other field.
+const SUPPRESSED_MARKER: &[u8] = b"suppressed";
+
+/// The chain's id, derived from the call itself: the task and every address it names, plus the
+/// caller's delivery choice. A re-issued call computes the same id, so while the chain it started is
+/// still in flight it resumes that chain instead of starting a second one.
 #[must_use]
-pub(crate) fn id_of(task: &str, outer: &Step, next: &[Step]) -> String {
+pub(crate) fn id_of(task: &str, outer: &Step, next: &[Step], suppressed: bool) -> String {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
     let mut hasher = Sha256::new();
     hasher.update(task.as_bytes());
+    // Asking for no delivery makes this a different chain, so a suppressed call never re-arms the
+    // delivering one already in flight (and the other way round). It joins the identity only when
+    // it is on, so a delivering call produces exactly the identity it produced before — and it is
+    // length-prefixed like every other field, so no task text can end in bytes that stand in for
+    // it.
+    if suppressed {
+        hasher.update((SUPPRESSED_MARKER.len() as u64).to_le_bytes());
+        hasher.update(SUPPRESSED_MARKER);
+    }
     // A step's schema is part of what makes this chain this chain, and two schemas differing only
     // in key order or whitespace are the same one. It joins the identity only when a step carries
     // one, so a call without a schema produces exactly the identity it produced before.
@@ -372,9 +385,13 @@ pub(crate) async fn start(
         Some(true) => {
             return Ok(crate::jobs::acknowledged(
                 format!(
-                    "The chain of {} steps this call describes is already in flight; its final \
-                     answer will arrive as the last step's own message.",
-                    chain.total()
+                    "The chain of {} steps this call describes is already in flight{}",
+                    chain.total(),
+                    crate::jobs::arrival(
+                        chain.suppressed,
+                        "its final answer",
+                        Some("its final answer will arrive as the last step's own message")
+                    )
                 ),
                 id,
             ));
@@ -412,9 +429,13 @@ pub(crate) async fn start(
     }
     Ok(crate::jobs::acknowledged(
         format!(
-            "Chain of {} steps started; only the final answer will arrive, as the last step's own \
-             message.",
-            chain.total()
+            "Chain of {} steps started{}",
+            chain.total(),
+            crate::jobs::arrival(
+                chain.suppressed,
+                "its final answer",
+                Some("only the final answer will arrive, as the last step's own message")
+            )
         ),
         id,
     ))
@@ -517,6 +538,9 @@ pub(crate) async fn dispatch(
                 // outlive the step it describes.
                 None,
                 answered_for,
+                // Only the chain's FINAL answer is ever suppressed: a step hands on to the next
+                // one whatever the caller asked for.
+                false,
             )
             .await
             .map(|_| ())
@@ -538,6 +562,9 @@ pub(crate) async fn dispatch(
                 // The chain record owns the step's schema — see the worker-branch arm.
                 None,
                 answered_for,
+                // Only the chain's FINAL answer is ever suppressed: a step hands on to the next
+                // one whatever the caller asked for.
+                false,
             )
             .await
             .map(|_| ())
@@ -557,9 +584,10 @@ pub(crate) async fn dispatch(
 }
 
 /// Hand one step's answer on: dispatch the next step, or deliver the final answer to the chain's
-/// caller. `conversation` is the session that produced the answer: the final answer IS that
-/// conversation's last assistant message, so the chain's record names it rather than storing the
-/// text a second time. An ended chain says what became of it — silence only for a deliberate stop.
+/// caller. `conversation` is the session that produced the answer: the chain's record keeps that
+/// answer (the bare text, before the envelope its recipient receives wraps it) and names the
+/// conversation beside it. An ended chain says what became of it — silence only for a deliberate
+/// stop.
 async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
     if stopped(chain) {
         // Stopped: nothing is delivered, and the group went with the stop.
@@ -578,7 +606,8 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
     let Some(next) = chain.next.first() else {
         forget(&chain.id);
         // The final answer is the chain's outcome and is final here, before the envelope the
-        // caller's conversation receives wraps it.
+        // caller's conversation receives wraps it — so the chain's record keeps it, and a caller
+        // that asked for no delivery gets nothing wrapped around it.
         if let Some(conversation) = conversation
             && let Err(e) = crate::jobs::attach_conversation(
                 &chain.id,
@@ -593,8 +622,10 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
                 "Failed to record the chain's answering conversation",
             );
         }
-        crate::jobs::settle_record(&chain.id, Outcome::Done, None).await;
-        deliver(chain, answer).await;
+        crate::jobs::settle_record_answered(&chain.id, Outcome::Done, Some(answer)).await;
+        if !chain.suppressed {
+            deliver(chain, answer).await;
+        }
         consume(chain).await;
         return;
     };
@@ -732,14 +763,17 @@ fn failure_message(position: &str, reason: &str) -> String {
 }
 
 /// End a chain with one step-numbered failure to its caller, in the envelope that step's own
-/// addressee uses today. A deliberate stop is the one ending that says nothing.
+/// addressee uses today. A deliberate stop is the one ending that says nothing, and so is a chain
+/// whose caller asked for no delivery: its record carries the failure, and nothing is sent.
 pub(crate) async fn fail(chain: &Chain, reason: &str) {
     if stopped(chain) {
         return;
     }
     crate::jobs::settle_record(&chain.id, Outcome::Failed, Some(reason)).await;
-    let message = failure_message(&format!("Step {} of {}", chain.step, chain.total()), reason);
-    deliver(chain, &message).await;
+    if !chain.suppressed {
+        let message = failure_message(&format!("Step {} of {}", chain.step, chain.total()), reason);
+        deliver(chain, &message).await;
+    }
     end_quietly(&chain.id).await;
 }
 
@@ -973,6 +1007,7 @@ mod tests {
             current,
             step,
             next,
+            suppressed: false,
         }
     }
 
@@ -1079,16 +1114,16 @@ mod tests {
         let outer = branch("one");
         let next = vec![role("editor")];
         assert_eq!(
-            id_of("draft it", &outer, &next),
-            id_of("draft it", &outer, &next)
+            id_of("draft it", &outer, &next, false),
+            id_of("draft it", &outer, &next, false)
         );
         assert_ne!(
-            id_of("draft it", &outer, &next),
-            id_of("edit it", &outer, &next)
+            id_of("draft it", &outer, &next, false),
+            id_of("edit it", &outer, &next, false)
         );
         assert_ne!(
-            id_of("draft it", &outer, &next),
-            id_of("draft it", &branch("two"), &next)
+            id_of("draft it", &outer, &next, false),
+            id_of("draft it", &branch("two"), &next, false)
         );
     }
 
@@ -1097,10 +1132,10 @@ mod tests {
     /// carries no schema keeps exactly the identity it had before the argument existed.
     #[test]
     fn a_steps_schema_is_part_of_the_chains_identity() {
-        let plain = id_of("draft it", &branch("one"), &[role("editor")]);
+        let plain = id_of("draft it", &branch("one"), &[role("editor")], false);
         assert_eq!(
             plain,
-            id_of("draft it", &branch("one"), &[role("editor")]),
+            id_of("draft it", &branch("one"), &[role("editor")], false),
             "two schema-less calls are one chain"
         );
         // Exactly the identity the call had before the argument existed, so a chain started by an
@@ -1117,21 +1152,22 @@ mod tests {
         let reordered =
             with_schema(r#"{ "properties": { "a": { "type": "string" } }, "type": "object" }"#);
         assert_ne!(
-            id_of("draft it", &first, &[role("editor")]),
+            id_of("draft it", &first, &[role("editor")], false),
             plain,
             "a schema changes the chain's identity"
         );
         assert_eq!(
-            id_of("draft it", &first, &[role("editor")]),
-            id_of("draft it", &reordered, &[role("editor")]),
+            id_of("draft it", &first, &[role("editor")], false),
+            id_of("draft it", &reordered, &[role("editor")], false),
             "key order and whitespace are not identity"
         );
         assert_ne!(
-            id_of("draft it", &first, &[role("editor")]),
+            id_of("draft it", &first, &[role("editor")], false),
             id_of(
                 "draft it",
                 &with_schema(r#"{"type":"string"}"#),
-                &[role("editor")]
+                &[role("editor")],
+                false
             ),
             "a different schema is a different chain"
         );
@@ -1141,9 +1177,39 @@ mod tests {
             ..role("editor")
         };
         assert_ne!(
-            id_of("draft it", &branch("one"), &[later]),
+            id_of("draft it", &branch("one"), &[later], false),
             plain,
             "a schema on a later step changes the identity as well"
+        );
+    }
+
+    /// Asking for no delivery makes a different chain, so a suppressed call never re-arms the
+    /// delivering one already in flight. A delivering call, though, keeps exactly the identity it
+    /// produced before the flag existed — a chain an older build started is still found by the same
+    /// call.
+    #[test]
+    fn suppression_is_part_of_a_chains_identity() {
+        assert_ne!(
+            id_of("draft it", &branch("one"), &[], false),
+            id_of("draft it", &branch("one"), &[], true),
+            "a suppressed call is a different chain from the delivering one"
+        );
+        assert_eq!(
+            id_of("draft it", &branch("one"), &[], false),
+            "0ea63eff27ff9614",
+            "the delivering identity is the one the call had before the switch existed"
+        );
+        // The marker is length-prefixed, so a task that ends in the marker's own bytes is not the
+        // same identity as the suppressed call for the task without them.
+        assert_ne!(
+            id_of(
+                "check whether the log line was suppressed",
+                &branch("one"),
+                &[],
+                false
+            ),
+            id_of("check whether the log line was ", &branch("one"), &[], true),
+            "no task text can stand in for the suppressed marker"
         );
     }
 
@@ -1211,6 +1277,7 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         };
         let mut value = serde_json::to_value(&job).expect("an envelope serializes");
         value["unknown"] = json!(1);
@@ -1403,6 +1470,7 @@ mod tests {
                 delivery_name: &ws.name,
                 exec_dir: None,
                 custom_launch: None,
+                suppressed: false,
             }),
             caller_agent_id: None,
             fail_on_checkpoint_error: false,
@@ -1765,6 +1833,7 @@ mod tests {
                 reply_to_custom: None,
                 urgent: false,
                 extract: None,
+                suppressed: false,
             };
             crate::agent::message_router::persist_pending(&job, record_id(&chain.id, 2))
                 .await
@@ -2036,6 +2105,7 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         };
         crate::agent::message_router::persist_pending(&job, record_id(&chain.id, 1))
             .await
@@ -2385,7 +2455,7 @@ mod tests {
         assert!(err.contains("hint:"), "{err}");
         assert!(err.contains("do not chain it"), "{err}");
         assert_eq!(
-            crate::jobs::chain_has_records(&id_of("draft it", &outer, &next), 1..=2).await,
+            crate::jobs::chain_has_records(&id_of("draft it", &outer, &next, false), 1..=2).await,
             Some(false),
             "nothing ran"
         );
@@ -2430,7 +2500,7 @@ mod tests {
     fn the_inherited_folder_is_no_part_of_the_chains_identity() {
         let outer = named(worker(), "/tmp/somewhere");
         let next = vec![worker()];
-        let id = id_of("draft it", &outer, &next);
+        let id = id_of("draft it", &outer, &next, false);
         let mut chain = chain(&id, "personal:admin", 1, 2, outer, next);
         chain.inherited = Some("/tmp/somewhere".to_string());
 
@@ -2440,7 +2510,7 @@ mod tests {
         assert_eq!(read.inherited, chain.inherited);
         assert_eq!(
             read.id,
-            id_of(&read.task, &read.current, &read.next),
+            id_of(&read.task, &read.current, &read.next, false),
             "the same chain asked twice is still the same chain"
         );
     }
@@ -2604,7 +2674,7 @@ mod tests {
             ack.contains(&format!("(job {})", chain.id)),
             "the acknowledgement names the chain's id: {ack}"
         );
-        let (status, _) = crate::util::test::record_row(&chain.id)
+        let (status, _, _) = crate::util::test::record_row(&chain.id)
             .await
             .expect("the chain's record stands");
         assert_eq!(status, crate::outcome::Outcome::Running.as_str());
@@ -2637,7 +2707,7 @@ mod tests {
             again.contains(&format!("(job {})", chain.id)),
             "a script re-issuing gets the same id back: {again}"
         );
-        let (status, _) = crate::util::test::record_row(&chain.id)
+        let (status, _, _) = crate::util::test::record_row(&chain.id)
             .await
             .expect("the chain's record stands");
         assert_eq!(
@@ -2710,7 +2780,7 @@ mod tests {
             .expect("the final answer is delivered")
             .expect("the final envelope");
         assert!(job.content.contains("the final answer"), "{}", job.content);
-        let (status, _) = crate::util::test::record_row(&chain.id)
+        let (status, _, _) = crate::util::test::record_row(&chain.id)
             .await
             .expect("the chain's record stands");
         assert_eq!(status, crate::outcome::Outcome::Done.as_str());
@@ -2754,7 +2824,7 @@ mod tests {
             .await
             .expect("the chain's record row");
         fail(&failing, "the folder is gone").await;
-        let (status, reason) = crate::util::test::record_row(&failing.id)
+        let (status, reason, _) = crate::util::test::record_row(&failing.id)
             .await
             .expect("the chain's record stands");
         assert_eq!(status, crate::outcome::Outcome::Failed.as_str());
@@ -2781,7 +2851,7 @@ mod tests {
             .await
             .expect("the chain's record row");
         stop(&stopped_chain.id).await.expect("the chain stops");
-        let (status, reason) = crate::util::test::record_row(&stopped_chain.id)
+        let (status, reason, _) = crate::util::test::record_row(&stopped_chain.id)
             .await
             .expect("the chain's record stands");
         assert_eq!(status, crate::outcome::Outcome::Stopped.as_str());
@@ -2827,7 +2897,7 @@ mod tests {
             crate::launch::is_paused(&refused),
             "the refusal is the typed pause: {refused}"
         );
-        let (status, reason) = crate::util::test::record_row(&chain.id)
+        let (status, reason, _) = crate::util::test::record_row(&chain.id)
             .await
             .expect("the chain's record stands");
         assert_eq!(

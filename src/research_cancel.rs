@@ -301,6 +301,7 @@ mod tests {
                         reply_to_custom: None,
                         urgent: false,
                         extract: None,
+                        suppressed: false,
                     },
                     id.to_string(),
                 )
@@ -546,6 +547,8 @@ mod tests {
             &ws.name,
             None,
             None,
+            None,
+            false,
         )
         .await;
         // The gate rolled the completion back: no pending row exists (no boot replay), and the jobs

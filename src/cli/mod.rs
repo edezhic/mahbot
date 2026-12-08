@@ -1,13 +1,15 @@
 //! Command-line frontends onto the RUNNING product.
 //!
 //! A family here is no second implementation: `mahbot config …`,
-//! `mahbot workspace …`, `mahbot send …` and the file families (`document`,
-//! `image`, `video`, `photocraft`, and `read`, whose answer lands in a folder of
-//! its own) carry the operation into the live instance, where the very tool an
-//! agent calls runs it — the same validation and limits, and the same immediate
-//! effect on the product (a `send` hands its message to an agent one-way). No
-//! store is opened or written here, so there is no second writer and no second
-//! copy of any rule.
+//! `mahbot workspace …`, `mahbot send …`, `mahbot mcp …` and the file families
+//! (`document`, `image`, `video`, `photocraft`, and `read`, whose answer lands in
+//! a folder of its own) carry the operation into the live instance, where the very
+//! tool an agent calls runs it — the same validation and limits, and the same
+//! immediate effect on the product (a `send` hands its message to an agent
+//! one-way). No store is opened or written here, so there is no second writer and
+//! no second copy of any rule. The words that read the product itself rather than
+//! run a tool — `debug`, `trace` and `jobs` — are entry points beside the families,
+//! dispatched before the instance lock so they answer with the product stopped.
 //!
 //! A producing family adds a destination — the COMMAND LINE's own operand, never
 //! a tool argument ([`FlagKind::Destination`]), on the operations that write into
@@ -27,6 +29,7 @@
 
 pub(crate) mod grammar;
 pub(crate) mod instance;
+pub mod jobs;
 pub mod trace;
 
 use std::fmt::Write as _;
@@ -66,8 +69,9 @@ Usage:
                          'mahbot workspace reference' lists every action and field
   mahbot send [flags]    Hand one message to an agent and finish — the answer
                          arrives later in your assistant's conversation, and the
-                         acknowledgement names the dispatch row its id reports on;
-                         nothing comes back from the one-way address
+                         acknowledgement prints the job id that 'mahbot jobs
+                         status --id <id>' reads; nothing comes back from the
+                         one-way address
   mahbot mcp <operation> [flags]
                          Add, connect and grant MCP servers — remote over HTTP or
                          local through bun or uvx — and inspect what they offer;
@@ -84,6 +88,10 @@ Usage:
                          session, no agent, no tools; the turns are sent in the order
                          given, and --extract asks for the answer as JSON matching a
                          schema
+  mahbot jobs status --id <id> [--wait] [--timeout <secs>]
+                         A dispatched job's state and answer, read by the id the
+                         dispatch printed; 'mahbot jobs reference' has the whole
+                         surface
   mahbot image gen [flags]
                          Produce a picture with the RUNNING product's picture tool
   mahbot video gen [flags]
@@ -246,8 +254,9 @@ pub(crate) struct Family {
     pub(crate) purpose: &'static str,
     /// What follows the family's word: an operation to run, or nothing at all.
     pub(crate) surface: Surface,
-    /// The family's own `reference` text, as an embedded asset path. `None` answers with the
-    /// product's settings reference, which is what every family but `mcp` wants.
+    /// The family's own `reference` text, as an embedded asset path. Only a family that publishes
+    /// one answers `mahbot <word> reference`: an operation list names it, and a standalone family
+    /// (no action to carry it) says so here.
     pub(crate) reference: Option<&'static str>,
 }
 
@@ -1108,16 +1117,21 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "send",
         tool: "send",
-        reference: None,
-        // The chain argument `for`, the schema argument `extract`, the id the acknowledgement names
-        // and the folder a chain step inherits are this build's own: a product built before them
-        // would run step one as the final one, drop the schema, deliver prose, answer without an id,
-        // or run an inheriting step in the caller's folder — so the frame carries a value of its own
-        // and an older instance refuses it as the environment's class instead.
-        protocol: crate::db::ipc::CALL_STORE_SEND_FOLDER,
+        // The one family whose own reference is a file rather than a `reference` operation: the
+        // surface has no action to name, so `mahbot send reference` is a lone word this frontend
+        // answers itself (see [`run`]).
+        reference: Some("reference/send.md"),
+        // The chain argument `for`, the schema argument `extract`, the id the acknowledgement names,
+        // the folder a chain step inherits and the delivery switch are this build's own: a product
+        // built before them would run step one as the final one, drop the schema, deliver prose,
+        // answer without an id, run an inheriting step in the caller's folder, or ignore a request
+        // for no delivery — so the frame carries a value of its own and an older instance refuses it
+        // as the environment's class instead.
+        protocol: crate::db::ipc::CALL_STORE_SEND_DELIVER,
         purpose: "Hand one message to an agent and finish — the answer arrives later in your \
-                  assistant's conversation, and the acknowledgement names the dispatch row its id \
-                  reports on; nothing comes back from the one-way 'guest' address",
+                  assistant's conversation, and the acknowledgement prints the job id that \
+                  'mahbot jobs status --id <id>' reads; nothing comes back from the one-way \
+                  'guest' address",
         surface: Surface::Standalone(&[
             Flag {
                 arg: "message",
@@ -1176,6 +1190,15 @@ pub(crate) const FAMILIES: &[Family] = &[
                           it cannot be produced the whole answer is forwarded unchanged. \
                           Available for 'worker', 'worker_branch', 'manager' and 'role' only; \
                           requires an explicit '--addressee'",
+            },
+            Flag {
+                arg: crate::tools::send::DELIVER_ARG,
+                kind: FlagKind::Present,
+                purpose: "Deliver the result to its addressee; on by default — write \
+                          '--deliver=false' to suppress it: nothing is delivered, no notice and no \
+                          failure, and the answer is readable only with 'mahbot jobs status --id \
+                          <id>'. Refused for 'assistant' and 'guest', where the message is the work \
+                          itself",
             },
         ]),
     },
@@ -2146,6 +2169,8 @@ pub enum EntryPoint {
     /// `mahbot ask` — one conversation, one answer, from the command line. Not a family: its
     /// operation is not a tool.
     Ask,
+    /// `mahbot jobs` — a dispatched job's state and answer, read from its record.
+    Jobs,
     /// One of the command-line families ([`FAMILIES`]).
     Family(Cli),
 }
@@ -2182,6 +2207,7 @@ pub fn entry_point(word: Option<&str>) -> Option<EntryPoint> {
         Some("audio") => EntryPoint::Audio,
         Some("chrome") => EntryPoint::Chrome,
         Some(crate::ask::OPERATION) => EntryPoint::Ask,
+        Some("jobs") => EntryPoint::Jobs,
         Some(word) => EntryPoint::Family(family(word)?),
     })
 }
@@ -2825,15 +2851,18 @@ fn family_help(family: &Family) -> String {
     out
 }
 
-/// Whether `family` has a `reference` operation — the text its help closes by naming.
+/// Whether `family` publishes a `reference` — the text its help closes by naming. An operation
+/// list names it; a standalone family has no action to carry it, so it says so on the family
+/// itself and the frontend answers a lone `reference` word (see [`run`]).
 fn publishes_reference(family: &Family) -> bool {
-    matches!(
-        family.surface,
-        Surface::Operations(operations)
-            if operations
-                .iter()
-                .any(|operation| operation.action == Some(REFERENCE))
-    )
+    family.reference.is_some()
+        || matches!(
+            family.surface,
+            Surface::Operations(operations)
+                if operations
+                    .iter()
+                    .any(|operation| operation.action == Some(REFERENCE))
+        )
 }
 
 /// A flag's purpose with the shared vocabulary filled in, from the rules themselves,
@@ -2992,7 +3021,7 @@ fn static_text(family: &Family, operation: &Operation) -> Option<StaticText> {
 
 /// What a static text is printed as: its own bytes without the one trailing line break, which
 /// [`crate::util::print_stdout`] puts back — so stdout carries the shipped text verbatim.
-fn printed_line(text: &str) -> &str {
+pub(crate) fn printed_line(text: &str) -> &str {
     text.strip_suffix('\n').unwrap_or(text)
 }
 
@@ -3047,14 +3076,27 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
         // first token is already a flag: a bare `mahbot send` sends nothing and the
         // product refuses it as the missing message — a failed operation, since this
         // frontend never judges what the tool requires.
-        Surface::Standalone(flags) => match parse_flags(None, family.word, flags, args) {
-            Ok(Tail::Call(parsed)) => (parsed, flags),
-            Ok(Tail::Help) => {
-                crate::util::print_stdout(&family_help(family));
+        Surface::Standalone(flags) => {
+            // A lone `reference` is the family's own on-demand text, answered here the way `-h`
+            // is: a word that stands where a flag must, so it can never be a value and the flag
+            // syntax is unchanged. Only a family that ships one answers it.
+            if args.len() == 1
+                && args[0] == REFERENCE
+                && let Some(asset) = family.reference
+            {
+                let text = crate::prompt::load_prompt(asset);
+                crate::util::print_stdout(printed_line(&text));
                 return Exit::Ok.code();
             }
-            Err(reason) => return misuse(family.word, &reason),
-        },
+            match parse_flags(None, family.word, flags, args) {
+                Ok(Tail::Call(parsed)) => (parsed, flags),
+                Ok(Tail::Help) => {
+                    crate::util::print_stdout(&family_help(family));
+                    return Exit::Ok.code();
+                }
+                Err(reason) => return misuse(family.word, &reason),
+            }
+        }
     };
     let tool = family.tool;
 
@@ -3625,6 +3667,7 @@ mod tests {
             entry_point(Some("trace")),
             Some(EntryPoint::Trace)
         ));
+        assert!(matches!(entry_point(Some("jobs")), Some(EntryPoint::Jobs)));
         assert!(matches!(
             entry_point(Some("__grep-engine")),
             Some(EntryPoint::GrepEngine)
@@ -3657,6 +3700,7 @@ mod tests {
             "ask",
             "debug",
             "trace",
+            "jobs",
             "bench-openrouter",
         ] {
             let entry = format!("  mahbot {word} ");
@@ -4049,6 +4093,20 @@ mod tests {
                 "'mahbot {word} {action}' takes no flag: the text is the whole answer"
             );
         }
+        // A standalone family answers its own `reference` word from the same kind of asset, loaded
+        // by the key its `Family` names.
+        let send = family_of("send");
+        let asset = send
+            .reference
+            .expect("'mahbot send reference' ships a text");
+        let shipped =
+            std::fs::read_to_string(format!("{}/src/prompt/{asset}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap_or_else(|e| panic!("the shipped {asset}: {e}"));
+        assert_eq!(
+            printed_line(&crate::prompt::load_prompt(asset)),
+            printed_line(&shipped),
+            "'mahbot send reference' prints the shipped text, whole"
+        );
     }
 
     /// A tool that takes no action is named by its operations from its OWN name
@@ -4277,9 +4335,11 @@ mod tests {
 
     /// Every flag must be an argument the tool actually reads, and able to fill that
     /// argument's type — swept per OPERATION, so a flag is judged against its own
-    /// operation. The ONE exception is the destination ([`FlagKind::Destination`]),
-    /// the command line's own operand: the one flag not looked up among the tool's
-    /// arguments, carried by the operations whose own output flag is optional.
+    /// operation. Two flags are not looked up among the tool's arguments: the destination
+    /// ([`FlagKind::Destination`]), the command line's own operand, carried by the operations
+    /// whose own output flag is optional; and `send`'s delivery switch, which no agent's copy
+    /// of the tool declares — a tool call carrying one is refused — so it is deliberately
+    /// absent from the model schema these flags are judged against.
     #[test]
     fn flags_stay_tied_to_the_tools_own_arguments() {
         let mut file_fields = 0usize;
@@ -4287,7 +4347,9 @@ mod tests {
             let lines = command_lines(family);
             for line in &lines {
                 for flag in line.flags {
-                    if matches!(flag.kind, FlagKind::Destination) {
+                    if matches!(flag.kind, FlagKind::Destination)
+                        || (family.word == "send" && flag.arg == crate::tools::send::DELIVER_ARG)
+                    {
                         continue;
                     }
                     if command_line_only(family) {
@@ -4487,14 +4549,14 @@ mod tests {
         );
         let named: Vec<&str> = FAMILIES
             .iter()
-            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_SEND_FOLDER)
+            .filter(|cli| cli.protocol == crate::db::ipc::CALL_STORE_SEND_DELIVER)
             .map(|cli| cli.word)
             .collect();
         assert_eq!(
             named,
             vec!["send"],
             "the family whose surface gained the chain argument, the answer's schema, the id its \
-             acknowledgement names and the folder a chain step inherits"
+             acknowledgement names, the folder a chain step inherits and the delivery switch"
         );
         let changed: Vec<&str> = FAMILIES
             .iter()
@@ -5927,6 +5989,23 @@ mod tests {
                 family(&args[0]).unwrap_or_else(|| panic!("'{}' must be a family word", args[0]));
             let code = run(cli, &args[1..]).await;
             assert_eq!(code, Exit::Usage.code(), "{invocation:?}");
+        }
+    }
+
+    /// A family that ships an on-demand reference answers a lone `reference` word here — no
+    /// instance, no storage root — and its exit classes are what a caller sees: help and the text
+    /// are the command's own, and a word it cannot take is the caller's misuse.
+    #[tokio::test]
+    async fn a_standalone_family_answers_its_reference_and_refuses_misuse() {
+        for tokens in [&["-h"][..], &[REFERENCE][..]] {
+            let args = tokens.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let send = family("send").expect("'send' is a family");
+            assert_eq!(run(send, &args).await, Exit::Ok.code(), "{tokens:?}");
+        }
+        for tokens in [&["--bogus"][..], &[REFERENCE, "extra"][..]] {
+            let args = tokens.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let send = family("send").expect("'send' is a family");
+            assert_eq!(run(send, &args).await, Exit::Usage.code(), "{tokens:?}");
         }
     }
 

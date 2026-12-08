@@ -1,1 +1,1 @@
-Hand one message to exactly one addressee and let it run as its own agent. It answers with where the work went; a synchronous send also returns the work's own result.
+Hand one message to exactly one addressee and let it run as its own agent. It answers with where the work went; a synchronous send also returns the work's own result. A `mahbot send` on the command line prints the job id its acknowledgement names, and `mahbot jobs status --id <id>` reads that job's state and answer.

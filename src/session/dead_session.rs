@@ -483,6 +483,21 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
     // the user's original message).  No boilerplate message is injected, and
     // no emoji error feedback is sent on retry failures — the emoji fires
     // only once on the original failure.
+    //
+    // A handover the caller asked to have delivered nowhere keeps that choice across the retry, so
+    // no restart path delivers what the caller refused. A read fault proves nothing about that
+    // choice: the retry waits rather than risk delivering.
+    let suppressed = match crate::jobs::suppressed_for_conversation(agent_id).await {
+        Ok(suppressed) => suppressed,
+        Err(e) => {
+            tracing::warn!(
+                agent_id = %agent_id,
+                error = %e,
+                "Dead session recovery: could not read the handover's delivery choice — retrying later"
+            );
+            return true;
+        }
+    };
     tracing::info!(
         agent_id = %agent_id,
         role = %role.as_str(),
@@ -513,6 +528,7 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
         urgent: false,
         // A recovered turn transforms its answer exactly as the interrupted one would have.
         extract: ctx.extract.clone(),
+        suppressed,
     };
 
     crate::agent::message_router::route(agent_id, job);
@@ -747,6 +763,7 @@ mod tests {
             },
             step: 1,
             next: Vec::new(),
+            suppressed: false,
         };
         let ctx = SessionContext {
             channel: "gui".to_string(),
@@ -812,6 +829,7 @@ mod tests {
             },
             step: 1,
             next: Vec::new(),
+            suppressed: false,
         };
         let conversation = crate::address::AgentAddress::custom_role_run("oneoff_editor").id();
         let ctx = SessionContext {
@@ -904,6 +922,63 @@ mod tests {
         );
     }
 
+    /// A handover the caller asked to have delivered nowhere keeps that choice across dead-session
+    /// recovery: the retried turn delivers nothing either, so no restart path hands the caller a
+    /// result it refused.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn a_suppressed_handover_stays_suppressed_through_recovery() {
+        crate::util::test::init_management_test_stores().await;
+        let branch = crate::address::AgentAddress::worker_branch("quiet".to_owned()).id();
+        let folder = crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME);
+        let record = crate::agent::message_router::AgentJob {
+            content: "do it quietly".to_string(),
+            workspace_name: folder.clone(),
+            user_name: crate::users::ADMIN_USER_NAME.to_string(),
+            channel: "cli".to_string(),
+            kind: MessageKind::AgentMessage,
+            role: Role::Worker,
+            reply_target: None,
+            pending_job_id: None,
+            pause_notice_id: None,
+            originating_workspace: None,
+            custom_role: None,
+            reply_to_custom: None,
+            urgent: false,
+            extract: None,
+            suppressed: true,
+        };
+        crate::jobs::open_handover_record("quiet_handover", &record, &branch)
+            .await
+            .expect("the handover's record row");
+
+        let ctx = SessionContext {
+            channel: "cli".to_string(),
+            user_name: crate::users::ADMIN_USER_NAME.to_string(),
+            workspace_name: folder,
+            role: Role::Worker.as_str().to_string(),
+            custom_role: None,
+            custom_identifier: Some("quiet".to_string()),
+            reply_to: None,
+            chain: crate::launch::Stored::Ordinary,
+            extract: None,
+        };
+        let mut rx = crate::agent::message_router::register_agent(&branch);
+        assert!(
+            attempt_recovery(&branch, &ctx, Role::Worker).await,
+            "a worker branch is recoverable"
+        );
+        let job = rx.try_recv().expect("the retry job is routed");
+        assert!(
+            job.suppressed,
+            "the retry keeps the caller's delivery choice"
+        );
+        crate::agent::message_router::unregister_agent(&branch);
+        crate::jobs::delete_round_rows(&crate::session::store().conn, "quiet_handover")
+            .await
+            .expect("clean up this test's record");
+    }
+
     /// A role or worker-branch step survives a restart on its conversation ALONE: the boot replay
     /// reclaims its queued envelope as already appended, so `session_metadata.chain` is the only
     /// record left — and it is enough for the poller to resume the step WITH its chain.
@@ -934,6 +1009,7 @@ mod tests {
                 name: None,
                 extract: None,
             }],
+            suppressed: false,
         };
         // No `jobs` row and no queued envelope: the conversation is the step's whole record.
         crate::session::store()
@@ -1039,6 +1115,7 @@ mod tests {
             },
             step: 1,
             next: Vec::new(),
+            suppressed: false,
         };
         crate::session::store()
             .set_branch(&branch, None, Some("stopped"), None, Some(&chain), None)

@@ -604,6 +604,7 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         };
         crate::agent::message_router::persist_pending(&job, "stop_marker_pending".to_string())
             .await

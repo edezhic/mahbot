@@ -357,6 +357,7 @@ impl Operations for ProductOperations {
                 reply_to_custom: None,
                 urgent: false,
                 extract: None,
+                suppressed: false,
             },
             &role,
             &[],

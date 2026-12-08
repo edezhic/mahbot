@@ -202,16 +202,16 @@ pub(super) static GEN_FALLBACK: LazyLock<Profile> = LazyLock::new(|| {
 });
 
 /// The product's own answer surfaces: `mahbot chrome` emits exactly ONE line of
-/// JSON (the OutEnvelope), `mahbot audio transcribe` emits ONE line of transcript
-/// and every command-line family of the product answers in prose (their words come
-/// from the CLI registry, so a family added there cannot silently lose this
-/// profile) — a per-line cap would truncate the envelope mid-JSON into invalid
-/// JSON, or shred a transcript or a prose answer, and head/tail would cut either
-/// short. No cap of any kind for them; each answer is byte-bounded by the
-/// product's own limits.
+/// JSON (the OutEnvelope), `mahbot audio transcribe` emits ONE line of transcript,
+/// `mahbot jobs status` prints a record's answer whole, and every command-line
+/// family of the product answers in prose (their words come from the CLI registry,
+/// so a family added there cannot silently lose this profile) — a per-line cap would
+/// truncate the envelope mid-JSON into invalid JSON, or shred a transcript, a prose
+/// answer or a stored answer, and head/tail would cut either short. No cap of any
+/// kind for them; each answer is byte-bounded by the product's own limits.
 fn product_surface_profile() -> Profile {
     let families = crate::cli::family_words().collect::<Vec<_>>().join("|");
-    Profile::new(&format!(r"^mahbot\s+(?:chrome|audio|{families})\b"))
+    Profile::new(&format!(r"^mahbot\s+(?:chrome|audio|jobs|{families})\b"))
 }
 
 pub(super) static PROFILES: LazyLock<Vec<Profile>> = LazyLock::new(|| {

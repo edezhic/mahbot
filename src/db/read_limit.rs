@@ -6,10 +6,13 @@
 //! command — and the store file it opened — for as long as it runs. So the
 //! command carries its own answer for how long it may wait.
 //!
-//! The limit is the COMMAND's, not one statement's or one wait's: it starts when
+//! The limit is the COMMAND's, not one statement's: it starts when
 //! the command starts reading, and a spent budget fails the read it was spent on
-//! and every read after it instead of being reset per statement, per wait or per
-//! store. The smallest value is an immediate failure, never an unbounded read —
+//! and every read after it instead of being reset per statement or per
+//! store. The one command whose whole purpose is a sequence of independent
+//! reads — `mahbot jobs status --wait`, polling a record for as long as it
+//! exists — starts a fresh budget per poll, and each poll is still bounded by
+//! its own. The smallest value is an immediate failure, never an unbounded read —
 //! the engine's own "zero means no limit" applies to the engine's limit, not to
 //! this one, which the engine never sees.
 //!

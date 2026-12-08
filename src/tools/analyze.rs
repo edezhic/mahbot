@@ -3256,6 +3256,8 @@ mod tests {
             &caller.name,
             None,
             None,
+            None,
+            false,
         )
         .await;
         assert!(
@@ -3801,6 +3803,8 @@ mod tests {
             &caller.name,
             None,
             None,
+            None,
+            false,
         )
         .await;
 
@@ -4003,6 +4007,8 @@ mod tests {
                 &caller.name,
                 None,
                 None,
+                None,
+                false,
             )
             .await;
             let answer = run_as_caller(

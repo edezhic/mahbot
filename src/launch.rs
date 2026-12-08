@@ -124,6 +124,12 @@ pub struct Chain {
     /// The steps after it, in order. Empty means the current step is the last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<Step>,
+    /// The caller asked that only the FINAL answer be delivered nowhere — the steps still hand on
+    /// to each other, so one suppressed chain is one run of work whose outcome only its record
+    /// carries. It is part of the chain's identity ([`crate::tools::chain::id_of`]), so a
+    /// suppressed chain never re-arms a delivering one.
+    #[serde(default)]
+    pub suppressed: bool,
 }
 
 impl Chain {
@@ -241,6 +247,7 @@ fn launch_job(
         reply_to_custom: None,
         urgent: false,
         extract: None,
+        suppressed: false,
     }
 }
 
@@ -426,6 +433,7 @@ pub(crate) async fn custom_role(
     busy: BusyFolder<'_>,
     extract: Option<&crate::extract::Extract>,
     answered_for: crate::agent::message_router::AnsweredFor,
+    suppressed: bool,
 ) -> Result<String> {
     anyhow::ensure!(
         !message.trim().is_empty(),
@@ -473,12 +481,13 @@ pub(crate) async fn custom_role(
         chain: busy.chain().cloned().map(Box::new),
         extract: extract.cloned(),
     };
-    let id = hand_over_launch(launch, message, &workspace.name, answered_for).await?;
+    let id = hand_over_launch(launch, message, &workspace.name, answered_for, suppressed).await?;
 
     Ok(crate::jobs::acknowledged(
         format!(
-            "custom role '{name}' launched on branch {agent_id} in {}",
-            workspace.name
+            "custom role '{name}' launched on branch {agent_id} in {}{}",
+            workspace.name,
+            crate::jobs::arrival(suppressed, "its answer", None)
         ),
         id.as_deref(),
     ))
@@ -520,6 +529,7 @@ pub(crate) async fn worker_branch(
     busy: BusyFolder<'_>,
     extract: Option<&crate::extract::Extract>,
     answered_for: crate::agent::message_router::AnsweredFor,
+    suppressed: bool,
 ) -> Result<String> {
     anyhow::ensure!(
         !message.trim().is_empty(),
@@ -558,11 +568,16 @@ pub(crate) async fn worker_branch(
         extract: extract.cloned(),
     };
 
-    let id = hand_over_launch(launch, message, &workspace_name, answered_for).await?;
+    let id = hand_over_launch(launch, message, &workspace_name, answered_for, suppressed).await?;
 
     let folder = folder.path.trim_end_matches(std::path::MAIN_SEPARATOR);
     let ack = format!(
-        "Worker branch '{branch}' is on it in {folder}; its report arrives as a <worker-report> message."
+        "Worker branch '{branch}' is on it in {folder}{}",
+        crate::jobs::arrival(
+            suppressed,
+            "its answer",
+            Some("its report arrives as a <worker-report> message")
+        )
     );
     Ok(crate::jobs::acknowledged(ack, id.as_deref()))
 }
@@ -576,9 +591,11 @@ pub(crate) async fn hand_over_launch(
     message: &str,
     workspace_name: &str,
     answered_for: crate::agent::message_router::AnsweredFor,
+    suppressed: bool,
 ) -> Result<Option<String>> {
     let target = launch.agent_id.clone();
-    let job = launch_job(message.to_string(), workspace_name.to_string(), launch);
+    let mut job = launch_job(message.to_string(), workspace_name.to_string(), launch);
+    job.suppressed = suppressed;
     crate::agent::message_router::hand_over(job, &target, "launch", answered_for).await
 }
 

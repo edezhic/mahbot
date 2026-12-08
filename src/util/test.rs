@@ -1383,13 +1383,19 @@ pub(crate) async fn seed_session_row(
 /// The `status` and `reason` a dispatch row reads, as `mahbot debug --db board` prints them; `None`
 /// when no row stands under the id. The record of a command-line handover IS that row, so a test
 /// reads it here rather than through a surface of its own.
-pub(crate) async fn record_row(id: &str) -> Option<(String, Option<String>)> {
+pub(crate) async fn record_row(id: &str) -> Option<(String, Option<String>, Option<String>)> {
     crate::session::store()
         .conn
         .query_optional(
-            "SELECT status, reason FROM jobs WHERE id = ?1",
+            "SELECT status, reason, answer FROM jobs WHERE id = ?1",
             db::params![id],
-            |row| Ok::<_, anyhow::Error>((row.get::<String>(0)?, row.get::<Option<String>>(1)?)),
+            |row| {
+                Ok::<_, anyhow::Error>((
+                    row.get::<String>(0)?,
+                    row.get::<Option<String>>(1)?,
+                    row.get::<Option<String>>(2)?,
+                ))
+            },
         )
         .await
         .expect("read the record row")

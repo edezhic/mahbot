@@ -352,6 +352,9 @@ pub(crate) struct Dispatch<'a> {
     pub chain: Option<&'a crate::launch::Chain>,
     /// The schema the answer must come back as, re-run by a resume.
     pub extract: Option<&'a crate::extract::Extract>,
+    /// The caller asked that its result be delivered nowhere. Durable on the row so no restart
+    /// path can deliver what the caller refused (see [`AgentJob::suppressed`]).
+    pub suppressed: bool,
 }
 
 /// `jobs.ticket_id` for a spawn child — `Some` only for ticket phase jobs.
@@ -468,9 +471,9 @@ async fn insert_job_tx(
     tx.execute(
         "INSERT INTO jobs (id, kind, status, task, workspace_name, user_name, channel, role, \
          ticket_id, retry_count, created_at, updated_at, caller_agent_id, mode, exec_dir, \
-         custom_launch, chain, extract, target_agent_id) \
+         custom_launch, chain, extract, target_agent_id, suppressed) \
          VALUES (?1, ?2, 'launched', ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, ?10, ?11, ?12, ?13, ?14, \
-         ?15, ?16)",
+         ?15, ?16, ?17)",
         params![
             id,
             kind,
@@ -488,6 +491,7 @@ async fn insert_job_tx(
             chain_json,
             extract_json,
             dispatch.target,
+            i64::from(dispatch.suppressed),
         ],
     )
     .await
@@ -572,8 +576,8 @@ pub(crate) async fn open_handover_record(
     let tx = conn.begin_tx().await?;
     tx.execute(
         "INSERT INTO jobs (id, kind, status, task, workspace_name, user_name, channel, role, \
-         retry_count, extract, created_at, updated_at) \
-         VALUES (?1, ?2, 'launched', ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?9) \
+         retry_count, extract, suppressed, created_at, updated_at) \
+         VALUES (?1, ?2, 'launched', ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?10) \
          ON CONFLICT (id) DO NOTHING",
         params![
             id,
@@ -584,6 +588,7 @@ pub(crate) async fn open_handover_record(
             job.channel.as_str(),
             job.role.as_str(),
             extract_json,
+            i64::from(job.suppressed),
             now,
         ],
     )
@@ -609,8 +614,8 @@ pub(crate) async fn open_chain_record(chain: &crate::launch::Chain) -> Result<()
     let tx = crate::session::store().conn.begin_tx().await?;
     tx.execute(
         "INSERT INTO jobs (id, kind, status, task, workspace_name, user_name, channel, role, \
-         retry_count, chain_steps, created_at, updated_at) \
-         VALUES (?1, ?2, 'launched', ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?9) \
+         retry_count, chain_steps, suppressed, created_at, updated_at) \
+         VALUES (?1, ?2, 'launched', ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?10) \
          ON CONFLICT (id) DO NOTHING",
         params![
             chain.id.as_str(),
@@ -621,25 +626,36 @@ pub(crate) async fn open_chain_record(chain: &crate::launch::Chain) -> Result<()
             chain.channel.as_str(),
             Role::Assistant.as_str(),
             chain_steps,
+            i64::from(chain.suppressed),
             now.clone(),
         ],
     )
     .await
     .with_context(|| format!("failed to open the chain record {}", chain.id))?;
-    // The re-arm, in the same tx: the row may be the previous run's, settled with a reason and an
-    // older answer window.
+    // The re-arm, in the same tx: the row may be the previous run's, settled with a reason, an
+    // older answer window and the previous run's answer. A run in flight must never show the last
+    // one's answer, and its answering conversation's roster row must claim the work is running
+    // again — the run's own `attach_conversation` is `ON CONFLICT DO NOTHING` and would leave the
+    // finished row alone.
     tx.execute(
-        "UPDATE jobs SET status = ?2, reason = NULL, chain_steps = ?3, created_at = ?4, \
-         updated_at = ?4 WHERE id = ?1",
+        "UPDATE jobs SET status = ?2, reason = NULL, answer = NULL, chain_steps = ?3, \
+         suppressed = ?4, created_at = ?5, updated_at = ?5 WHERE id = ?1",
         params![
             chain.id.as_str(),
             Outcome::Running.as_str(),
             chain_steps,
+            i64::from(chain.suppressed),
             now
         ],
     )
     .await
     .with_context(|| format!("failed to re-arm the chain record {}", chain.id))?;
+    tx.execute(
+        "UPDATE agents SET status = 'launched' WHERE job_id = ?1 AND kind = 'turn'",
+        params![chain.id.as_str()],
+    )
+    .await
+    .with_context(|| format!("failed to re-arm the chain's roster row {}", chain.id))?;
     tx.commit().await?;
     Ok(())
 }
@@ -703,29 +719,90 @@ pub(crate) fn acknowledged(answer: String, id: Option<&str>) -> String {
     }
 }
 
-/// Settle a `launched` record: what became of the handover, and the reason when there is one. Only a
-/// `launched` row moves, so a later turn under the same id cannot overwrite a report already made.
-/// `selector` names the row — its id, or the conversation whose roster names it. Neither the answer
-/// nor its shape is stored: the answer is the conversation's last assistant message already.
-async fn settle_where(selector: &str, key: &str, state: Outcome, reason: Option<&str>) {
-    let result = crate::session::store()
-        .conn
-        .execute(
-            &format!(
-                "UPDATE jobs SET status = ?2, reason = ?3, updated_at = ?4 \
-                 WHERE {selector} AND status = 'launched' AND kind IN ({RECORD_KINDS_SQL})"
-            ),
-            params![key, state.as_str(), reason, db::now()],
-        )
-        .await;
-    if let Err(e) = result {
+/// The clause a handover's acknowledgement closes with: what becomes of its answer. `delivering` is
+/// the promise a delivering handover makes (`None` when the dispatch is its own arrival), and
+/// `answer` names it in the sentence — "its answer", or "its final answer" for a chain. A suppressed
+/// handover promises nothing and points at the record's id instead. One definition, so no
+/// acknowledgement can promise a delivery the caller refused.
+#[must_use]
+pub(crate) fn arrival(suppressed: bool, answer: &str, delivering: Option<&str>) -> String {
+    match (suppressed, delivering) {
+        (true, _) => format!("; nothing is delivered, and {answer} is readable by this job's id."),
+        (false, Some(delivering)) => format!("; {delivering}."),
+        (false, None) => ".".to_string(),
+    }
+}
+
+/// Settle a `launched` record: what became of the handover, the reason when there is one, and the
+/// answer it produced. Only a `launched` row moves, so a later turn under the same id cannot
+/// overwrite a report already made. `selector` names the row — its id, or the conversation whose
+/// roster names it.
+///
+/// The answer IS stored here, on purpose: a script that started a job has no other addressable
+/// place to read its outcome, and reading the board store directly is what the product must never
+/// ask of one (the reversal is recorded in entry `94` of the migration catalog, where the column
+/// arrived). What is stored is the bare text the recipient would have received — after extraction,
+/// before any envelope — never the conversation's own payload, which carries the model's private
+/// reasoning and a replay frame.
+///
+/// The roster row that names the answering conversation is settled in the same transaction, so a
+/// finished turn can never be left claiming the work is still running.
+async fn settle_where(
+    selector: &str,
+    key: &str,
+    state: Outcome,
+    reason: Option<&str>,
+    answer: Option<&str>,
+) {
+    let conn = &crate::session::store().conn;
+    let tx = match conn.begin_tx().await {
+        Ok(tx) => tx,
+        Err(e) => return warn!(key, error = %e, "Failed to settle a handover's record"),
+    };
+    let settled = async {
+        let moved = tx
+            .execute(
+                &format!(
+                    "UPDATE jobs SET status = ?2, reason = ?3, answer = ?4, updated_at = ?5 \
+                     WHERE {selector} AND status = 'launched' AND kind IN ({RECORD_KINDS_SQL})"
+                ),
+                params![key, state.as_str(), reason, answer, db::now()],
+            )
+            .await?;
+        // Only a row that moved has a roster row to settle: an ordinary turn's id names no record,
+        // and a settled record never moves twice.
+        if moved > 0 {
+            tx.execute(
+                &format!(
+                    "UPDATE agents SET status = ?2 WHERE kind = 'turn' AND status = 'launched' \
+                     AND job_id IN (SELECT id FROM jobs WHERE {selector} \
+                     AND kind IN ({RECORD_KINDS_SQL}))"
+                ),
+                params![key, state.as_str()],
+            )
+            .await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(e) = settled {
+        return warn!(key, error = %e, "Failed to settle a handover's record");
+    }
+    if let Err(e) = tx.commit().await {
         warn!(key, error = %e, "Failed to settle a handover's record");
     }
 }
 
 /// Settle the record row a handover's id names.
 pub(crate) async fn settle_record(id: &str, state: Outcome, reason: Option<&str>) {
-    settle_where("id = ?1", id, state, reason).await;
+    settle_where("id = ?1", id, state, reason, None).await;
+}
+
+/// Settle a record with the answer it produced — the bare text the recipient would have received,
+/// after extraction and before any envelope wrapped around it. `None` is a record that finished
+/// with nothing to report.
+pub(crate) async fn settle_record_answered(id: &str, state: Outcome, answer: Option<&str>) {
+    settle_where("id = ?1", id, state, None, answer).await;
 }
 
 /// Settle the record whose conversation is `agent_id` — keyed by the conversation instead of the id.
@@ -736,13 +813,19 @@ pub(crate) async fn settle_record(id: &str, state: Outcome, reason: Option<&str>
 /// envelope is already gone can be settled this way: that is the handover whose message landed and
 /// whose answer is still coming. Every other turn shares its conversation with the handovers queued
 /// behind it, and settling by the conversation would end theirs before their message was answered.
-pub(crate) async fn settle_conversation(agent_id: &str, state: Outcome, reason: Option<&str>) {
+pub(crate) async fn settle_conversation(
+    agent_id: &str,
+    state: Outcome,
+    reason: Option<&str>,
+    answer: Option<&str>,
+) {
     settle_where(
         "id IN (SELECT job_id FROM agents WHERE agent_id = ?1) \
          AND id NOT IN (SELECT id FROM pending_jobs)",
         agent_id,
         state,
         reason,
+        answer,
     )
     .await;
 }
@@ -755,9 +838,39 @@ pub(crate) async fn settle_dropped(pending_job_id: Option<&str>, reason: &str) {
     }
 }
 
+/// Whether the handover whose answering conversation is `agent_id` asked that its result be
+/// delivered nowhere. Dead-session recovery re-runs a turn it knows only by its agent id, so this is
+/// how the caller's choice survives into the retry: no restart path may deliver what the caller
+/// refused.
+///
+/// The record is the newest one naming this conversation whose message has already landed (its
+/// durable envelope is gone) and which is still running — the same rule
+/// [`settle_conversation`] settles by, because a continuous role's conversation answers one handover
+/// after another and the handovers queued behind the dead turn are still waiting, not answering.
+/// `false` when no such record stands — an ordinary agent's turn is nobody's handover, and a turn
+/// that died outside one has nothing to attribute.
+pub(crate) async fn suppressed_for_conversation(agent_id: &str) -> Result<bool> {
+    let suppressed = crate::session::store()
+        .conn
+        .query_optional(
+            "SELECT suppressed FROM jobs WHERE id = (SELECT job_id FROM agents WHERE \
+             agent_id = ?1 AND kind = 'turn' AND job_id NOT IN (SELECT id FROM pending_jobs) \
+             ORDER BY rowid DESC LIMIT 1) AND status = 'launched'",
+            params![agent_id],
+            |row| row.get::<i64>(0),
+        )
+        .await
+        .context("read a record's delivery choice by its conversation")?;
+    Ok(suppressed.is_some_and(|suppressed| suppressed != 0))
+}
+
 /// The last assistant message of the conversations this record dispatched, created after the record
 /// was opened: the answer, as the conversation holds it. `None` when no conversation has answered
 /// yet, or when the answer is blank — a finished turn with nothing to report.
+///
+/// This is the boot recovery's COMPLETION PROBE only, never what a record stores: a session row
+/// holds the provider's own payload (private reasoning and a replay frame included), while a
+/// record keeps the bare text its recipient would have received ([`settle_where`]).
 async fn record_answer(id: &str, created_at: &str) -> Result<Option<String>> {
     let answer = crate::session::store()
         .conn
@@ -972,6 +1085,7 @@ pub(crate) async fn complete_job_with_envelope(
     job_id: &str,
     envelope: &AgentJob,
     recorded: Option<&str>,
+    answer: Option<&str>,
 ) -> Result<QueueOutcome> {
     let now = db::now();
     let tx = conn.begin_tx().await?;
@@ -988,31 +1102,46 @@ pub(crate) async fn complete_job_with_envelope(
         tx.rollback().await?;
         return Ok(QueueOutcome::RoundGone);
     }
-    tx.execute(
-        PENDING_JOB_INSERT_SQL,
-        pending_job_params(job_id, envelope, recorded, &now).context("serialize envelope")?,
-    )
-    .await
-    .with_context(|| format!("failed to persist envelope for job {job_id}"))?;
+    // A caller that asked for no delivery gets none: the result is never queued, so no restart can
+    // deliver it either. The record still settles with its answer below — suppressing delivery is
+    // not a failure, and never leaves the job running.
+    if !envelope.suppressed {
+        tx.execute(
+            PENDING_JOB_INSERT_SQL,
+            pending_job_params(job_id, envelope, recorded, &now).context("serialize envelope")?,
+        )
+        .await
+        .with_context(|| format!("failed to persist envelope for job {job_id}"))?;
+    }
     // The pending row is the durable record for an envelope kind, so the job row goes with it. A
     // record kind stays as the record of the handover: settled with the round's own verdict from
     // its roster row, so the id it printed and the roster never disagree — and removed later by
-    // [`purge_expired_records`]. The answer is never copied onto it: the conversation holds it, and
-    // a record of what happened is not a second copy. Only a round that failed or was stopped keeps
-    // its reason, which is what a record of a handover that produced no answer is for. A roster row
-    // still `launched` carries no verdict yet (a round that panicked before it could checkpoint
-    // one), so the fallback stands for it and the reason stays NULL.
+    // [`purge_expired_records`]. The answer is stored beside the verdict, because the id the
+    // dispatch printed is the only address a script has to read it by ([`settle_where`]). Only a
+    // round that failed or was stopped keeps its reason, which is what a record of a handover that
+    // produced no answer is for. A roster row still `launched` carries no verdict yet (a round that
+    // panicked before it could checkpoint one), so the fallback stands for it and the reason stays
+    // NULL.
     tx.execute(
         &format!(
             "UPDATE jobs SET status = COALESCE((SELECT status FROM agents WHERE job_id = ?1 \
              AND status <> 'launched' LIMIT 1), ?2), reason = (SELECT outcome FROM agents WHERE \
-             job_id = ?1 AND status IN ('failed', 'stopped') LIMIT 1), updated_at = ?3 \
+             job_id = ?1 AND status IN ('failed', 'stopped') LIMIT 1), answer = ?4, updated_at = ?3 \
              WHERE id = ?1 AND kind IN ({RECORD_KINDS_SQL})"
         ),
-        params![job_id, Outcome::Done.as_str(), now],
+        params![job_id, Outcome::Done.as_str(), now, answer],
     )
     .await
     .with_context(|| format!("failed to settle job {job_id}"))?;
+    // The roster row naming the answering conversation stops claiming the work is running: this
+    // path settles the record from the roster, so it owns that row too.
+    tx.execute(
+        "UPDATE agents SET status = (SELECT status FROM jobs WHERE id = ?1) \
+         WHERE job_id = ?1 AND kind = 'turn' AND status = 'launched'",
+        params![job_id],
+    )
+    .await
+    .with_context(|| format!("failed to settle the roster row of job {job_id}"))?;
     tx.execute(
         &format!("DELETE FROM jobs WHERE id = ?1 AND kind NOT IN ({RECORD_KINDS_SQL})"),
         params![job_id],
@@ -1041,8 +1170,9 @@ pub(crate) async fn complete_job_with_envelope(
 ///
 /// `custom` is the calling custom role's launch, written into the envelope so
 /// [`envelope_target`] resolves the custom branch; `target` is the dispatching session the round
-/// recorded, which decides the address the envelope is delivered to
-/// ([`delivery_target`]).
+/// recorded, which decides the address the envelope is delivered to ([`delivery_target`]); and
+/// `answer` is the round's bare answer, after extraction and before the envelope wraps it, stored on
+/// a record kind so the id the dispatch printed can be read back.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn complete_durable_job(
     job_id: &str,
@@ -1054,6 +1184,8 @@ pub(crate) async fn complete_durable_job(
     workspace_name: &str,
     custom: Option<crate::Launch>,
     target: Option<&str>,
+    answer: Option<&str>,
+    suppressed: bool,
 ) -> AgentJob {
     let mut envelope = AgentJob {
         content,
@@ -1070,13 +1202,21 @@ pub(crate) async fn complete_durable_job(
         reply_to_custom: None,
         urgent: false,
         extract: None,
+        suppressed,
     };
     // A round that ended first (its stage dropped it, or a cancel removed it) queues nothing, and
     // the result is dropped with it. A failed INSERT keeps the round's row, so the boot resume
     // delivers the envelope again — except for a session that waits for it: that row is the wait's
     // proof of work, so it is released here rather than left to hold the stage open forever.
     let address = delivery_target(&envelope, target);
-    match complete_job_with_envelope(&crate::session::store().conn, job_id, &envelope, target).await
+    match complete_job_with_envelope(
+        &crate::session::store().conn,
+        job_id,
+        &envelope,
+        target,
+        answer,
+    )
+    .await
     {
         Ok(QueueOutcome::Queued) => {}
         Ok(QueueOutcome::RoundGone) => {
@@ -1754,6 +1894,11 @@ pub(crate) fn delivery_target(envelope: &AgentJob, recorded: Option<&str>) -> St
 /// A waiting session that no longer exists — its stage ended and the session was swept — is
 /// dropped here, so the row never reaches a later run holding the same address.
 pub(crate) async fn deliver_result(envelope: AgentJob, recorded: Option<&str>) {
+    // The caller asked that its result be delivered nowhere: the record keeps the answer, and no
+    // notice, turn or failure is produced — and no queued row was written for one to ride on.
+    if envelope.suppressed {
+        return;
+    }
     let target = delivery_target(&envelope, recorded);
     if is_awaited_result(&envelope, &target) {
         // Nothing was queued (the round ended first, its cancel fired, or the write failed): the
@@ -1820,6 +1965,9 @@ pub(crate) struct JobCaller {
     /// result is delivered into that session instead of a role-derived address. `None` for a round
     /// nobody waits for.
     pub target_agent_id: Option<String>,
+    /// The caller asked that its result be delivered nowhere — read back so a resume delivers
+    /// nothing either.
+    pub suppressed: bool,
 }
 
 /// Discriminated resume preamble: a sync caller never mistakes a gone job for a
@@ -2067,8 +2215,8 @@ pub(crate) async fn retire_chain_session(agent_id: &str) -> Result<()> {
 /// Load the task + caller identity of a job from the `jobs` row alone.
 async fn job_caller(conn: &Connection, job_id: &str) -> Result<Option<JobCaller>> {
     conn.query_optional(
-        "SELECT task, role, user_name, channel, custom_launch, chain, extract, target_agent_id \
-         FROM jobs WHERE id = ?1",
+        "SELECT task, role, user_name, channel, custom_launch, chain, extract, target_agent_id, \
+         suppressed FROM jobs WHERE id = ?1",
         params![job_id],
         |r| {
             Ok::<_, anyhow::Error>(JobCaller {
@@ -2080,6 +2228,7 @@ async fn job_caller(conn: &Connection, job_id: &str) -> Result<Option<JobCaller>
                 chain: crate::launch::Stored::parse(r.get::<Option<String>>(5)?),
                 extract: crate::extract::Extract::from_stored(r.get::<Option<String>>(6)?),
                 target_agent_id: r.get::<Option<String>>(7)?,
+                suppressed: r.get::<Option<i64>>(8)?.unwrap_or_default() != 0,
             })
         },
     )
@@ -3208,6 +3357,7 @@ mod tests {
             },
             step: 1,
             next: Vec::new(),
+            suppressed: false,
         };
         let job = AgentJob {
             content: "draft it".to_string(),
@@ -3234,6 +3384,7 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         };
         let row = PendingJobRow {
             id: crate::launch::record_id(&chain.id, 1),
@@ -3301,6 +3452,7 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         };
         let id = "refused_handover";
         let created_at = db::now();
@@ -3318,7 +3470,7 @@ mod tests {
             .await
             .expect("the replay runs");
 
-        let (status, reason) = crate::util::test::record_row(id)
+        let (status, reason, _) = crate::util::test::record_row(id)
             .await
             .expect("the handover opened one");
         assert_eq!(status, Outcome::Failed.as_str());
@@ -3352,6 +3504,7 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         };
         let agent_id = envelope_target(&job);
         let id = "appended_handover";
@@ -3373,7 +3526,7 @@ mod tests {
             .await
             .expect("the replay runs");
 
-        let (status, _) = crate::util::test::record_row(id)
+        let (status, _, _) = crate::util::test::record_row(id)
             .await
             .expect("the handover opened one");
         assert_eq!(
@@ -3392,7 +3545,7 @@ mod tests {
         // record, never left launched over an answer that is already there.
         crate::util::test::seed_session_row(conn, &agent_id, "assistant", "done").await;
         settle_interrupted_records().await;
-        let (status, _) = crate::util::test::record_row(id)
+        let (status, _, _) = crate::util::test::record_row(id)
             .await
             .expect("the handover's record stands");
         assert_eq!(status, Outcome::Done.as_str());
@@ -3421,6 +3574,7 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         };
         let id = "dropped_handover";
         let envelope = serde_json::to_string(&job).expect("encode the envelope");
@@ -3441,7 +3595,7 @@ mod tests {
             1
         );
 
-        let (status, reason) = crate::util::test::record_row(id)
+        let (status, reason, _) = crate::util::test::record_row(id)
             .await
             .expect("the handover opened one");
         assert_eq!(status, Outcome::Failed.as_str());
@@ -3483,7 +3637,7 @@ mod tests {
             .await
             .expect("the replay runs");
 
-        let (status, reason) = crate::util::test::record_row(id)
+        let (status, reason, _) = crate::util::test::record_row(id)
             .await
             .expect("the handover opened one");
         assert_eq!(status, Outcome::Failed.as_str());
@@ -3801,6 +3955,84 @@ mod tests {
         delete_round_rows(conn, job_id)
             .await
             .expect("clean up this test's row");
+    }
+
+    /// A suppressed round's choice is durable: a restart resumes the job knowing its result is
+    /// delivered nowhere, so no replay path can deliver what the caller refused.
+    #[serial_test::serial(recover_from_restart)]
+    #[tokio::test]
+    async fn a_suppressed_round_survives_a_restart_as_suppressed() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let job_id = "suppressed_resume_round";
+        spawn_job(
+            conn,
+            job_id,
+            "draft it",
+            "suppressed_resume_ws",
+            crate::users::ADMIN_USER_NAME,
+            "cli",
+            crate::Role::Worker,
+            &[],
+            &SpawnChild::Implement,
+            Dispatch {
+                suppressed: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the round's row is written");
+
+        let (caller, _) = resume_job_preamble(conn, job_id, "test resume", "test resume")
+            .await
+            .expect("the round resumes from its row");
+        assert!(
+            caller.suppressed,
+            "the resumed round still knows nothing is to be delivered"
+        );
+        delete_round_rows(conn, job_id)
+            .await
+            .expect("clean up this test's row");
+    }
+
+    /// The delivery choice attributed to a conversation is the record whose message has already
+    /// landed, never the handovers queued behind it: a continuous conversation answers one handover
+    /// after another, and the ones still waiting in the outbox have not been answered yet.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn the_delivery_choice_belongs_to_the_handover_whose_message_landed() {
+        crate::util::test::init_management_test_stores().await;
+        let agent = "attribution_agent";
+        let mut delivered = handover_job("attribution_ws");
+        delivered.suppressed = true;
+        open_handover_record("attribution_delivered", &delivered, agent)
+            .await
+            .expect("the delivered handover's record");
+        // A second handover to the same conversation, still queued behind the first.
+        open_handover_record("attribution_queued", &handover_job("attribution_ws"), agent)
+            .await
+            .expect("the queued handover's record");
+        crate::session::store()
+            .conn
+            .execute(
+                "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+                 VALUES ('attribution_queued', ?1, '{}', ?2)",
+                params![agent, crate::db::now()],
+            )
+            .await
+            .expect("the queued handover's envelope");
+
+        assert!(
+            suppressed_for_conversation(agent)
+                .await
+                .expect("read the delivery choice"),
+            "the choice is the delivered handover's, not the one still queued behind it"
+        );
+        for id in ["attribution_delivered", "attribution_queued"] {
+            delete_round_rows(&crate::session::store().conn, id)
+                .await
+                .expect("clean up this test's records");
+        }
     }
 
     /// Insert a minimal ticket row so a [`SpawnChild::Phase`] job's `ticket_id` FK resolves.
@@ -4208,7 +4440,7 @@ mod tests {
 
             settle_record(id, state, reason).await;
 
-            let (status, stored) = crate::util::test::record_row(id)
+            let (status, stored, _) = crate::util::test::record_row(id)
                 .await
                 .expect("the record row stands");
             assert_eq!(status, expected, "{id}");
@@ -4237,7 +4469,7 @@ mod tests {
 
         settle_record("settle_guarded", Outcome::Failed, Some("the turn failed")).await;
         settle_record("settle_guarded", Outcome::Done, None).await;
-        let (status, reason) = crate::util::test::record_row("settle_guarded")
+        let (status, reason, _) = crate::util::test::record_row("settle_guarded")
             .await
             .expect("the record row stands");
         assert_eq!(
@@ -4261,7 +4493,7 @@ mod tests {
         .await
         .expect("the round's own row");
         settle_record("settle_analysis_round", Outcome::Done, None).await;
-        let (status, _) = crate::util::test::record_row("settle_analysis_round")
+        let (status, _, _) = crate::util::test::record_row("settle_analysis_round")
             .await
             .expect("the round's row stands");
         assert_eq!(
@@ -4321,7 +4553,21 @@ mod tests {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         }
+    }
+
+    /// The status of the roster row naming a record's answering conversation, when it has one.
+    async fn answering_roster_status(job_id: &str) -> Option<String> {
+        crate::session::store()
+            .conn
+            .query_optional(
+                "SELECT status FROM agents WHERE job_id = ?1 AND kind = 'turn'",
+                params![job_id],
+                |row| row.get::<String>(0),
+            )
+            .await
+            .expect("read the roster row")
     }
 
     /// A record is settled by the conversation it names, so an answer that arrives through dead
@@ -4335,8 +4581,8 @@ mod tests {
             .await
             .expect("the handover's record row");
 
-        settle_conversation("some_other_agent", Outcome::Done, None).await;
-        let (status, _) = crate::util::test::record_row("settle_by_conversation")
+        settle_conversation("some_other_agent", Outcome::Done, None, None).await;
+        let (status, _, _) = crate::util::test::record_row("settle_by_conversation")
             .await
             .expect("the record row stands");
         assert_eq!(
@@ -4345,8 +4591,8 @@ mod tests {
             "another conversation settles nothing"
         );
 
-        settle_conversation("recovered_agent", Outcome::Done, None).await;
-        let (status, _) = crate::util::test::record_row("settle_by_conversation")
+        settle_conversation("recovered_agent", Outcome::Done, None, None).await;
+        let (status, _, _) = crate::util::test::record_row("settle_by_conversation")
             .await
             .expect("the record row stands");
         assert_eq!(
@@ -4371,8 +4617,8 @@ mod tests {
             .await
             .expect("the handover's envelope");
 
-        settle_conversation("shared_conversation", Outcome::Done, None).await;
-        let (status, _) = crate::util::test::record_row("settle_queued_handover")
+        settle_conversation("shared_conversation", Outcome::Done, None, None).await;
+        let (status, _, _) = crate::util::test::record_row("settle_queued_handover")
             .await
             .expect("the record row stands");
         assert_eq!(
@@ -4390,8 +4636,8 @@ mod tests {
             )
             .await
             .expect("the envelope leaves with the message");
-        settle_conversation("shared_conversation", Outcome::Done, None).await;
-        let (status, _) = crate::util::test::record_row("settle_queued_handover")
+        settle_conversation("shared_conversation", Outcome::Done, None, None).await;
+        let (status, _, _) = crate::util::test::record_row("settle_queued_handover")
             .await
             .expect("the record row stands");
         assert_eq!(
@@ -4449,11 +4695,12 @@ mod tests {
             "failed_round_record",
             &handover_job("failed_round_ws"),
             None,
+            None,
         )
         .await
         .expect("the round completes");
 
-        let (status, reason) = crate::util::test::record_row("failed_round_record")
+        let (status, reason, _) = crate::util::test::record_row("failed_round_record")
             .await
             .expect("the record stands");
         assert_eq!(
@@ -4498,10 +4745,11 @@ mod tests {
             "panicked_round_record",
             &handover_job("failed_round_ws"),
             None,
+            None,
         )
         .await
         .expect("the round completes");
-        let (status, reason) = crate::util::test::record_row("panicked_round_record")
+        let (status, reason, _) = crate::util::test::record_row("panicked_round_record")
             .await
             .expect("the record stands");
         assert_eq!(
@@ -4515,12 +4763,12 @@ mod tests {
         );
     }
 
-    /// A settled record never stores the answer: the conversation holds it, and a record of what
-    /// happened is not a second copy. A round that failed or was stopped keeps its reason, which is
-    /// what a record of a handover that produced no answer is for.
+    /// A record keeps a reason only for the endings that have one: a done or empty round's record
+    /// states no reason, whatever text the round's own roster row carried. (The answer column is
+    /// [`a_settled_record_keeps_the_answer_its_id_names`]'s subject.)
     #[serial_test::serial(handover_records)]
     #[tokio::test]
-    async fn a_settled_record_keeps_an_answer_out_of_its_row_and_a_reason_in_it() {
+    async fn a_settled_record_keeps_a_reason_only_where_the_ending_has_one() {
         crate::util::test::init_management_test_stores().await;
         let conn = &crate::session::store().conn;
         for (id, ending, outcome) in [
@@ -4557,11 +4805,11 @@ mod tests {
             write_agent_outcome(conn, id, &format!("{id}_worker"), ending, Some(outcome))
                 .await
                 .expect("the round's own verdict");
-            complete_job_with_envelope(conn, id, &handover_job("settled_ws"), None)
+            complete_job_with_envelope(conn, id, &handover_job("settled_ws"), None, None)
                 .await
                 .expect("the round completes");
 
-            let (status, reason) = crate::util::test::record_row(id)
+            let (status, reason, _) = crate::util::test::record_row(id)
                 .await
                 .expect("the record stands");
             assert_eq!(status, ending.as_str(), "the record copies the verdict");
@@ -4574,8 +4822,120 @@ mod tests {
         }
     }
 
+    /// A settled record stores the answer its id names — the bare text a script reads by the id the
+    /// dispatch printed — and settles the roster row naming the answering conversation with it, so
+    /// a finished turn stops claiming the work is still running. A later ending moves neither: only
+    /// a `launched` row ever moves.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn a_settled_record_keeps_the_answer_its_id_names() {
+        crate::util::test::init_management_test_stores().await;
+        let job = handover_job("answer_ws");
+        open_handover_record("answered_record", &job, "answered_record_agent")
+            .await
+            .expect("the handover's record row");
+
+        settle_record_answered("answered_record", Outcome::Done, Some("the answer")).await;
+
+        let (status, _, answer) = crate::util::test::record_row("answered_record")
+            .await
+            .expect("the record row stands");
+        assert_eq!(status, Outcome::Done.as_str());
+        assert_eq!(
+            answer.as_deref(),
+            Some("the answer"),
+            "the record holds the answer its id names"
+        );
+        assert_eq!(
+            answering_roster_status("answered_record").await.as_deref(),
+            Some(Outcome::Done.as_str()),
+            "the answering conversation's roster row stops claiming the work is running"
+        );
+
+        // A second ending under the same id — a later turn — overwrites neither the answer nor the
+        // verdict the record already reports.
+        settle_record_answered("answered_record", Outcome::Failed, None).await;
+        let (status, _, answer) = crate::util::test::record_row("answered_record")
+            .await
+            .expect("the record row stands");
+        assert_eq!(status, Outcome::Done.as_str(), "a report made stands");
+        assert_eq!(answer.as_deref(), Some("the answer"));
+    }
+
+    /// A record that finished with nothing to report stores no answer: `done_no_answer` is a normal
+    /// ending, and an absent answer is never a reason.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn a_record_with_nothing_to_report_stores_no_answer() {
+        crate::util::test::init_management_test_stores().await;
+        let job = handover_job("empty_answer_ws");
+        open_handover_record("empty_answer_record", &job, "empty_answer_agent")
+            .await
+            .expect("the handover's record row");
+
+        settle_record_answered("empty_answer_record", Outcome::Empty, None).await;
+
+        let (status, _, answer) = crate::util::test::record_row("empty_answer_record")
+            .await
+            .expect("the record row stands");
+        assert_eq!(status, Outcome::Empty.as_str());
+        assert_eq!(answer, None, "nothing to report stores no answer");
+    }
+
+    /// A suppressed round queues nothing and still settles its record with its answer: asking for no
+    /// delivery is not a failure, and never leaves the job running. The delivering control shows the
+    /// queued row the suppression is the absence of.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn a_suppressed_round_queues_nothing_and_settles_with_its_answer() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        for (id, suppressed) in [("suppressed_round", true), ("delivered_round", false)] {
+            spawn_job(
+                conn,
+                id,
+                "draft it",
+                "suppressed_ws",
+                crate::users::ADMIN_USER_NAME,
+                "cli",
+                crate::Role::Worker,
+                &[],
+                &SpawnChild::Implement,
+                Dispatch::default(),
+            )
+            .await
+            .expect("the round's row");
+            let mut job = handover_job("suppressed_ws");
+            job.suppressed = suppressed;
+
+            complete_job_with_envelope(conn, id, &job, None, Some("the answer"))
+                .await
+                .expect("the round completes");
+
+            assert_eq!(
+                pending_row_exists(id).await,
+                !suppressed,
+                "{id}: a suppressed result is never queued for a delivery, a delivered one is"
+            );
+            let (status, _, answer) = crate::util::test::record_row(id)
+                .await
+                .expect("the record stands");
+            assert_eq!(
+                status,
+                Outcome::Done.as_str(),
+                "{id}: the job never stays running"
+            );
+            assert_eq!(
+                answer.as_deref(),
+                Some("the answer"),
+                "{id}: the id the dispatch printed still names the answer"
+            );
+        }
+    }
+
     /// A re-issued identical chain is a new run of the same chain: opening its record re-arms the
-    /// row it already has — launched again, with no reason and a fresh answer window.
+    /// row it already has — launched again, with no reason, none of the previous run's answer and a
+    /// fresh answer window — and its answering conversation's roster row is re-armed with it.
     #[tokio::test]
     #[serial_test::serial(handover_records)]
     async fn a_reissued_chain_re_arms_its_record() {
@@ -4590,9 +4950,24 @@ mod tests {
             current: crate::launch::Step::worker(),
             step: 1,
             next: Vec::new(),
+            suppressed: false,
         };
         open_chain_record(&chain).await.expect("the chain's row");
-        settle_record(&chain.id, Outcome::Failed, Some("the step failed")).await;
+        // The first run answered, and the conversation that answered is on its roster.
+        attach_conversation(&chain.id, "re_armed_agent", None)
+            .await
+            .expect("the conversation that answered");
+        settle_record_answered(&chain.id, Outcome::Done, Some("the answer")).await;
+        let (status, _, answer) = crate::util::test::record_row(&chain.id)
+            .await
+            .expect("the chain's record stands");
+        assert_eq!(status, Outcome::Done.as_str());
+        assert_eq!(answer.as_deref(), Some("the answer"));
+        assert_eq!(
+            answering_roster_status(&chain.id).await.as_deref(),
+            Some(Outcome::Done.as_str()),
+            "the first run's roster row is settled with its record"
+        );
         let opened = "2020-01-01T00:00:00+00:00";
         crate::session::store()
             .conn
@@ -4605,11 +4980,20 @@ mod tests {
 
         open_chain_record(&chain).await.expect("the re-issued row");
 
-        let (status, reason) = crate::util::test::record_row(&chain.id)
+        let (status, reason, answer) = crate::util::test::record_row(&chain.id)
             .await
             .expect("the chain's record stands");
         assert_eq!(status, Outcome::Running.as_str());
         assert_eq!(reason, None, "the previous run's reason is gone");
+        assert_eq!(
+            answer, None,
+            "a run in flight never shows the previous run's answer"
+        );
+        assert_eq!(
+            answering_roster_status(&chain.id).await.as_deref(),
+            Some(Outcome::Running.as_str()),
+            "the answering conversation's roster row claims the work is running again"
+        );
         let created = crate::session::store()
             .conn
             .query_optional(
@@ -4691,12 +5075,12 @@ mod tests {
 
         settle_interrupted_records().await;
 
-        let (gone, reason) = crate::util::test::record_row("sweep_gone")
+        let (gone, reason, _) = crate::util::test::record_row("sweep_gone")
             .await
             .expect("the record row stands");
         assert_eq!(gone, Outcome::Failed.as_str());
         assert_eq!(reason.as_deref(), Some(STOPPED_MID_FLIGHT));
-        let (chain_gone, _) = crate::util::test::record_row("sweep_chain_gone")
+        let (chain_gone, _, _) = crate::util::test::record_row("sweep_chain_gone")
             .await
             .expect("the chain's record row stands");
         assert_eq!(chain_gone, Outcome::Failed.as_str());
@@ -4706,7 +5090,7 @@ mod tests {
             ("sweep_unanswered", Outcome::Running),
             ("sweep_chain", Outcome::Running),
         ] {
-            let (status, _) = crate::util::test::record_row(id)
+            let (status, _, _) = crate::util::test::record_row(id)
                 .await
                 .expect("the record row stands");
             assert_eq!(status, expected.as_str(), "{id}");
@@ -4831,6 +5215,8 @@ mod tests {
             "deliver_result_ws",
             None,
             Some(awaited),
+            None,
+            false,
         )
         .await;
         let queued_target = envelope_target(&queued);
@@ -4860,6 +5246,8 @@ mod tests {
             "deliver_result_ws",
             None,
             Some(gone),
+            None,
+            false,
         )
         .await;
         deliver_result(orphaned, Some(gone)).await;
@@ -4881,6 +5269,8 @@ mod tests {
             "deliver_result_ws",
             None,
             Some(manager),
+            None,
+            false,
         )
         .await;
         deliver_result(routed, Some(manager)).await;
@@ -4926,6 +5316,8 @@ mod tests {
             "replay_ws",
             None,
             Some(kept),
+            None,
+            false,
         )
         .await;
         assert_eq!(
@@ -4946,6 +5338,8 @@ mod tests {
             "replay_ws",
             None,
             Some(gone),
+            None,
+            false,
         )
         .await;
 
@@ -4962,6 +5356,8 @@ mod tests {
             "replay_ws",
             None,
             Some(appended),
+            None,
+            false,
         )
         .await;
         // The conversation already holds the result: the row is reclaimed, never delivered twice.
@@ -5002,6 +5398,8 @@ mod tests {
             "deliver_result_ws",
             None,
             Some(awaited),
+            None,
+            false,
         )
         .await;
 
@@ -5116,6 +5514,8 @@ mod tests {
                 "end_stages_ws",
                 None,
                 Some(target),
+                None,
+                false,
             )
             .await;
         }

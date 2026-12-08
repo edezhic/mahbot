@@ -1494,6 +1494,7 @@ impl BoardStore {
                 reply_to_custom: None,
                 urgent: false,
                 extract: None,
+                suppressed: false,
             };
 
             if crate::agent::message_router::try_route(&agent_id, job) {

@@ -903,10 +903,10 @@ const PRODUCT_READ_ONLY: &[&[&str]] = &[
     &["__env-dump"],
 ];
 
-/// The two configuration families' print-only operations: a reference, the README, the
-/// effective settings read one or all at a time, the account and grant and custom-role
-/// listings, and the workspace profile read. Unix-only, so cmd.exe's verdict stays where
-/// it was.
+/// The `config` and `workspace` families' print-only operations — a reference, the README, the
+/// effective settings read one or all at a time, the account and grant and custom-role listings,
+/// and the workspace profile read — and the job record read. Unix-only, so cmd.exe's verdict stays
+/// where it was.
 const PRODUCT_READ_ONLY_UNIX: &[&[&str]] = &[
     &["config", "reference"],
     &["config", "about"],
@@ -922,6 +922,8 @@ const PRODUCT_READ_ONLY_UNIX: &[&[&str]] = &[
     &["workspace", "board"],
     &["workspace", "ticket"],
     &["workspace", "profile"],
+    &["jobs", "status"],
+    &["jobs", "reference"],
 ];
 
 /// The shell words after a segment's command word, quotes and substitutions kept — the
@@ -9182,6 +9184,11 @@ mod tests {
             ("mahbot workspace ticket --ticket-id w-1", true),
             ("mahbot workspace profile", true),
             ("mahbot workspace profile --workspace w-1", true),
+            ("mahbot jobs status --id abc", true),
+            ("mahbot jobs status --id abc --wait", true),
+            ("mahbot jobs reference", true),
+            ("mahbot jobs", false),
+            ("mahbot jobs bogus", false),
             ("mahbot config set chat_model x", false),
             ("mahbot config list_users", false),
             ("mahbot config", false),

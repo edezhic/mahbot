@@ -5381,6 +5381,32 @@ mod tests {
             result.contains(&prose),
             "config answer line must survive intact"
         );
+
+        // `mahbot jobs status` prints a record's answer whole — head/tail would cut it and the line
+        // cap would shred it, which is the one thing that command promises not to do. Kept under
+        // the tool budget so the answer itself (not the spill hint) is what the agent receives.
+        let answer = (1..=25)
+            .map(|line| {
+                if line == 13 {
+                    format!("line {line}: {}", "x".repeat(600))
+                } else {
+                    format!("line {line}: short")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(answer.len() < TOOL_OUTPUT_BUDGET_BYTES);
+        let result = process_shell_output(
+            "mahbot jobs status --id abcdefghij",
+            &answer,
+            "",
+            0,
+            Duration::from_secs_f64(1.0),
+        );
+        assert!(
+            result.contains(&answer),
+            "a job's stored answer must survive intact"
+        );
     }
 
     /// The reduced fallback still carries no credential-looking name: it is what the product's own

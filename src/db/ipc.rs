@@ -279,6 +279,15 @@ pub(crate) const CALL_STORE_ASK: &str = "cli15";
 /// class.
 pub(crate) const CALL_MCP: &str = "cli16";
 
+/// The value `send` carries since its surface gained the delivery switch: a product built before it
+/// would ignore the switch and deliver a result the caller asked to suppress, so the frame is
+/// refused as an unknown store — nothing ran, the environment's class, and the caller is told
+/// rather than quietly getting the delivery it refused. The cost is the whole family, not only a
+/// call that carries the switch: an older instance refuses every `send` from this build, which is
+/// the accepted price of never silently delivering what was suppressed (and a transient one, since
+/// the two builds meet only across a self-update).
+pub(crate) const CALL_STORE_SEND_DELIVER: &str = "cli17";
+
 /// Every protocol value this build serves — one per generation of the command line's surface,
 /// including the ones only a frontend one build behind still sends.
 pub(crate) const CALL_STORES: &[&str] = &[
@@ -296,6 +305,7 @@ pub(crate) const CALL_STORES: &[&str] = &[
     CALL_STORE_READ,
     CALL_STORE_ASK,
     CALL_MCP,
+    CALL_STORE_SEND_DELIVER,
 ];
 
 /// The store value a second launch's frame names: not a store, and nothing is queried — the frame

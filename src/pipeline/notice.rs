@@ -446,6 +446,7 @@ fn route(row: &Notice, paused_now: bool) {
             reply_to_custom: None,
             urgent: false,
             extract: None,
+            suppressed: false,
         },
     );
 }

@@ -1023,6 +1023,13 @@ fn main() -> Result<()> {
             std::process::exit(rt.block_on(mahbot::cli::run_ask(&command_line_args())));
         }
 
+        // A dispatched job's record, read whichever way the instance's lock allows — so it works
+        // while an instance holds the store, and with the product stopped.
+        EntryPoint::Jobs => {
+            let rt = command_line_runtime()?;
+            std::process::exit(rt.block_on(mahbot::cli::jobs::run(&command_line_args())));
+        }
+
         // `mahbot <family> …`, every family `mahbot::cli::FAMILIES` publishes: frontends onto
         // the product's own tools. The operations run IN the instance, and this process never
         // opens one of its stores.
