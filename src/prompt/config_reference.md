@@ -286,3 +286,11 @@ Nothing written before the product's own code runs can be captured — a loader 
 launch, a static initialiser — nor the instant an in-place update hands the process over. A normal
 short-lived command line (`mahbot help`, `mahbot debug`, a refused command) creates nothing; a
 frontend that panics or dies by signal still writes its record.
+
+## Other command lines
+
+`mahbot mcp …` is the MCP connection surface: add a remote URL or a local command, sign in, grant a
+connection to another account's assistant or a custom role, and inspect what a server offers. It has
+its own reference — `mahbot mcp reference`. The model-visible `mcp` tool is a four-action dispatcher
+(`describe`, `call`, `read_resource`, `get_prompt`); adding, removing, enabling, signing in and
+granting are command-line only, so the native tool array never changes shape when a connection does.

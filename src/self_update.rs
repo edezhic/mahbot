@@ -588,7 +588,7 @@ fn release_http_client() -> Result<&'static reqwest::Client> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            crate::util::http::install_ring_provider();
+            crate::util::http::install_crypto_provider();
             reqwest::Client::builder()
                 .user_agent(format!(
                     "{} (self-update check)",
@@ -1860,6 +1860,10 @@ async fn finalize_update_and_restart(spawn_path: &Path, cleanup_paths: Vec<PathB
     // destructors: stopped BEFORE the lock is released, so the replacement cannot adopt
     // a server this process is about to kill.
     crate::telegram_bot_api::stop_for_exit().await;
+
+    // The same for every local MCP server: this exit runs no destructors, so they are stopped
+    // here and their records cleared before the lock is released.
+    crate::mcp::supervisor::stop_for_update().await;
 
     release_instance_lock().await;
 

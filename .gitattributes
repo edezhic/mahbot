@@ -34,6 +34,11 @@
 # repository does not hold — the same rule as the prompt texts above.
 /README.md text eol=lf
 
+# The client metadata document is fetched verbatim from the `main` branch at
+# `https://mahbot.com/mcp-client.json` and its `client_id` is that exact address, so a
+# CRLF checkout would publish bytes the repository does not hold. LF is pinned.
+/mcp-client.json text eol=lf
+
 # The vendored audio shim commits its bindings (`vendor/alsa-sys-dlopen/src/generated.rs`)
 # instead of generating them, and they are compiled exactly as committed on every platform:
 # `regenerate.sh` reproduces them byte for byte from its two pinned inputs. A checkout that

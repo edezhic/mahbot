@@ -318,6 +318,21 @@ impl AccountTools {
         self.is_admin || holds(&self.granted, name)
     }
 
+    /// The MCP connections granted to the account, in stored order. The owner's Assistant reaches
+    /// every connection and holds no grant list, so its answer is empty and [`Self::holds_mcp`] is
+    /// the question to ask.
+    #[must_use]
+    pub(crate) fn mcp_connections(&self) -> Vec<String> {
+        crate::tools::grants::connections_of(&self.granted)
+    }
+
+    /// Whether the account holds the MCP dispatcher: the owner always does, a guest or custom role
+    /// only when at least one connection is granted.
+    #[must_use]
+    pub(crate) fn holds_mcp(&self) -> bool {
+        self.is_admin || !self.mcp_connections().is_empty()
+    }
+
     /// Whether the account reaches a script of that name in the admin's `shared` folder. The admin
     /// reaches every script; a guest reaches one its grant list names — except that a name of a
     /// [`GRANTED_BUILTINS`] tool, or a kind of one, means the built-in and never a script.
@@ -344,6 +359,17 @@ pub(crate) fn grants_nothing(grant: &str) -> bool {
 /// `analyze` is always the narrow quick-only one — and so is any other built-in tool name, because
 /// the list does not act on it.
 pub(crate) fn grant_refusal(name: &str) -> Option<String> {
+    if let Some(server) = crate::tools::grants::connection_of(name) {
+        return crate::tools::mcp::validate_name(server)
+            .err()
+            .map(|error| format!("'{name}' does not name an MCP connection — {error}"));
+    }
+    if name == crate::tools::McpTool::NAME {
+        return Some(
+            "'mcp' is the dispatcher itself — hint: grant a connection as 'mcp:<server>'"
+                .to_string(),
+        );
+    }
     if !is_tool_name(name) {
         return Some(format!(
             "'{name}' cannot be a tool name — hint: a tool's name is a file name without the \
@@ -1627,6 +1653,17 @@ mod tests {
                 "'{name}' must be refused as a name, got: {refusal}"
             );
         }
+    }
+
+    /// A connection is granted as `mcp:<server>`; the bare dispatcher is not a grant, and an empty
+    /// server is refused.
+    #[test]
+    fn a_grant_accepts_a_connection_and_refuses_the_bare_dispatcher() {
+        assert_eq!(grant_refusal("mcp:filesystem"), None);
+        let bare = grant_refusal("mcp").expect("the dispatcher itself is not a grant");
+        assert!(bare.contains("mcp:<server>"), "got: {bare}");
+        let empty = grant_refusal("mcp:").expect("an empty server is refused");
+        assert!(empty.contains("MCP connection"), "got: {empty}");
     }
 
     /// One grant notice: the guest it wakes and the tool it names — with the

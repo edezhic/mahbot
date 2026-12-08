@@ -2,12 +2,14 @@
 //! of the dispatch tools.
 //!
 //! One entry is `"tool"` (the tool with its narrowest kind), `"tool:kind1,kind2"` (the named kinds),
-//! or `"custom:<script>"` — one script from the admin's `shared` folder, which is also the only way
-//! a role holds the `custom` dispatcher. [`kinds_of`] is the single source of each dispatch tool's
-//! kind vocabulary — the same const arrays the tool enums expose ([`AnalyzeDepth::STRS`],
-//! [`Addressee::STRS`]) — so a kind can never be advertised by a tool it does not exist on. The
-//! catalog a role may be given is decided elsewhere ([`crate::Role::custom_role_tool_catalog`]);
-//! this module owns the grammar and the vocabulary only.
+//! `"custom:<script>"` — one script from the admin's `shared` folder, which is also the only way a
+//! role holds the `custom` dispatcher — or `"mcp:<server>"`, one MCP connection, which is the only
+//! way a guest or a custom role holds the `mcp` dispatcher. [`kinds_of`] is the single source of
+//! each dispatch tool's kind vocabulary — the same const arrays the tool enums expose
+//! ([`AnalyzeDepth::STRS`], [`Addressee::STRS`]) — so a kind can never be advertised by a tool it
+//! does not exist on. The catalog a role may be given is decided elsewhere
+//! ([`crate::Role::custom_role_tool_catalog`]); this module owns the grammar and the vocabulary
+//! only.
 
 use anyhow::Result;
 
@@ -18,6 +20,9 @@ use crate::tools::send::Addressee;
 /// The prefix that makes an entry name one custom script rather than a tool.
 const SCRIPT_PREFIX: &str = "custom:";
 
+/// The prefix that makes an entry name one MCP connection rather than a tool.
+const CONNECTION_PREFIX: &str = "mcp:";
+
 /// One stored entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Grant {
@@ -25,35 +30,47 @@ pub(crate) enum Grant {
     Tool { tool: String, kinds: Vec<String> },
     /// `"custom:<script>"`.
     Script { name: String },
+    /// `"mcp:<server>"`.
+    Connection { server: String },
 }
 
 impl Grant {
-    /// The tool this entry names; `None` for a script entry.
+    /// The tool this entry names; `None` for a script or a connection entry.
     #[must_use]
     pub(crate) fn tool(&self) -> Option<&str> {
         match self {
             Self::Tool { tool, .. } => Some(tool),
-            Self::Script { .. } => None,
+            Self::Script { .. } | Self::Connection { .. } => None,
         }
     }
 
-    /// The script this entry names; `None` for a tool entry.
+    /// The script this entry names; `None` for a tool or a connection entry.
     #[must_use]
     pub(crate) fn script(&self) -> Option<&str> {
         match self {
             Self::Script { name } => Some(name),
-            Self::Tool { .. } => None,
+            Self::Tool { .. } | Self::Connection { .. } => None,
+        }
+    }
+
+    /// The connection this entry names; `None` for a tool or a script entry.
+    #[must_use]
+    pub(crate) fn connection(&self) -> Option<&str> {
+        match self {
+            Self::Connection { server } => Some(server),
+            Self::Tool { .. } | Self::Script { .. } => None,
         }
     }
 
     /// Whether the two entries name the same thing: a tool by its name (its kinds are its interface,
-    /// not its identity) or a script by its name. A tool and a script never collide, whatever they
-    /// are called.
+    /// not its identity), a script by its name, or a connection by its server. The three kinds never
+    /// collide, whatever they are called.
     #[must_use]
     pub(crate) fn names_the_same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Tool { tool: a, .. }, Self::Tool { tool: b, .. })
-            | (Self::Script { name: a }, Self::Script { name: b }) => a == b,
+            | (Self::Script { name: a }, Self::Script { name: b })
+            | (Self::Connection { server: a }, Self::Connection { server: b }) => a == b,
             _ => false,
         }
     }
@@ -75,6 +92,27 @@ pub(crate) fn script_of(entry: &str) -> Option<&str> {
 #[must_use]
 pub(crate) fn script_entry(name: &str) -> String {
     format!("{SCRIPT_PREFIX}{name}")
+}
+
+/// The connection a raw entry names, or `None` when it names something else.
+#[must_use]
+pub(crate) fn connection_of(entry: &str) -> Option<&str> {
+    entry.strip_prefix(CONNECTION_PREFIX)
+}
+
+/// The entry that names one connection.
+#[must_use]
+pub(crate) fn connection_entry(server: &str) -> String {
+    format!("{CONNECTION_PREFIX}{server}")
+}
+
+/// The connections a stored list names, in stored order, dropping entries the grammar refuses.
+#[must_use]
+pub(crate) fn connections_of(entries: &[String]) -> Vec<String> {
+    parse_lossy(entries)
+        .iter()
+        .filter_map(|grant| grant.connection().map(str::to_string))
+        .collect()
 }
 
 /// The scripts a stored list names, in stored order, dropping entries the grammar refuses — the
@@ -125,6 +163,8 @@ pub(crate) fn edits_tree(entry: &str) -> bool {
             | "video_gen"
             | "photocraft"
             | "send"
+            // An MCP server can do anything its author wrote, the same class as `custom`.
+            | "mcp"
     )
 }
 
@@ -168,9 +208,10 @@ pub(crate) fn parse_lossy(entries: &[String]) -> Vec<Grant> {
     out
 }
 
-/// Parse one entry: a script entry (`custom:<script>`, whose name is a plain file name) or a tool
-/// entry (split on its first `:`, with the kinds split on `,` and refused on a tool that has no kind
-/// vocabulary, or an unknown kind, or a kind named twice on one tool).
+/// Parse one entry: a script entry (`custom:<script>`, whose name is a plain file name), a
+/// connection entry (`mcp:<server>`), or a tool entry (split on its first `:`, with the kinds split
+/// on `,` and refused on a tool that has no kind vocabulary, or an unknown kind, or a kind named
+/// twice on one tool).
 fn parse_entry(entry: &str) -> Result<Grant> {
     if let Some(name) = script_of(entry) {
         anyhow::ensure!(
@@ -180,6 +221,16 @@ fn parse_entry(entry: &str) -> Result<Grant> {
         );
         return Ok(Grant::Script {
             name: name.to_string(),
+        });
+    }
+    if let Some(server) = connection_of(entry) {
+        // The connection name grammar is the one `mahbot mcp add` enforces, so a grant can never
+        // name a server the product itself would refuse to create.
+        crate::tools::mcp::validate_name(server).map_err(|error| {
+            anyhow::anyhow!("'{entry}' does not name an MCP connection: {error}")
+        })?;
+        return Ok(Grant::Connection {
+            server: server.to_string(),
         });
     }
     let tool = tool_name(entry);
@@ -236,6 +287,7 @@ pub(crate) fn describe_all(entries: &[String]) -> Vec<String> {
 fn describe(grant: &Grant) -> String {
     match grant {
         Grant::Script { name } => script_entry(name),
+        Grant::Connection { server } => connection_entry(server),
         Grant::Tool { tool, .. } => encode(&Grant::Tool {
             tool: tool.clone(),
             kinds: held_kinds(grant),
@@ -293,10 +345,46 @@ pub(crate) fn toggle(entries: &[String], tool: &str, kind: &str) -> Vec<String> 
     out
 }
 
+/// Add or remove `entry` in one custom role's tool list, keeping the rest — the only writer of an
+/// entry in a role, so the grammar's writers stay in one module.
+pub(crate) async fn set_role_grant(role: &str, entry: &str, granted: bool) -> Result<()> {
+    let existing = crate::custom_role::get(role)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no custom role named '{role}'"))?;
+    let mut tools = existing.tools.clone();
+    if granted {
+        if !tools.iter().any(|tool| tool == entry) {
+            tools.push(entry.to_string());
+        }
+    } else {
+        tools.retain(|tool| tool != entry);
+    }
+    crate::custom_role::update(role, None, Some(&tools), None).await
+}
+
+/// Take `entry` away from every account and every custom role, telling each account's live session
+/// the way every other grant change does. A connection's own removal goes through here, so no
+/// removal path can leave a grant naming something that is gone.
+pub(crate) async fn revoke_everywhere(entry: &str) -> Result<()> {
+    for (user, grants) in crate::users::store().list_grants().await? {
+        if grants.iter().any(|grant| grant == entry) {
+            crate::users::store().remove_grant(&user, entry).await?;
+            crate::tools::custom::notify_grant_change(&user, entry, false).await;
+        }
+    }
+    for role in crate::custom_role::list().await? {
+        if role.tools.iter().any(|tool| tool == entry) {
+            set_role_grant(&role.name, entry, false).await?;
+        }
+    }
+    Ok(())
+}
+
 #[must_use]
 fn encode(grant: &Grant) -> String {
     match grant {
         Grant::Script { name } => script_entry(name),
+        Grant::Connection { server } => connection_entry(server),
         Grant::Tool { tool, kinds } if kinds.is_empty() => tool.clone(),
         Grant::Tool { tool, kinds } => format!("{tool}:{}", kinds.join(",")),
     }
@@ -332,6 +420,7 @@ mod tests {
                 "photocraft",
                 "files",
                 "custom",
+                "mcp",
             ],
             "the tools that write the workspace tree"
         );
@@ -363,6 +452,39 @@ mod tests {
 
     fn entries(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// A connection grant is its own kind of entry: it names a server, never a tool or a script,
+    /// and it is the only way the `mcp` dispatcher is held.
+    #[test]
+    fn a_connection_entry_names_a_server() {
+        assert_eq!(connection_of("mcp:filesystem"), Some("filesystem"));
+        assert_eq!(connection_entry("filesystem"), "mcp:filesystem");
+        let parsed = parse(&entries(&["mcp:filesystem"])).expect("a connection entry parses");
+        assert_eq!(parsed[0].connection(), Some("filesystem"));
+        assert_eq!(parsed[0].tool(), None);
+        assert_eq!(parsed[0].script(), None);
+        assert!(
+            parse(&entries(&["mcp:"])).is_err(),
+            "an empty server is refused"
+        );
+        assert!(
+            parse(&entries(&["mcp:has space"])).is_err(),
+            "a connection name follows the grammar `mahbot mcp add` enforces"
+        );
+        assert!(
+            parse(&entries(&["mcp:.hidden"])).is_err(),
+            "a leading dot is refused by that grammar too"
+        );
+        assert_eq!(
+            connections_of(&entries(&["mcp:a", "mcp:b", "read"])),
+            entries(&["a", "b"])
+        );
+        assert!(edits_tree("mcp:filesystem"));
+        assert_eq!(
+            describe_all(&entries(&["mcp:filesystem"])),
+            entries(&["mcp:filesystem"])
+        );
     }
 
     #[test]

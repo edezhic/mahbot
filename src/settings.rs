@@ -122,7 +122,7 @@ impl Setting {
 
 /// A credential's read-back: that it is set, plus its last four characters when it is long
 /// enough for a hint to say nothing else. Never the value.
-fn mask(value: Option<&str>) -> String {
+pub(crate) fn mask(value: Option<&str>) -> String {
     match value.map(str::trim).filter(|value| !value.is_empty()) {
         None => "not set".to_string(),
         Some(value) if value.chars().count() > 8 => {

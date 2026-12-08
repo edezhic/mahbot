@@ -4,6 +4,10 @@
 //! provides the public API for both the dashboard and background agent dispatch.
 
 #![warn(clippy::pedantic)]
+// Computing the layout of one large async block (the analyze tool's executor) exceeds the default
+// query depth; the compiler's own diagnostic names the block and asks for 256, and the limit has
+// no narrower home.
+#![recursion_limit = "256"]
 #![allow(
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
@@ -116,6 +120,8 @@ pub mod db;
 pub mod log_retention;
 // The logs store: tracing installation, the batched writer and the GUI's live log feed.
 pub mod logs;
+// The MCP client: connections to Model Context Protocol servers as tools.
+pub mod mcp;
 // Two row families — one per tool call, one per LLM request.
 pub(crate) mod stats;
 // Fire-and-forget rows about the product's own work, drained by their own task.

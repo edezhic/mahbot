@@ -21,7 +21,7 @@
 #
 # Why the shims below: `cargo check` still runs the dependency build scripts,
 # which compile C for the target (onig_sys, the tree-sitter grammars, zstd-sys,
-# ring, turso_sdk_kit). Zig's C compiler is routed in via the cc-crate env vars
+# aws-lc-sys, turso_sdk_kit). Zig's C compiler is routed in via the cc-crate env vars
 # the way scripts/linux-cross-check.sh does it, and `windres` (which
 # turso_sdk_kit's build script calls for its DLL version resource) is adapted to
 # `zig rc`. cargo-zigbuild supplies the equivalent wrappers for `cargo

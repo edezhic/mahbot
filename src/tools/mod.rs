@@ -28,6 +28,8 @@ pub(crate) mod listing;
 pub(crate) mod mahbot_config;
 pub(crate) mod mahbot_debug;
 pub mod media_catalog;
+// The one always-present dispatcher onto every MCP connection.
+pub(crate) mod mcp;
 pub(crate) mod path;
 pub(crate) mod photocraft;
 pub(crate) mod read;
@@ -211,6 +213,7 @@ pub(crate) use hyperframes::HyperframesTool;
 pub(crate) use image_gen::ImageGenTool;
 pub(crate) use mahbot_config::MahbotConfigTool;
 pub(crate) use mahbot_debug::MahbotDebugTool;
+pub(crate) use mcp::McpTool;
 pub(crate) use photocraft::PhotocraftTool;
 pub(crate) use read::ReadTool;
 pub(crate) use report_gap::ReportGapTool;
@@ -1483,6 +1486,56 @@ pub(crate) async fn with_image_payload<T: Tool + ?Sized>(
         text,
         image_payloads: tool.image_payload(ws, args).await.into_iter().collect(),
         text_is_content: false,
+        preserve_text: false,
+    }
+}
+
+/// The pictures a text's absolute `[IMAGE:path]` markers name, decoded the one way the product
+/// attaches a picture — at most `limit`, and failing open per marker: a path that is missing or is
+/// not a raster yields no payload, and the marker still stands in the text. The one derivation both
+/// the agent loop's fallback and a tool that produces its own markers use.
+pub(crate) async fn image_payloads_from_markers(text: &str, limit: usize) -> Vec<ImagePayload> {
+    // Cheap guard: skip the scan for a text carrying no image marker at all.
+    if !crate::channels::has_media_marker(text, crate::channels::MediaMarkerKind::Image) {
+        return Vec::new();
+    }
+    let mut payloads = Vec::new();
+    for caps in crate::channels::MEDIA_MARKER_RE.captures_iter(text) {
+        let (kind, path) = crate::channels::parse_media_marker(&caps);
+        if kind != crate::channels::MediaMarkerKind::Image {
+            continue;
+        }
+        let path = std::path::Path::new(path);
+        if !path.is_absolute() {
+            continue;
+        }
+        let Ok(meta) = crate::util::local_image_to_compressed_data_uri_with_meta(path).await else {
+            continue;
+        };
+        payloads.push(ImagePayload::from_compressed_meta(
+            path,
+            meta,
+            None,
+            ImagePayloadSource::Generated,
+        ));
+        if payloads.len() >= limit {
+            break;
+        }
+    }
+    payloads
+}
+
+/// The most pictures one answer attaches: a server controls how many markers it returns, and each
+/// one is decoded and re-encoded.
+const MAX_ANSWER_IMAGES: usize = 8;
+
+/// A tool answer whose text IS the result, with the pictures its markers name attached beside it:
+/// the pointer to a spilled file and the picture reach the model in the same answer.
+pub(crate) async fn content_with_markers(text: String) -> ToolOutput {
+    ToolOutput {
+        image_payloads: image_payloads_from_markers(&text, MAX_ANSWER_IMAGES).await,
+        text,
+        text_is_content: true,
         preserve_text: false,
     }
 }

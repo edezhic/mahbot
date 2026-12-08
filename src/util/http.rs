@@ -29,19 +29,19 @@ pub fn identity_headers() -> reqwest::header::HeaderMap {
     headers
 }
 
-/// Install the ring crypto provider for rustls.
+/// Install the aws-lc-rs crypto provider for rustls.
 ///
 /// reqwest 0.13's `rustls-no-provider` feature leaves the process without a default
 /// `CryptoProvider`, and building any client without one fails ("No rustls crypto provider is
-/// configured"), so every client factory must call this first — including tests and the OpenRouter
-/// benchmark, which build clients directly. Idempotent: a process-local `OnceLock` runs
+/// configured"), so this runs once at startup, before any client factory — including tests and the
+/// OpenRouter benchmark, which build clients directly. Idempotent: a process-local `OnceLock` runs
 /// `install_default` at most once, and `AlreadyInstalled` is ignored as belt-and-suspenders. Root
 /// certificates come from the OS trust store (macOS Keychain) via rustls-platform-verifier; bundled
 /// roots are deliberately not used.
-pub fn install_ring_provider() {
+pub fn install_crypto_provider() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -232,7 +232,7 @@ pub fn image_gen_http_client() -> &'static reqwest::Client {
 /// stop immediately rather than misbehave at runtime.
 #[must_use]
 pub fn build_http_client(timeout: Duration) -> reqwest::Client {
-    build_http_client_with(timeout, reqwest::redirect::Policy::default())
+    build_http_client_with(Some(timeout), reqwest::redirect::Policy::default())
 }
 
 /// Build an HTTP client that treats a redirect as the response: the caller checked the one address
@@ -243,17 +243,30 @@ pub fn build_http_client(timeout: Duration) -> reqwest::Client {
 /// Same as [`build_http_client`].
 #[must_use]
 pub fn build_no_redirect_http_client(timeout: Duration) -> reqwest::Client {
-    build_http_client_with(timeout, reqwest::redirect::Policy::none())
+    build_http_client_with(Some(timeout), reqwest::redirect::Policy::none())
+}
+
+/// A client for a long-lived stream: no total request timeout, because the caller bounds each
+/// logical operation itself and a server's event stream stays open between them. Redirects are not
+/// followed: the caller screened the one address it supplied, and a hop would escape that screen.
+/// # Panics
+///
+/// Same as [`build_http_client`].
+#[must_use]
+pub fn build_streaming_http_client() -> reqwest::Client {
+    build_http_client_with(None, reqwest::redirect::Policy::none())
 }
 
 fn build_http_client_with(
-    timeout: Duration,
+    timeout: Option<Duration>,
     redirect: reqwest::redirect::Policy,
 ) -> reqwest::Client {
-    install_ring_provider();
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(Duration::from_secs(10))
+    install_crypto_provider();
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder
         .redirect(redirect)
         .default_headers(identity_headers())
         .build()
@@ -280,6 +293,13 @@ static DENIED_IP_NETS: std::sync::LazyLock<[ipnet::IpNet; 4]> = std::sync::LazyL
             .expect("::ffff:0:0/96 is a valid IPv6 net"),
     ]
 });
+
+/// The hostname that names a cloud metadata service. No caller-supplied address may reach it.
+const METADATA_HOST: &str = "metadata.google.internal";
+
+fn is_denied_ip(ip: std::net::IpAddr) -> bool {
+    DENIED_IP_NETS.iter().any(|net| net.contains(&ip))
+}
 
 /// What a reader's `path` names when it is an address rather than a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +351,16 @@ pub(crate) fn address_of(target: &str) -> Option<Address<'_>> {
 /// RFC1918 reachable by policy. It screens the address as written — a redirect
 /// hop is a second address and must be screened again, which [`get_guarded`] does.
 pub fn validate_url(url: &str) -> anyhow::Result<()> {
+    validate_url_with(url, false)
+}
+
+/// The same screen, for a caller whose target legitimately lives on this machine — an MCP server
+/// the owner runs locally. Loopback passes; every other refused address stays refused.
+pub(crate) fn validate_loopback_url(url: &str) -> anyhow::Result<()> {
+    validate_url_with(url, true)
+}
+
+fn validate_url_with(url: &str, allow_loopback: bool) -> anyhow::Result<()> {
     use url::Host;
 
     let url = url.trim();
@@ -358,7 +388,7 @@ pub fn validate_url(url: &str) -> anyhow::Result<()> {
     };
     let ip = match host {
         Host::Domain(domain) => {
-            if domain.eq_ignore_ascii_case("metadata.google.internal") {
+            if domain.eq_ignore_ascii_case(METADATA_HOST) {
                 return Err(denied(host));
             }
             None
@@ -366,7 +396,7 @@ pub fn validate_url(url: &str) -> anyhow::Result<()> {
         Host::Ipv4(addr) => Some(std::net::IpAddr::V4(addr)),
         Host::Ipv6(addr) => Some(std::net::IpAddr::V6(addr)),
     };
-    if ip.is_some_and(|ip| DENIED_IP_NETS.iter().any(|net| net.contains(&ip))) {
+    if ip.is_some_and(|ip| is_denied_ip(ip) && !(allow_loopback && ip.is_loopback())) {
         return Err(denied(host));
     }
     Ok(())
@@ -425,7 +455,7 @@ pub async fn get_guarded(client: &reqwest::Client, url: &str) -> anyhow::Result<
 /// call sites' values are load-bearing (their retry loops wrap downloads in
 /// matching outer `tokio::time::timeout`) and must not be unified.
 pub fn build_download_client(total_timeout: Duration) -> anyhow::Result<reqwest::Client> {
-    install_ring_provider();
+    install_crypto_provider();
     reqwest::Client::builder()
         .timeout(total_timeout)
         .connect_timeout(Duration::from_secs(30))
@@ -817,6 +847,26 @@ mod tests {
         }
     }
 
+    /// A caller whose target legitimately lives on this machine gets the same screen with loopback
+    /// allowed; every other refused address stays refused.
+    #[test]
+    fn the_loopback_screen_differs_only_on_loopback() {
+        assert!(validate_url("http://[::1]/").is_err());
+        assert!(validate_loopback_url("http://[::1]:8080/mcp").is_ok());
+        assert!(validate_url("http://127.0.0.1:53117/").is_ok());
+        assert!(validate_loopback_url("http://127.0.0.1:53117/").is_ok());
+        for refused in [
+            "http://169.254.169.254/",
+            "http://metadata.google.internal/",
+            "ftp://example.com",
+        ] {
+            assert!(
+                validate_loopback_url(refused).is_err(),
+                "{refused} must be refused"
+            );
+        }
+    }
+
     /// A guarded fetch's refusal quotes the address exactly as the caller gave it: a signed
     /// address keeps its query string and fragment.
     #[tokio::test]
@@ -862,12 +912,12 @@ mod tests {
     }
 
     #[test]
-    fn client_build_installs_ring_provider() {
+    fn client_build_installs_crypto_provider() {
         // reqwest 0.13's rustls-no-provider panics at Client build time if no rustls crypto
-        // provider is installed, so every client factory installs the ring provider first —
+        // provider is installed, so every client factory installs the crypto provider first —
         // this exercises the factory path and the idempotent double-install (the process
         // global is already set by earlier factories in the same test binary).
-        install_ring_provider();
+        install_crypto_provider();
         let _client = build_http_client(Duration::from_secs(5));
         let _ = build_download_client(Duration::from_mins(1)).expect("download client builds");
     }

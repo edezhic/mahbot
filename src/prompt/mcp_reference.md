@@ -1,0 +1,75 @@
+# `mahbot mcp` — MCP connections
+
+Every command runs inside the running product and takes effect at once. A connection is a named server: a remote URL, or a local command run on this machine. Its state is `connected`, `awaiting sign-in`, `not started`, `failed` (with the reason) or `disabled`. A local server starts on first use, not at boot; one that dies is restarted with backoff.
+
+The model-visible `mcp` tool is a dispatcher (`describe`, `call`, `read_resource`, `get_prompt`). The actions below are the command line's own and are not part of that tool's schema.
+
+## Actions
+
+### `list`
+
+Print every connection on one line: its state, its tool count, and its last error when it has one.
+
+### `add`
+
+Add a connection.
+
+| flag | meaning |
+| --- | --- |
+| `--server <name>` | The connection's name: ASCII letters, digits, `-`, `_` and `.`; 1–64 characters, and it may not start with `.`. |
+| `--target <url-or-command>` | A remote server's `http(s)` URL, or a local command. A bare npm package name runs through the product's `bun x`; an executable on `PATH` runs directly. Python servers use `uvx`. |
+| `--arg <value>` | One argument of a local command; repeat once per argument. |
+| `--env KEY=VALUE` | One environment entry of a local command; repeat once per entry. The value is a credential and is never printed. |
+| `--token <token>` | A static bearer token for a remote server; write `@file` to read it from a file. |
+| `--client-id <id>` | A pre-registered OAuth client id. |
+| `--client-secret <secret>` | That client's secret; write `@file` to read it from a file. |
+
+A remote server may not take `--arg` or `--env`; a local server may not take `--token`, `--client-id` or `--client-secret` — its credential is its environment. A link-local or metadata address is refused; loopback and private-range addresses are allowed. A server reachable only over the retired 2024-11-05 HTTP+SSE transport is refused with that reason.
+
+### `update`
+
+Change a connection's target, arguments, environment or credentials. The same flags as `add`, with `--server` naming the existing connection. The connection keeps its identity, its per-tool switches and its grants. On the same target, an absent `--arg` or `--env` keeps the existing ones, and an empty `--token` or `--client-secret` clears it. A changed target is a different server: the arguments and environment are the ones this update names, and nothing the old target's credential said survives — its OAuth tokens, its static token and the client registered with its authorization server all go. A static token and an OAuth token are alternatives: `--token` replaces the OAuth credential, and a completed sign-in replaces the static token.
+
+### `remove`
+
+Remove a connection, its credentials and every grant of it.
+
+### `enable` / `disable`
+
+`enable` returns a disabled connection to `not started`; `disable` stops it and marks it `disabled`.
+
+### `tools`
+
+`--server <name>` lists the server's tools with `on`/`off`. A server that has never started is started here — this is the first call that needs it — and a failed one is retried, so the listing reports what it actually offers. Add `--tool <name>` and exactly one of `--on` / `--off` to switch one tool without touching the rest.
+
+### `status`
+
+One connection in detail: kind, state, address or command, protocol revision, how many tools are on, their names (with the switched-off ones named separately), credentials (masked), whether that connection's sign-in is in progress, when it last started, and the last error. Never a credential value.
+
+### `login`
+
+Start an OAuth sign-in for a remote server. Returns at once with the address to open and the state `awaiting sign-in`; the flow runs in the product. One sign-in at a time. The loopback listener is fixed at `127.0.0.1:53117`; if the port is taken the flow fails with that reason rather than binding another. A daemon restart turns an interrupted flow into a failure that says it was interrupted.
+
+### `logout`
+
+Drop a remote connection's credentials — its OAuth tokens and any static token — and return it to `awaiting sign-in`; a sign-in still running is stopped and cannot complete. A local server needs no sign-in and is refused, and so is a disabled connection.
+
+### `search`
+
+`--query <text>` searches the official MCP registry for the latest version of each server and prints one line per server, with a ready-to-run `add` line when the server offers the current Streamable HTTP transport or a package. The line carries the arguments and required environment variables the registry declares, pins the package version they describe, and suggests a name no other server uses, so it runs as printed; a required variable the registry gives no default for is left empty for you to fill, and the line names it along with any required argument it declares without a value. A server reachable only over the retired HTTP+SSE transport, at a URL template, or behind a header this product cannot send is named as such and gets no `add` line, because `add` would refuse it or the connection could not authenticate; one that needs a bearer token gets a line saying to supply it with `--token`.
+
+### `grant` / `revoke`
+
+`--server <name>` and exactly one of `--user <account>` or `--role <custom-role>`. A connection is granted as `mcp:<server>`; the recipient sees it in its catalogue and can use it, sees no credentials, and cannot add, remove, reconfigure or re-sign-in.
+
+### `reference`
+
+Print this text.
+
+## Signing in
+
+OAuth with PKCE over a loopback listener, the server's authorization metadata, and the registration order the protocol prescribes: a pre-registered client if one was supplied, then the client metadata document, then dynamic registration. When none is accepted the command reports what the server requires and stops.
+
+## Local servers
+
+An npm package runs through the product's own `bun x`, honouring the package's own shebang — a package that asks for Node gets Node when Node is installed, and says `needs Node` when it is not. A Python server runs through `uvx` only; a plain system `python3` is refused, and `uvx is missing` is reported when it is absent. A local server's error output goes to a file under the storage root and its tail is quoted in the state.

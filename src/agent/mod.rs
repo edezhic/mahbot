@@ -4,14 +4,12 @@
 //! reads and publishes (`role`, `registry`, `message_router`, `skills`,
 //! `extraction`, `maintainer`) — not the conversation store of `crate::session`.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Context;
 use tracing::Instrument;
 
-use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker, parse_media_marker};
 use crate::providers::reasoning::assistant_replay_payload;
 use crate::session::Session;
 use crate::stop::StopReason;
@@ -267,43 +265,15 @@ fn session_image_marker_count(history: &[ChatMessage]) -> usize {
         .len()
 }
 
-/// An [`ImagePayload`] derived from a real on-disk `[IMAGE:path]` marker in a
-/// successful tool output that supplied none, so the agent sees a picture its own round
-/// produced. Fails open (`None`) for a non-absolute or non-compressible path (e.g. an
-/// SVG) — the marker still stands in the tool result for the reply to name.
-///
-/// Deliberately not routed through the shared classifier: as a *producer* it must
-/// emit a bounded compressed payload, so the async full decode + resize + JPEG
-/// (`local_image_to_compressed_data_uri_with_meta`) is its authoritative check;
-/// the classifier would add a redundant decode and no encoding value.
+/// An [`ImagePayload`] derived from a real on-disk `[IMAGE:path]` marker in a successful tool
+/// output that supplied none, so the agent sees a picture its own round produced. The derivation is
+/// [`crate::tools::image_payloads_from_markers`] — the same one a tool that writes its own markers
+/// uses — bounded to the one picture the loop injects; it fails open for a missing or non-raster
+/// path (e.g. an SVG), and the marker still stands in the tool result for the reply to name.
 async fn derive_image_payload_from_marker(output: &str) -> Option<ImagePayload> {
-    // Cheap guard: skip the regex scan for outputs carrying no image marker.
-    if !has_media_marker(output, MediaMarkerKind::Image) {
-        return None;
-    }
-    for caps in MEDIA_MARKER_RE.captures_iter(output) {
-        let (kind, path) = parse_media_marker(&caps);
-        if kind != MediaMarkerKind::Image {
-            continue;
-        }
-        let p = Path::new(path);
-        if !p.is_absolute() {
-            continue;
-        }
-        let Ok(meta) = crate::util::local_image_to_compressed_data_uri_with_meta(p).await else {
-            // Fail open for this marker (missing file, non-raster e.g. SVG,
-            // over-cap input). The marker stays in the tool result, so the reply can
-            // still name it.
-            continue;
-        };
-        return Some(ImagePayload::from_compressed_meta(
-            p,
-            meta,
-            None,
-            crate::tools::ImagePayloadSource::Generated,
-        ));
-    }
-    None
+    crate::tools::image_payloads_from_markers(output, 1)
+        .await
+        .pop()
 }
 
 /// Format a tool's outcome for persistence and derive its fresh image payloads —
@@ -2978,6 +2948,7 @@ mod tests {
         pending_row_exists,
     };
     use async_trait::async_trait;
+    use std::path::Path;
 
     struct TestTool {
         output: String,

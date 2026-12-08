@@ -6,8 +6,8 @@
 //! The closing path is the library's `gui::Dashboard::save_and_exit` (draft flush, window
 //! state, the token fired before the iced runtime drops) plus the binary's `shutdown_service`
 //! (browser release, background-task join, store checkpoint, the stop of the supervised local
-//! Bot API server child). These exits run none of it, listed here once so the rest of the tree
-//! points at this list:
+//! Bot API server child and of every local MCP server child). These exits run none of it, listed
+//! here once so the rest of the tree points at this list:
 //!
 //! - a platform-forced termination (Force Quit, `SIGKILL`): nothing can intercept it — on Windows
 //!   an attempt from the ordinary context is refused before anything ends
@@ -29,9 +29,9 @@
 //! - the exit bound `macos_quit` arms for a taken-over quit: a hard `_exit` when the closing
 //!   path overruns it — the same class as a force quit.
 //!
-//! Since none of them runs the closing path, the local Bot API server child is left
-//! running; the next start adopts or reaps it by verifying the recorded process, never by
-//! signalling a pid it cannot verify.
+//! Since none of them runs the closing path, the local Bot API server child and any local MCP
+//! server child are left running; the next start adopts or reaps each by verifying the recorded
+//! process, never by signalling a pid it cannot verify.
 //!
 //! A Windows session end is not on the list: the listener stops the daemon like any other
 //! stop request, so the closing path runs within the platform's deadline — unless the

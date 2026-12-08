@@ -25,7 +25,7 @@ use super::path::PathAccess;
 use super::shell::ShellMode;
 use super::{
     AddAutomationTool, AnalyzeTool, ComputerTool, CustomTool, DocumentTool, EditTool, FilesTool,
-    HyperframesTool, ImageGenTool, ListAutomationsTool, MahbotConfigTool, MahbotDebugTool,
+    HyperframesTool, ImageGenTool, ListAutomationsTool, MahbotConfigTool, MahbotDebugTool, McpTool,
     PhotocraftTool, RemoveAutomationTool, ReportGapTool, SayTool, SearchArchivedTicketsTool,
     SearchTool, SendTool, ShellTool, ShowTabTool, SleepTool, StrayProcessesTool, VideoGenTool,
     WorkspaceTool,
@@ -125,6 +125,10 @@ pub fn init_global() {
         add("search_archived_tickets", |_| {
             Box::new(SearchArchivedTicketsTool)
         });
+        // The account-scoped dispatcher is composed in `agent::role`; this registration exists so
+        // the name is a known built-in for the grant surface and the reference coverage. The
+        // instance it builds reaches nothing — a caller-resolving scope is the only safe default.
+        add("mcp", |_| Box::new(McpTool::granted(Vec::new())));
     });
 }
 

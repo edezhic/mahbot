@@ -1459,6 +1459,8 @@ mod tests {
     // Only the `#[cfg(unix)]` FIFO test drives the write side of a refused read.
     #[cfg(unix)]
     use crate::tools::EditTool;
+    // Only that test builds a workspace.
+    #[cfg(unix)]
     use crate::workspace::test_ws;
     use std::path::PathBuf;
     use tempfile::TempDir;

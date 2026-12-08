@@ -164,6 +164,7 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
     let intake_ledger = crate::intake_ledger::IntakeLedgerStore { conn: conn.clone() };
     let automations = crate::automations::AutomationStore { conn: conn.clone() };
     let custom_roles = crate::custom_role::CustomRoleStore { conn: conn.clone() };
+    let mcp_servers = crate::mcp::store::McpServerStore { conn: conn.clone() };
 
     // Record the shared connection before setting any cell so a concurrent re-entry observes it and
     // short-circuits.
@@ -194,6 +195,7 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
         custom_roles,
         "CUSTOM_ROLES",
     )?;
+    init_cell(&crate::mcp::store::MCP_SERVERS, mcp_servers, "MCP_SERVERS")?;
 
     Ok(())
 }
@@ -4685,6 +4687,40 @@ mod tests {
              limit armed;\n\
              the debug CLI (db/debug.rs) is the only documented exception, and only for the \
              limit on the connection it opens itself.\n\
+             Violations: {violations:#?}"
+        );
+    }
+
+    /// Guard: no runtime statement uses the engine's `INSERT … ON CONFLICT … DO UPDATE` form.
+    ///
+    /// On the pinned turso 0.8.3 that form aborts under change capture with a record-decode error
+    /// once the target row sits on a page with free space (see [`Connection::upsert_row`]), and the
+    /// failure is layout-dependent — a test that writes the row densely will not reproduce it. The
+    /// migration catalog is the one exception: it runs before capture is enabled.
+    #[test]
+    fn the_engine_upsert_form_is_confined_to_the_migration_catalog() {
+        // Spelled in halves so this file's own message does not match itself.
+        let form = concat!("DO ", "UPDATE");
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut violations: Vec<String> = Vec::new();
+        for file in crate::util::test::rs_files_under(&manifest_dir.join("src")) {
+            let rel = crate::util::test::rel_source_path(manifest_dir, &file);
+            if rel == "src/db/migrations.rs" {
+                continue;
+            }
+            let content = std::fs::read_to_string(&file).expect("read source file");
+            if content
+                .lines()
+                .any(|line| !line.trim_start().starts_with("//") && line.contains(form))
+            {
+                violations.push(rel);
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "a statement outside the migration catalog uses `ON CONFLICT … {form}`.\n\
+             Use Connection::upsert_row (db/mod.rs) — update first, insert only to create — \
+             which is the form that works under change capture.\n\
              Violations: {violations:#?}"
         );
     }

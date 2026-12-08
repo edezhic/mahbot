@@ -868,7 +868,7 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
     let filler = run::generate_filler(opts.prefix_chars);
     let base = run::build_base_prompt(&bench_system_prompt(), &nonce, &filler);
 
-    crate::util::http::install_ring_provider();
+    crate::util::http::install_crypto_provider();
     let client = match reqwest::Client::builder()
         .user_agent(crate::util::http::USER_AGENT)
         .connect_timeout(Duration::from_secs(10))

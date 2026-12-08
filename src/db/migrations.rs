@@ -66,6 +66,10 @@
 //!   arriving with the same release.
 //! - `91` — the `jobs.target_agent_id` column naming the dispatching session a round's result is
 //!   delivered into (see [`run_add_jobs_target_agent_id`]), arriving with the same release.
+//! - `92` — the `jobs.target_agent_id` index a waiting stage's poll plans on (see
+//!   [`JOBS_TARGET_AGENT_INDEX`]), arriving with the same release.
+//! - `93` — the `mcp_servers` table, the MCP connection records (see [`MCP_SERVERS_TABLE`]),
+//!   arriving with the same release.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -91,7 +95,8 @@
 //!   it.
 //! - `92` — the `jobs.target_agent_id` index a waiting stage's poll plans on; no shipped build
 //!   records it.
-//! - Next id: `93`.
+//! - `93` — the `mcp_servers` table; no shipped build records it.
+//! - Next id: `94`.
 //!
 //! Retired, and never to be reused:
 //!
@@ -536,6 +541,23 @@ CREATE TABLE IF NOT EXISTS custom_roles (
     behavior   TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    name            TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL,
+    target          TEXT NOT NULL,
+    args            TEXT NOT NULL DEFAULT '[]',
+    env_keys        TEXT NOT NULL DEFAULT '[]',
+    state           TEXT NOT NULL,
+    last_error      TEXT,
+    tools           TEXT NOT NULL DEFAULT '[]',
+    resources       TEXT NOT NULL DEFAULT '[]',
+    prompts         TEXT NOT NULL DEFAULT '[]',
+    disabled_tools  TEXT NOT NULL DEFAULT '[]',
+    era             TEXT,
+    last_started_at TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
 -- ── Indexes ────────────────────────────────────────────────────────────
 -- Only the indexes a product query's plan reaches, plus the uniqueness ones.
 -- The audit of what is kept and what is deliberately absent is this
@@ -754,11 +776,30 @@ const TRACE_DELIVERY_TABLE: &str = "CREATE TABLE IF NOT EXISTS trace_delivery (
 /// fresh install this is an `IF NOT EXISTS` no-op.
 const JOBS_TARGET_AGENT_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS idx_jobs_target_agent ON jobs(target_agent_id);";
+/// Entry `93` (existing installs): the MCP connection records. The baseline (`24`) already
+/// declares it, so on a fresh install this is an `IF NOT EXISTS` no-op.
+const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
+    name            TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL,
+    target          TEXT NOT NULL,
+    args            TEXT NOT NULL DEFAULT '[]',
+    env_keys        TEXT NOT NULL DEFAULT '[]',
+    state           TEXT NOT NULL,
+    last_error      TEXT,
+    tools           TEXT NOT NULL DEFAULT '[]',
+    resources       TEXT NOT NULL DEFAULT '[]',
+    prompts         TEXT NOT NULL DEFAULT '[]',
+    disabled_tools  TEXT NOT NULL DEFAULT '[]',
+    era             TEXT,
+    last_started_at TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);";
 
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
-/// Fifteen entries, split by the module header's rule: the fresh-install half is
-/// `24` and `26`; the upgrade half is `79`–`85` and `87`–`92` — the entries that can still be
+/// Sixteen entries, split by the module header's rule: the fresh-install half is
+/// `24` and `26`; the upgrade half is `79`–`85` and `87`–`93` — the entries that can still be
 /// pending on a store that has run a 0.10.x build. `69` and `86` are retired (see the module
 /// header) and are never reused. The header also carries the id → release record and the retired
 /// ids.
@@ -792,6 +833,7 @@ const JOBS_TARGET_AGENT_INDEX: &str =
 /// - `91` adds the nullable `jobs.target_agent_id` column a waiting stage's rounds are addressed
 ///   by (see [`run_add_jobs_target_agent_id`]).
 /// - `92` indexes that column for the wait's poll (see [`JOBS_TARGET_AGENT_INDEX`]).
+/// - `93` creates `mcp_servers`, the MCP connection records (see [`MCP_SERVERS_TABLE`]).
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -867,6 +909,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "92",
         target: TargetDb::Core,
         body: MigrationBody::Sql(JOBS_TARGET_AGENT_INDEX),
+    },
+    Migration {
+        id: "93",
+        target: TargetDb::Core,
+        body: MigrationBody::Sql(MCP_SERVERS_TABLE),
     },
 ];
 
@@ -1387,6 +1434,26 @@ mod tests {
             ],
         ),
         (
+            "mcp_servers",
+            &[
+                "name",
+                "kind",
+                "target",
+                "args",
+                "env_keys",
+                "state",
+                "last_error",
+                "tools",
+                "resources",
+                "prompts",
+                "disabled_tools",
+                "era",
+                "last_started_at",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
             "pause_notices",
             &[
                 "id",
@@ -1771,7 +1838,7 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89", "91", "92"
+                "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89", "91", "92", "93"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \

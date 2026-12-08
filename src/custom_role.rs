@@ -319,8 +319,8 @@ fn validate_segment(value: &str, max_chars: usize, what: &str) -> Result<()> {
 
 /// Validate a tool subset a caller wrote, against the catalog of what a custom role may be given
 /// ([`crate::Role::custom_role_tool_catalog`]) and the scripts usable right now (`scripts`). Each
-/// entry is `"tool"` (the tool with its narrowest kind), `"tool:kind1,kind2"` or
-/// `"custom:<script>"` ([`crate::tools::grants`]); an empty subset is allowed, an unknown tool, a
+/// entry is `"tool"` (the tool with its narrowest kind), `"tool:kind1,kind2"`, `"custom:<script>"`
+/// or `"mcp:<server>"` ([`crate::tools::grants`]); an empty subset is allowed, an unknown tool, a
 /// tool a custom role cannot hold, an unknown kind, a name the grammar cannot express and a name
 /// given twice are not.
 ///
@@ -351,6 +351,11 @@ pub(crate) fn validate_tools_against(
                 scripts.iter().any(|script| script == name),
                 "custom tool '{name}' is not available to a custom role"
             ),
+            // A connection is validated by shape only: a role may name one that does not exist
+            // yet, and the dispatcher simply has nothing to reach until it does.
+            crate::tools::grants::Grant::Connection { server } => {
+                crate::tools::mcp::validate_name(server)?;
+            }
         }
     }
     Ok(())
@@ -452,6 +457,21 @@ mod tests {
         assert!(
             check(&["custom:read", "read"], &[], &["read"]).is_ok(),
             "a script and a tool of the same name are two different things"
+        );
+
+        // A connection is validated by shape only: a role may name one that does not exist yet,
+        // and a name `add` would refuse is refused here too.
+        assert!(
+            check(&["mcp:github"], &[], &[]).is_ok(),
+            "a connection may be granted before it exists"
+        );
+        assert!(
+            check(&["mcp:.hidden"], &[], &[]).is_err(),
+            "a connection name the connection grammar refuses is refused here"
+        );
+        assert!(
+            check(&["mcp:github"], &["mcp:github"], &[]).is_ok(),
+            "a held connection stays valid"
         );
     }
 

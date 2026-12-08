@@ -373,10 +373,10 @@ fn remove_retired(dir: &Path) {
 }
 
 /// The HTTP client a fetch uses: no client-wide timeout, because each request carries its own
-/// bound (a gigabyte body needs a long one), and the ring TLS provider the rest of the product
+/// bound (a gigabyte body needs a long one), and the aws-lc-rs TLS provider the rest of the product
 /// installs.
 pub(crate) fn download_client() -> Result<reqwest::Client> {
-    crate::util::http::install_ring_provider();
+    crate::util::http::install_crypto_provider();
     reqwest::Client::builder()
         .user_agent(format!(
             "{} (speech model downloader)",
@@ -483,7 +483,7 @@ mod tests {
         let dir = scratch();
         write_sparse_set(dir.path(), Purpose::Recognition);
         // The client is only built here; nothing is fetched.
-        crate::util::http::install_ring_provider();
+        crate::util::http::install_crypto_provider();
         let client = reqwest::Client::new();
         let mut started = false;
         ensure_in(dir.path(), Purpose::Recognition, &client, &mut |_| {

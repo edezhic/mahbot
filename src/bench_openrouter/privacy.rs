@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::util::http::install_ring_provider;
+use crate::util::http::install_crypto_provider;
 
 /// The `source` value of a snapshot whose page could not be read, or that carried nothing usable.
 pub(crate) const UNAVAILABLE: &str = "unavailable";
@@ -172,7 +172,7 @@ fn settle(source: String, entries: Vec<PolicyEntry>, endpoint_tags: &[String]) -
 /// dead source otherwise shows up as a bare `unavailable`.
 async fn fetch_entries(model: &str) -> Option<Vec<PolicyEntry>> {
     // reqwest 0.13 ships rustls without a default provider; the client cannot be built before it.
-    install_ring_provider();
+    install_crypto_provider();
     let url = page_url(model);
     let client = match reqwest::Client::builder()
         .user_agent(crate::util::http::USER_AGENT)

@@ -3049,9 +3049,9 @@ fn window_ready(id: window::Id) -> Task<Message> {
 }
 
 /// Emits [`Message::RuntimeChanged`] (coalesced) when a source the GUI renders directly
-/// changes: the agent registries, live transcript, voice status, or the update availability
-/// behind the update entry. Source warmed in `main` (see [`init_board_change_tx`]). A burst of
-/// per-message and per-tool-call events collapses into one trailing message per
+/// changes: the agent registries, live transcript, voice status, the MCP status list, or the update
+/// availability behind the update entry. Source warmed in `main` (see [`init_board_change_tx`]). A
+/// burst of per-message and per-tool-call events collapses into one trailing message per
 /// [`RUNTIME_REFRESH_COALESCE`] window — only "something changed" matters for a re-render.
 fn runtime_change_subscription() -> impl futures_util::Stream<Item = Message> {
     common::coalesced_broadcast_producer(

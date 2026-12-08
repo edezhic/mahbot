@@ -65,7 +65,7 @@ impl OpenAiCompatibleProvider {
     /// idle timeout is the only bound for chats. 10 s connect timeout, the caller's fixed headers
     /// and the product's own `User-Agent` as default headers.
     fn build_client(&self) -> Client {
-        crate::util::http::install_ring_provider();
+        crate::util::http::install_crypto_provider();
         Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .default_headers(self.default_headers())

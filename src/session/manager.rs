@@ -921,6 +921,18 @@ impl Session {
                     crate::tools::custom::role_context_block(&scripts).await,
                 ));
             }
+            // The same rule for the MCP catalogue: a role that names a connection holds the
+            // dispatcher and gets the block, and only the connections it holds appear.
+            let connections = launch.map_or_else(Vec::new, |launch| {
+                crate::tools::grants::connections_of(&launch.tools)
+            });
+            if !connections.is_empty() {
+                let scope = crate::mcp::McpScope::Granted(connections);
+                let block = crate::mcp::catalogue::context_block(&scope).await;
+                if !block.is_empty() {
+                    msgs.push(ChatMessage::system(block));
+                }
+            }
             // A custom role staffing a stage keeps the stage's tail — its notes, skills and ticket —
             // but the workspace context in it is the general summary: a custom role has no
             // discovered context of its own.
@@ -1036,9 +1048,20 @@ impl Session {
         // admin's Assistant only) — the same snapshot-at-session-start contract
         // as the board block below.
         if matches!(role, Role::Assistant) {
-            let ((automations, workspaces, personal_files, custom_roles), custom_tools) = tokio::join!(
+            // A guest sees only the connections granted to it; the owner sees every one.
+            let mcp_scope = if is_admin {
+                crate::mcp::McpScope::All
+            } else {
+                crate::mcp::McpScope::Granted(account.mcp_connections())
+            };
+            let (
+                (automations, workspaces, personal_files, custom_roles),
+                custom_tools,
+                mcp_servers,
+            ) = tokio::join!(
                 fetch_assistant_context(user_name, is_admin),
                 crate::tools::custom::context_block(account),
+                crate::mcp::catalogue::context_block(&mcp_scope),
             );
             for block in assistant_context_blocks(
                 is_admin,
@@ -1049,6 +1072,9 @@ impl Session {
                 &custom_tools,
             ) {
                 msgs.push(ChatMessage::system(&block));
+            }
+            if !mcp_servers.is_empty() {
+                msgs.push(ChatMessage::system(&mcp_servers));
             }
         }
         if let Some(board_context) = board_context {

@@ -1,9 +1,10 @@
 //! Process-wide runtime-change events for the GUI dashboard.
 //!
 //! GUI pages read in-memory registries (running agents, non-agent LLM calls, live transcript
-//! snapshots, voice status) at render time — there is no poll loop. A mutation touching any of them
-//! broadcasts a [`RuntimeEvent`] here and the dashboard re-renders on delivery. Emit sites are
-//! fire-and-forget; the receiver coalesces, so a burst settles into one re-render.
+//! snapshots, voice status, the MCP status list) at render time — there is no poll loop. A mutation
+//! touching any of them broadcasts a [`RuntimeEvent`] here and the dashboard re-renders on
+//! delivery. Emit sites are fire-and-forget; the receiver coalesces, so a burst settles into one
+//! re-render.
 
 use std::sync::OnceLock;
 
@@ -15,6 +16,9 @@ pub(crate) enum RuntimeEvent {
     /// The local Bot API server's state: health, mode, version or last error.
     TelegramLocal,
     VoiceStatus,
+    /// The MCP connections' state: a sign-in finished or failed, a start or a call changed a
+    /// connection, or a connection was added, removed or granted.
+    Mcp,
     /// The self-update availability cache: a release was found or is no longer offered.
     UpdateAvailability,
 }

@@ -1,0 +1,1 @@
+Call a tool, read a resource or get a prompt template from an MCP server listed in the `<mcp-servers>` block. Describe a tool first to learn its arguments — or describe the server with no tool name to start it and list what it offers. Every call has its own timeout; an oversized result is written to a file and pointed at, and pictures and audio arrive as the usual media markers.

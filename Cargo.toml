@@ -12,10 +12,11 @@ keywords = ["ai", "agent"]
 categories = ["development-tools"]
 rust-version = "1.99.1"
 resolver = "2"
-# `scripts/` is a dev-only asset, `rust-toolchain.toml` names this repository's own compiler, and
-# `vendor/` is the audio shim a repository build patches in: none belongs to the package the
-# registry builds, where the published `alsa-sys` is used and the shim is not part of the graph.
-exclude = [".DS_Store", "scripts", "rust-toolchain.toml", "vendor"]
+# `scripts/` is a dev-only asset, `rust-toolchain.toml` names this repository's own compiler,
+# `vendor/` is the audio shim a repository build patches in, and `mcp-client.json` is the public
+# client metadata document the landing serves: none belongs to the package the registry builds,
+# where the published `alsa-sys` is used and the shim is not part of the graph.
+exclude = [".DS_Store", "scripts", "rust-toolchain.toml", "vendor", "mcp-client.json"]
 
 [features]
 # Audio dev marker: logs every wake-word score the engine's decision produced.
@@ -88,16 +89,24 @@ opus-decoder = "0.1"
 minimp3 = "0.6"
 
 # HTTP / WebSocket client
-# 0.13: `rustls-tls` feature is gone; the ring TLS provider is installed
-# explicitly via the direct `rustls` dep (rustls-no-provider path — no
-# aws-lc-rs/cmake C build). The `query` feature is required by the Telegram
-# integration's HTTP query call.
-reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "stream", "multipart", "query", "rustls-no-provider"] }
-# Ring crypto provider for reqwest's rustls-no-provider path. Installed before
-# any HTTP client is created (see `util::http::install_ring_provider`). Root
-# certificates come from the OS trust store (macOS Keychain) via
+# 0.13: `rustls-tls` feature is gone; the aws-lc-rs TLS provider is installed
+# explicitly at startup via the direct `rustls` dep (rustls-no-provider path).
+# The `query` feature is required by the Telegram integration's HTTP query call,
+# and `form` by the MCP client's OAuth token and registration requests.
+reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "stream", "multipart", "query", "form", "rustls-no-provider"] }
+# The single TLS crypto provider. Installed once at startup (see
+# `util::http::install_crypto_provider`) rather than lazily from a client
+# factory. Root certificates come from the OS trust store (macOS Keychain) via
 # rustls-platform-verifier; bundled roots are deliberately not used.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
+# `aws-lc-rs` is also the machine-speed SHA-256 for the speech-model digest; its
+# `prebuilt-nasm` feature supplies NASM on windows-gnu instead of requiring it.
+aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
+
+# The official MCP client SDK, exact-pinned. Client-only: no server
+# implementation, no macros/schemars/uuid, and the TLS provider comes from the
+# product's own rustls install (`reqwest-tls-no-provider`).
+rmcp = { version = "=3.12.1", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
 
 # Embed files into the binary
 rust-embed = "8"
@@ -196,11 +205,6 @@ ignore = "0.4"
 # SHA256 for downloaded-artifact checksum verification, and the Windows debug
 # endpoint's location-derived pipe name (see src/db/ipc.rs)
 sha2 = "0.11"
-# SHA-256 at the machine's own hashing speed: the speech model check hashes
-# gigabytes once per start, and on arm64 sha2's default path is portable
-# software (a fifth of this). Already built for rustls's ring provider, so
-# this adds no build work.
-ring = "0.17"
 paste = "1.0"
 
 # Enum derive helpers

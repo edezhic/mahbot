@@ -258,8 +258,8 @@ use crate::tools::custom::{AccountTools, GATED_ANALYZE, GATED_IMAGE_GEN, GATED_V
 use crate::tools::registry::ToolGrant;
 use crate::tools::{
     AddCommentTool, Addressee, AnalyzeDepth, AnalyzeTool, ChromeTool, CreateTicketTool, CustomTool,
-    GetTicketTool, ListTicketsTool, ReadTool, ReferenceTool, SendTool, ShellMode, UpdateTicketTool,
-    WebSearchTool,
+    GetTicketTool, ListTicketsTool, McpTool, ReadTool, ReferenceTool, SendTool, ShellMode,
+    UpdateTicketTool, WebSearchTool,
 };
 
 /// Tools in the admin Assistant's set that a custom role is never offered or built: the `computer`
@@ -456,6 +456,16 @@ impl Role {
             // custom role is never offered it.
             t.push(Self::from_registry("say", ToolGrant::Default));
         }
+        // The one dispatcher onto the MCP connections: the owner's Assistant always holds it (the
+        // catalogue explains that nothing is connected yet), a guest only when a connection was
+        // granted. Adding, removing or disabling a connection never changes the tool array.
+        if account.holds_mcp() {
+            t.push(Box::new(if account.is_admin() {
+                McpTool::admin()
+            } else {
+                McpTool::granted(account.mcp_connections())
+            }));
+        }
         t
     }
 
@@ -497,16 +507,16 @@ impl Role {
 
     /// The admin Assistant's own set as a custom role sees it: the same list minus
     /// [`CUSTOM_ROLE_WITHHELD_TOOLS`], so neither the catalogue nor the built set can offer a
-    /// withheld tool. The `custom` dispatcher is not a grant at all — a role holds it exactly when
-    /// its record names at least one script, and [`Self::custom_role_tools`] builds it from those
-    /// names — so the base set has none.
+    /// withheld tool. The `custom` and `mcp` dispatchers are not grants at all — a role holds each
+    /// exactly when its record names at least one script or connection, and
+    /// [`Self::custom_role_tools`] builds them from those names — so the base set has neither.
     fn custom_role_base_tools(
         sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
     ) -> Vec<Box<dyn Tool>> {
         Self::assistant_core_tools(&AccountTools::admin(), sessions)
             .into_iter()
             .filter(|tool| !CUSTOM_ROLE_WITHHELD_TOOLS.contains(&tool.name()))
-            .filter(|tool| tool.name() != CustomTool::NAME)
+            .filter(|tool| !matches!(tool.name(), CustomTool::NAME | McpTool::NAME))
             .collect()
     }
 
@@ -659,6 +669,16 @@ impl Role {
             .collect();
         if !scripts.is_empty() {
             tools.push(Box::new(CustomTool::held(scripts)));
+        }
+        // The MCP dispatcher is not a plain grant either: it exists exactly when the record names a
+        // connection, and it reaches only those. It follows `custom`, whose position in the built-in
+        // order predates it, so the prompt-cache prefix stays what it was for a role without one.
+        let connections: Vec<String> = grants
+            .iter()
+            .filter_map(|grant| grant.connection().map(str::to_string))
+            .collect();
+        if !connections.is_empty() {
+            tools.push(Box::new(McpTool::granted(connections)));
         }
         for grant in &grants {
             let crate::tools::grants::Grant::Tool { tool, kinds } = grant else {
@@ -954,8 +974,9 @@ mod tests {
             .iter()
             .map(|tool| tool.name())
             .filter(|name| !CUSTOM_ROLE_WITHHELD_TOOLS.contains(name))
-            // The dispatcher is not a grant: a role holds it exactly when it names a script.
-            .filter(|name| *name != CustomTool::NAME)
+            // The dispatchers are not grants: a role holds each exactly when it names a script or
+            // a connection.
+            .filter(|name| !matches!(*name, CustomTool::NAME | McpTool::NAME))
             .collect();
         expected.push("web_search");
         assert_eq!(
@@ -1051,6 +1072,11 @@ mod tests {
             granted(&["custom:weather", "read"]),
             vec!["read", "custom"],
             "the dispatcher sits beside the other granted tools"
+        );
+        assert_eq!(
+            granted(&["custom:weather", "mcp:weather", "read"]),
+            vec!["read", "custom", "mcp"],
+            "the MCP dispatcher follows `custom`, whose position the prompt cache was built on"
         );
     }
 

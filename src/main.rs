@@ -530,6 +530,15 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
         mahbot::tools::bun::run_bun_management(),
     );
 
+    // The MCP connections' local servers: reaps what a previous run left behind, resets the states
+    // a restart invalidates, and stops every child on shutdown.
+    spawn_cancellable(
+        &mut tasks,
+        &shutdown_token,
+        "mcp-supervisor",
+        mahbot::mcp::supervisor::run_supervisor(),
+    );
+
     // Nothing about the build is compiled in: the newest build the release stream offers is
     // looked up and installed, and one published later is picked up on a following start. A
     // failure is recorded, retried on the next start, and never removes a working copy.
@@ -829,6 +838,10 @@ async fn shutdown_service() {
     // start finds nothing to adopt and cannot end up with two pollers on one bot token.
     mahbot::telegram_bot_api::stop_for_exit().await;
 
+    // A local MCP server is a child of this process too: it is stopped here, and its record is
+    // cleared so the next start has nothing to reap.
+    mahbot::mcp::supervisor::stop_for_exit().await;
+
     // The counts of what was suppressed during this run, so the file never understates how often a
     // condition happened. A graceful stop is not a death and writes no record of its own.
     if let Some(root) = mahbot::config::storage_root() {
@@ -898,6 +911,10 @@ fn launch_provenance(
 // process can be launched as is dispatched here.
 #[expect(clippy::too_many_lines)]
 fn main() -> Result<()> {
+    // The one TLS crypto provider (aws-lc-rs), installed once before anything can build a client.
+    // Every client factory still calls this as an idempotent safety net, but the process no longer
+    // depends on one of them running first.
+    mahbot::util::http::install_crypto_provider();
     // The hand-off marker belongs to this launch alone: read and cleared before any thread exists,
     // so a shell this instance spawns cannot hand it down to a `mahbot` started from it — that one
     // is an ordinary launch and must be refused at once, not made to wait out the hand-off.

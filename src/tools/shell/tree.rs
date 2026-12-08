@@ -730,7 +730,7 @@ mod tests {
     /// Every function that starts a process, named once. The sweep finds the sites
     /// and fails on one this list does not name; its length is the count of sites
     /// the tree must hold.
-    const INVENTORIED_SITES: [&str; 21] = [
+    const INVENTORIED_SITES: [&str; 23] = [
         "reported_version_at",
         "spawn",
         "run_tool",
@@ -752,6 +752,8 @@ mod tests {
         "probe_engine",
         "program_command",
         "program_command_with",
+        "spawn_local",
+        "kill_orphan",
     ];
 
     /// Tripwire: every process the service starts must be created without a console window and

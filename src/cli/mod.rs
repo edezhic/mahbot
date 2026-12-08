@@ -68,6 +68,10 @@ Usage:
                          arrives later in your assistant's conversation, and the
                          acknowledgement names the dispatch row its id reports on;
                          nothing comes back from the one-way address
+  mahbot mcp <operation> [flags]
+                         Add, connect and grant MCP servers — remote over HTTP or
+                         local through bun or uvx — and inspect what they offer;
+                         'mahbot mcp reference' lists every action and field
   mahbot document <operation> [flags]
                          Produce a document with the RUNNING product's document
                          tool — write, fill a template, edit an Office file,
@@ -242,6 +246,9 @@ pub(crate) struct Family {
     pub(crate) purpose: &'static str,
     /// What follows the family's word: an operation to run, or nothing at all.
     pub(crate) surface: Surface,
+    /// The family's own `reference` text, as an embedded asset path. `None` answers with the
+    /// product's settings reference, which is what every family but `mcp` wants.
+    pub(crate) reference: Option<&'static str>,
 }
 
 pub(crate) enum Surface {
@@ -379,6 +386,12 @@ pub(crate) enum FlagKind {
     /// One value per occurrence: `--name bob`, read as text or — like the kinds
     /// below — taken from a FILE by writing `@<file>`.
     Value,
+    /// One value per occurrence taken VERBATIM, with no `@<file>` form: a value
+    /// that may legitimately begin with `@`, like an npm package name
+    /// (`--target @scope/server`). The `./@…` escape still gives a value that
+    /// begins with `@`; this kind exists so a bare `@name` is the name, never a
+    /// file.
+    Text,
     /// One value per occurrence that NAMES A FILE on this machine
     /// (`--path report.pdf`), resolved before it is sent: a relative one in the
     /// directory this command was run in, and `~` against the home directory. The
@@ -548,6 +561,7 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "config",
         tool: "mahbot_config",
+        reference: None,
         // Its surface gained the staffable-stage vocabulary, so it carries the generation that
         // knows it: a product built before it would accept `analysis` as a stage and staff a phase
         // that no longer has a slot, and the frame is refused as an unknown store instead, with
@@ -826,6 +840,7 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "workspace",
         tool: "workspace",
+        reference: None,
         // Its surface gained the staffable-stage vocabulary — see
         // [`CALL_STORE_PROFILE_STAGES`](crate::db::ipc::CALL_STORE_PROFILE_STAGES).
         protocol: crate::db::ipc::CALL_STORE_PROFILE_STAGES,
@@ -1093,6 +1108,7 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "send",
         tool: "send",
+        reference: None,
         // The chain argument `for`, the schema argument `extract`, the id the acknowledgement names
         // and the folder a chain step inherits are this build's own: a product built before them
         // would run step one as the final one, drop the schema, deliver prose, answer without an id,
@@ -1169,6 +1185,7 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "document",
         tool: "document",
+        reference: None,
         // This build's own families: a product built before them serves no such
         // tool, so the call comes back as the environment's class — nothing ran —
         // rather than as a failed operation.
@@ -1348,6 +1365,7 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: READ_WORD,
         tool: "read",
+        reference: None,
         // The one family this build added whose surface is a reading: a product built before it
         // serves no such family, so the frame is refused as an unknown store — nothing ran.
         protocol: crate::db::ipc::CALL_STORE_READ,
@@ -1365,6 +1383,7 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "image",
         tool: "image_gen",
+        reference: None,
         protocol: crate::db::ipc::CALL_STORE,
         purpose: "Produce a picture with the running product's own picture tool",
         surface: Surface::Operations(&[Operation {
@@ -1382,6 +1401,7 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "video",
         tool: "video_gen",
+        reference: None,
         // The video family's surface gained the reference, frame-anchor and reference-image
         // arguments. A product one build behind accepts the frame and ignores them, billing a
         // fresh clip where an edit was asked for; its own generation makes that a refusal (the
@@ -1411,6 +1431,7 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "photocraft",
         tool: "photocraft",
+        reference: None,
         // A family this build added: a product built before it does not know this value, so the
         // frame is refused as an unknown store — nothing ran — rather than answered as a failed
         // operation by a build that serves no such tool.
@@ -1455,7 +1476,193 @@ pub(crate) const FAMILIES: &[Family] = &[
             },
         ]),
     },
+    Family {
+        word: "mcp",
+        tool: crate::tools::McpTool::NAME,
+        // The one departure from family-equals-tool: the model sees a four-action dispatcher, and
+        // the management operations stay on the command line.
+        reference: Some("mcp_reference.md"),
+        // A family this build added: a product built before it does not know this value, so the
+        // frame is refused as an unknown store — nothing ran — rather than answered as a failed
+        // operation by a build that serves no such tool.
+        protocol: crate::db::ipc::CALL_MCP,
+        purpose: "Add, connect and grant MCP servers — remote over HTTP or local through bun or \
+                  uvx — and inspect what they offer",
+        surface: Surface::Operations(&[
+            Operation {
+                action: Some("list"),
+                purpose: "List every connection with its state and tool count",
+                flags: &[],
+            },
+            Operation {
+                action: Some("add"),
+                purpose: "Add a connection: a URL, or a command run on this machine",
+                flags: &[
+                    MCP_SERVER_FLAG,
+                    MCP_TARGET_FLAG,
+                    MCP_ARG_FLAG,
+                    MCP_ENV_FLAG,
+                    MCP_TOKEN_FLAG,
+                    MCP_CLIENT_ID_FLAG,
+                    MCP_CLIENT_SECRET_FLAG,
+                ],
+            },
+            Operation {
+                action: Some("update"),
+                purpose: "Change a connection's target, arguments, environment or credentials, \
+                          keeping its per-tool switches and grants",
+                flags: &[
+                    MCP_SERVER_FLAG,
+                    MCP_TARGET_FLAG,
+                    MCP_ARG_FLAG,
+                    MCP_ENV_FLAG,
+                    MCP_TOKEN_FLAG,
+                    MCP_CLIENT_ID_FLAG,
+                    MCP_CLIENT_SECRET_FLAG,
+                ],
+            },
+            Operation {
+                action: Some("remove"),
+                purpose: "Remove a connection, its credentials and every grant of it",
+                flags: &[MCP_SERVER_FLAG],
+            },
+            Operation {
+                action: Some("enable"),
+                purpose: "Enable a disabled connection",
+                flags: &[MCP_SERVER_FLAG],
+            },
+            Operation {
+                action: Some("disable"),
+                purpose: "Disable a connection without removing it",
+                flags: &[MCP_SERVER_FLAG],
+            },
+            Operation {
+                action: Some("tools"),
+                purpose: "List a connection's tools — starting it on first use — or switch one off \
+                          or on",
+                flags: &[MCP_SERVER_FLAG, MCP_TOOL_FLAG, MCP_ON_FLAG, MCP_OFF_FLAG],
+            },
+            Operation {
+                action: Some("status"),
+                purpose: "One connection in detail — state, address or command, protocol, tools, \
+                          credentials and last error",
+                flags: &[MCP_SERVER_FLAG],
+            },
+            Operation {
+                action: Some("login"),
+                purpose: "Start an OAuth sign-in; prints the address to open and returns at once",
+                flags: &[MCP_SERVER_FLAG],
+            },
+            Operation {
+                action: Some("logout"),
+                purpose: "Drop a remote connection's credentials and return it to awaiting sign-in",
+                flags: &[MCP_SERVER_FLAG],
+            },
+            Operation {
+                action: Some("search"),
+                purpose: "Search the official MCP registry; a server that offers the current \
+                          transport or a package also gets a ready-to-run `add` line",
+                flags: &[MCP_QUERY_FLAG],
+            },
+            Operation {
+                action: Some("grant"),
+                purpose: "Grant a connection to another account's assistant or to a custom role",
+                flags: &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
+            },
+            Operation {
+                action: Some("revoke"),
+                purpose: "Take a granted connection back",
+                flags: &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
+            },
+            Operation {
+                action: Some("reference"),
+                purpose: "Print every action and field of this surface",
+                flags: &[],
+            },
+        ]),
+    },
 ];
+
+const MCP_SERVER_FLAG: Flag = Flag {
+    arg: "server",
+    kind: FlagKind::Value,
+    purpose: "The connection's name: 1–64 ASCII letters, digits, '-', '_' or '.', not starting \
+              with '.'",
+};
+
+const MCP_TARGET_FLAG: Flag = Flag {
+    arg: "target",
+    kind: FlagKind::Text,
+    purpose: "A remote server's http(s) URL, or a local command (an npm package runs through the \
+              product's bun; Python servers use uvx)",
+};
+
+const MCP_ARG_FLAG: Flag = Flag {
+    arg: "arg",
+    kind: FlagKind::List,
+    purpose: "One argument of a local command; repeat once per argument",
+};
+
+const MCP_ENV_FLAG: Flag = Flag {
+    arg: "env",
+    kind: FlagKind::List,
+    purpose: "One environment entry of a local command as KEY=VALUE; repeat once per entry — the \
+              value is a credential and is never printed",
+};
+
+const MCP_TOKEN_FLAG: Flag = Flag {
+    arg: "token",
+    kind: FlagKind::Value,
+    purpose: "A static bearer token for a remote server; write `@file` to read it from a file",
+};
+
+const MCP_CLIENT_ID_FLAG: Flag = Flag {
+    arg: "client_id",
+    kind: FlagKind::Value,
+    purpose: "A pre-registered OAuth client id",
+};
+
+const MCP_CLIENT_SECRET_FLAG: Flag = Flag {
+    arg: "client_secret",
+    kind: FlagKind::Value,
+    purpose: "The pre-registered client's secret; write `@file` to read it from a file",
+};
+
+const MCP_TOOL_FLAG: Flag = Flag {
+    arg: "tool",
+    kind: FlagKind::Value,
+    purpose: "The server tool to switch; omit it to list every tool",
+};
+
+const MCP_ON_FLAG: Flag = Flag {
+    arg: "on",
+    kind: FlagKind::Present,
+    purpose: "Switch the named tool on",
+};
+
+const MCP_OFF_FLAG: Flag = Flag {
+    arg: "off",
+    kind: FlagKind::Present,
+    purpose: "Switch the named tool off",
+};
+
+const MCP_QUERY_FLAG: Flag = Flag {
+    arg: "query",
+    kind: FlagKind::Value,
+    purpose: "The words to search the MCP registry for",
+};
+
+const MCP_USER_FLAG: Flag = Flag {
+    arg: "user",
+    kind: FlagKind::Value,
+    purpose: "The account whose assistant receives the connection",
+};
+
+const MCP_ROLE_FLAG: Flag = Flag {
+    arg: "role",
+    kind: FlagKind::Value,
+    purpose: "The custom role that receives the connection",
+};
 
 const RENDER_PATH_FLAG: Flag = Flag {
     arg: "path",
@@ -2096,6 +2303,7 @@ fn parse_flags(
                 args.insert(flag.arg.to_string(), serde_json::Value::Bool(value));
             }
             FlagKind::Value
+            | FlagKind::Text
             | FlagKind::Path
             | FlagKind::UncheckedPath
             | FlagKind::AddressOrPath
@@ -2151,7 +2359,8 @@ fn take_value(
     };
     match flag.kind {
         FlagKind::Destination => *output_dir = Some(value.to_string()),
-        FlagKind::Value => {
+        // `Text` is a `Value` with no file form: `has_file_form` keeps `@name` the name it spells.
+        FlagKind::Value | FlagKind::Text => {
             let held = match file {
                 Some(file) => text_from_file(&flag_spelling(flag.arg), file)?,
                 None => value.to_string(),
@@ -2540,7 +2749,7 @@ fn family_help(family: &Family) -> String {
             // which operations skip the instance.
             let static_texts: Vec<String> = operations
                 .iter()
-                .filter_map(static_text)
+                .filter_map(|operation| static_text(family, operation))
                 .map(|text| format!("`{}`", text.action()))
                 .collect();
             let excepted = match static_texts.as_slice() {
@@ -2646,6 +2855,7 @@ fn flag_rows<'a>(flags: impl IntoIterator<Item = &'a Flag>) -> String {
             let mut spelling = format!("--{}", flag_spelling(flag.arg));
             match flag.kind {
                 FlagKind::Value => spelling.push_str(" <value>"),
+                FlagKind::Text => spelling.push_str(" <text>"),
                 FlagKind::Path
                 | FlagKind::UncheckedPath
                 | FlagKind::AddressOrPath
@@ -2713,7 +2923,7 @@ fn operation_help(family: &Family, operation: &Operation) -> String {
     out.push_str(&flag_table(operation.flags));
     // A static text is answered here, so the running contract would promise an instance this
     // operation never asks for.
-    let contract = if static_text(operation).is_some() {
+    let contract = if static_text(family, operation).is_some() {
         LOCAL_TEXT_CONTRACT_HELP.to_string()
     } else {
         running_contract_help("")
@@ -2739,33 +2949,42 @@ const ABOUT: &str = "about";
 enum StaticText {
     Reference,
     About,
+    /// A family's own reference text, from the asset its `reference` names.
+    Family(&'static str),
 }
 
 impl StaticText {
     /// The action that publishes this text.
     const fn action(self) -> &'static str {
         match self {
-            Self::Reference => REFERENCE,
+            Self::Reference | Self::Family(_) => REFERENCE,
             Self::About => ABOUT,
         }
     }
 
     /// The text itself. Both are static, so printing them here is what makes the terminal's bytes
     /// and the tool's the same, and what lets them answer with the product stopped or absent.
-    fn text(self) -> &'static str {
+    fn text(self) -> String {
         match self {
-            Self::Reference => crate::settings::reference(),
-            Self::About => crate::settings::about(),
+            Self::Reference => crate::settings::reference().to_string(),
+            Self::About => crate::settings::about().to_string(),
+            Self::Family(asset) => crate::prompt::load_prompt(asset),
         }
     }
 }
 
 /// The static text `operation` answers with — `None` for every operation carried to the running
 /// product. The operation itself decides: an answer must not depend on a word elsewhere, or a
-/// renamed family would route a text through the instance and fail for want of one.
-fn static_text(operation: &Operation) -> Option<StaticText> {
+/// renamed family would route a text through the instance and fail for want of one. A family that
+/// ships its own reference says so on the family; every other one answers with the settings
+/// reference.
+fn static_text(family: &Family, operation: &Operation) -> Option<StaticText> {
     match operation.action? {
-        REFERENCE => Some(StaticText::Reference),
+        REFERENCE => Some(
+            family
+                .reference
+                .map_or(StaticText::Reference, StaticText::Family),
+        ),
         ABOUT => Some(StaticText::About),
         _ => None,
     }
@@ -2807,8 +3026,8 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
                     // is: no storage root, no lock and no call, and both routes print the same
                     // bytes. The printer's own line break is the one the text already ends with, so
                     // it is neither doubled nor run into the next prompt.
-                    if let Some(text) = static_text(operation) {
-                        crate::util::print_stdout(printed_line(text.text()));
+                    if let Some(text) = static_text(family, operation) {
+                        crate::util::print_stdout(printed_line(&text.text()));
                         return Exit::Ok.code();
                     }
                     (parsed, operation.flags)
@@ -3478,6 +3697,14 @@ mod tests {
             .parameters_schema()
     }
 
+    /// The one family whose operations are not its tool's actions: the model sees a smaller
+    /// dispatcher and the rest of the operations are the command line's alone. Spelled here rather
+    /// than in the family table, because it is a property these tests enforce — the product reads
+    /// no such flag. A family that gained a dispatcher without this line fails loudly below.
+    fn command_line_only(family: &Family) -> bool {
+        family.word == "mcp"
+    }
+
     /// The action words a tool's schema publishes: its `action` enum, or its `oneOf` keys.
     fn tool_actions(schema: &serde_json::Value) -> Vec<&str> {
         let action = &schema["properties"]["action"];
@@ -3727,6 +3954,34 @@ mod tests {
             );
             let schema = tool_schema(tool);
             let taken: Vec<&str> = ours.iter().flatten().copied().collect();
+            if command_line_only(family) {
+                // The one departure: the family's operations are the command line's management
+                // surface, and the model-visible tool is a smaller dispatcher. Both lists are the
+                // tool's own consts, so neither can drift. `reference` is excepted: the command
+                // line answers it from its own text (`Family::reference`), never a call.
+                let mut ours_sorted: Vec<&str> = taken
+                    .iter()
+                    .copied()
+                    .filter(|action| *action != REFERENCE)
+                    .collect();
+                ours_sorted.sort_unstable();
+                let mut expected = crate::tools::mcp::CLI_ACTIONS;
+                expected.sort_unstable();
+                assert_eq!(
+                    ours_sorted, expected,
+                    "'mahbot {}' must expose exactly the command-line actions of '{tool}'",
+                    family.word
+                );
+                let mut theirs = tool_actions(&schema);
+                theirs.sort_unstable();
+                let mut expected = crate::tools::mcp::MODEL_ACTIONS;
+                expected.sort_unstable();
+                assert_eq!(
+                    theirs, expected,
+                    "'{tool}' must advertise exactly its model-visible actions"
+                );
+                continue;
+            }
             if taken.is_empty() {
                 assert!(
                     schema["properties"].get("action").is_none(),
@@ -3774,16 +4029,18 @@ mod tests {
             ("config", "reference", "src/prompt/config_reference.md"),
             ("workspace", "reference", "src/prompt/config_reference.md"),
             ("config", "about", "README.md"),
+            ("mcp", "reference", "src/prompt/mcp_reference.md"),
         ] {
+            let family = family_of(word);
             let static_operation = operation(word, action);
-            let Some(text) = static_text(static_operation).map(StaticText::text) else {
+            let Some(text) = static_text(family, static_operation).map(StaticText::text) else {
                 panic!("'mahbot {word} {action}' must be answered by this command");
             };
             let shipped = std::fs::read_to_string(format!("{}/{file}", env!("CARGO_MANIFEST_DIR")))
                 .unwrap_or_else(|e| panic!("the shipped {file}: {e}"));
             // What the printer is handed, so its own line break does not enter the comparison.
             assert_eq!(
-                printed_line(text),
+                printed_line(&text),
                 printed_line(&shipped),
                 "'mahbot {word} {action}' prints the shipped text, whole"
             );
@@ -3861,6 +4118,7 @@ mod tests {
         match kind {
             // One string, so it fills a string argument — a path being one it resolves.
             FlagKind::Value
+            | FlagKind::Text
             | FlagKind::Path
             | FlagKind::UncheckedPath
             | FlagKind::AddressOrPath
@@ -3881,6 +4139,7 @@ mod tests {
     fn flag_kind_name(kind: &FlagKind) -> &'static str {
         match kind {
             FlagKind::Value => "Value",
+            FlagKind::Text => "Text",
             FlagKind::Path => "Path",
             FlagKind::UncheckedPath => "UncheckedPath",
             FlagKind::AddressOrPath => "AddressOrPath",
@@ -4031,6 +4290,17 @@ mod tests {
                     if matches!(flag.kind, FlagKind::Destination) {
                         continue;
                     }
+                    if command_line_only(family) {
+                        // The management flags are the tool's own command-line arguments, kept
+                        // in its const list rather than the model schema.
+                        assert!(
+                            crate::tools::mcp::CLI_ARGUMENTS.contains(&flag.arg),
+                            "'{}' is not an argument of 'mahbot {}'",
+                            flag.arg,
+                            line.called
+                        );
+                        continue;
+                    }
                     let property = line.property(flag.arg).unwrap_or_else(|| {
                         panic!(
                             "'{}' is not an argument of 'mahbot {}'",
@@ -4139,6 +4409,11 @@ mod tests {
     #[test]
     fn every_tool_argument_has_a_command_line_form() {
         for family in FAMILIES {
+            if command_line_only(family) {
+                // The model's dispatcher arguments have no command-line form by design; the
+                // management flags are tied to the tool's own const list above.
+                continue;
+            }
             let lines = command_lines(family);
             let tool = family.tool;
             let strict = declares_per_action_arguments(tool);
@@ -4365,7 +4640,7 @@ mod tests {
                 Surface::Operations(operations) => std::iter::once((false, family_help(family)))
                     .chain(operations.iter().map(|operation| {
                         (
-                            static_text(operation).is_some(),
+                            static_text(family, operation).is_some(),
                             operation_help(family, operation),
                         )
                     }))
@@ -4392,7 +4667,7 @@ mod tests {
             if let Surface::Operations(operations) = family.surface {
                 let has_static = operations
                     .iter()
-                    .any(|operation| static_text(operation).is_some());
+                    .any(|operation| static_text(family, operation).is_some());
                 let claim = helps[0]
                     .1
                     .split("\n\n")

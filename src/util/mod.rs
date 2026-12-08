@@ -271,13 +271,13 @@ pub(crate) fn hex_string(bytes: &[u8]) -> String {
 /// Verify a file's SHA-256 against the hex digest it is pinned to, streaming it rather
 /// than loading it (model files run to gigabytes).
 ///
-/// Hashed with `ring`, which uses the machine's own SHA-256 instructions: the speech model
+/// Hashed with `aws-lc-rs`, which uses the machine's own SHA-256 instructions: the speech model
 /// check runs once per start over gigabytes, and a portable digest (sha2's default on arm64)
 /// runs at a fifth of that. A download keeps sha2, hashing each piece as it arrives.
 pub(crate) fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
     use std::io::Read as _;
 
-    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut file = std::fs::File::open(path)
         .with_context(|| format!("Failed to open {} for SHA256 verification", path.display()))?;
     let mut buf = vec![0u8; 1 << 20];
@@ -296,6 +296,74 @@ pub(crate) fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The fact that tells one process apart from a later one holding the same number: a pid is
+/// reused across a reboot, and only the process's own start time says "this is still the one a
+/// record named". Shared by every child the product adopts across a restart.
+#[must_use]
+pub(crate) fn process_identity(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // `comm` (field 2) is a parenthesised name that may contain spaces and parentheses, so
+        // everything after the last `)` is positional. `starttime` (field 22) is the twentieth.
+        let rest = stat.rsplit_once(')')?.1;
+        rest.split_whitespace().nth(19)?.parse().ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                libc::c_int::try_from(pid).ok()?,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::addr_of_mut!(info).cast::<libc::c_void>(),
+                size,
+            )
+        };
+        if read != size {
+            return None;
+        }
+        Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = creation;
+        let mut kernel = creation;
+        let mut user = creation;
+        let asked = unsafe {
+            GetProcessTimes(
+                handle,
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        let start = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        (asked != 0).then_some(start)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 #[must_use]

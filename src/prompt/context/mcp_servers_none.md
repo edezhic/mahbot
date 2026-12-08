@@ -1,0 +1,3 @@
+<mcp-servers>
+No MCP servers are connected yet. MCP is a protocol for external tool servers; a service that publishes one can be added as a connection. You are the one who adds it: use `mahbot mcp search --query "<words>"` to find one, `mahbot mcp add` to add it (a URL, or a command run on this machine), `mahbot mcp tools --server <name>` to start it and see what it offers, `mahbot mcp login --server <name>` when it needs a sign-in, and `mahbot mcp status --server <name>` to check. Say plainly what needs a human. Once added, the server and what it offers appear here at the next session or compaction — and until then `mcp` `describe` with the server and no tool name lists it directly.
+</mcp-servers>

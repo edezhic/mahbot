@@ -14,7 +14,7 @@ use anyhow::{Context, anyhow, bail};
 use serde::Deserialize;
 use std::time::Duration;
 
-use crate::util::http::install_ring_provider;
+use crate::util::http::install_crypto_provider;
 use crate::util::truncate;
 
 pub(crate) struct DiscoveryClient {
@@ -26,11 +26,11 @@ pub(crate) struct DiscoveryClient {
 impl DiscoveryClient {
     /// Build a discovery client for the given API key.
     ///
-    /// The ring TLS provider must be installed before any reqwest client is constructed.
+    /// The aws-lc-rs TLS provider must be installed before any reqwest client is constructed.
     #[must_use]
     // Spec-pinned 60s request timeout (from_secs states the 60s intent directly).
     pub(crate) fn new(key: String) -> Self {
-        install_ring_provider();
+        install_crypto_provider();
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))

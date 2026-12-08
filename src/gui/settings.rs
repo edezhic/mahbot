@@ -383,6 +383,25 @@ pub enum SettingsMessage {
     AddUserResult(Result<crate::users::AddUserOutcome, String>),
     CustomToolsMsg(custom_tools::CustomToolsMessage),
     CustomRolesMsg(custom_roles::CustomRolesMessage),
+    /// Turn one MCP connection on or off from the status list.
+    McpToggle {
+        server: String,
+        enabled: bool,
+    },
+    /// Arm the removal of one MCP connection from the status list; the confirmation is the second
+    /// click, like every other destructive action on this page.
+    McpRemove {
+        server: String,
+    },
+    /// The confirmed removal of an MCP connection.
+    McpRemoveConfirm {
+        server: String,
+    },
+    /// Disarm the removal.
+    McpRemoveCancel,
+    /// An MCP action finished: its error, if any, goes to the page's banner. The snapshot itself is
+    /// rebuilt by the store-revision subscriber, which repaints the page.
+    McpDone(Option<String>),
     Escape,
     OpenModelsPopup,
     /// Close the Models popup — not a cancel: text inside its settle window keeps saving.
@@ -602,6 +621,9 @@ pub struct SettingsState {
     /// deletion (see [`custom_roles`]).
     pub(crate) custom_roles_state: custom_roles::CustomRolesState,
 
+    /// The MCP connection whose Remove was clicked once: the second click is the confirmation.
+    mcp_remove_target: Option<String>,
+
     /// Text input buffers for model pickers, indexed by [`ModelPickerTarget::idx`].
     model_picker_inputs: [SingleLineEditorState; ModelPickerTarget::COUNT],
 
@@ -666,6 +688,7 @@ impl SettingsState {
             add_user_adding: false,
             custom_tools_state: custom_tools::CustomToolsState::new(),
             custom_roles_state: custom_roles::CustomRolesState::new(),
+            mcp_remove_target: None,
             model_picker_inputs: std::array::from_fn(|_| SingleLineEditorState::new("")),
             voice_toggle_gen: 0,
             tts_toggle_gen: 0,
@@ -1586,6 +1609,44 @@ impl SettingsState {
                 .custom_roles_state
                 .update(msg)
                 .map(SettingsMessage::CustomRolesMsg),
+
+            // The MCP status list's two actions. Each mutation rebuilds the in-memory snapshot the
+            // view reads; an error is the page's own banner, like every other settings action.
+            SettingsMessage::McpToggle { server, enabled } => Task::perform(
+                async move {
+                    crate::mcp::set_enabled(&server, enabled)
+                        .await
+                        .err()
+                        .map(|error| error.to_string())
+                },
+                SettingsMessage::McpDone,
+            ),
+            SettingsMessage::McpRemove { server } => {
+                self.mcp_remove_target = Some(server);
+                Task::none()
+            }
+            SettingsMessage::McpRemoveCancel => {
+                self.mcp_remove_target = None;
+                Task::none()
+            }
+            SettingsMessage::McpRemoveConfirm { server } => {
+                self.mcp_remove_target = None;
+                Task::perform(
+                    async move {
+                        crate::mcp::remove(&server)
+                            .await
+                            .err()
+                            .map(|error| error.to_string())
+                    },
+                    SettingsMessage::McpDone,
+                )
+            }
+            SettingsMessage::McpDone(error) => {
+                if let Some(error) = error {
+                    self.error = Some(error);
+                }
+                Task::none()
+            }
 
             SettingsMessage::ModelPicker { target, action } => {
                 match (target, action) {
@@ -3751,7 +3812,76 @@ impl SettingsState {
         if let Some(area) = self.telegram_bot_api_area() {
             integrations = integrations.push(area);
         }
+        integrations = integrations.push(self.mcp_servers_section());
         section("Integrations", integrations)
+    }
+
+    /// The MCP status list: per connection, its name, state, tool count, last error, and the two
+    /// actions — disable/enable and remove. Nothing else; adding, signing in and per-tool
+    /// switching are the assistant's work through the command line. Remove is armed by its first
+    /// click, like every other destructive action on this page.
+    fn mcp_servers_section(&self) -> Element<'_, SettingsMessage> {
+        let servers = crate::mcp::status_snapshot();
+        let mut column = Column::new().spacing(theme::SPACE_8).width(Length::Fill);
+        if servers.is_empty() {
+            column = column.push(
+                text("No MCP servers are configured — ask the assistant to add one.")
+                    .size(theme::TEXT_13),
+            );
+        }
+        for server in servers.iter() {
+            let disabled = server.state == crate::mcp::ServerState::Disabled;
+            let mut line = Row::new()
+                .spacing(theme::SPACE_8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .push(
+                    text(server.name.clone())
+                        .size(theme::TEXT_13)
+                        .width(Length::Fill),
+                )
+                .push(
+                    text(format!(
+                        "{} · {} tools",
+                        server.state.label(),
+                        server.tool_count
+                    ))
+                    .size(theme::TEXT_12),
+                );
+            if let Some(error) = &server.last_error {
+                line = line.push(
+                    text(error.clone())
+                        .size(theme::TEXT_12)
+                        .color(theme::STATUS_ERROR),
+                );
+            }
+            line = line.push(
+                button(text(if disabled { "Enable" } else { "Disable" }).size(theme::TEXT_12))
+                    .style(theme::button_secondary)
+                    .on_press(SettingsMessage::McpToggle {
+                        server: server.name.clone(),
+                        enabled: disabled,
+                    }),
+            );
+            if self.mcp_remove_target.as_ref() == Some(&server.name) {
+                line = line.push(delete_confirm_button(
+                    SettingsMessage::McpRemoveConfirm {
+                        server: server.name.clone(),
+                    },
+                    SettingsMessage::McpRemoveCancel,
+                ));
+            } else {
+                line = line.push(
+                    button(text("Remove").size(theme::TEXT_12))
+                        .style(theme::button_danger)
+                        .on_press(SettingsMessage::McpRemove {
+                            server: server.name.clone(),
+                        }),
+                );
+            }
+            column = column.push(line);
+        }
+        section("MCP servers", column)
     }
 
     /// The Telegram Bot API mode area: one line carrying the mode serving the bot, what it is

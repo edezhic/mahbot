@@ -455,7 +455,7 @@ async fn spawn(port: u16) -> Result<(u32, u64), String> {
     // Captured now, while the pid can only mean this process: a process that cannot
     // be identified could never be proven ours again, and the next start would put a
     // second poller beside it — so it is stopped while it is still ours to stop.
-    let Some(start) = process_identity(pid) else {
+    let Some(start) = crate::util::process_identity(pid) else {
         let child = owned().lock().await.take();
         if let Some(Owned { mut child, .. }) = child {
             let _ = child.start_kill();
@@ -499,7 +499,7 @@ async fn exit_status() -> Option<std::process::ExitStatus> {
 /// taken by anything. Only the start time recorded at spawn says "this is still the
 /// process we started", and a record without one proves nothing.
 fn verify(instance: &Instance) -> bool {
-    instance.start != 0 && process_identity(instance.pid) == Some(instance.start)
+    instance.start != 0 && crate::util::process_identity(instance.pid) == Some(instance.start)
 }
 
 /// Whether the recorded process is still ours and answering on its port — one this
@@ -628,74 +628,9 @@ async fn wait_until_gone(pid: u32, bound: Duration) -> bool {
     }
 }
 
-/// The fact that tells one process apart from a later one holding the same number:
-/// a pid is reused across a reboot and a port can be taken by anything.
-fn process_identity(pid: u32) -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // `comm` (field 2) is a parenthesised name that may contain spaces and
-        // parentheses, so everything after the last `)` is positional.
-        let rest = stat.rsplit_once(')')?.1;
-        // The remainder starts at `state` (field 3), making `starttime` (field 22) the
-        // twentieth whitespace-separated item.
-        rest.split_whitespace().nth(19)?.parse().ok()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
-        let read = unsafe {
-            libc::proc_pidinfo(
-                libc::c_int::try_from(pid).ok()?,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                std::ptr::addr_of_mut!(info).cast::<libc::c_void>(),
-                size,
-            )
-        };
-        if read != size {
-            return None;
-        }
-        Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-        use windows_sys::Win32::System::Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return None;
-        }
-        let mut creation = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut exit = creation;
-        let mut kernel = creation;
-        let mut user = creation;
-        let asked = unsafe {
-            GetProcessTimes(
-                handle,
-                &raw mut creation,
-                &raw mut exit,
-                &raw mut kernel,
-                &raw mut user,
-            )
-        };
-        unsafe { CloseHandle(handle) };
-        let start = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
-        (asked != 0).then_some(start)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
+/// Whether a pid names a live process. It proves nothing about *which* process — a pid is reused
+/// across a reboot — so an adopted child's identity is settled by
+/// [`crate::util::process_identity`] instead.
 fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -813,7 +748,8 @@ mod tests {
     #[test]
     fn a_record_proves_itself_only_with_the_start_time_of_its_process() {
         let pid = std::process::id();
-        let start = process_identity(pid).expect("the current process has a start time");
+        let start =
+            crate::util::process_identity(pid).expect("the current process has a start time");
         let record = Instance {
             pid,
             port: 1,

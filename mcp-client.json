@@ -1,0 +1,10 @@
+{
+  "client_id": "https://mahbot.com/mcp-client.json",
+  "client_name": "MahBot",
+  "client_uri": "https://mahbot.com",
+  "redirect_uris": ["http://127.0.0.1:53117/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "scope": "mcp"
+}
