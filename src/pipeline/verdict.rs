@@ -517,8 +517,8 @@ pub(crate) fn deserialize_verdict_outcome(outcome: &str) -> ParallelVerdict {
 /// final rendering). Skips the LLM pass when every verdict is clean, or for a
 /// round the caller declares single-participant — there is nothing to merge, so
 /// the deterministic dump is the honest artifact. Only the merged verification
-/// stage can declare one: its skipped code review leaves the functional tester
-/// as the round's only participant, whereas the analysis stage always runs the
+/// stage can declare one: when its code review did not run, the functional tester
+/// is the round's only participant, whereas the analysis stage always runs the
 /// pass (it tolerates partially-failed rounds, where one surviving verdict is
 /// not a complete picture).
 pub(crate) async fn build_round_grouping(

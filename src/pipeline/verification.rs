@@ -52,18 +52,15 @@ const SUCCESS_PHASE: TicketPhase = TicketPhase::InSanitation;
 /// which no round may run without.
 const TESTER_COUNT: usize = 1;
 
-/// Rendered at the head of the consolidated comment of a round whose reviewer cohort was not
-/// dispatched: the skipped code review is part of the round's result. It ends with the blank
-/// line that separates it from the round's own sections.
+/// Rendered ahead of the participants' verdict — the head of the whole comment when the workspace
+/// has no project commands — for a round whose reviewers were staffed but not dispatched: the
+/// content is unchanged, so there was nothing new for them to read. It ends with the blank line
+/// that separates it from the verdict's own sections. A workspace whose profile does not staff the
+/// code review says nothing at all — its configuration is not the round's result.
 const SKIPPED_REVIEW_NOTE: &str = "\
 **Code review skipped** — the content is identical to what the reviewers were \
 last handed on this ticket (same commit, same working tree, no changes since), \
 so they were not dispatched again. The functional check still ran.\n\n";
-
-/// Rendered instead of [`SKIPPED_REVIEW_NOTE`] when the workspace's profile does not staff the
-/// verification stage with reviewers.
-const PROFILE_NO_REVIEW_NOTE: &str = "\
-**Code review not part of this workspace's profile** — the functional check still ran.\n\n";
 
 /// The score a participant's verdict must reach for the round to pass: below it the round bounces
 /// to development.
@@ -351,7 +348,7 @@ async fn round_staffing(
 }
 
 /// One verification round's dispatch plan: the two participant cohorts. The reviewer cohort
-/// is empty exactly when this round skipped the code review.
+/// is empty exactly when the code review does not run.
 struct RoundPlan {
     reviewers: Vec<AgentSlot>,
     testers: Vec<AgentSlot>,
@@ -487,7 +484,7 @@ struct ReviewBase {
 /// The round's project-commands brief for the participants' work prompts: the concrete list of
 /// commands this round runs, in execution order, or the notice that it runs none.
 fn commands_brief(commands: Option<&DiagnosticsCommands>) -> String {
-    let Some(commands) = commands else {
+    let Some(commands) = commands.filter(|c| !c.is_empty()) else {
         return load_prompt("pipeline/round_commands_none.md");
     };
     let list = commands
@@ -504,7 +501,7 @@ fn commands_brief(commands: Option<&DiagnosticsCommands>) -> String {
 
 /// The round's project-commands result: the comment section that records the run (commands in
 /// execution order, what passed, and the command it stopped at) and whether every command
-/// passed — vacuously true with no commands configured.
+/// passed — vacuously true, with an empty section, when the workspace has no commands configured.
 struct ProjectCommands {
     section: String,
     passed: bool,
@@ -528,12 +525,11 @@ async fn run_project_commands(
     commands: Option<&DiagnosticsCommands>,
     ws: &Workspace,
 ) -> anyhow::Result<Option<ProjectCommands>> {
-    let Some(commands) = commands else {
+    let Some(commands) = commands.filter(|c| !c.is_empty()) else {
+        // No commands configured is no part of the round's report: the absence is the product's
+        // configuration, not the change under review.
         return Ok(Some(ProjectCommands {
-            section: format!(
-                "**Project commands**\n\n{}",
-                load_prompt("pipeline/commands_none.md")
-            ),
+            section: String::new(),
             passed: true,
         }));
     };
@@ -655,16 +651,15 @@ async fn execute_round(
         "Dispatching {reviewer_count} reviewer(s), {tester_count} tester(s) and {command_count} project command(s) in parallel",
     );
 
-    // A skipped code review was never dispatched, so it has neither content to record nor slots
-    // to write. Whether it ran is one answer for both the record and the dispatch: the profile
+    // A code review that did not run was never dispatched, so it has neither content to record nor
+    // slots to write. Whether it ran is one answer for both the record and the dispatch: the profile
     // staffs the cohort and the round built slots for it. A resumed round can carry roster rows the
     // live profile no longer staffs, so the two halves must not be decided apart — a round can
     // never record reviewed content nobody reviewed. The identity is read BEFORE either cohort
     // runs: the round records the content the code review was handed, never the tree the tester may
     // have touched by the end. A repository the reading cannot read leaves no base, which only
     // means a later round reviews the same content again.
-    let review_ran = staffing.reviewer.is_some() && !plan.reviewers.is_empty();
-    let review = if review_ran {
+    let review = if staffing.reviewer.is_some() && !plan.reviewers.is_empty() {
         CodeReview::Ran {
             base: match crate::git::commands::run_git_worktree_identity(ws.as_path()).await {
                 Ok((head, tree)) => Some(ReviewBase { head, tree }),
@@ -678,19 +673,17 @@ async fn execute_round(
                 }
             },
         }
+    } else if staffing.reviewer.is_some() {
+        CodeReview::Skipped
     } else {
-        CodeReview::Skipped(if staffing.reviewer.is_some() {
-            SKIPPED_REVIEW_NOTE
-        } else {
-            PROFILE_NO_REVIEW_NOTE
-        })
+        CodeReview::Absent
     };
 
     // One round: the two participant cohorts and the project commands, all started at the same
     // time on the same phase job. A dropped reviewer cohort has no staffing to dispatch under.
     let reviewers = async {
         match &staffing.reviewer {
-            Some(staffed) if review_ran => {
+            Some(staffed) if review.ran() => {
                 dispatch_cohort(
                     &ticket,
                     &ws,
@@ -788,7 +781,7 @@ async fn execute_round(
 type Labelled = (String, MemberOutcome);
 
 /// Dispatch one participant cohort on the shared phase job, named per slot. A cohort with no slot
-/// (a skipped code review) loads nothing and dispatches nothing. `staffed` is who runs it.
+/// (a code review that did not run) loads nothing and dispatches nothing. `staffed` is who runs it.
 async fn dispatch_cohort(
     ticket: &Arc<Ticket>,
     ws: &Workspace,
@@ -831,20 +824,23 @@ struct RoundRoles<'a> {
     grouping_role: Role,
 }
 
-/// The code review a round ran: the content identity it was handed, or the note a skipped cohort
-/// leaves ahead of the consolidated comment instead. Never both.
+/// The code review a round ran: the content identity it was handed, the content-identical skip it
+/// leaves ahead of the consolidated comment, or nothing at all when the workspace's profile does
+/// not staff the code review. Never more than one.
 enum CodeReview {
+    /// The reviewers were dispatched; the identity they were handed.
     Ran { base: Option<ReviewBase> },
-    Skipped(&'static str),
+    /// Staffed, but the content is identical to what they last read, so they were not dispatched.
+    Skipped,
+    /// The profile does not staff the code review: the round says nothing about it.
+    Absent,
 }
 
 impl CodeReview {
-    /// The note a skipped cohort leaves, or `None` when the review ran.
-    fn note(&self) -> Option<&'static str> {
-        match self {
-            Self::Ran { .. } => None,
-            Self::Skipped(note) => Some(note),
-        }
+    /// Whether the reviewers were dispatched this round. The grouping pass is skipped for a
+    /// single-participant round, and that is decided here — never by whether a note is present.
+    fn ran(&self) -> bool {
+        matches!(self, Self::Ran { .. })
     }
 }
 
@@ -864,6 +860,18 @@ async fn finalize_round(
         // identical-content rule fire later, and the tester's verdict must never stand in for
         // it. A round that did not move the ticket on stages nothing.
         record_reviewed_base(ws, &ticket.id, base, transitioned).await;
+    }
+}
+
+/// The round's ONE comment, both halves of its result: the project commands, then the participants'
+/// verdict. A workspace with no commands configured contributes no section — and no separator is
+/// left dangling at the head of the comment. Two different custom roles judging the round are named
+/// on a line of their own, ahead of it.
+fn round_comment(staff_line: &str, commands: &ProjectCommands, verdict: &str) -> String {
+    if commands.section.is_empty() {
+        format!("{staff_line}{verdict}")
+    } else {
+        format!("{staff_line}{}\n\n---\n\n{verdict}", commands.section)
     }
 }
 
@@ -920,15 +928,15 @@ async fn process_round_verdicts(
     }
 
     // The round's one artifact: the consolidated joint comment, carrying the
-    // skipped-code-review note when the reviewers were not dispatched.
+    // skipped-code-review note when the reviewers were staffed but not dispatched.
     let (round, outcome) = build_round_grouping(
         STAGE,
         &verdicts,
         // The consolidated record is labelled under the tester's badge, so the grouping pass runs
         // as the role that staffs the tester — the shipped tester, or the custom role in its place.
         roles.grouping_role,
-        // A skipped code review leaves the tester as the round's only participant.
-        review.note().is_some(),
+        // A round whose code review did not run has the tester as its only participant.
+        !review.ran(),
         ws,
         &ticket.id,
         &ticket.title,
@@ -939,17 +947,10 @@ async fn process_round_verdicts(
         &outcome,
         &crate::consensus::ItemTable::new(&round.issues),
     );
-    if let Some(note) = review.note() {
-        verdict.insert_str(0, note);
+    if matches!(review, CodeReview::Skipped) {
+        verdict.insert_str(0, SKIPPED_REVIEW_NOTE);
     }
-    // The round's ONE comment, both halves of its result: the project commands, then the
-    // participants' verdict. Two different custom roles judging the round are named on a line of
-    // their own, ahead of it.
-    let comment = format!(
-        "{}{}\n\n---\n\n{verdict}",
-        roles.staff_line.unwrap_or(""),
-        commands.section
-    );
+    let comment = round_comment(roles.staff_line.unwrap_or(""), commands, &verdict);
 
     if !rework_failure {
         return apply_clean_round(ticket, &comment, job_id, roles.role_name).await;
@@ -1286,6 +1287,68 @@ mod tests {
             !record.section.contains("passing-output-marker"),
             "{}",
             record.section
+        );
+    }
+
+    /// A workspace with no project commands configured contributes nothing to the round's report:
+    /// the absence of a check is the product's configuration, not the change under review.
+    #[tokio::test]
+    async fn no_configured_project_commands_leave_no_section() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = crate::workspace::test_ws(dir.path());
+
+        let record = run_project_commands(None, &ws)
+            .await
+            .expect("the pause was read")
+            .expect("the round ran");
+        assert!(
+            record.passed,
+            "a round with no commands passes on its participants' verdicts"
+        );
+        assert!(
+            record.section.is_empty(),
+            "no commands configured must leave no section:\n{}",
+            record.section
+        );
+
+        let empty = DiagnosticsCommands::default();
+        let record = run_project_commands(Some(&empty), &ws)
+            .await
+            .expect("the pause was read")
+            .expect("the round ran");
+        assert!(
+            record.passed && record.section.is_empty(),
+            "an empty command set is no commands configured:\n{}",
+            record.section
+        );
+        assert_eq!(
+            commands_brief(Some(&empty)),
+            load_prompt("pipeline/round_commands_none.md"),
+            "an empty command set is briefed as no commands",
+        );
+    }
+
+    /// The round's comment keeps its two halves apart with one separator, and a workspace with no
+    /// commands configured contributes neither a section nor a separator — whatever the head line.
+    #[test]
+    fn a_round_without_commands_leaves_no_section_or_separator() {
+        let none = ProjectCommands {
+            section: String::new(),
+            passed: true,
+        };
+        assert_eq!(round_comment("", &none, "**Issues**"), "**Issues**");
+        assert_eq!(
+            round_comment("Reviewed by `a` · Tested by `b`\n\n", &none, "**Issues**"),
+            "Reviewed by `a` · Tested by `b`\n\n**Issues**",
+        );
+
+        let ran = ProjectCommands {
+            section: "**Project commands**\n\n- format: PASSED".to_string(),
+            passed: true,
+        };
+        assert_eq!(
+            round_comment("", &ran, "**Issues**"),
+            "**Project commands**\n\n- format: PASSED\n\n---\n\n**Issues**",
         );
     }
 

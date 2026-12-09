@@ -1560,8 +1560,8 @@ async fn full_pipeline_lifecycle_backlog_to_done_with_skip_review_and_dirty_comm
 
     // Verification: ONE round. The content is identical to the reviewed base, so only the
     // functional tester is dispatched — the reviewers are skipped, the round still advances the
-    // ticket, and the consolidated comment records the skipped code review and the workspace having
-    // no project commands.
+    // ticket, and the consolidated comment records the skipped code review and nothing about the
+    // workspace having no project commands.
     let job_id = crate::generate_id();
     spawn_phase_job(
         &job_id,
@@ -1610,10 +1610,8 @@ async fn full_pipeline_lifecycle_backlog_to_done_with_skip_review_and_dirty_comm
         round_comment.content,
     );
     assert!(
-        round_comment
-            .content
-            .contains("no project commands configured"),
-        "a workspace with no commands must record that the round ran none:\n{}",
+        !round_comment.content.contains("Project commands"),
+        "a workspace with no commands configured must say nothing about them:\n{}",
         round_comment.content,
     );
 
@@ -1995,6 +1993,54 @@ async fn verification_round_merges_the_project_commands_into_one_result() {
     assert!(
         comment.content.contains("not done"),
         "the participants' issues belong in the same comment:\n{}",
+        comment.content,
+    );
+
+    drop(repo_dir);
+}
+
+/// A round on a reviewerless workspace says nothing about the code review: the profile's own
+/// configuration is not the change under review. The tester's issue is still reported, and the
+/// grouping pass stays skipped — the round's single participant, not a missing note, decides that.
+#[serial_test::serial(provider, drain)]
+#[tokio::test]
+async fn a_reviewerless_round_says_nothing_about_the_code_review() {
+    let _guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    let store = crate::pipeline::board::store();
+    let (repo_dir, repo_path) = crate::util::test::init_temp_repo();
+    let mut ws = create_test_workspace(repo_path.to_str().unwrap(), "reviewerless_round_ws").await;
+    ws.profile = Some(r#"{"roles":{"reviewer":"none"}}"#.to_string());
+    crate::workspace::store()
+        .set_status(&ws.name, &WorkspaceStatus::Ready)
+        .await
+        .unwrap();
+    let id = make_ticket(store, &ws, "Reviewerless", TicketPhase::Verification).await;
+
+    let fake = std::sync::Arc::new(fake_failing_participants(1));
+    run_verification_round(store, &ws, &id, fake.clone()).await;
+
+    assert_eq!(
+        fake.request_fingerprints.lock().unwrap().len(),
+        2,
+        "the tester alone runs (one turn + one verdict extraction), and a round with no code \
+         review is single-participant, so the grouping pass is not called",
+    );
+    let comments = store.get_comments(&id).await.unwrap();
+    let comment = comments.last().expect("the round must leave its comment");
+    assert!(
+        !comment.content.to_lowercase().contains("review"),
+        "a round with no reviewer staffed must say nothing about the code review:\n{}",
+        comment.content,
+    );
+    assert!(
+        !comment.content.contains("Project commands"),
+        "a workspace with no commands configured must say nothing about them:\n{}",
+        comment.content,
+    );
+    assert!(
+        comment.content.contains("not done"),
+        "the tester's issue is still the round's report:\n{}",
         comment.content,
     );
 
