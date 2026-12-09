@@ -1570,6 +1570,47 @@ pub(crate) fn assert_contains_not_contains(
     }
 }
 
+/// A command line split the way a POSIX shell splits one: `'…'` and `"…"` are literal groups, and a
+/// backslash outside quotes escapes the next character — the shapes
+/// [`crate::tools::path::shell_quote`] writes and the documented examples use.
+pub(crate) fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_word = false;
+    let mut characters = line.chars();
+    while let Some(character) = characters.next() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            Some(_) => current.push(character),
+            None if character == '\'' || character == '"' => {
+                quote = Some(character);
+                in_word = true;
+            }
+            None if character == '\\' => {
+                if let Some(escaped) = characters.next() {
+                    current.push(escaped);
+                }
+                in_word = true;
+            }
+            None if character.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            None => {
+                current.push(character);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    words
+}
+
 // These tests use `unsafe { std::env::set_var/remove_var }` directly rather than the guard — they
 // test the wrapper's correctness. Accepted trade-off: unique-per-test names prevent collisions
 // within this module, though per std::env docs even writes to different variables are a data race

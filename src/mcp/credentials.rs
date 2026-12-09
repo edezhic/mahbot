@@ -22,6 +22,11 @@ const PREFIX: &str = "mcp:";
 /// it and refuses to write its result once it has moved: the credential it began with no longer
 /// applies, so writing back would undo the sign-out or carry the old host's token to a new target.
 /// A refresh's own write is not an owner action and does not bump it.
+///
+/// An entry is never dropped, though a connection's removal ends its use: a claim captured before a
+/// name's first bump carries the absent-entry generation, so a pruned map would let a start that
+/// began then match a re-added record describing the identical server. One `u64` per connection
+/// name the owner has ever used is the price of the guard.
 static EPOCHS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 

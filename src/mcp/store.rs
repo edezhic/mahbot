@@ -154,6 +154,33 @@ pub(crate) struct PromptArgumentInfo {
     pub required: bool,
 }
 
+/// What a start reports about a connection, written to the record in one statement: the catalogue it
+/// read, the era it negotiated, and the state that catalogue leaves — `connected` when it was read,
+/// `failed` or `awaiting sign-in` when it was not, with the reason.
+pub(crate) struct Catalogue {
+    pub era: String,
+    pub tools: Vec<ToolInfo>,
+    pub resources: Vec<ResourceInfo>,
+    pub prompts: Vec<PromptInfo>,
+    pub state: ServerState,
+    pub error: Option<String>,
+}
+
+impl Catalogue {
+    /// A connection whose catalogue was read and held nothing.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            era: "2026-07-28".to_string(),
+            tools: Vec::new(),
+            resources: Vec::new(),
+            prompts: Vec::new(),
+            state: ServerState::Connected,
+            error: None,
+        }
+    }
+}
+
 /// One connection record.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ServerRow {
@@ -405,8 +432,9 @@ impl McpServerStore {
     }
 
     /// Set a connection's state and last error, if `owner` still holds it. A disabled connection
-    /// stays disabled: a start or a sign-in that was in flight when the owner switched it off must
-    /// not turn it back on. Returns whether the write landed.
+    /// stays disabled — the statement names that state, so the rule is where it applies — and a
+    /// start or a sign-in that was in flight when the owner switched it off cannot turn it back on.
+    /// Returns whether the write landed.
     pub(crate) async fn set_state(
         &self,
         owner: &WriteClaim,
@@ -416,18 +444,15 @@ impl McpServerStore {
         if !claim_holds(owner).await {
             return Ok(false);
         }
+        let disabled = ServerState::Disabled.as_str();
         let changed = self
             .conn
             .execute(
-                "UPDATE mcp_servers SET state = ?2, last_error = ?3, updated_at = ?4 \
-                 WHERE name = ?1 AND (state <> ?5 OR ?2 = ?5)",
-                db::params![
-                    owner.name(),
-                    state.as_str(),
-                    last_error,
-                    db::now(),
-                    ServerState::Disabled.as_str()
-                ],
+                &format!(
+                    "UPDATE mcp_servers SET state = ?2, last_error = ?3, updated_at = ?4 \
+                     WHERE name = ?1 AND (state <> '{disabled}' OR ?2 = '{disabled}')"
+                ),
+                db::params![owner.name(), state.as_str(), last_error, db::now()],
             )
             .await?;
         if changed > 0 {
@@ -444,16 +469,15 @@ impl McpServerStore {
     /// This is the one write that needs no [`WriteClaim`]: it can only demote `connected`, and every
     /// owner action either leaves that state already or deletes the row.
     pub(crate) async fn mark_not_started_if_connected(&self, name: &str) -> Result<bool> {
+        let connected = ServerState::Connected.as_str();
         let changed = self
             .conn
             .execute(
-                "UPDATE mcp_servers SET state = ?2, updated_at = ?3 WHERE name = ?1 AND state = ?4",
-                db::params![
-                    name,
-                    ServerState::NotStarted.as_str(),
-                    db::now(),
-                    ServerState::Connected.as_str()
-                ],
+                &format!(
+                    "UPDATE mcp_servers SET state = ?2, updated_at = ?3 \
+                     WHERE name = ?1 AND state = '{connected}'"
+                ),
+                db::params![name, ServerState::NotStarted.as_str(), db::now()],
             )
             .await?;
         if changed > 0 {
@@ -476,44 +500,37 @@ impl McpServerStore {
         Ok(())
     }
 
-    /// Record what a start reported — the catalogue and the era, and in the same statement whether
-    /// the tool list could be read — if `owner` still holds the connection. A start whose list
-    /// failed records that as the state, so the record is never briefly "connected" with a catalogue
-    /// nobody could read; a connection the owner disabled or reconfigured while it was starting
-    /// keeps the owner's state. Returns whether the write landed.
+    /// Record what a start reported — the catalogue and the era, and in the same statement the state
+    /// that catalogue leaves — if `owner` still holds the connection. A start whose tool list failed
+    /// records that as the state, so the record is never briefly "connected" with a catalogue nobody
+    /// could read; a connection the owner disabled or reconfigured while it was starting keeps the
+    /// owner's state. Returns whether the write landed.
     pub(crate) async fn set_catalogue(
         &self,
         owner: &WriteClaim,
-        era: &str,
-        tools: &[ToolInfo],
-        resources: &[ResourceInfo],
-        prompts: &[PromptInfo],
-        error: Option<&str>,
+        catalogue: &Catalogue,
     ) -> Result<bool> {
         if !claim_holds(owner).await {
             return Ok(false);
         }
-        let state = if error.is_some() {
-            ServerState::Failed
-        } else {
-            ServerState::Connected
-        };
+        let disabled = ServerState::Disabled.as_str();
         let changed = self
             .conn
             .execute(
-                "UPDATE mcp_servers SET state = ?2, last_error = ?3, tools = ?4, resources = ?5, \
-                 prompts = ?6, era = ?7, last_started_at = ?8, updated_at = ?8 \
-                 WHERE name = ?1 AND state <> ?9",
+                &format!(
+                    "UPDATE mcp_servers SET state = ?2, last_error = ?3, tools = ?4, \
+                     resources = ?5, prompts = ?6, era = ?7, last_started_at = ?8, updated_at = ?8 \
+                     WHERE name = ?1 AND state <> '{disabled}'"
+                ),
                 db::params![
                     owner.name(),
-                    state.as_str(),
-                    error,
-                    json_vec(&tools),
-                    json_vec(&resources),
-                    json_vec(&prompts),
-                    era,
+                    catalogue.state.as_str(),
+                    catalogue.error.as_deref(),
+                    json_vec(&catalogue.tools),
+                    json_vec(&catalogue.resources),
+                    json_vec(&catalogue.prompts),
+                    catalogue.era.as_str(),
                     db::now(),
-                    ServerState::Disabled.as_str(),
                 ],
             )
             .await?;
@@ -580,8 +597,8 @@ impl McpServerStore {
                     db::params![
                         ServerState::Failed.as_str(),
                         format!(
-                            "the sign-in was interrupted by a restart — run `mahbot mcp login \
-                             --server {name}`"
+                            "the sign-in was interrupted by a restart — run {}",
+                            super::sign_in_command(&name)
                         ),
                         name,
                     ],
@@ -652,7 +669,7 @@ mod tests {
         let claim = WriteClaim::background(&store().require(name).await.expect("read"));
         assert!(
             store()
-                .set_catalogue(&claim, "2026-07-28", &[], &[], &[], None)
+                .set_catalogue(&claim, &Catalogue::empty())
                 .await
                 .expect("catalogue"),
             "a claim nothing has disturbed writes"
@@ -672,7 +689,7 @@ mod tests {
         );
         assert!(
             !store()
-                .set_catalogue(&claim, "2026-07-28", &[], &[], &[], None)
+                .set_catalogue(&claim, &Catalogue::empty())
                 .await
                 .expect("catalogue"),
             "a stale claim cannot write a catalogue"
@@ -724,15 +741,14 @@ mod tests {
         store()
             .set_catalogue(
                 &owner(name),
-                "2026-07-28",
-                &[ToolInfo {
-                    name: "t".to_string(),
-                    description: None,
-                    input_schema: serde_json::json!({"type": "object"}),
-                }],
-                &[],
-                &[],
-                None,
+                &Catalogue {
+                    tools: vec![ToolInfo {
+                        name: "t".to_string(),
+                        description: None,
+                        input_schema: serde_json::json!({"type": "object"}),
+                    }],
+                    ..Catalogue::empty()
+                },
             )
             .await
             .expect("catalogue");
@@ -802,15 +818,14 @@ mod tests {
         store()
             .set_catalogue(
                 &owner(name),
-                "2026-07-28",
-                &[ToolInfo {
-                    name: "t".to_string(),
-                    description: Some("a tool".to_string()),
-                    input_schema: serde_json::json!({"type": "object"}),
-                }],
-                &[],
-                &[],
-                None,
+                &Catalogue {
+                    tools: vec![ToolInfo {
+                        name: "t".to_string(),
+                        description: Some("a tool".to_string()),
+                        input_schema: serde_json::json!({"type": "object"}),
+                    }],
+                    ..Catalogue::empty()
+                },
             )
             .await
             .expect("catalogue");
@@ -928,22 +943,21 @@ mod tests {
         store
             .set_catalogue(
                 &owner("s"),
-                "2026-07-28",
-                &[
-                    ToolInfo {
-                        name: "t".to_string(),
-                        description: None,
-                        input_schema: serde_json::json!({"type": "object"}),
-                    },
-                    ToolInfo {
-                        name: "keep".to_string(),
-                        description: None,
-                        input_schema: serde_json::json!({"type": "object"}),
-                    },
-                ],
-                &[],
-                &[],
-                None,
+                &Catalogue {
+                    tools: vec![
+                        ToolInfo {
+                            name: "t".to_string(),
+                            description: None,
+                            input_schema: serde_json::json!({"type": "object"}),
+                        },
+                        ToolInfo {
+                            name: "keep".to_string(),
+                            description: None,
+                            input_schema: serde_json::json!({"type": "object"}),
+                        },
+                    ],
+                    ..Catalogue::empty()
+                },
             )
             .await
             .expect("catalogue");
@@ -988,7 +1002,7 @@ mod tests {
             .await
             .expect("disable");
         store
-            .set_catalogue(&owner("s"), "2026-07-28", &[], &[], &[], None)
+            .set_catalogue(&owner("s"), &Catalogue::empty())
             .await
             .expect("catalogue");
         store

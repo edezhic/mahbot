@@ -3741,12 +3741,24 @@ mod tests {
             .parameters_schema()
     }
 
-    /// The one family whose operations are not its tool's actions: the model sees a smaller
-    /// dispatcher and the rest of the operations are the command line's alone. Spelled here rather
-    /// than in the family table, because it is a property these tests enforce — the product reads
-    /// no such flag. A family that gained a dispatcher without this line fails loudly below.
-    fn command_line_only(family: &Family) -> bool {
-        family.word == "mcp"
+    /// Whether a family's tool is the model's dispatcher rather than the command line's tool: it
+    /// advertises exactly the actions the dispatcher declares, none of which the command line runs.
+    /// Every other family's command line is its tool's surface, action for action — so a tool that
+    /// loses an action fails that exact check instead of slipping through this one.
+    fn model_dispatcher(family: &Family, schema: &serde_json::Value) -> bool {
+        if !matches!(family.surface, Surface::Operations(_)) {
+            return false;
+        }
+        let action = &schema["properties"]["action"];
+        if action["enum"].as_array().is_none() && action["oneOf"].as_array().is_none() {
+            // A tool that states no actions is not a dispatcher.
+            return false;
+        }
+        let mut theirs = tool_actions(schema);
+        theirs.sort_unstable();
+        let mut declared = crate::tools::mcp::MODEL_ACTIONS;
+        declared.sort_unstable();
+        theirs == declared
     }
 
     /// The action words a tool's schema publishes: its `action` enum, or its `oneOf` keys.
@@ -3998,32 +4010,11 @@ mod tests {
             );
             let schema = tool_schema(tool);
             let taken: Vec<&str> = ours.iter().flatten().copied().collect();
-            if command_line_only(family) {
-                // The one departure: the family's operations are the command line's management
-                // surface, and the model-visible tool is a smaller dispatcher. Both lists are the
-                // tool's own consts, so neither can drift. `reference` is excepted: the command
-                // line answers it from its own text (`Family::reference`), never a call.
-                let mut ours_sorted: Vec<&str> = taken
-                    .iter()
-                    .copied()
-                    .filter(|action| *action != REFERENCE)
-                    .collect();
-                ours_sorted.sort_unstable();
-                let mut expected = crate::tools::mcp::CLI_ACTIONS;
-                expected.sort_unstable();
-                assert_eq!(
-                    ours_sorted, expected,
-                    "'mahbot {}' must expose exactly the command-line actions of '{tool}'",
-                    family.word
-                );
-                let mut theirs = tool_actions(&schema);
-                theirs.sort_unstable();
-                let mut expected = crate::tools::mcp::MODEL_ACTIONS;
-                expected.sort_unstable();
-                assert_eq!(
-                    theirs, expected,
-                    "'{tool}' must advertise exactly its model-visible actions"
-                );
+            if model_dispatcher(family, &schema) {
+                // The model sees the dispatcher and the command line its management set, two
+                // surfaces with nothing in common. `reference` is answered from the family's own
+                // text (`Family::reference`), never a call. Both lists are pinned exactly by
+                // `the_mcp_family_exposes_the_tools_own_action_lists`.
                 continue;
             }
             if taken.is_empty() {
@@ -4059,6 +4050,40 @@ mod tests {
                 family.word
             );
         }
+    }
+
+    /// The one family whose model-visible tool is a smaller dispatcher than its command line: each
+    /// side is exactly the tool's own const, so neither list can gain or lose an action unnoticed.
+    #[test]
+    fn the_mcp_family_exposes_the_tools_own_action_lists() {
+        let family = FAMILIES
+            .iter()
+            .find(|family| family.word == "mcp")
+            .expect("the mcp family exists");
+        let Surface::Operations(operations) = family.surface else {
+            panic!("'mahbot mcp' is an operations family");
+        };
+        let mut ours: Vec<&str> = operations
+            .iter()
+            .filter_map(|operation| operation.action)
+            .filter(|action| *action != REFERENCE)
+            .collect();
+        ours.sort_unstable();
+        let mut expected = crate::tools::mcp::CLI_ACTIONS;
+        expected.sort_unstable();
+        assert_eq!(
+            ours, expected,
+            "'mahbot mcp' exposes the command-line actions"
+        );
+        let schema = tool_schema(family.tool);
+        let mut theirs = tool_actions(&schema);
+        theirs.sort_unstable();
+        let mut expected = crate::tools::mcp::MODEL_ACTIONS;
+        expected.sort_unstable();
+        assert_eq!(
+            theirs, expected,
+            "the `mcp` tool advertises its model actions"
+        );
     }
 
     /// A static operation is answered by this command itself — the embedded asset or the README,
@@ -4107,6 +4132,54 @@ mod tests {
             printed_line(&shipped),
             "'mahbot send reference' prints the shipped text, whole"
         );
+    }
+
+    /// A line `mahbot mcp search` prints runs as printed: the printed line — quoting and all — is
+    /// split the way a shell would and handed to the command line's own parser, so every value the
+    /// registry declares comes back as itself. A value beginning with `@` is the one the grammar
+    /// would otherwise read differently: it names a file to `--arg`. The parser is the judge, not
+    /// the eye, so a printer and a grammar that drift apart fail here.
+    #[test]
+    fn a_printed_mcp_add_line_parses_back_to_what_it_means() {
+        use serde_json::json;
+        let declared = [
+            "@scope/pkg",
+            "--python",
+            "3.12",
+            "a b",
+            "it's",
+            "x@y",
+            "--flag=@value",
+        ];
+        let package = json!({
+            "registryType": "npm",
+            "identifier": "@acme/mcp",
+            "version": "2.2.0",
+            "packageArguments": declared
+                .iter()
+                .map(|value| json!({"type": "positional", "value": value}))
+                .collect::<Vec<_>>(),
+            "environmentVariables": [
+                {"name": "ACME_KEY", "isRequired": true, "default": "v"},
+            ],
+        });
+        let crate::mcp::registry::AddLine::Command(line) =
+            crate::mcp::registry::package_add_line("acme-npm", &package)
+        else {
+            panic!("an npm package is addable");
+        };
+        let words = crate::util::test::shell_words(&line);
+        assert_eq!(words[..3].join(" "), "mahbot mcp add", "{line}");
+        let tokens: Vec<&str> = words[3..].iter().map(String::as_str).collect();
+        let args = parsed("mcp", "add", &tokens).args;
+        assert_eq!(args["server"], json!("acme-npm"));
+        assert_eq!(args["target"], json!("@acme/mcp@2.2.0"));
+        assert_eq!(
+            args["arg"],
+            json!(declared),
+            "every argument survives as itself: {line}"
+        );
+        assert_eq!(args["env"], json!(["ACME_KEY=v"]));
     }
 
     /// A tool that takes no action is named by its operations from its OWN name
@@ -4345,6 +4418,7 @@ mod tests {
         let mut file_fields = 0usize;
         for family in FAMILIES {
             let lines = command_lines(family);
+            let schema = tool_schema(family.tool);
             for line in &lines {
                 for flag in line.flags {
                     if matches!(flag.kind, FlagKind::Destination)
@@ -4352,7 +4426,7 @@ mod tests {
                     {
                         continue;
                     }
-                    if command_line_only(family) {
+                    if model_dispatcher(family, &schema) {
                         // The management flags are the tool's own command-line arguments, kept
                         // in its const list rather than the model schema.
                         assert!(
@@ -4471,7 +4545,7 @@ mod tests {
     #[test]
     fn every_tool_argument_has_a_command_line_form() {
         for family in FAMILIES {
-            if command_line_only(family) {
+            if model_dispatcher(family, &tool_schema(family.tool)) {
                 // The model's dispatcher arguments have no command-line form by design; the
                 // management flags are tied to the tool's own const list above.
                 continue;

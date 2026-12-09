@@ -16,6 +16,8 @@ use std::fmt::Write as _;
 use anyhow::{Context as _, Result};
 use serde_json::Value;
 
+use super::render::one_line;
+
 /// The registry's search endpoint.
 const SEARCH_URL: &str = "https://registry.modelcontextprotocol.io/v0/servers";
 
@@ -117,19 +119,20 @@ fn render(body: &Value, query: &str) -> String {
             .as_array()
             .and_then(|packages| packages.first())
         {
-            if let Some(line) = package_add_line(&short, package) {
-                let _ = writeln!(out, "  add: {line}");
-                let missing = required_without_value(package);
-                if !missing.is_empty() {
-                    let _ = writeln!(out, "  then fill what only you can: {}", missing.join(", "));
+            match package_add_line(&short, package) {
+                AddLine::Command(line) => {
+                    let _ = writeln!(out, "  add: {line}");
+                    let missing = required_without_value(package);
+                    if !missing.is_empty() {
+                        let _ =
+                            writeln!(out, "  then fill what only you can: {}", missing.join(", "));
+                    }
                 }
-            } else {
-                let kind = package["registryType"].as_str().unwrap_or("unknown");
-                let _ = writeln!(
-                    out,
-                    "  (a {} package; install it and add the command it provides)",
-                    one_line(kind)
-                );
+                // Why this package gets no line, in its own words: a registry type this product
+                // does not run is a different answer from an argument it cannot spell.
+                AddLine::Unavailable(reason) => {
+                    let _ = writeln!(out, "  ({reason})");
+                }
             }
         }
     }
@@ -176,12 +179,36 @@ fn needs_authorization(remote: &Value) -> bool {
     required_headers(remote).any(|name| name.eq_ignore_ascii_case("authorization"))
 }
 
-/// The `add` line for one registry package, or `None` for a registry type this product does not
-/// run. The target is the runner (`uvx`) or the npm package the product's own bun runs, pinned to
-/// the version the declarations describe; the arguments are the ones the registry declares, the
-/// runner's first, and the environment is every variable the server requires.
-fn package_add_line(short: &str, package: &Value) -> Option<String> {
-    let identifier = package["identifier"].as_str()?;
+/// What a registry package's `add` line is, or why this product cannot print one.
+pub(crate) enum AddLine {
+    /// The command, every word quoted for the shell.
+    Command(String),
+    /// The sentence a search result prints instead.
+    Unavailable(String),
+}
+
+/// The sentence a package gets when one of its declared arguments begins with the escape itself: no
+/// spelling the command line reads back as that value exists.
+const INEXPRESSIBLE_ARGUMENT: &str =
+    "a declared argument begins with `./@`, which the command line cannot read back as itself";
+
+/// The `add` line for one registry package, every word quoted for the shell — or the sentence to
+/// print instead, when this product does not run the package or cannot spell one of its arguments
+/// the way the command line reads it back. The target is the runner (`uvx`) or the npm package the
+/// product's own bun runs, pinned to the version the declarations describe; the arguments are the
+/// ones the registry declares, the runner's first, and the environment is every variable the
+/// server requires.
+pub(crate) fn package_add_line(short: &str, package: &Value) -> AddLine {
+    let kind = package["registryType"].as_str().unwrap_or("unknown");
+    let manual = || {
+        AddLine::Unavailable(format!(
+            "a {} package; install it and add the command it provides",
+            one_line(kind)
+        ))
+    };
+    let Some(identifier) = package["identifier"].as_str() else {
+        return manual();
+    };
     // An unpinned `bun x`/`uvx` fetches whatever is latest, whose arguments and environment may
     // differ from the ones this line is built from.
     let version = package["version"]
@@ -194,49 +221,73 @@ fn package_add_line(short: &str, package: &Value) -> Option<String> {
         "mcp".to_string(),
         "add".to_string(),
         "--server".to_string(),
-        word(short),
+        short.to_string(),
     ];
-    match package["registryType"].as_str().unwrap_or_default() {
-        // `bun x <package>@<version> <args>`: the package is the target, so every declared argument
-        // follows it.
+    // The declared arguments, in the order the command line must carry them: `bun x
+    // <package>@<version> <args>` — the package is the target, so every argument follows it — or
+    // `uvx <runtime args> <package>==<version> <package args>`, the runner's own flags first.
+    let arguments: Vec<String> = match kind {
         "npm" => {
-            let target = version.map_or_else(
+            words.push("--target".to_string());
+            words.push(version.map_or_else(
                 || identifier.to_string(),
                 |version| format!("{identifier}@{version}"),
-            );
-            words.push("--target".to_string());
-            words.push(word(&target));
-            for value in runtime.iter().chain(own.iter()) {
-                words.push("--arg".to_string());
-                words.push(word(value));
-            }
+            ));
+            runtime.iter().chain(own.iter()).cloned().collect()
         }
-        // `uvx <runtime args> <package>==<version> <package args>`: the runner's own flags come
-        // before the package it runs.
         "pypi" => {
-            let target = version.map_or_else(
+            words.push("--target".to_string());
+            words.push("uvx".to_string());
+            let pinned = version.map_or_else(
                 || identifier.to_string(),
                 |version| format!("{identifier}=={version}"),
             );
-            words.push("--target".to_string());
-            words.push("uvx".to_string());
-            let values = runtime
+            runtime
                 .iter()
-                .map(String::as_str)
-                .chain([target.as_str()])
-                .chain(own.iter().map(String::as_str));
-            for value in values {
-                words.push("--arg".to_string());
-                words.push(word(value));
-            }
+                .cloned()
+                .chain([pinned])
+                .chain(own.iter().cloned())
+                .collect()
         }
-        _ => return None,
+        _ => return manual(),
+    };
+    for value in &arguments {
+        let Some(argument) = argument_word(value) else {
+            return AddLine::Unavailable(INEXPRESSIBLE_ARGUMENT.to_string());
+        };
+        words.push("--arg".to_string());
+        words.push(argument);
     }
     for (name, value) in required_environment(package) {
         words.push("--env".to_string());
-        words.push(word(&format!("{name}={value}")));
+        words.push(format!("{name}={value}"));
     }
-    Some(words.join(" "))
+    AddLine::Command(
+        words
+            .iter()
+            .map(|value| word(value))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// One `--arg` value as the command line reads it back, or `None` when it cannot be spelled. `--arg`
+/// has a file form — an occurrence beginning with `@` names a file holding the entries — so a value
+/// that begins with `@` is escaped the way that grammar spells it. A value that itself begins `./@`
+/// cannot be expressed, because the escape would strip it: no line is printed that would run
+/// differently from what it says.
+fn argument_word(value: &str) -> Option<String> {
+    // Replaced before the escape is chosen: a newline before the `@` would otherwise be hidden
+    // inside the quoting and read as the file form anyway.
+    let value = unbroken(value);
+    if value.starts_with("./@") {
+        return None;
+    }
+    Some(if value.starts_with('@') {
+        format!("./{value}")
+    } else {
+        value
+    })
 }
 
 /// The words one argument list the registry declares (`runtimeArguments` or `packageArguments`)
@@ -369,10 +420,11 @@ fn short_name(name: &str) -> String {
     }
 }
 
-/// Publisher-controlled text as one line: a newline could forge a second `add:` line the assistant
-/// is told to run.
-fn one_line(text: &str) -> String {
-    text.replace(['\n', '\r'], " ")
+/// A value a printed command must carry as declared: only its line breaks become spaces, so the
+/// command stays on one line and every other byte is the value's own — [`one_line`] collapses and
+/// defuses, which would change what the command means.
+fn unbroken(value: &str) -> String {
+    value.replace(['\n', '\r'], " ")
 }
 
 /// One word as a shell must see it: bare when it is a plain word, quoted otherwise, so a URL's `&`
@@ -380,7 +432,7 @@ fn one_line(text: &str) -> String {
 fn word(value: &str) -> String {
     // One line: a newline inside a value would break the command across lines in the text the
     // assistant reads, even where quoting keeps the shell whole.
-    let value = one_line(value);
+    let value = unbroken(value);
     let plain = !value.is_empty()
         && value
             .chars()
@@ -664,6 +716,40 @@ mod tests {
                 .trim_start()
                 .starts_with("add: mahbot mcp add --server pwn")),
             "no forged add line: {listing}"
+        );
+    }
+
+    /// A package this product does not run, or one whose argument the command line cannot read back
+    /// as itself, is named in its own words — and no `add:` line is printed for it, because a line
+    /// that would run differently from what it says is worse than none.
+    #[test]
+    fn a_package_the_command_line_cannot_express_gets_no_add_line() {
+        let unsupported = json!({ "registryType": "oci", "identifier": "acme/mcp" });
+        let AddLine::Unavailable(reason) = package_add_line("acme", &unsupported) else {
+            panic!("an oci package gets no line");
+        };
+        assert!(
+            reason.contains("oci package"),
+            "the reason names the registry type: {reason}"
+        );
+
+        let lossy = json!({
+            "registryType": "npm",
+            "identifier": "@acme/mcp",
+            "packageArguments": [{ "type": "positional", "value": "./@literal" }]
+        });
+        let AddLine::Unavailable(reason) = package_add_line("acme", &lossy) else {
+            panic!("a `./@` argument cannot be spelled");
+        };
+        assert!(reason.contains("cannot read back as itself"), "{reason}");
+
+        let body = json!({ "servers": [{ "server": {
+            "name": "acme/lossy", "description": "lossy", "packages": [lossy] } }] });
+        let listing = render(&body, "acme");
+        assert!(!listing.contains("add:"), "no line is printed: {listing}");
+        assert!(
+            listing.contains("cannot read back as itself"),
+            "the reason is printed instead: {listing}"
         );
     }
 

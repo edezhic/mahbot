@@ -3619,39 +3619,6 @@ mod tests {
             .collect()
     }
 
-    /// Rough shell-word split of a documented example: the examples are short quoted
-    /// lines (`"#main"`, `'document.title'`), not scripts.
-    fn shell_words(line: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut cur = String::new();
-        let mut quote: Option<char> = None;
-        let mut in_word = false;
-        for c in line.chars() {
-            match quote {
-                Some(q) if c == q => quote = None,
-                Some(_) => cur.push(c),
-                None if c == '\'' || c == '"' => {
-                    quote = Some(c);
-                    in_word = true;
-                }
-                None if c.is_whitespace() => {
-                    if in_word {
-                        out.push(std::mem::take(&mut cur));
-                        in_word = false;
-                    }
-                }
-                None => {
-                    cur.push(c);
-                    in_word = true;
-                }
-            }
-        }
-        if in_word {
-            out.push(cur);
-        }
-        out
-    }
-
     /// The action words the top-level help advertises, in printed order: an action's line is
     /// indented two spaces, its purpose line four more, so only the shallower lines count.
     fn advertised_actions(help: &str) -> Vec<String> {
@@ -5138,7 +5105,7 @@ mod tests {
             // A documented example is a valid invocation, so it proves acceptance.
             let example = printed_examples(&help).first().map_or_else(
                 || panic!("{}: no documented example to probe the flags with", d.name),
-                |example| shell_words(example),
+                |example| crate::util::test::shell_words(example),
             );
             assert_eq!(
                 &example[..2],
@@ -5212,7 +5179,7 @@ mod tests {
         let mut ran = 0;
         for d in actions::ACTIONS.iter().filter(|a| a.cli.is_some()) {
             for example in printed_examples(&action_help(d.name)) {
-                let words = shell_words(&example);
+                let words = crate::util::test::shell_words(&example);
                 assert_eq!(&words[..2], &["mahbot", "chrome"], "{}: {example}", d.name);
                 let (invocation, _, _) = parse_invocation(&words[2..]).unwrap_or_else(|err| {
                     panic!("{}: documented example refuses: {example}: {err}", d.name)
@@ -5281,7 +5248,7 @@ mod tests {
                 }
             }
             for example in printed_examples(&help) {
-                let words = shell_words(&example);
+                let words = crate::util::test::shell_words(&example);
                 for token in words[2..].iter().take_while(|t| *t != "--") {
                     if let Some(name) = flag_name_in(token) {
                         assert!(

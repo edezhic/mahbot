@@ -3849,11 +3849,14 @@ impl SettingsState {
                     .size(theme::TEXT_12),
                 );
             if let Some(error) = &server.last_error {
-                line = line.push(
-                    text(error.clone())
-                        .size(theme::TEXT_12)
-                        .color(theme::STATUS_ERROR),
-                );
+                // A connection awaiting a sign-in carries an instruction, not a failure: the login
+                // command is not an error and must not be painted as one.
+                let awaiting = server.state == crate::mcp::ServerState::AwaitingSignIn;
+                line = line.push(text(error.clone()).size(theme::TEXT_12).color(if awaiting {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::STATUS_ERROR
+                }));
             }
             line = line.push(
                 button(text(if disabled { "Enable" } else { "Disable" }).size(theme::TEXT_12))

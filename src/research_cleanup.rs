@@ -48,6 +48,9 @@ const MEDIA_SCAN_BUDGET_BYTES: usize = 10 * 1024 * 1024;
 const MEDIA_MIN_AGE: Duration = Duration::from_hours(24);
 /// Video extensions for case-insensitive keep-matching.
 const MEDIA_VIDEO_EXTS: &[&str] = &[".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"];
+/// The top-level trees of a user's personal folder the sweep empties: everything a tool produces
+/// for the media sweep to collect lands under one of these.
+pub(crate) const SWEPT_MEDIA_DIRS: [&str; 2] = ["generated", "uploads"];
 
 /// Base directory holding all per-run folders, under the daemon's private temp root (after the
 /// TMPDIR pin, `temp_dir()` IS the root) and inside the readonly-shell's allowed temp roots.
@@ -965,7 +968,7 @@ async fn sweep_unmentioned_files(user_path: &Path, content: &str) -> u64 {
     // case-sensitive) — the only path for basename matching.
     let mut base_counts: HashMap<String, usize> = HashMap::new();
     let mut files: Vec<PathBuf> = Vec::new();
-    for dir in ["generated", "uploads"] {
+    for dir in SWEPT_MEDIA_DIRS {
         let d = user_path.join(dir);
         // `symlink_metadata` (no-follow): a top-level generated/uploads that IS
         // itself a symlink must not be traversed — `read_dir` resolves the

@@ -20,6 +20,12 @@ use crate::mcp::{self, McpScope, ServerKind, ServerState, credentials, store, tr
 /// The four actions the model sees.
 pub(crate) const MODEL_ACTIONS: [&str; 4] = ["describe", "call", "read_resource", "get_prompt"];
 
+/// The model's actions in one sentence, so a refusal that names them is never a second list to
+/// keep in step with [`MODEL_ACTIONS`].
+fn model_actions() -> String {
+    MODEL_ACTIONS.join(", ")
+}
+
 /// The management actions `manage` runs. A deliberate departure from the family-equals-tool rule:
 /// a schema of these would be read every turn for work the model does through the command line.
 /// (`reference` is not here: the command line answers it from its own text, never through a call.)
@@ -67,6 +73,33 @@ impl Target {
     }
 }
 
+/// The record an `update` would leave, and what replacing it touches.
+struct Change {
+    target: String,
+    kind: ServerKind,
+    args: Vec<String>,
+    env_keys: Vec<String>,
+    /// The resolution behind a changed target, arguments or environment; `None` when the update
+    /// changes neither.
+    resolved: Option<Target>,
+    /// Nothing the old server's credential said applies to the new one.
+    server_replaced: bool,
+    /// The record's own columns change, not only its credentials.
+    record_changed: bool,
+    /// The credential this update supplies, when it supplies one.
+    supplied: Option<Supplied>,
+}
+
+/// The credential one `update` supplies. The static token is its own case: it supersedes any sign-in
+/// flow in flight, which no other credential does.
+#[derive(PartialEq, Eq)]
+enum Supplied {
+    /// A client id, a client secret or an environment.
+    Other,
+    /// `--token`.
+    Token,
+}
+
 /// The one dispatcher.
 pub(crate) struct McpTool {
     scope: McpScope,
@@ -93,7 +126,7 @@ impl McpTool {
     }
 
     /// Run one call: a dispatcher action, or a management action the command line alone may reach.
-    async fn dispatch(&self, args: &Value, output_dir: &std::path::Path) -> Result<String> {
+    async fn dispatch(&self, ws: &crate::Workspace, args: &Value) -> Result<String> {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -102,7 +135,8 @@ impl McpTool {
             anyhow::ensure!(
                 crate::agent::tool_command_line(),
                 "'{action}' is a command-line action — run `mahbot mcp {action}`; the `mcp` tool \
-                 itself offers describe, call, read_resource and get_prompt"
+                 itself offers {}",
+                model_actions()
             );
             anyhow::ensure!(
                 self.scope == McpScope::All,
@@ -110,6 +144,12 @@ impl McpTool {
             );
             return self.manage(action, args).await;
         }
+        let media = media_dir();
+        let spill = spill_dir(ws);
+        let output = mcp::render::Output {
+            media: &media,
+            spill: &spill,
+        };
         match action {
             "describe" => {
                 let server = self.server(args)?;
@@ -119,29 +159,29 @@ impl McpTool {
                     // The whole catalogue can be large: it is spilled like any other answer over
                     // the budget, so nothing the model receives is unbounded.
                     let text = mcp::client::describe_server(server).await?;
-                    Ok(mcp::render::spill(output_dir, server, "describe", &text).await)
+                    Ok(mcp::render::spill(output.spill, server, "describe", &text).await)
                 }
             }
             "call" => {
                 let server = self.server(args)?;
                 let tool = required(args, "tool")?;
                 let arguments = arguments_of(args)?;
-                mcp::client::call_tool(server, tool, arguments, output_dir).await
+                mcp::client::call_tool(server, tool, arguments, output).await
             }
             "read_resource" => {
                 let server = self.server(args)?;
                 let uri = required(args, "uri")?;
-                mcp::client::read_resource(server, uri, output_dir).await
+                mcp::client::read_resource(server, uri, output).await
             }
             "get_prompt" => {
                 let server = self.server(args)?;
                 let prompt = required(args, "prompt")?;
                 let arguments = arguments_of(args)?;
-                mcp::client::get_prompt(server, prompt, arguments, output_dir).await
+                mcp::client::get_prompt(server, prompt, arguments, output).await
             }
             other => anyhow::bail!(
-                "unknown action '{other}' — the `mcp` tool offers describe, call, read_resource \
-                 and get_prompt"
+                "unknown action '{other}' — the `mcp` tool offers {}",
+                model_actions()
             ),
         }
     }
@@ -168,12 +208,11 @@ impl McpTool {
             "status" => self.status(args).await,
             "login" => {
                 let server = required(args, "server")?;
-                let start = mcp::oauth::login(server).await?;
+                let url = mcp::oauth::login(server).await?;
                 Ok(format!(
-                    "Open this address to sign in to '{server}':\n{}\n\nThe state is awaiting \
+                    "Open this address to sign in to '{server}':\n{url}\n\nThe state is awaiting \
                      sign-in. The flow runs in the product, so it survives this turn; check \
-                     `mahbot mcp status --server {server}` when the browser is done.",
-                    start.url
+                     `mahbot mcp status --server {server}` when the browser is done."
                 ))
             }
             "logout" => {
@@ -206,7 +245,7 @@ impl McpTool {
             );
             if let Some(error) = row.last_error.as_deref() {
                 // One connection is one line: a local server's quoted stderr may hold several.
-                let _ = write!(out, ": {}", error.replace(['\n', '\r'], " "));
+                let _ = write!(out, ": {}", mcp::render::one_line(error));
             }
             out.push('\n');
         }
@@ -261,14 +300,88 @@ impl McpTool {
     async fn update(&self, args: &Value) -> Result<String> {
         let name = required(args, "server")?;
         let existing = store::store().require(name).await?;
+        let change = self.change_of(&existing, args).await?;
+        // Before anything is written: a start or a refresh already in flight belongs to the
+        // credential this update replaces and must not write it back mid-change.
+        if change.record_changed || change.supplied.is_some() {
+            credentials::bump_epoch(name);
+        }
+        // A replaced server's credential and a supplied static token both end a flow in flight: it
+        // would write a credential this update has already replaced.
+        if change.server_replaced || change.supplied == Some(Supplied::Token) {
+            mcp::cancel_sign_in(name);
+        }
+        // The old server's whole credential goes before the record names the new one: a failure
+        // between the two must never leave the new target holding the previous server's credential,
+        // and nothing it issued — its OAuth tokens, its static token, the client registered with its
+        // authorization server, the environment it was given — applies to a different one. What this
+        // update supplies is written afterwards.
+        if change.server_replaced {
+            credentials::clear_all(&store::WriteClaim::action(name), &existing.env_keys).await?;
+        }
+        if change.record_changed {
+            store::store()
+                .upsert(
+                    name,
+                    change.kind,
+                    &change.target,
+                    &change.args,
+                    &change.env_keys,
+                )
+                .await?;
+            if let Some(resolved) = &change.resolved {
+                // A missing `uvx` or Node is visible now, not only at first use.
+                self.settle_initial_state(name, &change.target, resolved)
+                    .await?;
+            }
+        }
+        for removed in existing
+            .env_keys
+            .iter()
+            .filter(|key| !change.env_keys.contains(key))
+        {
+            // A key the new environment no longer names loses its stored value rather than
+            // lingering as an unreachable credential.
+            credentials::clear_env(&store::WriteClaim::action(name), removed).await?;
+        }
+        self.write_credentials(name, change.kind, args, change.resolved.as_ref())
+            .await?;
+        // A credential written for a connection that could not use it — awaiting a sign-in, or
+        // failed with the credential this update replaces — is only useful once a start tries
+        // again. The record is untouched, so this is the credential-only case; a disabled
+        // connection stays disabled, and an update that supplies no credential changes nothing.
+        if !change.record_changed
+            && change.supplied.is_some()
+            && matches!(
+                existing.state,
+                ServerState::AwaitingSignIn | ServerState::Failed
+            )
+        {
+            store::store()
+                .set_state(
+                    &store::WriteClaim::action(name),
+                    ServerState::NotStarted,
+                    None,
+                )
+                .await?;
+        }
+        if change.record_changed || change.supplied.is_some() {
+            // An update that changed nothing leaves the live connection alone.
+            mcp::client::forget_all(name).await;
+        }
+        Ok(format!("Updated '{name}'."))
+    }
+
+    /// What one `update` would change, worked out before anything is written. Resolving is what
+    /// screens the URL, probes for the retired transport and does the PATH lookups, so a
+    /// credential-only update does none of it.
+    async fn change_of(&self, existing: &store::ServerRow, args: &Value) -> Result<Change> {
         let target = optional(args, "target").unwrap_or_else(|| existing.target.clone());
         let target_moved = target != existing.target;
         let args_changed = args.get("arg").is_some();
         let env_changed = args.get("env").is_some();
         // A new target is a different server: its arguments and environment are the ones this
         // update names. On the same target an absent `--arg` or `--env` keeps what the record has.
-        // Resolving is what screens the URL, probes for the retired transport and does the PATH
-        // lookups; a credential-only update does none of it.
         let resolved = if target_moved || args_changed || env_changed {
             Some(
                 self.resolve(
@@ -313,74 +426,28 @@ impl McpTool {
         // start.
         let record_changed =
             server_replaced || new_args != existing.args || env_keys != existing.env_keys;
-        let credential_supplied = ["token", "client_id", "client_secret"]
-            .iter()
-            .any(|flag| args.get(*flag).is_some())
-            || env_changed;
-        // Before anything is written: a start or a refresh already in flight belongs to the
-        // credential this update replaces and must not write it back mid-change.
-        if record_changed || credential_supplied {
-            credentials::bump_epoch(name);
-        }
-        // The old server's whole credential goes before the record names the new one: a failure
-        // between the two must never leave the new target holding the previous server's credential,
-        // and nothing it issued — its OAuth tokens, its static token, the client registered with its
-        // authorization server, the environment it was given — applies to a different one. What this
-        // update supplies is written afterwards.
-        if server_replaced {
-            mcp::cancel_sign_in(name);
-            credentials::clear_all(&store::WriteClaim::action(name), &existing.env_keys).await?;
-        }
-        if optional(args, "token").is_some_and(|token| !token.is_empty()) {
-            // A static token replaces whatever a flow in flight would produce.
-            mcp::cancel_sign_in(name);
-        }
-        if record_changed {
-            store::store()
-                .upsert(name, kind, &target, &new_args, &env_keys)
-                .await?;
-            if let Some(resolved) = &resolved {
-                // A missing `uvx` or Node is visible now, not only at first use.
-                self.settle_initial_state(name, &target, resolved).await?;
-            }
-        }
-        if env_keys != existing.env_keys {
-            // A key the new environment no longer names loses its stored value rather than
-            // lingering as an unreachable credential.
-            for removed in existing
-                .env_keys
+        // The credential flags this update names — a cleared one counts, it is a write.
+        let supplied = if optional(args, "token").is_some_and(|token| !token.is_empty()) {
+            Some(Supplied::Token)
+        } else if env_changed
+            || ["token", "client_id", "client_secret"]
                 .iter()
-                .filter(|key| !env_keys.contains(key))
-            {
-                credentials::clear_env(&store::WriteClaim::action(name), removed).await?;
-            }
-        }
-        self.write_credentials(name, kind, args, resolved.as_ref())
-            .await?;
-        // A credential written for a connection that could not use it — awaiting a sign-in, or
-        // failed with the credential this update replaces — is only useful once a start tries
-        // again. The record is untouched, so this is the credential-only case; a disabled
-        // connection stays disabled, and an update that supplies no credential changes nothing.
-        if !record_changed
-            && credential_supplied
-            && matches!(
-                existing.state,
-                ServerState::AwaitingSignIn | ServerState::Failed
-            )
+                .any(|flag| args.get(*flag).is_some())
         {
-            store::store()
-                .set_state(
-                    &store::WriteClaim::action(name),
-                    ServerState::NotStarted,
-                    None,
-                )
-                .await?;
-        }
-        if record_changed || credential_supplied {
-            // An update that changed nothing leaves the live connection alone.
-            mcp::client::forget_all(name).await;
-        }
-        Ok(format!("Updated '{name}'."))
+            Some(Supplied::Other)
+        } else {
+            None
+        };
+        Ok(Change {
+            target,
+            kind,
+            args: new_args,
+            env_keys,
+            resolved,
+            server_replaced,
+            record_changed,
+            supplied,
+        })
     }
 
     /// Write the credentials an `add` or `update` names. A local connection holds none of the
@@ -518,29 +585,24 @@ impl McpTool {
     async fn tools(&self, args: &Value) -> Result<String> {
         let name = required(args, "server")?;
         let row = store::store().require(name).await?;
-        anyhow::ensure!(
-            row.state != ServerState::Disabled,
-            "'{name}' is disabled — enable it first"
-        );
         let tool = optional(args, "tool");
         anyhow::ensure!(
             tool.is_some() || (args.get("on").is_none() && args.get("off").is_none()),
             "--on and --off switch one tool: give --tool as well"
         );
+        // Both branches need a connection that is on: `enable` is the way back, not this command.
+        anyhow::ensure!(
+            row.state != ServerState::Disabled,
+            "{}",
+            mcp::disabled_refusal(name)
+        );
         let Some(tool) = tool else {
-            // Listing a connection's tools is the first call that needs a server that has never
-            // started: it starts here, not at boot and not on add. A failed one is started again
-            // from scratch, so a catalogue it could not read is re-read.
-            let row = if matches!(row.state, ServerState::NotStarted | ServerState::Failed) {
-                mcp::client::forget(name).await;
-                mcp::client::connect(name).await?;
-                store::store().require(name).await?
-            } else {
-                row
-            };
+            // A listing is an answer about the connection: one that cannot be used is its failure,
+            // never a healthy empty catalogue. The start hands back the row it wrote.
+            let row = mcp::client::start(&row).await?;
             if row.tools.is_empty() {
                 return Ok(format!(
-                    "'{name}' is {} and has reported no tools.",
+                    "'{name}' is {} and reports no tools.",
                     row.state.label()
                 ));
             }
@@ -551,11 +613,18 @@ impl McpTool {
                 } else {
                     "on"
                 };
-                let description = entry.description.as_deref().unwrap_or("");
-                let _ = writeln!(out, "{} [{}] {}", entry.name, state, description);
+                let description = mcp::render::one_line(entry.description.as_deref().unwrap_or(""));
+                let _ = writeln!(
+                    out,
+                    "{} [{}] {}",
+                    mcp::render::one_line(&entry.name),
+                    state,
+                    description
+                );
             }
             return Ok(out.trim_end().to_string());
         };
+        // Switching a tool is management of the cached catalogue — it needs no start.
         let on = args.get("on").and_then(Value::as_bool) == Some(true);
         let off = args.get("off").and_then(Value::as_bool) == Some(true);
         anyhow::ensure!(
@@ -613,10 +682,18 @@ impl McpTool {
             .collect();
         let _ = writeln!(out, "  tools: {} of {} on", enabled.len(), row.tools.len());
         if !enabled.is_empty() {
-            let _ = writeln!(out, "  tool names: {}", enabled.join(", "));
+            let _ = writeln!(
+                out,
+                "  tool names: {}",
+                mcp::render::one_line(&enabled.join(", "))
+            );
         }
         if !switched_off.is_empty() {
-            let _ = writeln!(out, "  switched off: {}", switched_off.join(", "));
+            let _ = writeln!(
+                out,
+                "  switched off: {}",
+                mcp::render::one_line(&switched_off.join(", "))
+            );
         }
         let _ = writeln!(out, "  credentials: {}", credentials.describe());
         if mcp::sign_in_server().as_deref() == Some(name) {
@@ -634,7 +711,7 @@ impl McpTool {
             } else {
                 "last error"
             };
-            let _ = writeln!(out, "  {label}: {}", error.replace(['\n', '\r'], " "));
+            let _ = writeln!(out, "  {label}: {}", mcp::render::one_line(error));
         }
         Ok(out.trim_end().to_string())
     }
@@ -646,41 +723,32 @@ impl McpTool {
     async fn grant(&self, args: &Value, grant: bool) -> Result<String> {
         let server = required(args, "server")?;
         store::store().require(server).await?;
-        let user = optional(args, "user");
-        let role = optional(args, "role");
-        anyhow::ensure!(
-            user.is_some() != role.is_some(),
-            "give exactly one of --user or --role"
-        );
         let grant_entry = crate::tools::grants::connection_entry(server);
-        if let Some(user) = user {
-            let change = if grant {
-                crate::users::store().add_grant(&user, &grant_entry).await?
-            } else {
-                crate::users::store()
-                    .remove_grant(&user, &grant_entry)
-                    .await?
-            };
-            anyhow::ensure!(
-                change != crate::users::GrantChange::NoUser,
-                "no account named '{user}'"
-            );
-            // The same notice every other grant path sends, so the recipient's live session is
-            // told instead of waiting for its next build.
-            crate::tools::custom::notify_grant_change(&user, &grant_entry, grant).await;
-            return Ok(format!(
-                "'{server}' is {} {user}.",
-                if grant { "granted to" } else { "revoked from" }
-            ));
+        let verb = if grant { "granted to" } else { "revoked from" };
+        match (optional(args, "user"), optional(args, "role")) {
+            (Some(user), None) => {
+                let outcome = if grant {
+                    crate::users::store().add_grant(&user, &grant_entry).await?
+                } else {
+                    crate::users::store()
+                        .remove_grant(&user, &grant_entry)
+                        .await?
+                };
+                anyhow::ensure!(
+                    outcome != crate::users::GrantChange::NoUser,
+                    "no account named '{user}'"
+                );
+                // The same notice every other grant path sends, so the recipient's live session is
+                // told instead of waiting for its next build.
+                crate::tools::custom::notify_grant_change(&user, &grant_entry, grant).await;
+                Ok(format!("'{server}' is {verb} {user}."))
+            }
+            (None, Some(role)) => {
+                crate::tools::grants::set_role_grant(&role, &grant_entry, grant).await?;
+                Ok(format!("'{server}' is {verb} custom role '{role}'."))
+            }
+            _ => anyhow::bail!("give exactly one of --user or --role"),
         }
-        let Some(role) = role else {
-            anyhow::bail!("give exactly one of --user or --role");
-        };
-        crate::tools::grants::set_role_grant(&role, &grant_entry, grant).await?;
-        Ok(format!(
-            "'{server}' is {} custom role '{role}'.",
-            if grant { "granted to" } else { "revoked from" }
-        ))
     }
 }
 
@@ -725,11 +793,7 @@ impl crate::Tool for McpTool {
     }
 
     async fn execute(&self, ws: &crate::Workspace, args: Value) -> Result<String> {
-        // Media and spilled results land in the caller's own `generated/mcp`: a guest's `read`
-        // reaches nothing outside its workspace, and the ordinary media sweep already cleans this
-        // tree by the session's own mentions.
-        let output_dir = ws.as_path().join(crate::tools::GENERATED_DIR).join("mcp");
-        self.dispatch(&args, &output_dir).await
+        self.dispatch(ws, &args).await
     }
 
     /// An answer may carry a picture beside its text, and a text over the budget is spilled to a
@@ -745,9 +809,9 @@ impl crate::Tool for McpTool {
         Ok(crate::tools::content_with_markers(text).await)
     }
 
-    /// A `describe` answer is the server tool's whole argument schema: truncating it would leave
-    /// the model unable to call the tool. Every other answer is bounded by the dispatcher itself —
-    /// a result or a whole catalogue over the budget is spilled to a file and pointed at.
+    /// A `describe` answer is the server's whole argument schema or its whole catalogue: truncating
+    /// it would leave the model unable to call the tool. Every other answer is bounded by the
+    /// dispatcher itself — a result over the budget is spilled to a file and pointed at.
     fn preserve_full_output(&self) -> bool {
         true
     }
@@ -770,6 +834,28 @@ impl crate::Tool for McpTool {
         }
         Some(reduced)
     }
+}
+
+/// Where a connection's decoded media lands: `generated/mcp` in the personal folder of the account
+/// the run belongs to — the tree the media sweep empties, whichever role holds the connection. A run
+/// with no account behind it writes into the owner's. Spilled text does not go here: it goes where
+/// the caller's own `read` reaches, which for a custom role in a managed folder is not this tree.
+fn media_dir() -> std::path::PathBuf {
+    let user = crate::agent::tool_user_name();
+    let user = if user.is_empty() {
+        crate::users::ADMIN_USER_NAME
+    } else {
+        user.as_str()
+    };
+    crate::users::personal_workspace_path(user)
+        .join(crate::tools::GENERATED_DIR)
+        .join("mcp")
+}
+
+/// Where a connection's spilled text lands: `generated/mcp` under the caller's own workspace — or
+/// the destination a command-line call named — so the `read` the answer points at can reach it.
+fn spill_dir(ws: &crate::Workspace) -> std::path::PathBuf {
+    crate::tools::output_directory(ws, crate::tools::GENERATED_DIR).join("mcp")
 }
 
 fn required<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
@@ -864,6 +950,14 @@ mod tests {
     use super::*;
     use crate::Tool as _;
 
+    /// One directory for both destinations: these tests read back what they write.
+    fn output(dir: &std::path::Path) -> mcp::render::Output<'_> {
+        mcp::render::Output {
+            media: dir,
+            spill: dir,
+        }
+    }
+
     /// The native tool array never changes shape: the model sees one tool whose schema names only
     /// the four dispatcher actions, and every management action stays off it.
     #[test]
@@ -890,7 +984,10 @@ mod tests {
     async fn a_management_action_is_refused_outside_the_command_line() {
         let tool = McpTool::admin();
         let error = tool
-            .dispatch(&json!({ "action": "list" }), std::path::Path::new("."))
+            .dispatch(
+                &crate::workspace::test_ws("test"),
+                &json!({ "action": "list" }),
+            )
             .await
             .expect_err("a management action outside the command line");
         assert!(
@@ -1100,14 +1197,7 @@ mod tests {
         );
 
         store
-            .set_catalogue(
-                &store::WriteClaim::action(name),
-                "2026-07-28",
-                &[],
-                &[],
-                &[],
-                None,
-            )
+            .set_catalogue(&store::WriteClaim::action(name), &store::Catalogue::empty())
             .await
             .expect("connected");
         mcp::set_enabled(name, true).await.expect("enable");
@@ -1158,6 +1248,89 @@ mod tests {
                 .contains(&Value::String("tool".to_string())),
             "a tool name is required only for a call, never for describe"
         );
+    }
+
+    /// Decoded media lands in a tree the media sweep walks — `generated` or `uploads` of an
+    /// account's personal folder, under its own `mcp` — and not in the caller's own workspace, which
+    /// for a custom role can be a managed folder the sweep never visits. Spilled text is the other
+    /// way round: it goes to the caller's workspace, where its `read` can reach it.
+    #[test]
+    fn media_lands_in_the_swept_personal_folder() {
+        let dir = media_dir();
+        let relative = dir
+            .strip_prefix(crate::users::userspaces_root())
+            .expect("the media tree is under the userspaces root the sweep walks");
+        let mut parts = relative.iter();
+        assert!(
+            parts.next().is_some_and(|account| !account.is_empty()),
+            "the account is named: {}",
+            dir.display()
+        );
+        let swept = parts.next().and_then(std::ffi::OsStr::to_str);
+        assert!(
+            swept.is_some_and(|dir| crate::research_cleanup::SWEPT_MEDIA_DIRS.contains(&dir)),
+            "the first component is a tree the sweep empties: {}",
+            dir.display()
+        );
+        assert_eq!(parts.next(), Some(std::ffi::OsStr::new("mcp")));
+        assert_eq!(parts.next(), None, "nothing deeper: {}", dir.display());
+    }
+
+    /// A spilled answer lands under the caller's own workspace — where its `read` reaches — and not
+    /// in the personal folder the media goes to, which a custom role in a managed folder cannot read.
+    #[test]
+    fn spilled_text_lands_where_the_callers_read_reaches() {
+        let ws = crate::workspace::test_ws("test");
+        let spill = spill_dir(&ws);
+        assert_eq!(
+            spill,
+            ws.as_path().join(crate::tools::GENERATED_DIR).join("mcp"),
+            "the answer's `read` can reach it"
+        );
+        assert_ne!(
+            spill,
+            media_dir(),
+            "media is swept where spilled text must stay readable"
+        );
+    }
+
+    /// A connection that cannot be used is a failure of the command that asked, never a healthy
+    /// empty answer: listing the tools of one awaiting a sign-in names the command that fixes it.
+    #[tokio::test]
+    async fn listing_the_tools_of_a_connection_awaiting_sign_in_fails() {
+        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        let name = "mcp-tools-awaiting";
+        let store = store::store();
+        let _ = store.remove(name).await;
+        store
+            .upsert(
+                name,
+                ServerKind::Remote,
+                "https://example.test/mcp",
+                &[],
+                &[],
+            )
+            .await
+            .expect("insert");
+        store
+            .set_state(
+                &store::WriteClaim::action(name),
+                ServerState::AwaitingSignIn,
+                Some("the server requires a sign-in"),
+            )
+            .await
+            .expect("set the state");
+        let error = McpTool::admin()
+            .manage("tools", &json!({ "server": name }))
+            .await
+            .expect_err("a connection awaiting a sign-in cannot be used");
+        assert!(error.to_string().contains("awaiting sign-in"), "{error}");
+        assert!(
+            error.to_string().contains("mahbot mcp login"),
+            "the command that fixes it is named: {error}"
+        );
+        let _ = store.remove(name).await;
     }
 
     /// A call carrying a credential is recorded without it.
@@ -1215,7 +1388,7 @@ mod tests {
             )),
             ContentBlock::Image(ImageContent::new(png, "image/png")),
         ]);
-        let answer = mcp::render::call_result(dir.path(), "server", "tool", result)
+        let answer = mcp::render::call_result(output(dir.path()), "server", "tool", result)
             .await
             .expect("a rendered result");
         let output = crate::tools::content_with_markers(answer).await;
@@ -1256,7 +1429,7 @@ mod tests {
                 .expect("a png"),
         );
         let block = mcp::render::content_block(
-            dir.path(),
+            output(dir.path()),
             "server",
             ContentBlock::Resource(rmcp::model::EmbeddedResource::new(
                 ResourceContents::BlobResourceContents {

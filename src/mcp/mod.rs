@@ -13,11 +13,12 @@
 //! shape when a connection does. The official registry's search is [`registry`], and what a result
 //! looks like — spilled files, media markers — is [`render`].
 //!
-//! A local server starts on first use, not at boot; one that dies is restarted with backoff; its
-//! error output is a file under the storage root whose tail is quoted in the state. Every local
-//! server is stopped on shutdown and before a self-update, and one the product left behind is
-//! reaped on the next start ([`supervisor`]). Decoded media and spilled results are written under
-//! the caller's own `generated/mcp`, where the ordinary media sweep already cleans them.
+//! A local server starts on first use, not at boot; the next call after one dies reconnects, after
+//! the backoff its failures earned; its error output is a file under the storage root whose tail is
+//! quoted in the state. Every local server is stopped on shutdown and before a self-update, and one
+//! the product left behind is reaped on the next start ([`supervisor`]). Decoded media is written to
+//! `generated/mcp` in the account's personal folder, where the ordinary media sweep already cleans
+//! it; a spilled answer goes to the caller's own `generated/mcp`, where its `read` can reach it.
 
 pub(crate) mod catalogue;
 pub(crate) mod client;
@@ -73,6 +74,25 @@ pub(crate) fn client_metadata() -> serde_json::Value {
 /// these into the interrupted failure; an awaiting connection no flow ever started keeps waiting.
 pub(crate) const SIGN_IN_IN_PROGRESS: &str =
     "the sign-in is in progress — open the address `mahbot mcp login` printed";
+
+/// The command that starts a sign-in, spelled once for every instruction that names it.
+#[must_use]
+pub(crate) fn sign_in_command(server: &str) -> String {
+    format!("`mahbot mcp login --server {server}`")
+}
+
+/// The command that replaces a refused static token, with a placeholder for the value only its
+/// owner has — spelled once for every instruction.
+#[must_use]
+pub(crate) fn replace_token_command(server: &str) -> String {
+    format!("`mahbot mcp update --server {server} --token <value>`")
+}
+
+/// The refusal a switched-off connection gets, spelled once for every surface that names it.
+#[must_use]
+pub(crate) fn disabled_refusal(server: &str) -> String {
+    format!("'{server}' is disabled — enable it first")
+}
 
 /// The failure a local server's error text is reported as when it asks for Node and cannot find
 /// it. Detected from the package's own declaration or the process's own error text.

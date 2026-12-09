@@ -27,12 +27,6 @@ const FLOW_TIMEOUT: Duration = Duration::from_mins(10);
 /// The token request's bound.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What `login` answers at once: the address to open.
-#[derive(Debug, Clone)]
-pub(crate) struct LoginStart {
-    pub url: String,
-}
-
 /// A prepared authorization request.
 struct Prepared {
     authorization_endpoint: String,
@@ -45,8 +39,9 @@ struct Prepared {
     state: String,
 }
 
-/// Start a sign-in. Returns the address at once; the flow continues in the running product.
-pub(crate) async fn login(name: &str) -> Result<LoginStart> {
+/// The record a credential command — `login`, `logout` — may work on: a remote connection that is
+/// not switched off.
+async fn remote_connection(name: &str) -> Result<ServerRow> {
     let row = store::store().require(name).await?;
     anyhow::ensure!(
         row.kind == ServerKind::Remote,
@@ -54,8 +49,15 @@ pub(crate) async fn login(name: &str) -> Result<LoginStart> {
     );
     anyhow::ensure!(
         row.state != ServerState::Disabled,
-        "'{name}' is disabled — enable it first"
+        "{}",
+        super::disabled_refusal(name)
     );
+    Ok(row)
+}
+
+/// Start a sign-in. Returns the address to open at once; the flow continues in the running product.
+pub(crate) async fn login(name: &str) -> Result<String> {
+    let row = remote_connection(name).await?;
     // One sign-in at a time. The guard releases the slot on every early return, and once it is
     // moved into the spawned flow, when the flow ends.
     let Some((id, cancel)) = super::begin_sign_in(name) else {
@@ -112,8 +114,8 @@ pub(crate) async fn login(name: &str) -> Result<LoginStart> {
             result = flow(&owner, listener, &prepared, &cancel) => result,
             () = cancel.cancelled() => Err(anyhow::anyhow!("the sign-in was cancelled")),
             () = shutdown.cancelled() => Err(anyhow::anyhow!(
-                "the sign-in was interrupted by a shutdown — run `mahbot mcp login --server \
-                 {server}` to start it again"
+                "the sign-in was interrupted by a shutdown — run {} to start it again",
+                super::sign_in_command(&server)
             )),
         };
         match outcome {
@@ -144,7 +146,7 @@ pub(crate) async fn login(name: &str) -> Result<LoginStart> {
             _ => {}
         }
     });
-    Ok(LoginStart { url })
+    Ok(url)
 }
 
 /// Holds the single sign-in slot until the flow it was created for ends.
@@ -159,15 +161,7 @@ impl Drop for SignInSlot {
 /// Drop every credential a remote connection holds and return it to awaiting sign-in. A static
 /// token goes with the OAuth tokens: the state says no credential is usable, so none may remain.
 pub(crate) async fn logout(name: &str) -> Result<()> {
-    let row = store::store().require(name).await?;
-    anyhow::ensure!(
-        row.kind == ServerKind::Remote,
-        "'{name}' is a local server and needs no sign-in"
-    );
-    anyhow::ensure!(
-        row.state != ServerState::Disabled,
-        "'{name}' is disabled — enable it first"
-    );
+    remote_connection(name).await?;
     // A flow still running must not complete a sign-in the owner just signed out of, and a start
     // or refresh already in flight must not write the credential this sign-out drops back.
     super::cancel_sign_in(name);
@@ -181,7 +175,8 @@ pub(crate) async fn logout(name: &str) -> Result<()> {
             &owner,
             ServerState::AwaitingSignIn,
             Some(&format!(
-                "the tokens were cleared — run `mahbot mcp login --server {name}` to sign in again"
+                "the tokens were cleared — run {} to sign in again",
+                super::sign_in_command(name)
             )),
         )
         .await?;
@@ -217,8 +212,8 @@ pub(crate) async fn access_token(
         return Ok(credentials::load(owner.name()).await?.access_token);
     }
     anyhow::bail!(
-        "the sign-in expired — run `mahbot mcp login --server {}`",
-        owner.name()
+        "the sign-in expired — run {}",
+        super::sign_in_command(owner.name())
     )
 }
 
@@ -265,16 +260,14 @@ async fn refresh(owner: &store::WriteClaim, credentials: &credentials::Credentia
         }
         credentials::clear_tokens(owner).await?;
         // An expired sign-in is a failure whose reason says so, never a permanent "awaiting".
+        let reason = format!(
+            "the sign-in expired — run {} again",
+            super::sign_in_command(name)
+        );
         store::store()
-            .set_state(
-                owner,
-                ServerState::Failed,
-                Some(&format!(
-                    "the sign-in expired — run `mahbot mcp login --server {name}` again"
-                )),
-            )
+            .set_state(owner, ServerState::Failed, Some(&reason))
             .await?;
-        anyhow::bail!("the sign-in expired — run `mahbot mcp login --server {name}`");
+        anyhow::bail!(reason);
     }
     let body: Value = response
         .json()

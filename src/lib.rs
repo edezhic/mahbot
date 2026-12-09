@@ -4,9 +4,9 @@
 //! provides the public API for both the dashboard and background agent dispatch.
 
 #![warn(clippy::pedantic)]
-// Computing the layout of one large async block (the analyze tool's executor) exceeds the default
-// query depth; the compiler's own diagnostic names the block and asks for 256, and the limit has
-// no narrower home.
+// Computing the layout of one large async block — the analyze tool's executor — exceeds the default
+// query depth; the compiler's own diagnostic asks for 256, and a crate-level attribute is the only
+// place the setting has a home. Lower it only together with a restructure of that block.
 #![recursion_limit = "256"]
 #![allow(
     clippy::missing_errors_doc,

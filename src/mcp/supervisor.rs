@@ -65,16 +65,16 @@ pub async fn run_supervisor() {
     super::watch_store().await;
 }
 
-/// Stop every local server on the closing path. The checkpoint that follows expects no writer, and
-/// the next boot's `reset_after_restart` turns the records back to `not started`.
+/// Stop every local server on the closing path. The next boot's `reset_after_restart` turns the
+/// records back to `not started`.
 pub async fn stop_for_exit() {
-    super::client::stop_all().await;
+    super::client::stop_all(false).await;
 }
 
 /// Stop every local server before a self-update and record that nothing holds them, so a process
 /// that survives a failed exec does not keep claiming a connection.
 pub async fn stop_for_update() {
-    super::client::stop_all_and_demote().await;
+    super::client::stop_all(true).await;
 }
 
 /// Kill the local servers a previous run started and did not stop.

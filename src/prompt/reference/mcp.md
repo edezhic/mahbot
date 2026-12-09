@@ -11,15 +11,15 @@ One dispatcher onto every MCP connection you hold. The native tool array never c
 
 ## What you get back
 
-- Text is returned inline. A result larger than the tool output budget is written whole to a file under the caller's own `generated/mcp` and the answer points at it — read it with `read`.
+- Text is returned inline. A result larger than the tool output budget has its text written to a file under `generated/mcp` in your own workspace, and the answer points at it — read it with `read`. Pictures, sounds and videos in that result stay in the answer as their markers, because the file holds the words only.
 - A picture or audio block becomes the usual `[IMAGE:path]` / `[AUDIO:path]` marker, and a binary resource a `[FILE:path]` marker. The paths are absolute.
-- A server error is reported as the server worded it.
+- A server error is reported as the server worded it, on one line.
 
 ## States and sign-in
 
-A connection is `connected`, `awaiting sign-in`, `not started`, `failed` (with the reason) or `disabled`. A local server starts on first use — the first call that needs it, or `mahbot mcp tools --server <name>`; opening Settings or reading this catalogue never starts one.
+A connection is `connected`, `awaiting sign-in`, `not started`, `failed` (with the reason) or `disabled`. A local server starts on first use — the first call that needs it, or `mahbot mcp tools --server <name>`; opening Settings or reading this catalogue never starts one. A connection that cannot be used answers with the failure and its reason — the `mcp` tool refuses a disabled or signing-in connection, and `describe` with no tool name fails when the connection's start did — never with an empty catalogue that reads as success.
 
-When a server needs OAuth, run `mahbot mcp login --server <name>`. It returns at once with an address to open and the state `awaiting sign-in`; the flow runs in the product, not in your turn, so it survives the turn ending. Open the address in the browser you are already signed into, and check `mahbot mcp status --server <name>` afterwards. What only a human can do — a password, a second factor, a captcha, an account you are not signed into — is something you see on the page and say. The flow itself reports only that it is waiting, or that it expired; it never claims to know which step the provider is showing.
+When a server needs OAuth, run `mahbot mcp login --server <name>`. It returns at once with an address to open and the state `awaiting sign-in`; the flow runs in the product, not in your turn, so it survives the turn ending. A server that refuses a request for want of authorization — a `401`, whether or not it carries a challenge — leaves the connection `awaiting sign-in` with that same instruction, so a refusal you see is a sign-in to start, not a transport failure to work around. A connection holding a static token is the exception: a refused token is reported as refused and names the command that replaces it, and `mahbot mcp update --server <name> --token <value>` makes the connection usable again. Open the address in the browser you are already signed into, and check `mahbot mcp status --server <name>` afterwards. What only a human can do — a password, a second factor, a captcha, an account you are not signed into — is something you see on the page and say. The flow itself reports only that it is waiting, or that it expired; it never claims to know which step the provider is showing.
 
 ## Managing connections
 

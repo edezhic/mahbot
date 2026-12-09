@@ -197,10 +197,25 @@ pub(crate) fn node_available() -> bool {
     program_on_path("node").is_some()
 }
 
-/// Whether `uvx` is installed and reachable. It is never shipped with the product.
-#[must_use]
-pub(crate) fn uvx_available() -> bool {
-    program_on_path("uvx").is_some()
+/// Whether a program is the `uv` package runner, however it is spelled: `uvx`, `uv`, or a path to
+/// either.
+fn is_uvx(program: &str) -> bool {
+    matches!(
+        std::path::Path::new(program)
+            .file_stem()
+            .and_then(|stem| stem.to_str()),
+        Some("uvx" | "uv")
+    )
+}
+
+/// Whether the program a target names is there: a bare name is looked up on `PATH`, and one named
+/// by a path is the file that path names.
+fn runner_available(program: &str) -> bool {
+    if program.contains(['/', '\\']) {
+        crate::util::is_executable(std::path::Path::new(program))
+    } else {
+        program_on_path(program).is_some()
+    }
 }
 
 /// The prerequisite a local server's start is missing, if any: `uvx` for a Python server, Node for
@@ -210,7 +225,11 @@ pub(crate) async fn missing_prerequisite(
     invocation: &LocalInvocation,
     target: &str,
 ) -> Option<&'static str> {
-    if matches!(target.trim(), "uvx" | "uv") && !uvx_available() {
+    // A runner named by its path is the same runner: its absence is the same missing prerequisite.
+    if let LocalInvocation::Direct { program, .. } = invocation
+        && is_uvx(program)
+        && !runner_available(program)
+    {
         return Some(super::NEEDS_UVX_HINT);
     }
     if matches!(invocation, LocalInvocation::Bun { .. })
@@ -398,6 +417,18 @@ mod tests {
                 program: "uvx".to_string(),
                 args: vec!["pkg".to_string()],
             }
+        );
+    }
+
+    /// A runner named by its path is the same runner: a missing one reports the same missing
+    /// prerequisite as a bare `uvx` does, instead of failing later with the spawn's own error.
+    #[tokio::test]
+    async fn a_runner_named_by_its_path_is_recognised_as_missing() {
+        let target = "/nonexistent/bin/uvx";
+        let invocation = local_invocation(target, &[]).expect("a path is a command");
+        assert_eq!(
+            missing_prerequisite(&invocation, target).await,
+            Some(super::super::NEEDS_UVX_HINT)
         );
     }
 

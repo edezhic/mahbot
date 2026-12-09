@@ -1,5 +1,6 @@
-//! The connection itself: one live client per server, started on first use and restarted with
-//! backoff when it dies, with every call bounded by its own timeout.
+//! The connection itself: one live client per server, started on first use, with every call bounded
+//! by its own timeout. A connection that dies is dropped, and the next call reconnects after the
+//! backoff its failures earned.
 //!
 //! Era negotiation is explicit: the current revision ([`ProtocolVersion::V_2026_07_28`]) is probed
 //! first, and the older `initialize` handshake ([`ProtocolVersion::V_2025_11_25`]) is the fallback —
@@ -24,7 +25,7 @@ use rmcp::model::{
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt as _, Peer, RunningService};
 
 use super::render;
-use super::store::{self, ServerKind, ServerRow};
+use super::store::{self, ServerKind, ServerRow, ServerState};
 use super::{credentials, transport};
 
 /// How long a start may take before the connection reports a timeout: the handshake, including
@@ -145,23 +146,17 @@ pub(crate) async fn forget_all(name: &str) {
     restart_attempts().lock().await.remove(name);
 }
 
-/// Stop every live connection. Called on the closing path, where the checkpoint that follows
-/// expects no writer and the next boot's [`store::reset_after_restart`] repairs the records.
-pub(crate) async fn stop_all() {
-    let all: Vec<Arc<Connection>> = connections().lock().await.drain().map(|(_, v)| v).collect();
-    for connection in all {
-        connection.stop().await;
-    }
-}
-
-/// Stop every live connection and record that nothing holds them. For the one exit that may not
-/// happen: a self-update whose exec fails leaves the process running, where the next boot's reset
-/// never runs and the records would keep saying `connected`.
-pub(crate) async fn stop_all_and_demote() {
+/// Stop every live connection, and record that nothing holds them when `demote` says so. The closing
+/// path passes `false`; a self-update passes `true`, because its exec may fail and leave the process
+/// running, where the next boot's [`store::reset_after_restart`] never runs and the records would
+/// keep saying `connected`.
+pub(crate) async fn stop_all(demote: bool) {
     let all: Vec<(String, Arc<Connection>)> = connections().lock().await.drain().collect();
     for (name, connection) in all {
         connection.stop().await;
-        mark_dropped(&name).await;
+        if demote {
+            mark_dropped(&name).await;
+        }
     }
 }
 
@@ -283,11 +278,51 @@ fn spawn_exit_monitor(
             };
             let reason = format!("the local server exited{suffix}");
             let _ = store::store()
-                .set_state(&owner, super::ServerState::Failed, Some(&reason))
+                .set_state(&owner, ServerState::Failed, Some(&reason))
                 .await;
             return;
         }
     });
+}
+
+/// Start this connection on first use and return the row the start wrote: a call that needs a
+/// server which has never started is the first one that does, so it starts here — not at boot, and
+/// not on `add`. A start that failed is tried again from scratch, so a catalogue it could not read
+/// is re-read. A connection the start leaves unusable is its own refusal, never an empty catalogue
+/// that reads as success — including a handshake that succeeded and a catalogue that did not.
+pub(crate) async fn start(row: &ServerRow) -> Result<ServerRow> {
+    if let Some(refusal) = blocked(row) {
+        anyhow::bail!(refusal);
+    }
+    if row.state == ServerState::Failed {
+        forget(&row.name).await;
+    }
+    connect(&row.name).await?;
+    let row = store::store().require(&row.name).await?;
+    if let Some(refusal) = start_refusal(&row) {
+        // Nothing lives behind a record that says the connection is unusable: the start may have
+        // cached one before the catalogue read failed, and it must not outlive the refusal.
+        forget(&row.name).await;
+        anyhow::bail!(refusal);
+    }
+    Ok(row)
+}
+
+/// The refusal a record is after a start: the states no call can change, and a start that ended
+/// failed — its handshake can succeed while the catalogue read that follows it fails. The reason is
+/// one line: it may quote the server's own output, which reaches command output and `describe`.
+fn start_refusal(row: &ServerRow) -> Option<String> {
+    match row.state {
+        ServerState::Failed => Some(match row.last_error.as_deref() {
+            Some(reason) => format!(
+                "'{}' failed to start: {}",
+                row.name,
+                render::one_line(reason)
+            ),
+            None => format!("'{}' failed to start", row.name),
+        }),
+        _ => blocked(row),
+    }
 }
 
 /// Start (or return) the live connection for `name`.
@@ -302,8 +337,9 @@ pub(crate) async fn connect(name: &str) -> Result<Arc<Connection>> {
     }
     let row = store::store().require(name).await?;
     anyhow::ensure!(
-        row.state != super::ServerState::Disabled,
-        "'{name}' is disabled — enable it first"
+        row.state != ServerState::Disabled,
+        "{}",
+        super::disabled_refusal(name)
     );
     // The record and the credential this whole start belongs to: one claim, captured before the
     // start reads anything, so a credential change that lands mid-start is seen by every write the
@@ -388,28 +424,10 @@ async fn open(row: &ServerRow, claim: &store::WriteClaim) -> Result<Connection> 
             // A server that answers an authorization challenge while no static token is configured
             // is waiting for a sign-in, not broken. A static token that is refused is a failure
             // whose reason says what to do with it, never the transport's own text.
-            let static_token = credentials::load(&row.name)
-                .await
-                .is_ok_and(|credentials| credentials.token.is_some());
-            let awaiting = sign_in_required && !static_token;
-            let state = if awaiting || row.state == super::ServerState::AwaitingSignIn {
-                super::ServerState::AwaitingSignIn
+            let (state, reason) = if sign_in_required {
+                refusal(&row.name).await
             } else {
-                super::ServerState::Failed
-            };
-            let reason = if awaiting {
-                format!(
-                    "the server requires a sign-in — run `mahbot mcp login --server {}`",
-                    row.name
-                )
-            } else if sign_in_required {
-                format!(
-                    "the server refused the static token — replace it with `mahbot mcp update \
-                     --server {} --token`",
-                    row.name
-                )
-            } else {
-                error.to_string()
+                (ServerState::Failed, error.to_string())
             };
             let _ = store::store().set_state(claim, state, Some(&reason)).await;
             // The caller's error is the same friendly sentence the state carries, not the raw
@@ -460,26 +478,18 @@ async fn open_once(
         |info| info.protocol_version.as_str().to_string(),
     );
     let peer = service.peer().clone();
-    let catalogue = read_catalogue(&peer, row).await;
+    let catalogue = read_catalogue(&peer, row, era).await;
     // A record reconfigured, switched off or signed out while this start was opening keeps neither
     // the connection nor the catalogue: the new target has its own, a disabled one must stay off,
     // and the credential this start used no longer applies.
     if !store::claim_holds(claim).await {
         return Err(abandon_start(row, child).await);
     }
-    // One statement: a start whose tool list could not be read records that failure as its state
-    // rather than passing through "connected" with a catalogue nobody could read. The write carries
-    // the start's claim, so an owner action that landed since leaves the owner's state standing.
-    let written = store::store()
-        .set_catalogue(
-            claim,
-            &era,
-            &catalogue.tools,
-            &catalogue.resources,
-            &catalogue.prompts,
-            catalogue.tools_error.as_deref(),
-        )
-        .await;
+    // One statement: the catalogue, its era and the state it leaves, so a start whose tool list
+    // could not be read never passes through "connected" with a catalogue nobody could read. The
+    // write carries the start's claim, so an owner action that landed since leaves the owner's state
+    // standing.
+    let written = store::store().set_catalogue(claim, &catalogue).await;
     match written {
         Ok(true) => {}
         // The claim went stale between the check above and the statement: the owner's record is not
@@ -522,21 +532,11 @@ async fn abandon_start(row: &ServerRow, child: Option<LocalProcess>) -> StartFai
     }
 }
 
-/// What a start reported, before it is written to the record.
-struct Catalogue {
-    tools: Vec<store::ToolInfo>,
-    resources: Vec<store::ResourceInfo>,
-    prompts: Vec<store::PromptInfo>,
-    /// Why the tools list could not be read, when it could not: the start records that as its
-    /// state rather than passing through `connected` with a catalogue nobody could read.
-    tools_error: Option<String>,
-}
-
 /// Read the catalogue a connected server reports. Each list is bounded, and one that fails or times
 /// out keeps what the record already held — a server that answers the handshake and then hangs must
 /// not lose the catalogue it reported before.
-async fn read_catalogue(peer: &Peer<RoleClient>, row: &ServerRow) -> Catalogue {
-    let (tools, tools_error) =
+async fn read_catalogue(peer: &Peer<RoleClient>, row: &ServerRow, era: String) -> store::Catalogue {
+    let (tools, outcome) =
         match tokio::time::timeout(CATALOGUE_TIMEOUT, peer.list_all_tools()).await {
             Ok(Ok(tools)) => (
                 tools
@@ -552,13 +552,31 @@ async fn read_catalogue(peer: &Peer<RoleClient>, row: &ServerRow) -> Catalogue {
             // A server that answers the tools list with `method not found` offers no tools — a
             // resources-only server is not a broken one.
             Ok(Err(error)) if is_method_not_found(&error) => (Vec::new(), None),
-            Ok(Err(error)) => (
-                row.tools.clone(),
-                Some(format!("listing the tools failed: {error}")),
-            ),
+            Ok(Err(error)) => {
+                // A refused tools list is the refusal every other path reports: the instruction
+                // that fixes it, and the state that instruction belongs to — never the transport's
+                // words, and never a connection that merely reads as empty.
+                let outcome = if refused_authorization(error.is_authorization_required(), &error) {
+                    refusal(&row.name).await
+                } else {
+                    // The record's reason is read by the owner: the cause, bounded, never the
+                    // transport's whole type-parameter dump.
+                    (
+                        ServerState::Failed,
+                        format!(
+                            "listing the tools failed: {}",
+                            crate::util::truncate(cause_text(&error).trim(), 200)
+                        ),
+                    )
+                };
+                (row.tools.clone(), Some(outcome))
+            }
             Err(_) => (
                 row.tools.clone(),
-                Some("listing the tools timed out".to_string()),
+                Some((
+                    ServerState::Failed,
+                    "listing the tools timed out".to_string(),
+                )),
             ),
         };
     let resources = match tokio::time::timeout(CATALOGUE_TIMEOUT, peer.list_all_resources()).await {
@@ -593,11 +611,17 @@ async fn read_catalogue(peer: &Peer<RoleClient>, row: &ServerRow) -> Catalogue {
             .collect::<Vec<_>>(),
         _ => row.prompts.clone(),
     };
-    Catalogue {
+    let (state, error) = match outcome {
+        Some((state, error)) => (state, Some(error)),
+        None => (ServerState::Connected, None),
+    };
+    store::Catalogue {
+        era,
         tools,
         resources,
         prompts,
-        tools_error,
+        state,
+        error,
     }
 }
 
@@ -630,10 +654,10 @@ async fn open_remote(
         Err(error) => {
             // A handshake the server refused is checked for the retired transport before the raw
             // error is reported, so the reason names what the server actually speaks. The probe is
-            // one GET, and it runs only on a failure that is not an authorization challenge — a
+            // one GET, and it runs only on a failure that is not an authorization refusal — a
             // server that wants a credential has not told us which transport it speaks.
-            let retired = !error.is_authorization_required()
-                && transport::is_retired_transport(&row.target).await;
+            let sign_in_required = refused_authorization(error.is_authorization_required(), &error);
+            let retired = !sign_in_required && transport::is_retired_transport(&row.target).await;
             if retired {
                 return Err(StartFailure {
                     error: anyhow::anyhow!(
@@ -647,11 +671,11 @@ async fn open_remote(
                 });
             }
             Err(StartFailure {
-                sign_in_required: error.is_authorization_required(),
+                sign_in_required,
                 error: anyhow::anyhow!(
                     "could not connect to {}: {}",
                     row.target,
-                    plain_failure(&error)
+                    crate::util::truncate(cause_text(&error).trim(), 200)
                 ),
                 stale: false,
             })
@@ -659,13 +683,88 @@ async fn open_remote(
     }
 }
 
-/// A transport failure as one plain sentence. rmcp's own text names its transport type and the
-/// request phase around the cause, which says nothing to an owner; the innermost cause does.
-fn plain_failure(error: &dyn std::fmt::Display) -> String {
-    let text = error.to_string();
-    let cause = text.rsplit("error: ").next().unwrap_or(&text);
-    let cause = cause.split(", when ").next().unwrap_or(cause);
-    crate::util::truncate(cause.trim(), 200)
+/// Whether a failed request is the server refusing it for want of authorization. rmcp types a
+/// refusal that carries a `WWW-Authenticate` challenge; one without the header survives only as the
+/// status in the transport's own text — and it is the same refusal, so the caller is told to sign
+/// in rather than handed the transport's words. A `403` is not one: it answers a request that
+/// carried a credential with a decision, and no sign-in changes it. Neither is a JSON-RPC error the
+/// server replied with: that is its answer to a request it accepted, so a tool reporting
+/// "401 Unauthorized" for its own upstream must not drop the connection. The text match stays a
+/// heuristic on the transport's words — the price of recognising the headerless case at all.
+fn refused_authorization(typed: bool, error: &(dyn std::error::Error + 'static)) -> bool {
+    typed || (!is_server_reply(error) && cause_text(error).contains("401 Unauthorized"))
+}
+
+/// Whether the failure is the server's own reply — its JSON-RPC error — rather than the transport
+/// refusing the request.
+fn is_server_reply(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<rmcp::service::ServiceError>(),
+        Some(rmcp::service::ServiceError::McpError(_))
+    )
+}
+
+/// The cause at the bottom of a transport failure, as one sentence. rmcp keeps it in a field rather
+/// than a `source` chain on its two wrapping variants, so those are opened here; the chain below
+/// them is walked as usual. One gap rmcp leaves: its `StreamableHttpError::Client` holds the HTTP
+/// client's own error in a field with no `source`, so a send failure stops at "error sending
+/// request for url (…)" instead of the connection error beneath it.
+fn cause_text(error: &(dyn std::error::Error + 'static)) -> String {
+    use rmcp::service::ClientInitializeError;
+    if let Some(initialize) = error.downcast_ref::<ClientInitializeError>() {
+        match initialize {
+            ClientInitializeError::TransportError { error, .. } => {
+                return error
+                    .error
+                    .source()
+                    .map_or_else(|| error.error.to_string(), deepest_text);
+            }
+            ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
+                return cause_text(fallback);
+            }
+            _ => {}
+        }
+    }
+    deepest_text(error)
+}
+
+fn deepest_text(mut cause: &(dyn std::error::Error + 'static)) -> String {
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
+}
+
+/// What a refused request leaves behind: the state the record takes and the instruction the caller
+/// can act on. A server that asks for authorization while no static token is configured is awaiting
+/// a sign-in; a static token it refuses is a failure whose reason says to replace it.
+async fn refusal(server: &str) -> (ServerState, String) {
+    let static_token = credentials::load(server)
+        .await
+        .is_ok_and(|credentials| credentials.token.is_some());
+    let state = if static_token {
+        ServerState::Failed
+    } else {
+        ServerState::AwaitingSignIn
+    };
+    (state, refusal_reason(server, static_token))
+}
+
+/// The reason a refused request leaves behind, spelled once for every path that can meet one: the
+/// command that fixes it. A connection holding a static token is told to replace it — a sign-in is
+/// not what it needs.
+fn refusal_reason(server: &str, static_token: bool) -> String {
+    if static_token {
+        format!(
+            "the server refused the static token — replace it with {}",
+            super::replace_token_command(server)
+        )
+    } else {
+        format!(
+            "the server requires a sign-in — run {}",
+            super::sign_in_command(server)
+        )
+    }
 }
 
 async fn open_local(
@@ -842,14 +941,16 @@ pub(crate) async fn describe_tool(server: &str, tool: &str) -> Result<String> {
         .iter()
         .find(|entry| entry.name == tool)
         .ok_or_else(|| {
-            anyhow::anyhow!(
-                "'{server}' reports no tool named '{tool}'{}",
-                if row.state == super::ServerState::NotStarted {
+            let hint = match row.state {
+                ServerState::NotStarted => {
                     " — describe the server without a tool name to start it and list its tools"
-                } else {
-                    ""
                 }
-            )
+                ServerState::Failed => {
+                    " — describe the server without a tool name to see why its start failed"
+                }
+                _ => "",
+            };
+            anyhow::anyhow!("'{server}' reports no tool named '{tool}'{hint}")
         })?;
     let schema =
         serde_json::to_string_pretty(&tool.input_schema).unwrap_or_else(|_| "{}".to_string());
@@ -863,24 +964,18 @@ pub(crate) async fn describe_tool(server: &str, tool: &str) -> Result<String> {
 /// when the session-start block had nothing to show: a connection added or granted mid-session has
 /// no catalogue until something asks for it, and asking is a call that needs the server.
 pub(crate) async fn describe_server(server: &str) -> Result<String> {
-    let row = ensure_usable(server).await?;
-    if row.state == super::ServerState::Failed {
-        // A failed start is tried again from scratch, so the catalogue is re-read.
-        forget(&row.name).await;
-    }
-    connect(&row.name).await?;
-    Ok(render::defuse(&super::catalogue::full(
-        &store::store().require(server).await?,
-    )))
+    let row = start(&store::store().require(server).await?).await?;
+    // Every server-supplied field of the answer is already one line with its markers defused.
+    Ok(super::catalogue::full(&row))
 }
 
 /// Call one tool. Every call has its own timeout, so a hung server never holds the turn. An
-/// oversized result is spilled under the caller's own `generated/mcp`.
+/// oversized result is spilled to the caller's own `generated/mcp`, where its `read` can reach it.
 pub(crate) async fn call_tool(
     server: &str,
     tool: &str,
     arguments: Option<JsonObject>,
-    output_dir: &std::path::Path,
+    output: render::Output<'_>,
 ) -> Result<String> {
     let row = ensure_usable(server).await?;
     anyhow::ensure!(
@@ -900,14 +995,14 @@ pub(crate) async fn call_tool(
         }
         Err(_) => return Err(timed_out(server, &format!("calling '{tool}'")).await),
     };
-    render::call_result(output_dir, server, tool, result).await
+    render::call_result(output, server, tool, result).await
 }
 
 /// Read one resource. Every call has its own timeout.
 pub(crate) async fn read_resource(
     server: &str,
     uri: &str,
-    output_dir: &std::path::Path,
+    output: render::Output<'_>,
 ) -> Result<String> {
     let row = ensure_usable(server).await?;
     let owner = store::WriteClaim::background(&row);
@@ -924,9 +1019,9 @@ pub(crate) async fn read_resource(
     let mut parts = Vec::new();
     let mut budget = render::MediaBudget::new();
     for contents in result.contents {
-        parts.push(render::resource_contents(output_dir, server, contents, &mut budget).await?);
+        parts.push(render::resource_contents(output, server, contents, &mut budget).await?);
     }
-    Ok(render::spill(output_dir, server, "resource", &parts.join("\n")).await)
+    Ok(render::spill(output.spill, server, "resource", &parts.join("\n")).await)
 }
 
 /// Get one prompt template's content. Every call has its own timeout.
@@ -934,7 +1029,7 @@ pub(crate) async fn get_prompt(
     server: &str,
     prompt: &str,
     arguments: Option<JsonObject>,
-    output_dir: &std::path::Path,
+    output: render::Output<'_>,
 ) -> Result<String> {
     let row = ensure_usable(server).await?;
     let owner = store::WriteClaim::background(&row);
@@ -959,11 +1054,10 @@ pub(crate) async fn get_prompt(
     }
     for message in result.messages {
         let role = format!("{:?}", message.role).to_ascii_lowercase();
-        let content =
-            render::content_block(output_dir, server, message.content, &mut budget).await?;
+        let content = render::content_block(output, server, message.content, &mut budget).await?;
         parts.push(format!("[{role}]\n{content}"));
     }
-    Ok(render::spill(output_dir, server, "prompt", &parts.join("\n\n")).await)
+    Ok(render::spill(output.spill, server, "prompt", &parts.join("\n\n")).await)
 }
 
 /// A call that timed out leaves a peer that accepted the request and stopped answering: the
@@ -992,30 +1086,13 @@ async fn call_failure(
             "{what} on '{server}' failed: the connection changed while the call ran — try again"
         );
     }
-    if error.is_authorization_required() {
+    if refused_authorization(error.is_authorization_required(), &error) {
         forget(server).await;
-        // A static token the server refuses is a failure to report, not a sign-in to start.
-        if credentials::load(server)
-            .await
-            .is_ok_and(|credentials| credentials.token.is_some())
-        {
-            let reason = format!(
-                "the server refused the static token — replace it with `mahbot mcp update --server \
-                 {server} --token`"
-            );
-            let _ = store::store()
-                .set_state(owner, super::ServerState::Failed, Some(&reason))
-                .await;
-            return anyhow::anyhow!("{what} on '{server}' failed: {reason}");
-        }
-        let reason =
-            format!("the server requires a sign-in — run `mahbot mcp login --server {server}`");
-        let _ = store::store()
-            .set_state(owner, super::ServerState::AwaitingSignIn, Some(&reason))
-            .await;
-        return anyhow::anyhow!(
-            "{what} on '{server}' needs a sign-in — run `mahbot mcp login --server {server}`"
-        );
+        // A refused request is an instruction: a sign-in, or the replacement of the static token the
+        // server refused — and the state it leaves refuses nothing that would fix it.
+        let (state, reason) = refusal(server).await;
+        let _ = store::store().set_state(owner, state, Some(&reason)).await;
+        return anyhow::anyhow!("{what} on '{server}' failed: {reason}");
     }
     if matches!(
         error,
@@ -1028,19 +1105,34 @@ async fn call_failure(
              check the result before trying again"
         );
     }
-    anyhow::anyhow!("{what} on '{server}' failed: {error}")
+    // The server's own words: one line, so a reply cannot forge a line of the answer.
+    anyhow::anyhow!(
+        "{what} on '{server}' failed: {}",
+        render::one_line(&error.to_string())
+    )
+}
+
+/// The refusal a connection in a state no call can change gets: it is switched off, or it is
+/// waiting for a sign-in that only the owner's command starts.
+fn blocked(row: &ServerRow) -> Option<String> {
+    match row.state {
+        ServerState::Disabled => Some(super::disabled_refusal(&row.name)),
+        ServerState::AwaitingSignIn => Some(format!(
+            "'{}' is awaiting sign-in — run {}",
+            row.name,
+            super::sign_in_command(&row.name)
+        )),
+        _ => None,
+    }
 }
 
 async fn ensure_usable(server: &str) -> Result<ServerRow> {
     let row = store::store().require(server).await?;
-    anyhow::ensure!(
-        row.state != super::ServerState::Disabled,
-        "'{server}' is disabled — enable it first"
-    );
-    anyhow::ensure!(
-        row.state != super::ServerState::AwaitingSignIn,
-        "'{server}' is awaiting sign-in — run `mahbot mcp login --server {server}`"
-    );
+    // A failed start is retried, so `failed` is not refused here — only the states a call cannot
+    // change.
+    if let Some(refusal) = blocked(&row) {
+        anyhow::bail!(refusal);
+    }
     Ok(row)
 }
 
@@ -1048,6 +1140,14 @@ async fn ensure_usable(server: &str) -> Result<ServerRow> {
 mod tests {
     use super::*;
     use crate::util::test::STORE_LOCK;
+
+    /// One directory for both destinations: these tests never read the file back.
+    fn output(dir: &std::path::Path) -> render::Output<'_> {
+        render::Output {
+            media: dir,
+            spill: dir,
+        }
+    }
 
     /// A start belongs to the record and the credential it began with: once either moves, its
     /// outcome — a catalogue, a cached connection, a diagnosis — must not be written back.
@@ -1121,15 +1221,14 @@ mod tests {
         store
             .set_catalogue(
                 &store::WriteClaim::action(name),
-                "2026-07-28",
-                &[store::ToolInfo {
-                    name: "t".to_string(),
-                    description: None,
-                    input_schema: serde_json::json!({"type": "object"}),
-                }],
-                &[],
-                &[],
-                None,
+                &store::Catalogue {
+                    tools: vec![store::ToolInfo {
+                        name: "t".to_string(),
+                        description: None,
+                        input_schema: serde_json::json!({"type": "object"}),
+                    }],
+                    ..store::Catalogue::empty()
+                },
             )
             .await
             .expect("catalogue");
@@ -1138,7 +1237,7 @@ mod tests {
             .await
             .expect("switch off");
         let dir = tempfile::TempDir::new().expect("a temp dir");
-        let error = call_tool(name, "t", None, dir.path())
+        let error = call_tool(name, "t", None, output(dir.path()))
             .await
             .expect_err("a switched-off tool");
         assert!(error.to_string().contains("switched off"), "{error}");
@@ -1149,7 +1248,7 @@ mod tests {
     }
 
     /// A disabled or awaiting connection is refused with the sentence that says what to do — by
-    /// every dispatcher action, `describe` included.
+    /// every dispatcher action, `describe` included, and by a start.
     #[tokio::test]
     async fn a_connection_that_cannot_be_used_says_why() {
         crate::util::test::init_test_stores().await;
@@ -1171,15 +1270,15 @@ mod tests {
 
         // Awaiting first: a disabled connection is sticky, so it is the last state this test sets.
         for state in [
-            super::super::ServerState::AwaitingSignIn,
-            super::super::ServerState::Disabled,
+            super::ServerState::AwaitingSignIn,
+            super::ServerState::Disabled,
         ] {
             store
                 .set_state(&store::WriteClaim::action(name), state, None)
                 .await
                 .expect("set the state");
             let wanted = state.label();
-            let error = call_tool(name, "t", None, dir.path())
+            let error = call_tool(name, "t", None, output(dir.path()))
                 .await
                 .expect_err("an unusable connection");
             assert!(error.to_string().contains(wanted), "{error}");
@@ -1187,7 +1286,129 @@ mod tests {
                 .await
                 .expect_err("an unusable connection");
             assert!(error.to_string().contains(wanted), "{error}");
+            // A start is refused the same way, before it opens anything: `describe` with no tool
+            // and the `tools` listing both come through here.
+            let row = store.require(name).await.expect("read");
+            let error = start(&row).await.expect_err("an unusable connection");
+            assert!(error.to_string().contains(wanted), "{error}");
         }
         let _ = store.remove(name).await;
+    }
+
+    /// A row in `state`, with nothing else set: the fields the state checks read.
+    fn bare_row(state: ServerState) -> ServerRow {
+        ServerRow {
+            name: "acme".to_string(),
+            kind: ServerKind::Remote,
+            target: "https://example.test/mcp".to_string(),
+            args: Vec::new(),
+            env_keys: Vec::new(),
+            state,
+            last_error: None,
+            tools: Vec::new(),
+            resources: Vec::new(),
+            prompts: Vec::new(),
+            disabled_tools: Vec::new(),
+            era: None,
+            last_started_at: None,
+        }
+    }
+
+    /// The states a call cannot change are refused before anything is opened, and a failed start is
+    /// retried by a call — so `blocked` is `None` for it. A caller that needs the catalogue cannot
+    /// retry it blind: `tools` and `describe` answer with the catalogue the start wrote, and a
+    /// handshake that succeeded with a catalogue that did not is not a connection with no tools.
+    #[test]
+    fn a_start_refuses_an_unusable_record_where_a_call_would_retry_it() {
+        assert!(blocked(&bare_row(ServerState::Connected)).is_none());
+        assert!(
+            blocked(&bare_row(ServerState::Failed)).is_none(),
+            "a failed start is retried by a call"
+        );
+        assert!(
+            blocked(&bare_row(ServerState::AwaitingSignIn))
+                .expect("a sign-in is a refusal")
+                .contains("mahbot mcp login")
+        );
+        assert!(
+            blocked(&bare_row(ServerState::Disabled))
+                .expect("disabled")
+                .contains("enable it first")
+        );
+
+        let mut row = bare_row(ServerState::Failed);
+        let refusal = start_refusal(&row).expect("a failed start is a refusal");
+        assert!(refusal.contains("'acme' failed to start"), "{refusal}");
+        row.last_error = Some("listing the tools failed: 500".to_string());
+        let refusal = start_refusal(&row).expect("a failed start is a refusal");
+        assert!(refusal.contains("listing the tools failed"), "{refusal}");
+        assert!(start_refusal(&bare_row(ServerState::Connected)).is_none());
+    }
+
+    /// A refused request names the command that fixes it; a static token is replaced, not signed in.
+    #[test]
+    fn a_refusal_names_the_command_that_fixes_it() {
+        let sign_in = refusal_reason("acme", false);
+        assert!(
+            sign_in.contains("mahbot mcp login --server acme"),
+            "{sign_in}"
+        );
+        let replace = refusal_reason("acme", true);
+        assert!(
+            replace.contains("mahbot mcp update --server acme --token"),
+            "{replace}"
+        );
+    }
+
+    /// A refusal without a challenge is still a refusal: rmcp types only the one that carries a
+    /// `WWW-Authenticate` header, and the status in the text is the only trace of the other.
+    #[test]
+    fn an_unchallenged_refusal_is_still_an_authorization_refusal() {
+        let text = std::io::Error::other;
+        assert!(refused_authorization(true, &text("anything")));
+        assert!(refused_authorization(
+            false,
+            &text(
+                "Transport [streamable-http] error: Client error: HTTP status client error (401 \
+                 Unauthorized) for url (https://example.test/mcp)"
+            )
+        ));
+        assert!(!refused_authorization(
+            false,
+            &text("HTTP status client error (403 Forbidden) for url")
+        ));
+        assert!(!refused_authorization(
+            false,
+            &text("tcp connect error: Connection refused (os error 61)")
+        ));
+    }
+
+    /// rmcp keeps a connect failure's cause in a field, not a `source` chain: both wrappers are
+    /// opened, so the owner reads what went wrong instead of the transport's own sentence.
+    #[test]
+    fn a_connect_failure_is_reported_by_its_cause() {
+        use rmcp::transport::DynamicTransportError;
+        let inner = rmcp::service::ClientInitializeError::TransportError {
+            error: DynamicTransportError::from_parts(
+                "streamable-http",
+                std::any::TypeId::of::<()>(),
+                Box::new(std::io::Error::other(
+                    "HTTP status client error (401 Unauthorized) for url (https://acme.test/mcp)",
+                )),
+            ),
+            context: "send discover request".into(),
+        };
+        assert_eq!(
+            cause_text(&inner),
+            "HTTP status client error (401 Unauthorized) for url (https://acme.test/mcp)"
+        );
+        let fallback = rmcp::service::ClientInitializeError::LegacyFallbackFailed {
+            discover: Box::new(rmcp::service::ClientInitializeError::Cancelled),
+            fallback: Box::new(inner),
+        };
+        assert!(
+            refused_authorization(false, &fallback),
+            "the fallback is read too"
+        );
     }
 }
