@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 
 /// Whether a remote server's URL may be reached: the product's URL screen
 /// ([`crate::util::http::validate_loopback_url`]) with its one deliberate exception — loopback is
@@ -347,10 +347,18 @@ pub(crate) fn spawn_local(
     {
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
-    command
-        .spawn()
-        .with_context(|| format!("failed to start {}", invocation.describe()))
+    command.spawn().map_err(|error| {
+        anyhow::anyhow!(
+            "'{}' failed to start: {error}",
+            crate::util::truncate(&invocation.describe(), COMMAND_CHARS)
+        )
+    })
 }
+
+/// The most of a command a start refusal shows. The stored reason is bounded at 200 characters and
+/// the system's own reason sits after the command, so a long invocation is cut here — never the
+/// reason that says what the system said.
+const COMMAND_CHARS: usize = 120;
 
 #[cfg(test)]
 mod tests {
@@ -446,5 +454,43 @@ mod tests {
         assert_eq!(npm_version("pkg@1.2.3"), "1.2.3");
         assert_eq!(npm_version("pkg"), "latest");
         assert_eq!(npm_version("@scope/pkg"), "latest");
+    }
+
+    /// A start the system refuses carries the operating system's own reason beside the command, so
+    /// a missing file, a file that is not executable and a permissions problem each read as what
+    /// the system said.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_the_system_refuses_reports_its_own_reason() {
+        let error = spawn_local(
+            &LocalInvocation::Direct {
+                program: "/nonexistent/xyz-mcp".to_string(),
+                args: Vec::new(),
+            },
+            &[],
+            None,
+        )
+        .expect_err("a program that does not exist");
+        let text = error.to_string();
+        assert!(
+            text.starts_with("'/nonexistent/xyz-mcp' failed to start: "),
+            "{text}"
+        );
+        assert!(text.contains("os error 2"), "{text}");
+
+        // A long invocation is cut at the command, so the system's reason survives the bound the
+        // stored reason carries.
+        let error = spawn_local(
+            &LocalInvocation::Direct {
+                program: format!("/nonexistent/{}", "x".repeat(300)),
+                args: Vec::new(),
+            },
+            &[],
+            None,
+        )
+        .expect_err("a program that does not exist");
+        let text = error.to_string();
+        assert!(text.ends_with("(os error 2)"), "{text}");
+        assert!(text.chars().count() <= 200, "{text}");
     }
 }

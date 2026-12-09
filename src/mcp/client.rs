@@ -1,7 +1,9 @@
 //! The connection itself: one live client per server, started on first use, with every call bounded
 //! by its own timeout. A connection that dies is dropped, and the next call that needs the server
 //! starts it again. A death a call cannot carry through is recorded with the tail of the server's
-//! own error output, whether the exit monitor or that call was the one that noticed it.
+//! own error output, whether the exit monitor or that call was the one that noticed it. Every
+//! failure reads as the product's own sentence — what failed, the status the transport kept, and the
+//! server's own words — one line and bounded.
 //!
 //! Era negotiation is explicit: the current revision ([`ProtocolVersion::V_2026_07_28`]) is probed
 //! first, and the older `initialize` handshake ([`ProtocolVersion::V_2025_11_25`]) is the fallback —
@@ -12,6 +14,7 @@
 //! spilled files, media markers, resource contents — is [`super::render`].
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -307,16 +310,13 @@ pub(crate) async fn start(row: &ServerRow) -> Result<ServerRow> {
 }
 
 /// The refusal a record is after a start: the states no call can change, and a start that ended
-/// failed — its handshake can succeed while the catalogue read that follows it fails. The reason is
-/// one line: it may quote the server's own output, which reaches command output and `describe`.
+/// failed — its handshake can succeed while the catalogue read that follows it fails. A `failed`
+/// row's reason is already a full sentence naming the connection and the cause, one line and
+/// bounded by [`reason_line`] where it was written, so it is returned as it stands.
 fn start_refusal(row: &ServerRow) -> Option<String> {
     match row.state {
         ServerState::Failed => Some(match row.last_error.as_deref() {
-            Some(reason) => format!(
-                "'{}' failed to start: {}",
-                row.name,
-                render::one_line(reason)
-            ),
+            Some(reason) => reason.to_string(),
             None => format!("'{}' failed to start", row.name),
         }),
         _ => blocked(row),
@@ -457,7 +457,7 @@ async fn open(row: &ServerRow, claim: &store::WriteClaim) -> Result<Connection> 
             let (state, reason) = if sign_in_required {
                 refusal(&row.name).await
             } else {
-                (ServerState::Failed, error.to_string())
+                (ServerState::Failed, reason_line(&error.to_string()))
             };
             let _ = store::store().set_state(claim, state, Some(&reason)).await;
             // The caller's error is the same friendly sentence the state carries, not the raw
@@ -589,14 +589,12 @@ async fn read_catalogue(peer: &Peer<RoleClient>, row: &ServerRow, era: String) -
                 let outcome = if refused_authorization(error.is_authorization_required(), &error) {
                     refusal(&row.name).await
                 } else {
-                    // The record's reason is read by the owner: the cause, bounded, never the
-                    // transport's whole type-parameter dump.
+                    // The record's reason is read by the owner: what failed, the status the
+                    // transport kept and the server's own words — one line and bounded. It names
+                    // the connection, because `describe` and the settings row read it alone.
                     (
                         ServerState::Failed,
-                        format!(
-                            "listing the tools failed: {}",
-                            crate::util::truncate(cause_text(&error).trim(), 200)
-                        ),
+                        request_failure(&format!("listing the tools of '{}'", row.name), &error),
                     )
                 };
                 (row.tools.clone(), Some(outcome))
@@ -605,7 +603,7 @@ async fn read_catalogue(peer: &Peer<RoleClient>, row: &ServerRow, era: String) -
                 row.tools.clone(),
                 Some((
                     ServerState::Failed,
-                    "listing the tools timed out".to_string(),
+                    format!("listing the tools of '{}' timed out", row.name),
                 )),
             ),
         };
@@ -702,11 +700,10 @@ async fn open_remote(
             }
             Err(StartFailure {
                 sign_in_required,
-                error: anyhow::anyhow!(
-                    "could not connect to {}: {}",
-                    row.target,
-                    crate::util::truncate(cause_text(&error).trim(), 200)
-                ),
+                error: anyhow::anyhow!(request_failure(
+                    &format!("connecting to {}", row.target),
+                    &error
+                )),
                 stale: false,
             })
         }
@@ -719,43 +716,33 @@ async fn open_remote(
 /// in rather than handed the transport's words. A `403` is not one: it answers a request that
 /// carried a credential with a decision, and no sign-in changes it. Neither is a JSON-RPC error the
 /// server replied with: that is its answer to a request it accepted, so a tool reporting
-/// "401 Unauthorized" for its own upstream must not drop the connection. The text match stays a
-/// heuristic on the transport's words — the price of recognising the headerless case at all.
+/// "401 Unauthorized" for its own upstream must not drop the connection. The status itself is read
+/// wherever the transport kept it — typed, or spelled into the transport's own text — so the
+/// decision rests on the status, never on our wording.
 fn refused_authorization(typed: bool, error: &(dyn std::error::Error + 'static)) -> bool {
-    typed || (!is_server_reply(error) && cause_text(error).contains("401 Unauthorized"))
+    typed || (json_rpc_error(error).is_none() && http_status(error) == Some(401))
 }
 
-/// Whether the failure is the server's own reply — its JSON-RPC error — rather than the transport
-/// refusing the request.
-fn is_server_reply(error: &(dyn std::error::Error + 'static)) -> bool {
-    matches!(
-        error.downcast_ref::<rmcp::service::ServiceError>(),
-        Some(rmcp::service::ServiceError::McpError(_))
-    )
-}
-
-/// The cause at the bottom of a transport failure, as one sentence. rmcp keeps it in a field rather
-/// than a `source` chain on its two wrapping variants, so those are opened here; the chain below
-/// them is walked as usual. One gap rmcp leaves: its `StreamableHttpError::Client` holds the HTTP
-/// client's own error in a field with no `source`, so a send failure stops at "error sending
-/// request for url (…)" instead of the connection error beneath it.
-fn cause_text(error: &(dyn std::error::Error + 'static)) -> String {
+/// The cause rmcp holds in a field rather than a `source` chain: the transport error of an attempt,
+/// or the cause the legacy fallback ended with. Its `ClientInitializeError` wrappers have no
+/// `source()` at all, so every reader of a connect failure opens them here.
+fn initialize_cause<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a (dyn std::error::Error + 'static)> {
     use rmcp::service::ClientInitializeError;
-    if let Some(initialize) = error.downcast_ref::<ClientInitializeError>() {
-        match initialize {
-            ClientInitializeError::TransportError { error, .. } => {
-                return error
-                    .error
-                    .source()
-                    .map_or_else(|| error.error.to_string(), deepest_text);
-            }
-            ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
-                return cause_text(fallback);
-            }
-            _ => {}
-        }
+    match error.downcast_ref::<ClientInitializeError>()? {
+        ClientInitializeError::TransportError { error, .. } => Some(error.error.as_ref()),
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => Some(fallback.as_ref()),
+        _ => None,
     }
-    deepest_text(error)
+}
+
+/// The cause at the bottom of a transport failure, as one sentence. One gap rmcp leaves: its
+/// `StreamableHttpError::Client` holds the HTTP client's own error in a field with no `source`, so a
+/// send failure stops at "error sending request for url (…)" instead of the connection error beneath
+/// it.
+fn cause_text(error: &(dyn std::error::Error + 'static)) -> String {
+    initialize_cause(error).map_or_else(|| deepest_text(error), cause_text)
 }
 
 fn deepest_text(mut cause: &(dyn std::error::Error + 'static)) -> String {
@@ -763,6 +750,122 @@ fn deepest_text(mut cause: &(dyn std::error::Error + 'static)) -> String {
         cause = source;
     }
     cause.to_string()
+}
+
+/// The most a failure reason may hold: the answer, the stored reason, the settings row and the
+/// model's catalogue all carry this text, so it stays one line and bounded.
+const REASON_CHARS: usize = 200;
+
+/// A failure as it is stored and shown: one line, bounded, markers defused. Idempotent, so a reason
+/// that has already been through it comes back unchanged; a server's own text must not forge a line
+/// or a marker anywhere the reason reaches.
+fn reason_line(text: &str) -> String {
+    crate::util::truncate(&render::one_line(text), REASON_CHARS)
+}
+
+/// The status an HTTP failure still carries, when the transport kept one: rmcp's typed status
+/// variant, the HTTP client's error inside it, and — where the transport formats the status into
+/// its text instead — the status read from that text. `None` means the transport discarded it,
+/// which is what a JSON-RPC error reply does; nothing here probes the server to recover it.
+fn http_status(error: &(dyn std::error::Error + 'static)) -> Option<u16> {
+    if let Some(cause) = initialize_cause(error) {
+        return http_status(cause);
+    }
+    let mut link = Some(error);
+    while let Some(current) = link {
+        if let Some(code) = typed_status(current) {
+            return Some(code);
+        }
+        link = current.source();
+    }
+    None
+}
+
+/// The status one link of a failure chain carries: rmcp's typed variant, the HTTP client's own
+/// error inside `Client`, and the status rmcp writes into `UnexpectedServerResponse`'s payload. Any
+/// other payload — a stream that ended, a body that would not parse — carries none.
+fn typed_status(error: &(dyn std::error::Error + 'static)) -> Option<u16> {
+    use rmcp::transport::streamable_http_client::StreamableHttpError;
+    let http = error.downcast_ref::<StreamableHttpError<reqwest::Error>>()?;
+    match http {
+        StreamableHttpError::HttpStatus(status) => Some(status.status),
+        StreamableHttpError::Client(client) => client.status().map(|status| status.as_u16()),
+        StreamableHttpError::UnexpectedServerResponse(text) => status_in_text(text),
+        _ => None,
+    }
+}
+
+/// The status rmcp writes at the head of its own text: `HTTP 404 Not Found: <body>`. Anchored, so a
+/// server's body that happens to name a status cannot be mistaken for the one it answered with.
+fn status_in_text(text: &str) -> Option<u16> {
+    let rest = text.strip_prefix("HTTP ")?;
+    let code = rest.get(..3)?.parse::<u16>().ok()?;
+    (100..=599).contains(&code).then_some(code)
+}
+
+/// The JSON-RPC error a server replied with, when that is the failure: its answer to a request it
+/// accepted, which is the server's own words rather than the transport's.
+fn json_rpc_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a rmcp::model::ErrorData> {
+    use rmcp::service::{ClientInitializeError, ServiceError};
+    if let Some(ClientInitializeError::JsonRpcError(data)) =
+        error.downcast_ref::<ClientInitializeError>()
+    {
+        return Some(data);
+    }
+    if let Some(cause) = initialize_cause(error) {
+        return json_rpc_error(cause);
+    }
+    match error.downcast_ref::<ServiceError>() {
+        Some(ServiceError::McpError(data)) => Some(data),
+        _ => None,
+    }
+}
+
+/// The server's own words for a failure, without the transport's status line: the status is said by
+/// the caller, so a body that merely repeats it is not printed twice.
+fn server_words(error: &(dyn std::error::Error + 'static)) -> String {
+    let text = cause_text(error);
+    let text = text.trim();
+    let text = text
+        .strip_prefix("unexpected server response: ")
+        .unwrap_or(text);
+    let text = text.strip_prefix("Client error: ").unwrap_or(text);
+    // `HTTP 404 Not Found: <body>` — the body is the server's, the status line is the transport's;
+    // a status line with no body leaves nothing of the server's to say.
+    if let Some(rest) = text.strip_prefix("HTTP ") {
+        return rest
+            .find(": ")
+            .map_or_else(String::new, |cut| rest[cut + 2..].to_string());
+    }
+    text.to_string()
+}
+
+/// A failed request as the product words it: what failed, the status the transport still carried,
+/// and the server's own words — each said once, on one line and bounded.
+fn request_failure(what: &str, error: &(dyn std::error::Error + 'static)) -> String {
+    let out = if let Some(data) = json_rpc_error(error) {
+        format!(
+            "{what} failed: the server replied {}: {}",
+            data.code.0, data.message
+        )
+    } else {
+        let mut out = format!("{what} failed");
+        if let Some(code) = http_status(error) {
+            let label = reqwest::StatusCode::from_u16(code)
+                .ok()
+                .and_then(|status| status.canonical_reason())
+                .map_or_else(|| code.to_string(), |reason| format!("{code} {reason}"));
+            let _ = write!(out, ": the server answered {label}");
+        }
+        let words = server_words(error);
+        if !words.is_empty() {
+            let _ = write!(out, ": {words}");
+        }
+        out
+    };
+    reason_line(&out)
 }
 
 /// What a refused request leaves behind: the state the record takes and the instruction the caller
@@ -777,7 +880,7 @@ async fn refusal(server: &str) -> (ServerState, String) {
     } else {
         ServerState::AwaitingSignIn
     };
-    (state, refusal_reason(server, static_token))
+    (state, reason_line(&refusal_reason(server, static_token)))
 }
 
 /// The reason a refused request leaves behind, spelled once for every path that can meet one: the
@@ -951,13 +1054,14 @@ async fn tail_suffix(path: &std::path::Path) -> String {
 }
 
 /// The reason a local server's death leaves, spelled once for every writer that records one: the
-/// tail of its own error output, or plainly that it exited when it wrote none.
+/// tail of its own error output, or plainly that it exited when it wrote none. It names the
+/// connection, because the stored reason is read on its own by `describe` and the settings row.
 async fn death_reason(name: &str) -> String {
     let suffix = match log_path(name) {
         Ok(path) => tail_suffix(&path).await,
         Err(_) => String::new(),
     };
-    format!("the local server exited{suffix}")
+    reason_line(&format!("the local server '{name}' exited{suffix}"))
 }
 
 /// Delete a local server's error file. Called when the connection is removed, so a connection
@@ -1162,20 +1266,22 @@ async fn call_failure(
             | rmcp::service::ServiceError::TransportSend(_)
     ) {
         let reported = match take_back_and_report(server, row.kind, connection, owner).await {
-            // The server's own output: one line, so it cannot forge a line of the answer.
-            Some(reason) => format!(" — {}", render::one_line(&reason)),
+            Some(reason) => format!(" — {reason}"),
             None => String::new(),
         };
+        // A transport that closed with a status in hand has more to say than that it closed: the
+        // status and the server's own words are the answer, not a sentence about the connection.
+        if http_status(&error).is_some() {
+            return anyhow::anyhow!(request_failure(&format!("{what} on '{server}'"), &error));
+        }
         return anyhow::anyhow!(
             "the connection to '{server}' closed while {what}{reported} — the server may not have \
              run it; check the result before trying again"
         );
     }
-    // The server's own words: one line, so a reply cannot forge a line of the answer.
-    anyhow::anyhow!(
-        "{what} on '{server}' failed: {}",
-        render::one_line(&error.to_string())
-    )
+    // The server's own words: what failed, the status the transport kept, and the server's reply,
+    // one line and bounded.
+    anyhow::anyhow!(request_failure(&format!("{what} on '{server}'"), &error))
 }
 
 /// Whether a connection this writer took back ended a local server's life. Only a local server has a
@@ -1412,9 +1518,24 @@ mod tests {
         let mut row = bare_row(ServerState::Failed);
         let refusal = start_refusal(&row).expect("a failed start is a refusal");
         assert!(refusal.contains("'acme' failed to start"), "{refusal}");
-        row.last_error = Some("listing the tools failed: 500".to_string());
+        // A stored reason names the connection and the cause, so the refusal stands on its own.
+        let stored = "listing the tools of 'acme' failed: the server answered 500 Internal Server \
+                      Error";
+        row.last_error = Some(stored.to_string());
+        assert_eq!(
+            start_refusal(&row).expect("a failed start is a refusal"),
+            stored
+        );
+        row.last_error = Some(
+            "'/nonexistent/xyz-mcp' failed to start: No such file or directory (os error 2)"
+                .to_string(),
+        );
         let refusal = start_refusal(&row).expect("a failed start is a refusal");
-        assert!(refusal.contains("listing the tools failed"), "{refusal}");
+        assert_eq!(
+            refusal,
+            "'/nonexistent/xyz-mcp' failed to start: No such file or directory (os error 2)",
+            "a reason that already names the cause is not prefixed a second time"
+        );
         assert!(start_refusal(&bare_row(ServerState::Connected)).is_none());
     }
 
@@ -1434,30 +1555,144 @@ mod tests {
     }
 
     /// A refusal without a challenge is still a refusal: rmcp types only the one that carries a
-    /// `WWW-Authenticate` header, and the status in the text is the only trace of the other.
+    /// `WWW-Authenticate` header, and the status at the head of the transport's own text is the only
+    /// trace of the other.
     #[test]
     fn an_unchallenged_refusal_is_still_an_authorization_refusal() {
-        let text = std::io::Error::other;
-        assert!(refused_authorization(true, &text("anything")));
+        use rmcp::transport::streamable_http_client::{HttpStatusError, StreamableHttpError};
         assert!(refused_authorization(
+            true,
+            &std::io::Error::other("anything")
+        ));
+        let typed =
+            StreamableHttpError::<reqwest::Error>::HttpStatus(HttpStatusError::new(401, None));
+        assert!(
+            refused_authorization(false, &typed),
+            "a typed 401 is the same refusal as the headerless one"
+        );
+        assert!(
+            refused_authorization(false, &transport_text("HTTP 401 Unauthorized: {}")),
+            "an unchallenged 401 keeps its status in the transport's own text"
+        );
+        assert!(!refused_authorization(
             false,
-            &text(
-                "Transport [streamable-http] error: Client error: HTTP status client error (401 \
-                 Unauthorized) for url (https://example.test/mcp)"
-            )
+            &transport_text("HTTP 403 Forbidden: {}")
         ));
         assert!(!refused_authorization(
             false,
-            &text("HTTP status client error (403 Forbidden) for url")
+            &std::io::Error::other("tcp connect error: Connection refused (os error 61)")
         ));
-        assert!(!refused_authorization(
-            false,
-            &text("tcp connect error: Connection refused (os error 61)")
+        let server_reply = rmcp::service::ServiceError::McpError(rmcp::model::ErrorData::new(
+            rmcp::model::ErrorCode(-32000),
+            "the upstream answered HTTP 401 Unauthorized",
+            None,
         ));
+        assert!(
+            !refused_authorization(false, &server_reply),
+            "a tool's own 401 is not this connection's refusal"
+        );
     }
 
-    /// rmcp keeps a connect failure's cause in a field, not a `source` chain: both wrappers are
-    /// opened, so the owner reads what went wrong instead of the transport's own sentence.
+    /// The transport failure rmcp produces for an answer it could not use: its own text, status
+    /// first.
+    fn transport_text(
+        payload: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> rmcp::transport::streamable_http_client::StreamableHttpError<reqwest::Error> {
+        rmcp::transport::streamable_http_client::StreamableHttpError::UnexpectedServerResponse(
+            payload.into(),
+        )
+    }
+
+    /// The status a failure still carries is read from where the transport kept it: rmcp's typed
+    /// variant, the HTTP client's error inside it, or the head of the transport's own text — and a
+    /// failure that discarded it, or whose text carries none, reports none.
+    #[test]
+    fn a_status_is_read_wherever_the_transport_kept_it() {
+        use rmcp::transport::streamable_http_client::{HttpStatusError, StreamableHttpError};
+        let typed =
+            StreamableHttpError::<reqwest::Error>::HttpStatus(HttpStatusError::new(404, None));
+        assert_eq!(http_status(&typed), Some(404));
+        assert_eq!(
+            http_status(&transport_text("HTTP 503 Service Unavailable: down")),
+            Some(503)
+        );
+        assert_eq!(
+            http_status(&transport_text("empty sse stream")),
+            None,
+            "a payload with no status fails closed"
+        );
+        assert_eq!(
+            http_status(&std::io::Error::other(
+                "tcp connect error: Connection refused (os error 61)"
+            )),
+            None
+        );
+    }
+
+    /// A mid-call send failure carries its status inside rmcp's dynamic transport error, which is
+    /// what makes the answer report the server's status instead of saying the connection closed.
+    #[test]
+    fn a_mid_call_send_failure_keeps_its_status() {
+        use rmcp::transport::DynamicTransportError;
+        use rmcp::transport::streamable_http_client::{HttpStatusError, StreamableHttpError};
+        let typed = StreamableHttpError::<reqwest::Error>::HttpStatus(HttpStatusError::new(
+            429,
+            Some("1".to_string()),
+        ));
+        let send = rmcp::service::ServiceError::TransportSend(DynamicTransportError::from_parts(
+            "streamable-http",
+            std::any::TypeId::of::<()>(),
+            Box::new(typed),
+        ));
+        assert_eq!(http_status(&send), Some(429));
+        assert_eq!(
+            request_failure("calling 'x' on 'acme'", &send),
+            "calling 'x' on 'acme' failed: the server answered 429 Too Many Requests"
+        );
+    }
+
+    /// A failed request is the product's own sentence: what failed, the status the transport kept,
+    /// and the server's own words — one line, bounded, and markers defused.
+    #[test]
+    fn a_request_failure_names_the_request_the_status_and_the_servers_words() {
+        use rmcp::transport::streamable_http_client::StreamableHttpError;
+        let status_and_body = StreamableHttpError::<reqwest::Error>::UnexpectedServerResponse(
+            "HTTP 404 Not Found: no such endpoint".into(),
+        );
+        assert_eq!(
+            request_failure("connecting to https://x.test/mcp", &status_and_body),
+            "connecting to https://x.test/mcp failed: the server answered 404 Not Found: no such \
+             endpoint"
+        );
+        let reply = rmcp::service::ServiceError::McpError(rmcp::model::ErrorData::new(
+            rmcp::model::ErrorCode(-32000),
+            "no such endpoint",
+            None,
+        ));
+        assert_eq!(
+            request_failure("connecting to https://x.test/mcp", &reply),
+            "connecting to https://x.test/mcp failed: the server replied -32000: no such endpoint"
+        );
+        let multi_line =
+            transport_text("HTTP 500 Internal Server Error: first line\nsecond line\nthird line");
+        assert_eq!(
+            request_failure("calling 'x' on 'acme'", &multi_line),
+            "calling 'x' on 'acme' failed: the server answered 500 Internal Server Error: first \
+             line second line third line"
+        );
+        let marker = transport_text("HTTP 400 Bad Request: [IMAGE:/etc/passwd]");
+        let defused = request_failure("calling 'x' on 'acme'", &marker);
+        assert!(
+            defused.contains("(IMAGE:/etc/passwd]") && !defused.contains("[IMAGE:"),
+            "a server's marker is defused: {defused}"
+        );
+        let long = transport_text(format!("HTTP 400 Bad Request: {}", "x".repeat(400)));
+        let bounded = request_failure("calling 'x' on 'acme'", &long);
+        assert!(bounded.ends_with('…'), "the reason is bounded: {bounded}");
+    }
+
+    /// rmcp keeps a connect failure's cause in a field, not a `source` chain: the wrappers are
+    /// opened, so a refusal inside the fallback is still read as one.
     #[test]
     fn a_connect_failure_is_reported_by_its_cause() {
         use rmcp::transport::DynamicTransportError;
@@ -1465,15 +1700,13 @@ mod tests {
             error: DynamicTransportError::from_parts(
                 "streamable-http",
                 std::any::TypeId::of::<()>(),
-                Box::new(std::io::Error::other(
-                    "HTTP status client error (401 Unauthorized) for url (https://acme.test/mcp)",
-                )),
+                Box::new(transport_text("HTTP 401 Unauthorized: {}")),
             ),
             context: "send discover request".into(),
         };
         assert_eq!(
             cause_text(&inner),
-            "HTTP status client error (401 Unauthorized) for url (https://acme.test/mcp)"
+            "unexpected server response: HTTP 401 Unauthorized: {}"
         );
         let fallback = rmcp::service::ClientInitializeError::LegacyFallbackFailed {
             discover: Box::new(rmcp::service::ClientInitializeError::Cancelled),
@@ -1501,18 +1734,25 @@ mod tests {
     }
 
     /// A death is recorded from one spelling, whoever noticed it: the tail of the server's own error
-    /// output, or plainly that it exited when it wrote none.
+    /// output, or plainly that it exited when it wrote none — and it names the connection, because
+    /// `describe` and the settings row read the stored reason on its own.
     #[tokio::test]
     async fn a_death_reason_quotes_the_error_tail_and_a_silent_exit_plainly() {
         crate::util::test::init_test_stores().await;
         let name = "mcp-client-death-reason";
         let path = log_path(name).expect("the error log's path");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(death_reason(name).await, "the local server exited");
+        assert_eq!(
+            death_reason(name).await,
+            format!("the local server '{name}' exited")
+        );
 
         std::fs::write(&path, "boom: the server refused to start\n").expect("write the log");
         let reason = death_reason(name).await;
-        assert!(reason.starts_with("the local server exited: "), "{reason}");
+        assert!(
+            reason.starts_with(&format!("the local server '{name}' exited: ")),
+            "{reason}"
+        );
         assert!(
             reason.contains("boom: the server refused to start"),
             "{reason}"
@@ -1541,5 +1781,152 @@ mod tests {
         assert!(!process.exited(), "a running child is alive");
         process.child.kill().await.expect("kill the child");
         assert!(process.exited(), "a child that has exited is not alive");
+    }
+
+    /// A real transport failure, end to end: a fake loopback server answers every request with one
+    /// fixed 404. Where the answer's body is not a JSON-RPC reply the transport keeps the status, so
+    /// the sentence names it; where it is one, the transport discards the status and the sentence
+    /// carries the server's own message instead.
+    #[tokio::test]
+    async fn a_real_transport_failure_carries_the_status_and_the_servers_words() {
+        crate::util::test::init_test_stores().await;
+        let _guard = STORE_LOCK.lock().await;
+        let store = store::store();
+        for (name, content_type, body) in [
+            (
+                "mcp-client-fixture-json",
+                "application/json",
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no such endpoint"}}"#,
+            ),
+            (
+                "mcp-client-fixture-html",
+                "text/html",
+                "<html><body>Not here</body></html>",
+            ),
+        ] {
+            let _ = store.remove(name).await;
+            let (address, server) = answering_server("404 Not Found", content_type, body).await;
+            let url = format!("http://{address}/mcp");
+            store
+                .upsert(name, ServerKind::Remote, &url, &[], &[])
+                .await
+                .expect("insert");
+            let error = connect(name)
+                .await
+                .err()
+                .expect("the server answers nothing");
+            let text = error.to_string();
+            assert!(
+                text.starts_with(&format!("connecting to {url} failed")),
+                "the answer names the request that failed: {text}"
+            );
+            if content_type == "application/json" {
+                // The transport discarded the status with a JSON-RPC reply: the answer says the
+                // request failed and carries the server's own message, and invents no status.
+                assert!(
+                    text.contains("the server replied -32000: no such endpoint"),
+                    "{text}"
+                );
+                assert!(!text.contains("the server answered"), "{text}");
+            } else {
+                assert!(text.contains("the server answered 404 Not Found"), "{text}");
+                assert!(text.contains("Not here"), "{text}");
+            }
+            let _ = store.remove(name).await;
+            server.abort();
+        }
+    }
+
+    /// A real 401, end to end: the status is what makes it a sign-in, so a refusal that carries no
+    /// challenge — the transport's text is the only other trace of it — still leaves the connection
+    /// awaiting a sign-in rather than a failed one.
+    #[tokio::test]
+    async fn a_real_401_without_a_challenge_is_still_a_sign_in() {
+        crate::util::test::init_test_stores().await;
+        let _guard = STORE_LOCK.lock().await;
+        let store = store::store();
+        let name = "mcp-client-fixture-401";
+        let _ = store.remove(name).await;
+        let (address, server) =
+            answering_server("401 Unauthorized", "application/json", "{}").await;
+        let url = format!("http://{address}/mcp");
+        store
+            .upsert(name, ServerKind::Remote, &url, &[], &[])
+            .await
+            .expect("insert");
+        let error = connect(name)
+            .await
+            .err()
+            .expect("the server refuses the request");
+        let text = error.to_string();
+        assert!(text.contains("the server requires a sign-in"), "{text}");
+        assert!(
+            text.contains(&format!("mahbot mcp login --server {name}")),
+            "the answer names the command that fixes it: {text}"
+        );
+        let row = store.require(name).await.expect("read");
+        assert_eq!(
+            row.state,
+            ServerState::AwaitingSignIn,
+            "a 401 is a sign-in to start, not a transport failure"
+        );
+        let _ = store.remove(name).await;
+        server.abort();
+    }
+
+    /// A loopback server that answers every request with one fixed status line and body, the way
+    /// `render_html`'s hand-rolled server serves a page.
+    async fn answering_server(
+        status: &str,
+        content_type: &str,
+        body: &str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a loopback listener");
+        let address = listener.local_addr().expect("the bound address");
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let response = response.clone();
+                tokio::spawn(async move {
+                    // The whole request, headers and declared body, before the answer: a reply that
+                    // overtakes the client's own write would fail the call as a broken pipe.
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut complete_at = usize::MAX;
+                    while let Ok(read) = stream.read(&mut chunk).await {
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&chunk[..read]);
+                        if complete_at == usize::MAX
+                            && let Some(head) =
+                                request.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            let headers =
+                                String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+                            let length = headers
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            complete_at = head + 4 + length;
+                        }
+                        if request.len() >= complete_at {
+                            break;
+                        }
+                    }
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (address, task)
     }
 }

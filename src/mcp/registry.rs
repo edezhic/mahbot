@@ -4,7 +4,8 @@
 //! The listing is one line per server — the search asks for the latest version only — followed by a
 //! ready-to-run `add` line, but only where this product can actually add the server. An SSE-only
 //! server is named as the retired transport it speaks instead of being printed as a command `add`
-//! would refuse.
+//! would refuse. A package type is a publisher's free string, so a type this product does not run
+//! is named with the command that runs it.
 //!
 //! The `add` line carries what the registry declares the server needs: its arguments (the runner's
 //! own, then the package's), the environment variables it requires, and the package version those
@@ -115,24 +116,32 @@ fn render(body: &Value, query: &str) -> String {
                     one_line(url)
                 );
             }
-        } else if let Some(package) = server["packages"]
-            .as_array()
-            .and_then(|packages| packages.first())
-        {
-            match package_add_line(&short, package) {
-                AddLine::Command(line) => {
-                    let _ = writeln!(out, "  add: {line}");
-                    let missing = required_without_value(package);
-                    if !missing.is_empty() {
-                        let _ =
-                            writeln!(out, "  then fill what only you can: {}", missing.join(", "));
+        } else if let Some(packages) = server["packages"].as_array() {
+            // A server may publish several packages: the first one this product can add is the
+            // line, and only when none can be added is the first reason printed.
+            let mut addable: Option<(String, &Value)> = None;
+            let mut reason: Option<String> = None;
+            for package in packages {
+                match package_add_line(&short, package) {
+                    AddLine::Command(line) => {
+                        addable = Some((line, package));
+                        break;
+                    }
+                    AddLine::Unavailable(unavailable) => {
+                        reason.get_or_insert(unavailable);
                     }
                 }
-                // Why this package gets no line, in its own words: a registry type this product
-                // does not run is a different answer from an argument it cannot spell.
-                AddLine::Unavailable(reason) => {
-                    let _ = writeln!(out, "  ({reason})");
+            }
+            if let Some((line, package)) = addable {
+                let _ = writeln!(out, "  add: {line}");
+                let missing = required_without_value(package);
+                if !missing.is_empty() {
+                    let _ = writeln!(out, "  then fill what only you can: {}", missing.join(", "));
                 }
+            } else if let Some(reason) = reason {
+                // Why none of the packages gets a line, in its own words: a registry type this
+                // product does not run is a different answer from an argument it cannot spell.
+                let _ = writeln!(out, "  ({reason})");
             }
         }
     }
@@ -199,15 +208,14 @@ const INEXPRESSIBLE_ARGUMENT: &str =
 /// ones the registry declares, the runner's first, and the environment is every variable the
 /// server requires.
 pub(crate) fn package_add_line(short: &str, package: &Value) -> AddLine {
-    let kind = package["registryType"].as_str().unwrap_or("unknown");
-    let manual = || {
-        AddLine::Unavailable(format!(
-            "a {} package; install it and add the command it provides",
-            one_line(kind)
-        ))
-    };
+    // A publisher's type is a free string — `npm`, `pypi`, `oci`, `mcpb`, anything — so it is
+    // named as written and never spelled into an article.
+    let kind = package["registryType"]
+        .as_str()
+        .filter(|kind| !kind.trim().is_empty())
+        .unwrap_or("unknown");
     let Some(identifier) = package["identifier"].as_str() else {
-        return manual();
+        return not_addable(kind, "with no identifier to install");
     };
     // An unpinned `bun x`/`uvx` fetches whatever is latest, whose arguments and environment may
     // differ from the ones this line is built from.
@@ -249,7 +257,7 @@ pub(crate) fn package_add_line(short: &str, package: &Value) -> AddLine {
                 .chain(own.iter().cloned())
                 .collect()
         }
-        _ => return manual(),
+        _ => return not_addable(kind, "which this product cannot add by name"),
     };
     for value in &arguments {
         let Some(argument) = argument_word(value) else {
@@ -269,6 +277,16 @@ pub(crate) fn package_add_line(short: &str, package: &Value) -> AddLine {
             .collect::<Vec<_>>()
             .join(" "),
     )
+}
+
+/// The sentence a package gets when this product has no command to print for it: the publisher's
+/// own type, read as written, the reason it has none, and the command that adds one by hand.
+fn not_addable(kind: &str, cause: &str) -> AddLine {
+    AddLine::Unavailable(format!(
+        "the registry lists this package as `{}`, {cause} — add the command that runs it with \
+         `mahbot mcp add --target`",
+        one_line(kind)
+    ))
 }
 
 /// One `--arg` value as the command line reads it back, or `None` when it cannot be spelled. `--arg`
@@ -729,9 +747,26 @@ mod tests {
             panic!("an oci package gets no line");
         };
         assert!(
-            reason.contains("oci package"),
-            "the reason names the registry type: {reason}"
+            reason.contains(
+                "the registry lists this package as `oci`, which this product cannot add by name — \
+                 add the command that runs it with `mahbot mcp add --target`"
+            ),
+            "the reason names the registry type and the way forward: {reason}"
         );
+
+        // A type this product does run, but a package that names nothing to install: the type is
+        // not what stands in the way, and the sentence does not claim it is.
+        let nameless = json!({ "registryType": "npm" });
+        let AddLine::Unavailable(reason) = package_add_line("acme", &nameless) else {
+            panic!("a package with no identifier gets no line");
+        };
+        assert!(
+            reason.contains(
+                "the registry lists this package as `npm`, with no identifier to install"
+            ),
+            "{reason}"
+        );
+        assert!(!reason.contains("cannot add by name"), "{reason}");
 
         let lossy = json!({
             "registryType": "npm",
@@ -758,6 +793,40 @@ mod tests {
         assert_eq!(
             render(&json!({ "servers": [] }), "nothing"),
             "No MCP servers matched 'nothing'."
+        );
+    }
+
+    /// A server may publish several packages: the first one this product can add is the line, and
+    /// only when none can be added is the first reason printed.
+    #[test]
+    fn any_addable_package_gives_the_line_and_none_gives_the_first_reason() {
+        let addable = json!({ "servers": [{ "server": {
+            "name": "acme/multi", "description": "several",
+            "packages": [
+                { "registryType": "oci", "identifier": "acme/mcp" },
+                { "registryType": "npm", "identifier": "@acme/mcp", "version": "2.2.0" }
+            ]
+        } }] });
+        let listing = render(&addable, "multi");
+        assert!(
+            listing.contains("add: mahbot mcp add --server acme-multi --target @acme/mcp@2.2.0"),
+            "{listing}"
+        );
+
+        let none = json!({ "servers": [{ "server": {
+            "name": "acme/none", "description": "none addable",
+            "packages": [
+                { "registryType": "oci", "identifier": "acme/mcp" },
+                { "registryType": "nuget", "identifier": "Acme.Mcp" }
+            ]
+        } }] });
+        let listing = render(&none, "none");
+        assert!(!listing.contains("add:"), "{listing}");
+        assert!(
+            listing.contains(
+                "the registry lists this package as `oci`, which this product cannot add by name"
+            ),
+            "the first reason is printed: {listing}"
         );
     }
 }

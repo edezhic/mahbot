@@ -144,6 +144,7 @@ impl McpTool {
             );
             return self.manage(action, args).await;
         }
+        refuse_unused_fields(args, action)?;
         let media = media_dir();
         let spill = spill_dir(ws);
         let output = mcp::render::Output {
@@ -846,6 +847,46 @@ impl crate::Tool for McpTool {
     }
 }
 
+/// The fields each model action takes. A field the chosen action does not take is refused, never
+/// ignored — the dispatcher's own fields are a closed set. The arguments inside `arguments` are
+/// not checked: JSON Schema allows undeclared properties and often states them indirectly, so the
+/// server's own answer is the authority for those.
+fn action_fields(action: &str) -> Option<&'static [&'static str]> {
+    match action {
+        "describe" => Some(&["action", "server", "tool"]),
+        "call" => Some(&["action", "server", "tool", "arguments"]),
+        "read_resource" => Some(&["action", "server", "uri"]),
+        "get_prompt" => Some(&["action", "server", "prompt", "arguments"]),
+        _ => None,
+    }
+}
+
+/// Refuse a field the chosen action does not take. A field stated as `null` is not stated: a model
+/// echoing the whole flat schema must not be refused for the fields it left empty.
+fn refuse_unused_fields(args: &Value, action: &str) -> Result<()> {
+    let Some(fields) = action_fields(action) else {
+        return Ok(());
+    };
+    let Some(object) = args.as_object() else {
+        return Ok(());
+    };
+    for (key, value) in object {
+        if value.is_null() {
+            continue;
+        }
+        anyhow::ensure!(
+            fields.contains(&key.as_str()),
+            "`{key}` is not a field of '{action}' — it takes {}",
+            fields
+                .iter()
+                .map(|field| format!("`{field}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Where a connection's decoded media lands: `generated/mcp` in the personal folder of the account
 /// the run belongs to — the tree the media sweep empties, whichever role holds the connection. A run
 /// with no account behind it writes into the owner's. Spilled text does not go here: it goes where
@@ -1004,6 +1045,51 @@ mod tests {
             error.to_string().contains("command-line"),
             "the refusal names the command: {error}"
         );
+    }
+
+    /// A field the chosen action does not take is refused by name, before any store or connection
+    /// is touched: the dispatcher's own fields are a closed set.
+    #[tokio::test]
+    async fn a_field_the_chosen_action_does_not_take_is_refused() {
+        let tool = McpTool::admin();
+        let ws = crate::workspace::test_ws("test");
+        for (args, field, action) in [
+            (
+                json!({ "action": "call", "server": "x", "tool": "y", "uri": "mcp://a" }),
+                "uri",
+                "call",
+            ),
+            (
+                json!({ "action": "describe", "server": "x", "arguments": {} }),
+                "arguments",
+                "describe",
+            ),
+            (
+                json!({ "action": "read_resource", "server": "x", "uri": "mcp://a", "tool": "y" }),
+                "tool",
+                "read_resource",
+            ),
+        ] {
+            let error = tool
+                .dispatch(&ws, &args)
+                .await
+                .expect_err("a field the action does not take");
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!("`{field}` is not a field of '{action}'")),
+                "{text}"
+            );
+            assert!(
+                text.contains("it takes"),
+                "the refusal names the fields the action takes: {text}"
+            );
+        }
+        // A field stated as `null` is not stated: a model echoing the flat schema is not refused.
+        refuse_unused_fields(
+            &json!({ "action": "call", "server": "x", "tool": "y", "uri": null }),
+            "call",
+        )
+        .expect("a null field is not a field");
     }
 
     /// A credential written for a connection that could not use it makes it usable again: after a
