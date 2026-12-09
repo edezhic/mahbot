@@ -47,52 +47,53 @@
 //!   have edited, because otherwise the new defaults never reach such an install.
 //!   Its body reads the same constants as the fresh-install seed, so the two
 //!   cannot drift.
-//! - `83` — re-runs the same body as `82` because `82` never shipped in a release,
-//!   so a store that already recorded it would otherwise keep the old list.
+//! - `83` — re-runs the same body as `82`, because the shipped video list changed after
+//!   `82` had already been recorded by stores built from the source tree; without it those
+//!   stores would keep the old list. It stays because a store that ran a 0.10.x build still
+//!   has it pending.
 //! - `84` — the `jobs.chain` / `session_metadata.chain` columns a `send` chain rides
-//!   on (see [`run_add_chain_columns`]). They arrive with this release, so every
-//!   existing store is still pending on them.
+//!   on (see [`run_add_chain_columns`]).
 //! - `85` — the `jobs.extract` / `session_metadata.extract` columns a `send` schema
-//!   rides on (see [`run_add_extract_columns`]), arriving with the same release.
+//!   rides on (see [`run_add_extract_columns`]).
 //! - `87` — the `pause_notices` table the workspace-stop notice is delivered from (see
-//!   [`PAUSE_NOTICES_TABLE`]), arriving with the same release.
+//!   [`PAUSE_NOTICES_TABLE`]).
 //! - `88` — the workspace profile's two columns, the confirmation of every workspace that
 //!   predates them, the `jobs.reason` / `jobs.chain_steps` columns the command line's receipt
 //!   rides on, and the drop of the retired `send_outcomes` table (see
-//!   [`run_add_workspace_profile`]), arriving with the same release.
+//!   [`run_add_workspace_profile`]).
 //! - `89` — the custom-role snapshots `agents.role_name` and `ticket_comments.role_name` (see
-//!   [`run_add_role_snapshots`]), arriving with the same release.
-//! - `90` — the `trace_delivery` position row on the logs store (see [`TRACE_DELIVERY_TABLE`]),
-//!   arriving with the same release.
+//!   [`run_add_role_snapshots`]).
+//! - `90` — the `trace_delivery` position row on the logs store (see [`TRACE_DELIVERY_TABLE`]).
 //! - `91` — the `jobs.target_agent_id` column naming the dispatching session a round's result is
-//!   delivered into (see [`run_add_jobs_target_agent_id`]), arriving with the same release.
+//!   delivered into (see [`run_add_jobs_target_agent_id`]).
 //! - `92` — the `jobs.target_agent_id` index a waiting stage's poll plans on (see
-//!   [`JOBS_TARGET_AGENT_INDEX`]), arriving with the same release.
-//! - `93` — the `mcp_servers` table, the MCP connection records (see [`MCP_SERVERS_TABLE`]),
-//!   arriving with the same release.
+//!   [`JOBS_TARGET_AGENT_INDEX`]).
+//! - `93` — the `mcp_servers` table, the MCP connection records (see [`MCP_SERVERS_TABLE`]).
 //! - `94` — the answer a handover's record keeps and whether its result may be delivered (see
-//!   [`run_add_record_answer`]), arriving with the same release.
+//!   [`run_add_record_answer`]).
 //! - `95` — retires the image-generation model the shipped list no longer offers, moving the
 //!   picker list, the account picks and the routing row onto its successor (see
-//!   [`run_retire_image_gen_model`]), arriving with the same release.
+//!   [`run_retire_image_gen_model`]).
 //! - `96` — drops `workspaces.notes`, the retired free-text rules field the project's own markdown
-//!   files replace (see [`run_drop_workspace_notes`]), arriving with the same release.
+//!   files replace (see [`run_drop_workspace_notes`]).
 //!
 //! # The id → release record, and the retired ids
 //!
 //! Nothing in the source records which release added which id, so it is written
-//! here — the next prune depends on it:
+//! here — the next prune depends on it. A tag is not a shipped build: only a tag a
+//! release was cut from counts, and a tag nothing was released from is no evidence.
 //!
 //! - `24`–`78` — recorded by 0.10.0 (0.10.1–0.10.3 shipped the same catalog).
 //! - `79` — added by 0.10.4.
 //! - `80`, `81` — added by 0.10.5.
-//! - `82`, `83` — added after the 0.10.6 tag, so no shipped build records either.
-//! - `84` — the `send` chain's columns; no shipped build records it.
-//! - `85` — the `send` schema's columns; no shipped build records it.
+//! - `82`, `83` — recorded by 0.11.0. They were added after the `0.10.6` tag, which released
+//!   nothing, so no shipped build carries them earlier.
+//! - `84` — the `send` chain's columns; recorded by 0.11.2.
+//! - `85` — the `send` schema's columns; recorded by 0.11.2.
 //! - `86` — retired: the `send_outcomes` table. Shipped in 0.11.2, so a store that applied it
 //!   carries the table and may hold a receipt written on that build. **Never reuse this id** —
 //!   entry `88` carries those rows onto their `turn` records and then drops the table.
-//! - `87` — the `pause_notices` table; no shipped build records it.
+//! - `87` — the `pause_notices` table; recorded by 0.11.3.
 //! - `88` — the workspace profile's columns and their confirmation, the `jobs.reason` /
 //!   `jobs.chain_steps` columns and the drop of `send_outcomes`; no shipped build records it.
 //! - `89` — the custom-role snapshots on `agents` and `ticket_comments`; no shipped build
@@ -828,8 +829,8 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 ///   [`DROP_DEEPSEEK_V41_FLASH_1017_ROUTING`]).
 /// - `82` overwrites the image/video model lists (see
 ///   [`run_set_media_model_lists`]).
-/// - `83` re-runs the same body, because `82` never shipped in a release (see
-///   [`run_set_media_model_lists`]).
+/// - `83` re-runs the same body for the stores that recorded `82` before the video list
+///   changed (see [`run_set_media_model_lists`]).
 /// - `84` adds the nullable `jobs.chain` and `session_metadata.chain` columns a `send` chain
 ///   rides on (see [`run_add_chain_columns`]).
 /// - `85` adds the nullable `jobs.extract` and `session_metadata.extract` columns a `send`
@@ -1247,8 +1248,9 @@ async fn run_add_session_metadata_provider(conn: &Connection) -> anyhow::Result<
 /// discarding lists edited by hand — that is intended, because otherwise the new defaults never
 /// reach an existing install. `DO UPDATE` reaches installs whose `config_kv` has no row for either
 /// key at all. The fresh-install seed writes the same two constants, so both paths end on one
-/// list. Entry `83` exists because `82` never shipped in a release: a store built from the source
-/// tree may already have recorded `82`, and it must still arrive at the shipped list.
+/// list. Entry `83` exists because the shipped video list changed after `82` had already been
+/// recorded by stores built from the source tree: re-running the body is what brings those
+/// stores the current list.
 async fn run_set_media_model_lists(conn: &Connection) -> anyhow::Result<()> {
     for (key, list) in [
         (
