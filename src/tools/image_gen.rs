@@ -2011,7 +2011,7 @@ mod tests {
                 size_arg: None,
                 references: &mut [],
             },
-            own_model: "google/gemini-nano-banana-2.1",
+            own_model: crate::config::DEFAULT_IMAGE_GEN_MODEL,
             url: "https://example.invalid/images",
             auth: "Bearer test",
             sender: &scripted,
@@ -2020,7 +2020,7 @@ mod tests {
         };
 
         assert_eq!(
-            walk.body("google/gemini-nano-banana-2.1", None, None)
+            walk.body(crate::config::DEFAULT_IMAGE_GEN_MODEL, None, None)
                 .expect("a body")["provider"],
             json!({"order": ["google-vertex/global"], "allow_fallbacks": false}),
             "the hand-checked provider is sent, and fallbacks are off"
@@ -2036,12 +2036,12 @@ mod tests {
         // for this model wins.
         let mut overridden = crate::config::CONFIG.snapshot();
         overridden.model_routings = vec![crate::config::ModelRouting {
-            model: "google/gemini-nano-banana-2.1".to_string(),
+            model: crate::config::DEFAULT_IMAGE_GEN_MODEL.to_string(),
             provider_order: Some("custom/host".to_string()),
         }];
         crate::config::CONFIG.swap(overridden);
         assert_eq!(
-            walk.body("google/gemini-nano-banana-2.1", None, None)
+            walk.body(crate::config::DEFAULT_IMAGE_GEN_MODEL, None, None)
                 .expect("a body")["provider"]["order"],
             json!(["custom/host"]),
             "a stored order for the model overrides the coded pin"

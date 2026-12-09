@@ -88,21 +88,22 @@ const OLD_DEFAULT_WORKER_MODELS: &[&str] = &[
     "deepseek/deepseek-v4-flash-0731",
 ];
 
-/// Used by every account with no explicit pick. The retired predecessor
-/// (`google/gemini-3.1-flash-image`) is not in the seeded picker list, and a stored pick is
-/// never rewritten. Every default must be one of [`SHIPPED_IMAGE_GEN_MODELS`].
-pub(crate) const DEFAULT_IMAGE_GEN_MODEL: &str = "google/gemini-nano-banana-2.1";
+/// Used by every account with no explicit pick. Every default must be one of
+/// [`SHIPPED_IMAGE_GEN_MODELS`]. A model the shipped list drops is retired by a catalog entry of
+/// its own, which moves a stored pick onto the successor (see [`crate::db::migrations`]).
+pub(crate) const DEFAULT_IMAGE_GEN_MODEL: &str = "google/gemini-nano-banana-3";
 /// Used by every account with no explicit pick; a stored pick is never rewritten. Every default
 /// must be one of [`SHIPPED_VIDEO_MODELS`].
 pub(crate) const DEFAULT_VIDEO_MODEL: &str = "google/gemini-omni-1.2-flash";
 
-/// The shipped image-generation model list: newline-separated, in picker order. It is the set
-/// that works on this machine, written once for both consumers — the fresh-install seed and the
-/// media-list migrations `82`/`83`, which overwrite hand-edited lists on purpose (see
-/// [`crate::db::migrations`]). Every model here has a provider pin of its own
+/// The shipped image-generation model list: newline-separated, in picker order — the set that
+/// works on this machine, seeded into a fresh install and written by the media-list migrations
+/// `82`/`83`, which overwrite hand-edited lists on purpose. Every 0.11.x store has both recorded,
+/// so replacing an id here reaches an existing install only through a new catalog entry of its own
+/// (see [`crate::db::migrations`]). Every model here has a provider pin of its own
 /// ([`built_in_model_routing`]).
 pub(crate) const SHIPPED_IMAGE_GEN_MODELS: &str =
-    "google/gemini-nano-banana-2.1\nmicrosoft/mai-image-2.7\nopenai/gpt-image-2.6-sunburst";
+    "google/gemini-nano-banana-3\nmicrosoft/mai-image-2.7\nopenai/gpt-image-2.6-sunburst";
 
 /// The shipped video-generation model list: newline-separated, in picker order. Its first entry is
 /// [`DEFAULT_VIDEO_MODEL`]. `minimax/hailuo-3` stays so an account that already picked it keeps it,
@@ -806,7 +807,7 @@ const DEFAULT_CHAT_MODEL_ROUTING: &str = "deepinfra/fp8/flex,deepinfra/fp8,stepf
 /// directory. Media always targets OpenRouter, so a pin applies whatever the chat endpoint is.
 const MEDIA_MODEL_ROUTINGS: &[(&str, &str)] = &[
     // `google-ai-studio` refuses this machine's region; `google-vertex/global` serves it.
-    ("google/gemini-nano-banana-2.1", "google-vertex/global"),
+    ("google/gemini-nano-banana-3", "google-vertex/global"),
     ("microsoft/mai-image-2.7", "azure"),
     ("openai/gpt-image-2.6-sunburst", "openai"),
     // `google-ai-studio` is omni's only endpoint in OpenRouter's live directory, so the pin is
@@ -1470,30 +1471,46 @@ mod tests {
     }
 
     /// The shipped media lists, the picker defaults and the coded pins move together: a default
-    /// outside its list is a model no user could pick, and a listed model without a pin is one
-    /// OpenRouter routes itself.
+    /// outside its list is a model no user could pick, a listed model without a pin is one
+    /// OpenRouter routes itself, and a pin with no listed model behind it is a stale entry a
+    /// retirement left behind.
     #[test]
     fn shipped_media_lists_defaults_and_pins_move_together() {
+        // Picker order: the default first.
         let image_models: Vec<&str> = SHIPPED_IMAGE_GEN_MODELS.lines().collect();
-        assert!(
-            image_models.contains(&DEFAULT_IMAGE_GEN_MODEL),
-            "the image default must be one of the shipped image models"
+        assert_eq!(
+            image_models,
+            [
+                DEFAULT_IMAGE_GEN_MODEL,
+                "microsoft/mai-image-2.7",
+                "openai/gpt-image-2.6-sunburst"
+            ],
+            "the shipped image list is the default followed by the picks behind it"
         );
-        // Picker order: the default first, and `minimax/hailuo-3` behind it so an account that
-        // already picked it keeps it.
+        // `minimax/hailuo-3` stays behind the default so an account that already picked it keeps
+        // it.
         let video_models: Vec<&str> = SHIPPED_VIDEO_MODELS.lines().collect();
         assert_eq!(
             video_models,
             [DEFAULT_VIDEO_MODEL, "minimax/hailuo-3"],
             "the shipped video list is the default followed by the pick it replaces"
         );
-        for model in image_models.iter().copied().chain(video_models) {
+        let shipped: Vec<&str> = image_models
+            .iter()
+            .copied()
+            .chain(video_models.iter().copied())
+            .collect();
+        for model in &shipped {
             assert!(
                 built_in_model_routing(model).is_some(),
                 "shipped media model `{model}` needs a pinned provider"
             );
         }
         for (model, pin) in MEDIA_MODEL_ROUTINGS {
+            assert!(
+                shipped.contains(model),
+                "`{model}` has a pin but is in no shipped list"
+            );
             assert_eq!(
                 default_model_routing(model),
                 Some(*pin),

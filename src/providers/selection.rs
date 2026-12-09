@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn a_media_call_pins_the_models_first_provider() {
         assert_eq!(
-            media_pin("google/gemini-nano-banana-2.1").as_deref(),
+            media_pin(crate::config::DEFAULT_IMAGE_GEN_MODEL).as_deref(),
             Some("google-vertex/global"),
             "the image default must be pinned to the provider that serves this region"
         );

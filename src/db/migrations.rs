@@ -72,6 +72,9 @@
 //!   arriving with the same release.
 //! - `94` — the answer a handover's record keeps and whether its result may be delivered (see
 //!   [`run_add_record_answer`]), arriving with the same release.
+//! - `95` — retires the image-generation model the shipped list no longer offers, moving the
+//!   picker list, the account picks and the routing row onto its successor (see
+//!   [`run_retire_image_gen_model`]), arriving with the same release.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -99,7 +102,9 @@
 //!   records it.
 //! - `93` — the `mcp_servers` table; no shipped build records it.
 //! - `94` — a record's stored answer and its delivery choice; no shipped build records it.
-//! - Next id: `95`.
+//! - `95` — the image-generation model's successor on the picker list, the account picks and the
+//!   routing table; no shipped build records it.
+//! - Next id: `96`.
 //!
 //! Retired, and never to be reused:
 //!
@@ -804,7 +809,7 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// Split by the module header's rule: the fresh-install half is `24` and `26`; the upgrade half is
-/// `79`–`85` and `87`–`94` — the entries that can still be pending on a store that has run a 0.10.x
+/// `79`–`85` and `87`–`95` — the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69` and `86` are retired (see the module header) and are never reused. The header also
 /// carries the id → release record and the retired ids.
 ///
@@ -839,6 +844,9 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 /// - `92` indexes that column for the wait's poll (see [`JOBS_TARGET_AGENT_INDEX`]).
 /// - `93` creates `mcp_servers`, the MCP connection records (see [`MCP_SERVERS_TABLE`]).
 /// - `94` adds a record's stored answer and its delivery choice (see [`run_add_record_answer`]).
+/// - `95` retires the image-generation model the shipped list no longer offers, moving the picker
+///   list, the account picks and the routing row onto its successor (see
+///   [`run_retire_image_gen_model`]).
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -924,6 +932,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "94",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_record_answer),
+    },
+    Migration {
+        id: "95",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(retire_image_gen_model),
     },
 ];
 
@@ -1249,6 +1262,71 @@ async fn run_set_media_model_lists(conn: &Connection) -> anyhow::Result<()> {
 
 fn set_media_model_lists(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(run_set_media_model_lists(conn))
+}
+
+/// Entry `95`: the image-generation model the shipped list no longer offers.
+const RETIRED_IMAGE_GEN_MODEL: &str = "google/gemini-nano-banana-2.1";
+
+fn retire_image_gen_model(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_retire_image_gen_model(conn))
+}
+
+/// Entry `95`: move every trace of [`RETIRED_IMAGE_GEN_MODEL`] onto its successor,
+/// [`crate::config::DEFAULT_IMAGE_GEN_MODEL`], on the three surfaces that can name it — the
+/// owner-edited picker list, every account's stored pick, and the per-model routing table.
+///
+/// The picker list is free text the owner may have added to, so only the exact id is replaced and
+/// every other model is kept; the successor joins the front — the place the default occupies —
+/// when the list does not already offer it. The row is written only when it changed, so a second
+/// run is a strict no-op. An account pick is rewritten in place, so the ordinary model-change
+/// notice — the comparison of the resolved model against the session's stored baseline — reports
+/// the switch on that account's next turn. The routing row keyed by the retired id goes: a model
+/// the product no longer ships has no pin.
+async fn run_retire_image_gen_model(conn: &Connection) -> anyhow::Result<()> {
+    let successor = crate::config::DEFAULT_IMAGE_GEN_MODEL;
+    let key = crate::config::CONFIG_KEY_IMAGE_GEN_MODELS;
+    let rows = conn
+        .query("SELECT value FROM config_kv WHERE key = ?1", params![key])
+        .await
+        .context("Failed to read the stored image-generation picker list")?;
+    if let Some(row) = rows.into_iter().next() {
+        let stored = row
+            .get::<String>(0)
+            .context("Failed to read config_kv.value")?;
+        let mut models = crate::config::parse_newline_list(&stored);
+        for model in &mut models {
+            if model == RETIRED_IMAGE_GEN_MODEL {
+                *model = successor.to_string();
+            }
+        }
+        if !models.iter().any(|model| model == successor) {
+            models.insert(0, successor.to_string());
+        }
+        let rewritten = models.join("\n");
+        if rewritten != stored {
+            conn.execute(
+                "UPDATE config_kv SET value = ?1 WHERE key = ?2",
+                params![rewritten, key],
+            )
+            .await
+            .context("Failed to rewrite the stored image-generation picker list")?;
+        }
+    }
+
+    conn.execute(
+        "UPDATE users SET image_gen_model = ?1 WHERE trim(image_gen_model) = ?2",
+        params![successor, RETIRED_IMAGE_GEN_MODEL],
+    )
+    .await
+    .context("Failed to move a stored image-generation pick onto its successor")?;
+
+    conn.execute(
+        "DELETE FROM config_model_routing WHERE model = ?1",
+        params![RETIRED_IMAGE_GEN_MODEL],
+    )
+    .await
+    .context("Failed to drop the retired image-generation model's routing row")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1870,7 +1948,7 @@ mod tests {
             applied,
             [
                 "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89", "91", "92", "93",
-                "94"
+                "94", "95"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -1927,6 +2005,19 @@ mod tests {
             )
         })
         .collect()
+    }
+
+    /// One account's stored image-generation pick.
+    async fn user_image_pick(conn: &Connection, name: &str) -> Option<String> {
+        conn.query(
+            "SELECT image_gen_model FROM users WHERE name = ?1",
+            params![name],
+        )
+        .await
+        .expect("read users.image_gen_model")
+        .into_iter()
+        .next()
+        .and_then(|row| row.get::<String>(0).ok())
     }
 
     /// Behavioral pin for catalog entry `81`: the stored priority list of the model that now has a
@@ -2836,6 +2927,107 @@ CREATE TABLE IF NOT EXISTS llm_failures (
         assert!(
             recorded_ids(&conn).await.iter().any(|id| id == "83"),
             "entry 83 must be recorded again"
+        );
+    }
+
+    /// Entry `95` retires an image model the shipped list no longer offers: the picker keeps the
+    /// owner's own picks with the retired id replaced in place, the successor joins a list that
+    /// never offered it, every account naming the retired model moves onto it, and its routing row
+    /// goes. The video catalogue is not this entry's business, and a second run is a strict no-op.
+    #[tokio::test]
+    async fn the_retired_image_model_leaves_the_picker_the_picks_and_the_routing() {
+        let image_key = crate::config::CONFIG_KEY_IMAGE_GEN_MODELS;
+        let video_key = crate::config::CONFIG_KEY_VIDEO_MODELS;
+        let successor = crate::config::DEFAULT_IMAGE_GEN_MODEL;
+        let retired = RETIRED_IMAGE_GEN_MODEL;
+        // Both `config_kv` rows: the image list the caller expects, and a hand-edited video list
+        // this entry must never touch.
+        let lists = |image: String| {
+            let mut rows = vec![
+                (image_key.to_string(), image),
+                (video_key.to_string(), "hand/pick".to_string()),
+            ];
+            rows.sort();
+            rows
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_consolidated_store(tmp.path())
+            .await
+            .expect("fresh store");
+        for (key, value) in lists(format!("acme/own\n{retired}\nacme/other")) {
+            conn.execute(
+                "UPDATE config_kv SET value = ?1 WHERE key = ?2",
+                params![value, key],
+            )
+            .await
+            .unwrap();
+        }
+        for (name, pick) in [("moved", retired), ("kept", "acme/other")] {
+            conn.execute(
+                "INSERT INTO users (name, image_gen_model) VALUES (?1, ?2)",
+                params![name, pick],
+            )
+            .await
+            .unwrap();
+        }
+        for (model, order) in [(retired, "custom/host"), ("acme/other", "acme")] {
+            conn.execute(
+                "INSERT INTO config_model_routing (model, provider_order) VALUES (?1, ?2)",
+                params![model, order],
+            )
+            .await
+            .unwrap();
+        }
+
+        run_retire_image_gen_model(&conn)
+            .await
+            .expect("run entry 95");
+
+        assert_eq!(
+            config_kv_rows(&conn).await,
+            lists(format!("acme/own\n{successor}\nacme/other")),
+            "the retired id is replaced in place, the owner's picks stay, and video is untouched"
+        );
+        assert_eq!(
+            user_image_pick(&conn, "moved").await.as_deref(),
+            Some(successor),
+            "an account naming the retired model moves onto its successor"
+        );
+        assert_eq!(
+            user_image_pick(&conn, "kept").await.as_deref(),
+            Some("acme/other"),
+            "another account's pick is untouched"
+        );
+        assert_eq!(
+            model_routing_orders(&conn).await,
+            vec![("acme/other".to_string(), "acme".to_string())],
+            "the retired model's routing row goes and another model's stays"
+        );
+
+        let before = config_kv_rows(&conn).await;
+        run_retire_image_gen_model(&conn)
+            .await
+            .expect("re-run entry 95");
+        assert_eq!(
+            config_kv_rows(&conn).await,
+            before,
+            "entry 95 is idempotent"
+        );
+
+        conn.execute(
+            "UPDATE config_kv SET value = 'acme/own' WHERE key = ?1",
+            params![image_key],
+        )
+        .await
+        .unwrap();
+        run_retire_image_gen_model(&conn)
+            .await
+            .expect("run entry 95 on a list without the default");
+        assert_eq!(
+            config_kv_rows(&conn).await,
+            lists(format!("{successor}\nacme/own")),
+            "a picker without the default gains it in the place the default occupies"
         );
     }
 }
