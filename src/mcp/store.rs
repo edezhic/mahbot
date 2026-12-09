@@ -60,8 +60,8 @@ impl ServerKind {
     }
 }
 
-/// A connection's state. `expired` is not one of these: an expired sign-in is a failure whose
-/// reason says it expired.
+/// A connection's state. `expired` is not one of these: a sign-in the server no longer accepts is a
+/// failure whose reason says it expired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerState {
@@ -69,7 +69,8 @@ pub enum ServerState {
     Connected,
     /// OAuth is needed before the server can be reached.
     AwaitingSignIn,
-    /// Never started, or not started since the product last booted.
+    /// Never started, or left to start again: after a boot, a sign-out, or a sign-in that replaced
+    /// its credential.
     NotStarted,
     /// The last start or call failed; [`ServerRow::last_error`] carries the reason.
     Failed,
@@ -562,10 +563,9 @@ impl McpServerStore {
         Ok(())
     }
 
-    /// Reset the states a restart invalidates. A connection that was live is "not started" — a
-    /// local server has to be started again on first use. A remote connection's sign-in that was
-    /// RUNNING becomes a failure that says it was interrupted; one that was merely waiting for a
-    /// sign-in no flow had started keeps waiting, because that is still the truth. A local
+    /// Reset the states a restart invalidates. A connection that was live is "not started" — it has
+    /// to be started again on first use. A remote connection left `awaiting sign-in` keeps waiting:
+    /// no flow is running, and the record already carries the command that starts one. A local
     /// connection has no sign-in, so it only loses the state that never applied to it.
     pub(crate) async fn reset_after_restart(&self) -> Result<()> {
         self.conn
@@ -577,34 +577,6 @@ impl McpServerStore {
                 ],
             )
             .await?;
-        // The message names the connection, so it is written per row rather than once.
-        let interrupted = self
-            .conn
-            .query(
-                "SELECT name FROM mcp_servers WHERE state = ?1 AND kind = ?2 AND last_error = ?3",
-                db::params![
-                    ServerState::AwaitingSignIn.as_str(),
-                    ServerKind::Remote.as_str(),
-                    super::SIGN_IN_IN_PROGRESS,
-                ],
-            )
-            .await?;
-        for row in &interrupted {
-            let name: String = row.get(0)?;
-            self.conn
-                .execute(
-                    "UPDATE mcp_servers SET state = ?1, last_error = ?2 WHERE name = ?3",
-                    db::params![
-                        ServerState::Failed.as_str(),
-                        format!(
-                            "the sign-in was interrupted by a restart — run {}",
-                            super::sign_in_command(&name)
-                        ),
-                        name,
-                    ],
-                )
-                .await?;
-        }
         self.conn
             .execute(
                 "UPDATE mcp_servers SET state = ?1, last_error = NULL WHERE state = ?2 AND kind = ?3",
@@ -863,8 +835,7 @@ mod tests {
         assert_eq!(row.state, ServerState::NotStarted);
         assert!(row.disabled_tools.contains(&"t".to_string()));
 
-        // An interrupted sign-in becomes a failure that says so, never a permanent "awaiting".
-        // Only a remote connection has a sign-in: a local one returns to not started.
+        // A sign-in state never applies to a local connection: it returns to not started.
         store()
             .set_state(&owner(name), ServerState::AwaitingSignIn, None)
             .await
@@ -886,28 +857,8 @@ mod tests {
             )
             .await
             .expect("insert remote");
-        // A sign-in that was RUNNING becomes a failure that says it was interrupted...
-        store()
-            .set_state(
-                &owner(remote),
-                ServerState::AwaitingSignIn,
-                Some(crate::mcp::SIGN_IN_IN_PROGRESS),
-            )
-            .await
-            .expect("awaiting");
-        store().reset_after_restart().await.expect("reset");
-        let row = store().get(remote).await.expect("read").expect("present");
-        assert_eq!(row.state, ServerState::Failed);
-        assert!(
-            row.last_error.as_deref().is_some_and(|error| {
-                error.contains("interrupted") && error.contains(remote) && !error.contains("<name>")
-            }),
-            "an interrupted sign-in is a failure that says so, naming the connection: {:?}",
-            row.last_error
-        );
-
-        // ...while one that was merely waiting keeps waiting: no flow ever started, so nothing was
-        // interrupted.
+        // A remote connection awaiting a sign-in keeps waiting: a restart runs no flow, and the
+        // record already carries the command that starts one.
         store()
             .set_state(
                 &owner(remote),

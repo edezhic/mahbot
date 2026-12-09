@@ -447,11 +447,8 @@ async fn open(row: &ServerRow, claim: &store::WriteClaim) -> Result<Connection> 
             }
             // An owner action — a sign-out, a replacement token, a reconfiguration, a disable —
             // landed while this start was failing. Its state stands; this start's diagnosis does
-            // not get to replace it. A sign-in flow for this connection owns the state until it
-            // ends, and reports its own outcome.
-            if !store::claim_holds(claim).await
-                || super::sign_in_server().as_deref() == Some(row.name.as_str())
-            {
+            // not get to replace it.
+            if !store::claim_holds(claim).await {
                 return Err(error);
             }
             // A server that answers an authorization challenge while no static token is configured

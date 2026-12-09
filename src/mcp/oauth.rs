@@ -7,9 +7,10 @@
 //! only he can do.
 //!
 //! The flow lives in the running product, not in the assistant's turn: `login` binds the listener,
-//! starts the flow and returns the address at once. A later `status` reports the state, and a
-//! daemon restart turns an interrupted flow into a failure that says it was interrupted — never a
-//! permanent "awaiting".
+//! starts the flow and returns the address at once, and a later `status` reports it while it runs.
+//! Signing in never damages a connection: no connection state is written and no live connection is
+//! dropped before the flow succeeds, so a server that works without authorization keeps working
+//! through a sign-in and through a flow that cannot start or ends without tokens.
 
 use std::time::Duration;
 
@@ -56,6 +57,11 @@ async fn remote_connection(name: &str) -> Result<ServerRow> {
 }
 
 /// Start a sign-in. Returns the address to open at once; the flow continues in the running product.
+///
+/// No connection state is written and no live connection is dropped before the flow succeeds: a
+/// connection that works — anonymously, with a static token, or already signed in — keeps working
+/// while the sign-in runs, and a flow that cannot start or ends without tokens leaves it as usable
+/// as it was.
 pub(crate) async fn login(name: &str) -> Result<String> {
     let row = remote_connection(name).await?;
     // One sign-in at a time. The guard releases the slot on every early return, and once it is
@@ -66,7 +72,7 @@ pub(crate) async fn login(name: &str) -> Result<String> {
     let slot = SignInSlot(name.to_string(), id);
     // The record and the credential this sign-in belongs to: an owner action that changes either
     // while the flow runs — a sign-out, a disable, a removal, a reconfiguration, a replacement
-    // token — owns the state, and every write below carries this claim.
+    // token — owns the state, and the write below carries this claim.
     let owner = store::WriteClaim::background(&row);
     // Bind the fixed port BEFORE returning, so a taken port is reported to the caller rather than
     // discovered by a background flow.
@@ -80,30 +86,14 @@ pub(crate) async fn login(name: &str) -> Result<String> {
                 super::CALLBACK_PORT
             )
         })?;
-    let prepared = match prepare(name, &row, &owner).await {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            store::store()
-                .set_state(&owner, ServerState::Failed, Some(&error.to_string()))
-                .await?;
-            return Err(error);
-        }
-    };
+    // A server that publishes no authorization metadata cannot be signed in to at all: the command
+    // says so and the connection is untouched, still usable if it was.
+    let prepared = prepare(name, &row, &owner).await?;
     let url = authorization_url(&row.target, &prepared)?;
-    // A live connection still holds the credential this sign-in replaces: it must not keep serving
-    // calls behind a record that says "awaiting sign-in".
-    super::client::forget(name).await;
-    // An owner action that landed while the sign-in was being prepared owns the state: the command
-    // must not report "awaiting sign-in" for a record it did not write. The slot guard drops on this
-    // return, releasing the one-at-a-time slot.
+    // An owner action that landed while the request was being prepared owns the connection: this
+    // flow could only fail at its token write, so it is not started at all.
     anyhow::ensure!(
-        store::store()
-            .set_state(
-                &owner,
-                ServerState::AwaitingSignIn,
-                Some(super::SIGN_IN_IN_PROGRESS)
-            )
-            .await?,
+        store::claim_holds(&owner).await,
         "'{name}' changed while the sign-in was starting — try again"
     );
     let server = name.to_string();
@@ -119,29 +109,29 @@ pub(crate) async fn login(name: &str) -> Result<String> {
             )),
         };
         match outcome {
-            // A flow the owner cancelled has already had its state written by the canceller
-            // (`logout`, `remove`, `disable`); this one must not overwrite it with a reason of its
-            // own invention.
+            // A flow the owner cancelled is not this task's to report: the canceller (`logout`,
+            // `remove`, `disable`) has already left the record as it wants it.
             Ok(()) if !cancel.is_cancelled() => {
-                // The tokens are written; a real start decides connected or failed. A connection
-                // the owner disabled, removed, signed out or reconfigured while the flow ran — or
-                // while that start ran — is left alone: the start's own writes carry the claim too.
+                // The tokens are written, and the live connection still carries the credential they
+                // replace: the next call starts the server again with the new one. A connection the
+                // owner changed while the flow ran is left alone — the write carries the claim.
                 if !store::claim_holds(&owner).await {
                     return;
                 }
-                super::client::forget(&server).await;
-                if let Err(error) = super::client::connect(&server).await
-                    && store::claim_holds(&owner).await
-                {
-                    let _ = store::store()
-                        .set_state(&owner, ServerState::Failed, Some(&error.to_string()))
-                        .await;
-                }
-            }
-            Err(error) if !cancel.is_cancelled() && store::claim_holds(&owner).await => {
+                // The whole cached connection goes, pacing included: what it carried and what its
+                // failures paced belong to the credential this sign-in replaced.
+                super::client::forget_all(&server).await;
                 let _ = store::store()
-                    .set_state(&owner, ServerState::Failed, Some(&error.to_string()))
+                    .set_state(&owner, ServerState::NotStarted, None)
                     .await;
+                // The credential this connection now holds is a new one: a start that began with
+                // the old one — and has not answered yet — must not write its verdict afterwards.
+                credentials::bump_epoch(&server);
+            }
+            // Nothing was written, so the record, the credentials and the live connection are the
+            // ones the flow found: a server that works without authorization keeps working.
+            Err(error) if !cancel.is_cancelled() => {
+                tracing::warn!(server = %server, error = %error, "the MCP sign-in did not complete");
             }
             _ => {}
         }
@@ -158,29 +148,48 @@ impl Drop for SignInSlot {
     }
 }
 
-/// Drop every credential a remote connection holds and return it to awaiting sign-in. A static
-/// token goes with the OAuth tokens: the state says no credential is usable, so none may remain.
-pub(crate) async fn logout(name: &str) -> Result<()> {
+/// What a sign-out did, for the answer the command prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignedOut {
+    /// The connection held credentials and they are dropped: it is not started, so the next call
+    /// reconnects.
+    Credentials,
+    /// The connection held nothing, so nothing about it changed.
+    Nothing,
+    /// The connection held nothing; the sign-in that was running was stopped.
+    SignInStopped,
+}
+
+/// Drop every credential a remote connection holds — its OAuth tokens and any static token — and
+/// stop a sign-in still running for it.
+///
+/// A connection holding nothing is left exactly as it is: a server that needs no sign-in keeps
+/// working, and the answer says there was nothing to drop. After a real sign-out the connection is
+/// `not started`, so the next call reconnects with what is left: whether the server then demands
+/// authorization is that call's discovery, never this command's assertion.
+pub(crate) async fn logout(name: &str) -> Result<SignedOut> {
     remote_connection(name).await?;
     // A flow still running must not complete a sign-in the owner just signed out of, and a start
     // or refresh already in flight must not write the credential this sign-out drops back.
-    super::cancel_sign_in(name);
+    let signing_in = super::cancel_sign_in(name);
+    if !credentials::load(name).await?.holds_a_credential() {
+        return Ok(if signing_in {
+            SignedOut::SignInStopped
+        } else {
+            SignedOut::Nothing
+        });
+    }
     credentials::bump_epoch(name);
     let owner = store::WriteClaim::action(name);
     credentials::clear_tokens(&owner).await?;
     credentials::clear_field(&owner, "token").await?;
+    // A live connection carries the credential this sign-out drops: it must not keep serving calls
+    // behind a record that says the connection holds nothing.
     super::client::forget_all(name).await;
     store::store()
-        .set_state(
-            &owner,
-            ServerState::AwaitingSignIn,
-            Some(&format!(
-                "the tokens were cleared — run {} to sign in again",
-                super::sign_in_command(name)
-            )),
-        )
+        .set_state(&owner, ServerState::NotStarted, None)
         .await?;
-    Ok(())
+    Ok(SignedOut::Credentials)
 }
 
 /// The access token a request carries, refreshing an expired one and writing the fresh one back.
@@ -703,7 +712,8 @@ mod tests {
 
     /// A sign-out drops every credential and moves the connection's credential generation, so a
     /// start or a token refresh already in flight cannot write the credential it began with back —
-    /// and a flow still running for the connection is cancelled.
+    /// and a flow still running for the connection is cancelled. The state is one the next call
+    /// reconnects from: never `awaiting sign-in` with an instruction the server may not need.
     #[tokio::test]
     async fn a_sign_out_drops_the_credentials_and_invalidates_what_was_in_flight() {
         crate::util::test::init_test_stores().await;
@@ -738,7 +748,10 @@ mod tests {
         let epoch = credentials::epoch(name);
         let (_, cancel) = super::super::begin_sign_in(name).expect("the sign-in slot");
 
-        super::logout(name).await.expect("logout");
+        assert_eq!(
+            super::logout(name).await.expect("logout"),
+            super::SignedOut::Credentials
+        );
 
         assert!(cancel.is_cancelled(), "a running flow is cancelled");
         let held = credentials::load(name).await.expect("read");
@@ -748,14 +761,129 @@ mod tests {
             held.scope.is_none(),
             "the previous server's scope goes with the tokens"
         );
+        assert_eq!(
+            held.client_id.as_deref(),
+            Some("client"),
+            "the client registration outlives the sign-out"
+        );
         assert!(
             credentials::epoch(name) > epoch,
             "the credential generation moved, so an in-flight start or refresh is stale"
         );
+        let row = store.require(name).await.expect("read");
+        assert_eq!(row.state, ServerState::NotStarted);
+        assert!(row.last_error.is_none());
+        let _ = store.remove(name).await;
+    }
+
+    /// Signing out of a connection that holds nothing is not a change: a server that needs no
+    /// authorization keeps working, and nothing is written, dropped or invalidated.
+    #[tokio::test]
+    async fn a_sign_out_with_nothing_to_drop_changes_nothing() {
+        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        let name = "mcp-oauth-logout-nothing";
+        let store = store::store();
+        let _ = store.remove(name).await;
+        store
+            .upsert(
+                name,
+                ServerKind::Remote,
+                "https://example.test/mcp",
+                &[],
+                &[],
+            )
+            .await
+            .expect("insert");
+        // A client registration is what a sign-in exchanges, not a credential to sign out of.
+        credentials::save_static(
+            &store::WriteClaim::action(name),
+            None,
+            Some("client"),
+            Some("secret"),
+        )
+        .await
+        .expect("registration");
+        let epoch = credentials::epoch(name);
+
+        assert_eq!(
+            super::logout(name).await.expect("logout"),
+            super::SignedOut::Nothing
+        );
+
+        assert_eq!(
+            credentials::epoch(name),
+            epoch,
+            "nothing moved, so nothing in flight is stale"
+        );
+        let row = store.require(name).await.expect("read");
+        assert_eq!(row.state, ServerState::NotStarted);
+        assert!(row.last_error.is_none());
+        let held = credentials::load(name).await.expect("read");
+        assert_eq!(held.client_secret.as_deref(), Some("secret"));
+
+        // A sign-in still running is logout's documented business even with nothing to drop, and
+        // the answer says that is what happened.
+        let (_, cancel) = super::super::begin_sign_in(name).expect("the sign-in slot");
+        assert_eq!(
+            super::logout(name).await.expect("logout"),
+            super::SignedOut::SignInStopped
+        );
+        assert!(cancel.is_cancelled(), "a running flow is cancelled");
         assert_eq!(
             store.require(name).await.expect("read").state,
-            ServerState::AwaitingSignIn
+            ServerState::NotStarted
         );
         let _ = store.remove(name).await;
+    }
+
+    /// The refusals both credential commands keep: a local server has no sign-in, and a disabled
+    /// connection is not reachable at all.
+    #[tokio::test]
+    async fn a_credential_command_refuses_a_local_or_disabled_connection() {
+        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        let store = store::store();
+        let local = "mcp-oauth-logout-local";
+        let disabled = "mcp-oauth-logout-disabled";
+        let _ = store.remove(local).await;
+        let _ = store.remove(disabled).await;
+        store
+            .upsert(local, ServerKind::Local, "uvx", &[], &[])
+            .await
+            .expect("insert local");
+        store
+            .upsert(
+                disabled,
+                ServerKind::Remote,
+                "https://example.test/mcp",
+                &[],
+                &[],
+            )
+            .await
+            .expect("insert remote");
+        store
+            .set_state(
+                &store::WriteClaim::action(disabled),
+                ServerState::Disabled,
+                None,
+            )
+            .await
+            .expect("disable");
+
+        let error = super::logout(local).await.expect_err("a local server");
+        assert!(error.to_string().contains("needs no sign-in"), "{error}");
+        let error = super::logout(disabled)
+            .await
+            .expect_err("a disabled server");
+        assert!(error.to_string().contains("is disabled"), "{error}");
+        // A sign-in is refused by the same two rules, before it binds a port or writes anything.
+        let error = super::login(local).await.expect_err("a local server");
+        assert!(error.to_string().contains("needs no sign-in"), "{error}");
+        let error = super::login(disabled).await.expect_err("a disabled server");
+        assert!(error.to_string().contains("is disabled"), "{error}");
+        for name in [local, disabled] {
+            let _ = store.remove(name).await;
+        }
     }
 }

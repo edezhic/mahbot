@@ -48,11 +48,11 @@ One connection in detail: kind, state, address or command, protocol revision, ho
 
 ### `login`
 
-Start an OAuth sign-in for a remote server. Returns at once with the address to open and the state `awaiting sign-in`; the flow runs in the product. One sign-in at a time. The loopback listener is fixed at `127.0.0.1:53117`; if the port is taken the flow fails with that reason rather than binding another. A daemon restart turns an interrupted flow into a failure that says it was interrupted.
+Start an OAuth sign-in for a remote server. Returns at once with the address to open; the flow runs in the product. Signing in never disturbs a connection that works: it keeps serving while the flow runs, and a flow that cannot start — the server publishes no authorization metadata, the callback port is taken — or that ends without tokens leaves the connection as usable as it was. One sign-in at a time. The loopback listener is fixed at `127.0.0.1:53117`; a taken port fails the command with that reason rather than binding another. A completed sign-in leaves the connection `not started`; the next call reconnects with the new credential.
 
 ### `logout`
 
-Drop a remote connection's credentials — its OAuth tokens and any static token — and return it to `awaiting sign-in`; a sign-in still running is stopped and cannot complete. A local server needs no sign-in and is refused, and so is a disabled connection.
+Drop a remote connection's credentials — its OAuth tokens and any static token — and leave it `not started`, so the next call reconnects and, if the server then demands authorization, says so itself. A connection holding no token is left as it is and the answer says there was nothing to drop, so a server that works without authorization keeps working; a sign-in still running is stopped, and the answer says that too. A local server needs no sign-in and is refused, and so is a disabled connection.
 
 ### `search`
 
@@ -68,7 +68,7 @@ Print this text.
 
 ## Signing in
 
-OAuth with PKCE over a loopback listener, the server's authorization metadata, and the registration order the protocol prescribes: a pre-registered client if one was supplied, then the client metadata document, then dynamic registration. When none is accepted the command reports what the server requires and stops.
+OAuth with PKCE over a loopback listener, the server's authorization metadata, and the registration order the protocol prescribes: a pre-registered client if one was supplied, then the client metadata document, then dynamic registration. When none is accepted the command reports what the server requires and stops. A server that works without authorization can still be signed in to — for quota, private data or write tools — and it keeps working either way.
 
 A server that refuses a request for want of authorization puts the connection in `awaiting sign-in` — whether the refusal carries a `WWW-Authenticate` challenge or not — and the record then carries the command that starts the sign-in. A connection holding a static token is the exception: a refused token is reported as refused, with the command that replaces it, because a sign-in is not what it needs.
 

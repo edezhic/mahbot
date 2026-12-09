@@ -17,11 +17,11 @@ use crate::util::UnwrapPoison as _;
 /// The prefix every per-connection key carries.
 const PREFIX: &str = "mcp:";
 
-/// A counter per connection, bumped whenever its credentials change by an owner action — a
-/// sign-out, a replacement token, a reconfiguration, a removal. A start or a token refresh captures
-/// it and refuses to write its result once it has moved: the credential it began with no longer
+/// A counter per connection, bumped whenever its credentials change — a sign-out, a replacement
+/// token, a completed sign-in, a reconfiguration, a removal. A start or a token refresh captures it
+/// and refuses to write its result once it has moved: the credential it began with no longer
 /// applies, so writing back would undo the sign-out or carry the old host's token to a new target.
-/// A refresh's own write is not an owner action and does not bump it.
+/// A refresh's own write is not a new credential and does not bump it.
 ///
 /// An entry is never dropped, though a connection's removal ends its use: a claim captured before a
 /// name's first bump carries the absent-entry generation, so a pruned map would let a start that
@@ -70,6 +70,14 @@ pub(crate) struct Credentials {
 }
 
 impl Credentials {
+    /// Whether a request can carry a credential from here: a static token, or an OAuth access or
+    /// refresh token. A client registration is not one — it is what a sign-in exchanges, and it
+    /// outlives a sign-out — so a connection holding only that has nothing to sign out of.
+    #[must_use]
+    pub(crate) fn holds_a_credential(&self) -> bool {
+        self.token.is_some() || self.access_token.is_some() || self.refresh_token.is_some()
+    }
+
     /// The shape a status line may show: which credentials are set, never their values.
     #[must_use]
     pub(crate) fn describe(&self) -> String {
@@ -301,4 +309,39 @@ pub(crate) async fn clear_tokens(owner: &super::store::WriteClaim) -> Result<boo
         store.delete_kv(&key(owner.name(), field)).await?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Credentials;
+
+    /// A client registration is what a sign-in exchanges, not a credential a request carries: it
+    /// outlives a sign-out, so counting it would make a second sign-out claim to drop something.
+    #[test]
+    fn a_client_registration_is_not_a_credential() {
+        let registration = Credentials {
+            client_id: Some("client".to_string()),
+            client_secret: Some("secret".to_string()),
+            token_endpoint: Some("https://example.test/token".to_string()),
+            ..Credentials::default()
+        };
+        assert!(!registration.holds_a_credential());
+
+        for held in [
+            Credentials {
+                token: Some("static".to_string()),
+                ..Credentials::default()
+            },
+            Credentials {
+                access_token: Some("access".to_string()),
+                ..Credentials::default()
+            },
+            Credentials {
+                refresh_token: Some("refresh".to_string()),
+                ..Credentials::default()
+            },
+        ] {
+            assert!(held.holds_a_credential());
+        }
+    }
 }

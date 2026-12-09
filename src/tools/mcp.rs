@@ -210,17 +210,27 @@ impl McpTool {
                 let server = required(args, "server")?;
                 let url = mcp::oauth::login(server).await?;
                 Ok(format!(
-                    "Open this address to sign in to '{server}':\n{url}\n\nThe state is awaiting \
-                     sign-in. The flow runs in the product, so it survives this turn; check \
-                     `mahbot mcp status --server {server}` when the browser is done."
+                    "Open this address to sign in to '{server}':\n{url}\n\nThe flow runs in the \
+                     product, so it survives this turn, and a connection that already works keeps \
+                     working while it is in progress. Check `mahbot mcp status --server {server}` \
+                     when the browser is done."
                 ))
             }
             "logout" => {
                 let server = required(args, "server")?;
-                mcp::oauth::logout(server).await?;
-                Ok(format!(
-                    "'{server}' is awaiting sign-in again; its credentials are gone."
-                ))
+                Ok(match mcp::oauth::logout(server).await? {
+                    mcp::oauth::SignedOut::Credentials => format!(
+                        "'{server}' — its credentials are gone and the connection is not started; \
+                         the next call reconnects."
+                    ),
+                    mcp::oauth::SignedOut::Nothing => {
+                        format!("'{server}' holds no credentials to drop — nothing changed.")
+                    }
+                    mcp::oauth::SignedOut::SignInStopped => format!(
+                        "'{server}' holds no credentials to drop — the sign-in that was running is \
+                         stopped; nothing else changed."
+                    ),
+                })
             }
             "search" => self.search(args).await,
             "grant" => self.grant(args, true).await,
@@ -1329,6 +1339,38 @@ mod tests {
         assert!(
             error.to_string().contains("mahbot mcp login"),
             "the command that fixes it is named: {error}"
+        );
+        let _ = store.remove(name).await;
+    }
+
+    /// Signing out of a connection that holds nothing is not a failure and changes nothing: the
+    /// command succeeds and says there was nothing to drop, so a server that works without
+    /// authorization keeps working.
+    #[tokio::test]
+    async fn signing_out_of_a_connection_with_no_credentials_changes_nothing() {
+        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        let name = "mcp-logout-nothing";
+        let store = store::store();
+        let _ = store.remove(name).await;
+        store
+            .upsert(
+                name,
+                ServerKind::Remote,
+                "https://example.test/mcp",
+                &[],
+                &[],
+            )
+            .await
+            .expect("insert");
+        let answer = McpTool::admin()
+            .manage("logout", &json!({ "server": name }))
+            .await
+            .expect("nothing to drop is not a failure");
+        assert!(answer.contains("no credentials to drop"), "{answer}");
+        assert_eq!(
+            store.require(name).await.expect("read").state,
+            ServerState::NotStarted
         );
         let _ = store.remove(name).await;
     }

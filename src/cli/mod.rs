@@ -1573,12 +1573,14 @@ pub(crate) const FAMILIES: &[Family] = &[
             },
             Operation {
                 action: Some("login"),
-                purpose: "Start an OAuth sign-in; prints the address to open and returns at once",
+                purpose: "Start an OAuth sign-in; prints the address to open and returns at once. A \
+                          connection that already works keeps working",
                 flags: &[MCP_SERVER_FLAG],
             },
             Operation {
                 action: Some("logout"),
-                purpose: "Drop a remote connection's credentials and return it to awaiting sign-in",
+                purpose: "Drop a remote connection's credentials and stop a running sign-in; the \
+                          next call reconnects. A connection holding none is left alone",
                 flags: &[MCP_SERVER_FLAG],
             },
             Operation {

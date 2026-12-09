@@ -70,11 +70,6 @@ pub(crate) fn client_metadata() -> serde_json::Value {
     })
 }
 
-/// The reason an `awaiting sign-in` connection carries while its flow runs. A restart turns only
-/// these into the interrupted failure; an awaiting connection no flow ever started keeps waiting.
-pub(crate) const SIGN_IN_IN_PROGRESS: &str =
-    "the sign-in is in progress — open the address `mahbot mcp login` printed";
-
 /// The command that starts a sign-in, spelled once for every instruction that names it.
 #[must_use]
 pub(crate) fn sign_in_command(server: &str) -> String {
@@ -229,14 +224,17 @@ pub(crate) fn end_sign_in(name: &str, id: u64) {
     }
 }
 
-/// Stop the flow for `name` and release the slot: `logout` and `remove` use it so a flow cannot
-/// write tokens for a connection that was signed out or taken away.
-pub(crate) fn cancel_sign_in(name: &str) {
+/// Stop the flow for `name` and release the slot, reporting whether one was running: `logout`,
+/// `remove`, `disable` and `update` use it so a flow cannot write tokens for a connection that was
+/// signed out, taken away, switched off or reconfigured.
+pub(crate) fn cancel_sign_in(name: &str) -> bool {
     let mut slot = SIGN_IN.lock().unwrap_poison();
-    if slot.as_ref().is_some_and(|flow| flow.server == name)
-        && let Some(flow) = slot.take()
-    {
-        flow.cancel.cancel();
+    match slot.take_if(|flow| flow.server == name) {
+        Some(flow) => {
+            flow.cancel.cancel();
+            true
+        }
+        None => false,
     }
 }
 
