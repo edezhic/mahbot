@@ -1152,10 +1152,10 @@ const JETBRAINS_MONO_ADVANCE: f32 = 0.6;
 const LUCIDE_ADVANCE: f32 = 1.0;
 
 /// Width in px of `chars` glyphs of JetBrains Mono at `size` px — exact for every glyph the tree
-/// renders, see [`JETBRAINS_MONO_ADVANCE`].
+/// renders, see [`JETBRAINS_MONO_ADVANCE`]. The footer's workspace picker sizes itself with it too.
 #[must_use]
 #[expect(clippy::cast_precision_loss)] // usize glyph count → px width
-fn mono_text_width(chars: usize, size: f32) -> f32 {
+pub(crate) fn mono_text_width(chars: usize, size: f32) -> f32 {
     chars as f32 * size * JETBRAINS_MONO_ADVANCE
 }
 

@@ -3587,9 +3587,9 @@ impl Dashboard {
 
     /// Footer workspace picker: managed workspaces only, persisted by
     /// [`Self::select_workspace`]. It is offered even for a single workspace, since this is the
-    /// only place the admin chooses one. A failed read with nothing to pick leaves a static,
-    /// non-selectable "Workspaces unavailable" pill in the same footprint. `None` when no
-    /// managed workspace exists.
+    /// only place a workspace is chosen, and it is as wide as the longest name it lists
+    /// ([`workspace_picker_width`]). A failed read with nothing to pick leaves a static,
+    /// non-selectable "Workspaces unavailable" pill. `None` when no managed workspace exists.
     fn render_workspace_picker(&self) -> Option<Element<'_, Message>> {
         // The error text lives only in the tooltip — never as an option of the dropdown.
         let options = managed_workspace_options(&self.workspaces);
@@ -3600,8 +3600,8 @@ impl Dashboard {
                         .size(theme::TEXT_14)
                         .color(theme::STATUS_ERROR),
                 )
-                .width(Length::Fixed(140.0))
-                .padding([theme::PAD_4, theme::PAD_8])
+                .width(Length::Fixed(WORKSPACE_PICKER_WIDTH))
+                .padding(WORKSPACE_PICKER_PADDING)
                 .style(theme::pill_style(theme::STATUS_ERROR.scale_alpha(0.08))),
                 err,
             ));
@@ -3616,13 +3616,15 @@ impl Dashboard {
             .selected_workspace_name
             .as_deref()
             .and_then(|name| options.iter().find(|o| o.value == name).cloned());
+        let width = workspace_picker_width(&options);
         Some(widgets::tooltip_hint(
             pick_list(options, selected, |opt| Message::WorkspacePick(opt.value))
                 .placeholder("Select workspace")
                 .style(theme::pick_list_style)
                 .menu_style(theme::pick_list_menu_style)
-                .padding([theme::PAD_4, theme::PAD_8])
-                .width(Length::Fixed(140.0)),
+                .padding(WORKSPACE_PICKER_PADDING)
+                .text_size(WORKSPACE_PICKER_TEXT_SIZE)
+                .width(Length::Fixed(width)),
             "Active workspace",
         ))
     }
@@ -4340,6 +4342,36 @@ async fn load_workspace_options(generation: u64) -> Message {
 /// canonical `personal:{user}`). `None` — the read failed; the live selection is kept.
 async fn read_active_workspace() -> Option<String> {
     crate::users::resolve_selected_workspace_name(crate::users::ADMIN_USER_NAME).await
+}
+
+/// The footer picker's width as it has always been: the floor a grown picker never goes under,
+/// and the whole width of the failure pill, which lists no names to measure.
+const WORKSPACE_PICKER_WIDTH: f32 = 140.0;
+
+/// The footer picker's text size, pinned because the width is measured at it — the render and the
+/// measurement must not drift apart.
+const WORKSPACE_PICKER_TEXT_SIZE: f32 = theme::TEXT_16;
+
+/// The footer picker's padding (vertical, horizontal). The width is measured against the
+/// horizontal rung, so the two cannot drift apart.
+const WORKSPACE_PICKER_PADDING: [f32; 2] = [theme::PAD_4, theme::PAD_8];
+
+/// The width the footer picker takes for `options`: the widest name it lists decides it, so no
+/// entry is clipped in the open list and the selected name neither wraps in the closed control nor
+/// spills outside it. A pick_list draws its label beside one text-size of handle inside its
+/// horizontal padding, and its menu reuses the control's width, so the label plus that allowance
+/// is the whole control. Below [`WORKSPACE_PICKER_WIDTH`] it keeps today's footprint. The
+/// placeholder is not measured: it is not a workspace name.
+#[must_use]
+fn workspace_picker_width(options: &[widgets::PickOption]) -> f32 {
+    let widest = options
+        .iter()
+        .map(|option| option.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let label = widgets::mono_text_width(widest, WORKSPACE_PICKER_TEXT_SIZE);
+    let handle_and_padding = WORKSPACE_PICKER_TEXT_SIZE + WORKSPACE_PICKER_PADDING[1] * 2.0;
+    (label + handle_and_padding).max(WORKSPACE_PICKER_WIDTH)
 }
 
 /// The footer picker's options from the managed-workspace map, sorted by name; a personal
@@ -5480,6 +5512,41 @@ mod tests {
             let personal = selection.is_some_and(|s| s.starts_with("personal:"));
             let written = selection.is_some_and(|s| dash.selection_persistable(s));
             assert_eq!(written, resolved || personal, "case {name}: writable");
+        }
+    }
+
+    /// The footer picker is as wide as the longest name it lists: names that already fit keep
+    /// today's 140 px, and a longer one takes its own advance — 0.6 em per glyph at 16 px — plus
+    /// the text-size of handle and the 8 px padding a pick_list draws around its label.
+    #[test]
+    fn the_workspace_picker_fits_its_longest_name() {
+        let options = |labels: &[&str]| -> Vec<widgets::PickOption> {
+            labels
+                .iter()
+                .map(|label| widgets::PickOption {
+                    value: (*label).to_string(),
+                    label: (*label).to_string(),
+                })
+                .collect()
+        };
+        for (name, labels, expected) in [
+            (
+                "names that fit keep today's width",
+                &["mahbot", "mahbot-docs"][..],
+                140.0,
+            ),
+            ("a 14-glyph name", &["mahbot", "mahbot-landing"][..], 166.4),
+            (
+                "a 19-glyph name",
+                &["mahbot", "mahbot-integrations"][..],
+                214.4,
+            ),
+        ] {
+            let width = workspace_picker_width(&options(labels));
+            assert!(
+                (width - expected).abs() < 0.01,
+                "{name}: {width} px, not {expected}"
+            );
         }
     }
 
