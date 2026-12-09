@@ -1128,7 +1128,7 @@ fn arguments_no_longer_fit(tool: &str, error: &anyhow::Error) -> TriggerOutcome 
 /// Run one trigger: resolve the named tool for the automation's owner — the same availability
 /// rule, folder lookup and argument contract a normal `custom` call applies, with arguments the
 /// tool does not declare refused rather than ignored, or a built-in tool by name — then run it in
-/// the owner's personal workspace.
+/// the owner's personal workspace, a script hearing that owner as its caller.
 ///
 /// A built-in tool has no program behind it: its answer is what it reported, and an empty answer is
 /// the silent case. A tool that reported a failure is not a broken check — the failure is the tool's
@@ -1143,14 +1143,16 @@ async fn run_trigger(ws: &Workspace, user: &str, trigger: &Trigger) -> TriggerOu
     };
 
     // A background check has no agent turn behind it, so the acting user is scoped here for the
-    // tools that read it — the same identity an agent's own call would carry.
+    // tools that read it — the same identity an agent's own call would carry — and a script is told
+    // the account that owns the automation, which is the only caller fact a trigger has.
+    let identity = crate::tools::custom::Identity::of_account(user);
     crate::agent::CURRENT_TOOL_USER_NAME
         .scope(user.to_string(), async {
             match target {
                 // The call was resolved above: the script runs as it was resolved, never
                 // re-resolved from the folder.
                 TriggerTool::Script(call) => {
-                    match crate::tools::custom::run_resolved(ws, &call).await {
+                    match crate::tools::custom::run_resolved(ws, &call, &identity).await {
                         Ok(outcome) => TriggerOutcome::from_run(tool, outcome),
                         // The script could not be started at all — the managed runtime is missing
                         // or the process would not spawn. Neither is a verdict about the check.
@@ -2437,6 +2439,7 @@ mod tests {
             ws.as_path(),
             std::path::Path::new("/bin/sh"),
             &["-c".to_string(), "echo started; sleep 30".to_string()],
+            &[],
             // A fifth of a second against a thirty-second program: the ceiling is what stops the
             // run either way, and the assertion below only needs the run to still be alive when it
             // fires.

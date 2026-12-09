@@ -512,6 +512,21 @@ fn build_program_command(program: &Path, args: &[String], cwd: &Path) -> tokio::
     program_command_with(program, args, cwd, apply_agent_env)
 }
 
+/// [`build_program_command`] with `extra` variables applied last — the product's own facts a
+/// program must know, which its environment does not carry (a custom tool's caller identity).
+fn build_program_command_with(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    extra: &[(OsString, OsString)],
+) -> tokio::process::Command {
+    program_command_with(program, args, cwd, |process| {
+        let mut env = agent_env_pairs();
+        env.extend_from_slice(extra);
+        apply_env_pairs(process.as_std_mut(), &env);
+    })
+}
+
 /// The one product-owned command: `extra` variables over the reduced [`internal_env_pairs`], and
 /// end-of-file on stdin, so a program that asks a question never reads the daemon's own. Contained
 /// as an agent's command is ([`program_command_with`]); on Windows its [`RunOwner`] run gets the
@@ -1832,10 +1847,16 @@ async fn run_program(
     cwd: &Path,
     program: &Path,
     args: &[String],
+    env: &[(OsString, OsString)],
     owner: RunOwner,
     spill: Option<CompleteOutput>,
 ) -> ShellRunResult {
-    run_bounded(build_program_command(program, args, cwd), owner, spill).await
+    run_bounded(
+        build_program_command_with(program, args, cwd, env),
+        owner,
+        spill,
+    )
+    .await
 }
 
 /// One [`run_command_with_timeout`] call with the bounds every direct run is held to: `timeout` as
@@ -1870,13 +1891,15 @@ async fn run_bounded(
 /// Run `program` with `args` in `cwd` and report the run as an outcome instead of folding a
 /// non-zero exit into an error: a run that did not complete is a failed outcome, never an `Err`,
 /// because the caller's rule is about what the run reported. A service launch rather than an
-/// agent's work, so Windows gives it no job ([`RunOwner::Service`], [`tree`]).
+/// agent's work, so Windows gives it no job ([`RunOwner::Service`], [`tree`]). `env` is applied
+/// last, over the owner's environment.
 pub(crate) async fn run_program_outcome(
     cwd: &Path,
     program: &Path,
     args: &[String],
+    env: &[(OsString, OsString)],
 ) -> ProgramOutcome {
-    run_program_outcome_within(cwd, program, args, DEFAULT_SHELL_TIMEOUT).await
+    run_program_outcome_within(cwd, program, args, env, DEFAULT_SHELL_TIMEOUT).await
 }
 
 /// [`run_program_outcome`] under an explicit wall-clock ceiling. A run stopped by it is marked
@@ -1886,10 +1909,11 @@ pub(crate) async fn run_program_outcome_within(
     cwd: &Path,
     program: &Path,
     args: &[String],
+    env: &[(OsString, OsString)],
     timeout: Duration,
 ) -> ProgramOutcome {
     let result = run_bounded_within(
-        build_program_command(program, args, cwd),
+        build_program_command_with(program, args, cwd, env),
         RunOwner::Service,
         Some(timeout),
         None,
@@ -1997,17 +2021,27 @@ fn program_outcome_from(result: ShellRunResult, ceiling: Option<Duration>) -> Pr
 /// than the interpreter's path. Returns the combined output with the `[exit status: …]` note as its
 /// own paragraph for anything but a clean exit; `Err` is a run that could not complete, never a
 /// non-zero exit. `spill_in` is where the complete-output file goes ([`CompleteOutput`]); the
-/// captured streams stay the answer if none could be written.
+/// captured streams stay the answer if none could be written. `env` is applied last, over the
+/// owner's environment: the product's own facts a program must know.
 pub(crate) async fn run_program_with_timeout(
     cwd: &Path,
     program: &Path,
     args: &[String],
+    env: &[(OsString, OsString)],
     label: &str,
     spill_in: &Path,
 ) -> anyhow::Result<String> {
     let spill = CompleteOutput::new(spill_in);
     annotate_run(
-        run_program(cwd, program, args, RunOwner::Agent, Some(spill.clone())).await,
+        run_program(
+            cwd,
+            program,
+            args,
+            env,
+            RunOwner::Agent,
+            Some(spill.clone()),
+        )
+        .await,
         label,
         Some(&spill),
     )
@@ -5556,6 +5590,7 @@ mod tests {
                 "sh".to_string(),
                 "a; echo pwned".to_string(),
             ],
+            &[],
             "the test program",
             &spill_dir,
         )
@@ -5596,6 +5631,7 @@ mod tests {
                         ws.as_path(),
                         Path::new("/bin/sh"),
                         &sh_args("seq 1 120000; exit 3"),
+                        &[],
                         "the test program",
                         &spill_dir,
                     )
@@ -5634,6 +5670,7 @@ mod tests {
                         "awk 'BEGIN { line = \"\"; while (length(line) < 2000) line = line \"x\"; \
                          for (i = 0; i < 20; i++) print line }'",
                     ),
+                    &[],
                     "the test program",
                     &long_dir,
                 )
@@ -5678,6 +5715,7 @@ mod tests {
             ws.as_path(),
             Path::new("/bin/sh"),
             &sh_args("echo hello-prog-out"),
+            &[],
         )
         .await;
         assert!(out.success);
@@ -5691,6 +5729,7 @@ mod tests {
             ws.as_path(),
             Path::new("/bin/sh"),
             &sh_args("echo bad; exit 3"),
+            &[],
         )
         .await;
         assert!(!out.success);
@@ -5700,16 +5739,26 @@ mod tests {
         assert_eq!(out.detail, "exit status 3");
 
         // No output at all: nothing was reported.
-        let out =
-            run_program_outcome(ws.as_path(), Path::new("/bin/sh"), &sh_args("printf ''")).await;
+        let out = run_program_outcome(
+            ws.as_path(),
+            Path::new("/bin/sh"),
+            &sh_args("printf ''"),
+            &[],
+        )
+        .await;
         assert!(out.success);
         assert!(!out.has_output);
         assert!(out.output.is_empty());
 
         // Whitespace-only output still counts as reported — the raw streams decide, not the trimmed
         // text.
-        let out =
-            run_program_outcome(ws.as_path(), Path::new("/bin/sh"), &sh_args("printf '\\n'")).await;
+        let out = run_program_outcome(
+            ws.as_path(),
+            Path::new("/bin/sh"),
+            &sh_args("printf '\\n'"),
+            &[],
+        )
+        .await;
         assert!(out.has_output);
 
         // ... and so does escape-sequence-only output, even though the ANSI strip leaves nothing
@@ -5718,14 +5767,20 @@ mod tests {
             ws.as_path(),
             Path::new("/bin/sh"),
             &sh_args("printf '\\033[32m\\033[0m'"),
+            &[],
         )
         .await;
         assert!(out.has_output);
         assert!(out.output.is_empty(), "got: {}", out.output);
 
         // stderr alone counts as output.
-        let out =
-            run_program_outcome(ws.as_path(), Path::new("/bin/sh"), &sh_args("echo hi >&2")).await;
+        let out = run_program_outcome(
+            ws.as_path(),
+            Path::new("/bin/sh"),
+            &sh_args("echo hi >&2"),
+            &[],
+        )
+        .await;
         assert!(out.has_output);
         assert!(out.output.contains("hi"), "got: {}", out.output);
 
@@ -5734,6 +5789,7 @@ mod tests {
             ws.as_path(),
             Path::new("/bin/sh"),
             &sh_args(&format!("echo {raw}")),
+            &[],
         )
         .await;
         assert!(out.has_output);
@@ -5757,6 +5813,7 @@ mod tests {
             ws.as_path(),
             Path::new("/bin/sh"),
             &sh_args("echo started; sleep 30"),
+            &[],
             Duration::from_secs(1),
         )
         .await;
@@ -5785,6 +5842,7 @@ mod tests {
             ws.as_path(),
             Path::new("/bin/sh"),
             &sh_args("head -c 1048576 /dev/zero | tr '\\0' x; echo; echo the verdict"),
+            &[],
         )
         .await;
         assert!(

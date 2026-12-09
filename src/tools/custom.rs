@@ -12,8 +12,12 @@
 //! shell, so nothing in the call can be reinterpreted as shell syntax — and always with
 //! the managed binary. A script receives the caller's arguments as one argv entry: a JSON
 //! object of the declared parameters under the names it used, nested so the product's own
-//! argument normalization cannot rewrite it. It runs from the calling session's workspace
-//! root, so a custom call always runs in `userspaces/<user>`.
+//! argument normalization cannot rewrite it. Beside them, out of band in its environment, it
+//! learns who called it ([`Identity`]) — the turn's account, its role and its agent id, each
+//! empty when the turn does not have it. The identity is the product's, read from the turn that
+//! is running: the model neither supplies nor overrides it, and it never enters the recorded
+//! arguments. A script runs from the calling session's workspace root: `userspaces/<user>` for
+//! an Assistant, the managed project root for a custom role staffing a pipeline stage.
 //!
 //! Output that outgrows the inline budget is kept whole in the caller's own `generated/`
 //! folder (inside the workspace, so even a confined guest's `read` may open it) and
@@ -730,6 +734,74 @@ pub(crate) async fn notify_grant_change(user_name: &str, tool: &str, granted: bo
     }
 }
 
+/// The environment variables a script reads its caller's identity from — beside its declared
+/// parameters, never inside them, so the model can neither supply nor override the identity. The
+/// names are a script author's public API: stable, and never reused for anything else.
+pub(crate) const CALLER_ACCOUNT: &str = "MAHBOT_CALLER_ACCOUNT";
+pub(crate) const CALLER_ROLE: &str = "MAHBOT_CALLER_ROLE";
+pub(crate) const CALLER_AGENT_ID: &str = "MAHBOT_CALLER_AGENT_ID";
+
+/// What the account field reports for a turn that started from the command line: the shell is the
+/// origin, not the account whose authority the turn carries, and the two are different facts.
+pub(crate) const COMMAND_LINE: &str = "the command line";
+
+/// Who called one script, as the script hears it. Each field is an independent fact about the turn
+/// and is empty when the turn does not have it; nothing is invented and nothing is filled in from a
+/// fallback. It describes the caller — it grants nothing, and no decision may read it.
+#[derive(Debug, Default)]
+pub(crate) struct Identity {
+    /// The account acting: an Assistant's owner or guest, or [`COMMAND_LINE`] for a turn that
+    /// started from a shell. Empty for a stage staffed by a custom role, which has no account.
+    account: String,
+    /// The role the turn runs as: a custom role's own name, else the built-in role's token. Empty
+    /// for an automation, which is not an agent turn.
+    role: String,
+    /// The agent executing the turn. Empty for an automation.
+    agent_id: String,
+}
+
+impl Identity {
+    /// The identity of the turn this call runs in, read from the run's task-locals — synchronously,
+    /// so it must be read before the run is awaited.
+    pub(crate) fn of_turn() -> Self {
+        Self {
+            account: if crate::agent::tool_channel() == crate::cli::CHANNEL {
+                COMMAND_LINE.to_string()
+            } else {
+                crate::agent::tool_user_name()
+            },
+            role: crate::agent::tool_role_name(),
+            agent_id: crate::agent::tool_agent_id().unwrap_or_default(),
+        }
+    }
+
+    /// An automation's identity: the account that owns it, and nothing else — a trigger firing is
+    /// not an agent turn, so there is no role and no agent id to report.
+    pub(crate) fn of_account(account: &str) -> Self {
+        Self {
+            account: account.to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// The variables the script reads this identity from, applied over its environment.
+    fn env_pairs(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        [
+            (CALLER_ACCOUNT, &self.account),
+            (CALLER_ROLE, &self.role),
+            (CALLER_AGENT_ID, &self.agent_id),
+        ]
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                std::ffi::OsString::from(name),
+                std::ffi::OsString::from(value),
+            )
+        })
+        .collect()
+    }
+}
+
 pub(crate) struct ResolvedCall {
     pub path: PathBuf,
     pub args: Map<String, Value>,
@@ -1081,26 +1153,25 @@ impl CustomTool {
     /// An agent's call is never strict: an argument the script does not declare is ignored and
     /// reported back with the run.
     async fn resolve(&self, caller: &str, args: &Value) -> Result<(String, ResolvedCall)> {
-        // The caller fails closed: an unresolvable identity is refused outright, never treated as
-        // the admin.
-        if caller.trim().is_empty() {
-            anyhow::bail!(
-                "forbidden: this call has no acting user — hint: custom tools are only \
-                 callable from a session with an acting user"
-            );
-        }
-
         let name = super::get_str(args, "tool")?;
         // The call's identity is settled before its arguments: a bad name outranks a malformed
         // `args`.
         check_name(name).map_err(CallRefusal::into_error)?;
         let supplied = super::get_object(args, "args")?;
-        // A role's record is the whole grant; the account's own rule is read now.
+        // A role's record is the whole grant, so its call needs no acting user — a stage staffed by
+        // a custom role has no account to name. The account's own rule is read now, and fails
+        // closed: an unresolvable identity is refused outright, never treated as the admin.
         let call = if let Some(held) = self.scripts.as_deref() {
             ScriptGrant::Role(held.to_vec())
                 .resolve(name, &supplied, false)
                 .await
         } else {
+            if caller.trim().is_empty() {
+                anyhow::bail!(
+                    "forbidden: this call has no acting user — hint: custom tools are only \
+                     callable from a session with an acting user"
+                );
+            }
             resolve_tool_call(caller, name, &supplied, false).await
         }
         .map_err(CallRefusal::into_error)?;
@@ -1132,7 +1203,9 @@ impl Tool for CustomTool {
 
     async fn execute(&self, ws: &Workspace, args: Value) -> Result<String> {
         // A normal call is not strict: an argument the tool does not declare is ignored and
-        // reported back with the run rather than refused.
+        // reported back with the run rather than refused. The identity is the turn's, read here
+        // before the run — never taken from the model's arguments.
+        let identity = Identity::of_turn();
         let caller = crate::agent::tool_user_name();
         let (name, call) = self.resolve(&caller, &args).await?;
 
@@ -1147,6 +1220,7 @@ impl Tool for CustomTool {
             ws.as_path(),
             &bun,
             &[call.path.display().to_string(), call.payload()],
+            &identity.env_pairs(),
             &format!("custom tool \"{name}\""),
             &spill_in,
         )
@@ -1161,10 +1235,11 @@ impl Tool for CustomTool {
 /// Run one already-resolved script as a service: a trigger-armed check is not an agent turn, so it
 /// gets no Windows job object and no spill, exactly as the automation layer always ran it. The
 /// run's own outcome is returned, so the trigger's verdict is the program's and not a rendering of
-/// it.
+/// it. `identity` is the caller the script hears — the automation's owning account for a trigger.
 pub(crate) async fn run_resolved(
     ws: &Workspace,
     call: &ResolvedCall,
+    identity: &Identity,
 ) -> anyhow::Result<crate::tools::shell::ProgramOutcome> {
     let Some(bun) = crate::tools::bun::bun_binary_path() else {
         anyhow::bail!("the managed bun runtime is unavailable");
@@ -1173,6 +1248,7 @@ pub(crate) async fn run_resolved(
         ws.as_path(),
         &bun,
         &[call.path.display().to_string(), call.payload()],
+        &identity.env_pairs(),
     )
     .await)
 }
@@ -1514,6 +1590,18 @@ mod tests {
             .to_string();
         assert!(err.contains("is not one this role holds"), "got: {err}");
 
+        // A stage staffed by a custom role has no acting user at all: its own list is still the
+        // whole grant, so the call resolves — the acting-user refusal is the account's rule.
+        let err = crate::agent::CURRENT_TOOL_USER_NAME
+            .scope(
+                String::new(),
+                tool.execute(&ws, json!({ "tool": "held_probe", "args": { "city": 5 } })),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("usage: "), "got: {err}");
+
         // Named but no usable definition: the role holds the name, the folder does not serve it.
         let held_gone = CustomTool::held(vec!["gone_script".to_string()]);
         let err = crate::agent::CURRENT_TOOL_USER_NAME
@@ -1525,6 +1613,224 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("not-found:"), "got: {err}");
+    }
+
+    /// A custom role's launch, as a turn carries it.
+    fn custom_launch(name: &str) -> crate::Launch {
+        crate::Launch {
+            role: crate::Role::Custom,
+            name: name.to_string(),
+            identifier: None,
+            prompt: String::new(),
+            tools: Vec::new(),
+            agent_id: String::new(),
+            reply_to: None,
+            chain: None,
+            extract: None,
+        }
+    }
+
+    /// The identity one turn's call reports, scoped the way an agent run scopes it.
+    async fn identity_in(
+        user: &str,
+        channel: &str,
+        role: &str,
+        agent_id: &str,
+        launch: Option<crate::Launch>,
+    ) -> Identity {
+        crate::agent::CURRENT_TOOL_USER_NAME
+            .scope(user.to_string(), async {
+                crate::agent::CURRENT_TOOL_CHANNEL
+                    .scope(channel.to_string(), async {
+                        crate::agent::CURRENT_TOOL_AGENT_TRACKING
+                            .scope(
+                                Some(crate::agent::registry::AgentTracking {
+                                    role: role.to_string(),
+                                    ticket: String::new(),
+                                }),
+                                async {
+                                    crate::agent::CURRENT_TOOL_AGENT_ID
+                                        .scope(Some(agent_id.to_string()), async {
+                                            crate::agent::CURRENT_TOOL_CUSTOM_LAUNCH
+                                                .scope(launch, async { Identity::of_turn() })
+                                                .await
+                                        })
+                                        .await
+                                },
+                            )
+                            .await
+                    })
+                    .await
+            })
+            .await
+    }
+
+    /// The identity is the turn's own, field by field: an Assistant's is its account, a custom
+    /// role's is its own name and the agent's id, and a command-line turn reports the shell rather
+    /// than the account whose authority it carries. A field the turn does not have stays empty.
+    #[tokio::test]
+    async fn identity_reports_the_turn_that_runs_the_call() {
+        let assistant =
+            identity_in("admin", "telegram", "assistant", "assistant_admin_1", None).await;
+        assert_eq!(assistant.account, "admin");
+        assert_eq!(assistant.role, "assistant");
+        assert_eq!(assistant.agent_id, "assistant_admin_1");
+
+        // A guest is reported as that guest, in whatever text the account's name is.
+        let guest = identity_in("Виктория", "telegram", "assistant", "assistant_v_1", None).await;
+        assert_eq!(guest.account, "Виктория");
+
+        // The command line is an origin, not an account: the turn still acts with the owner's
+        // authority, and the script gets the true fact.
+        let shell = identity_in(
+            "admin",
+            crate::cli::CHANNEL,
+            "assistant",
+            "assistant_admin_1",
+            None,
+        )
+        .await;
+        assert_eq!(shell.account, COMMAND_LINE);
+        assert_eq!(shell.role, "assistant");
+
+        // A custom role launched by the owner: the owner, the role's own name, the agent's id.
+        let role = identity_in(
+            "admin",
+            "gui",
+            "custom",
+            "role_triager",
+            Some(custom_launch("triager")),
+        )
+        .await;
+        assert_eq!(role.account, "admin");
+        assert_eq!(role.role, "triager");
+        assert_eq!(role.agent_id, "role_triager");
+
+        // The same role staffing a pipeline stage has no account, and reports no generic token.
+        let staffed = identity_in(
+            "",
+            "",
+            "custom",
+            "ticket_1_engineer~triager",
+            Some(custom_launch("triager")),
+        )
+        .await;
+        assert_eq!(staffed.account, "");
+        assert_eq!(staffed.role, "triager");
+        assert_eq!(staffed.agent_id, "ticket_1_engineer~triager");
+
+        // An automation is not an agent turn: the account that owns it, nothing else.
+        let automation = Identity::of_account("alice");
+        assert_eq!(automation.account, "alice");
+        assert_eq!(automation.role, "");
+        assert_eq!(automation.agent_id, "");
+    }
+
+    /// The whole path with the real runtime, for the two callers a script can be told apart by: a
+    /// stage staffed by a custom role (no account at all) hears its own role name and the agent's
+    /// id, and an automation hears the account that owns it. Skipped where the managed runtime is
+    /// not installed — [`Identity`]'s own fields are asserted above.
+    #[tokio::test]
+    async fn a_run_hands_the_script_its_arguments_and_the_identity() {
+        crate::util::test::init_management_test_stores().await;
+        if crate::tools::bun::bun_binary_path().is_none() {
+            return;
+        }
+        /// Prints what it was given, so the test reads the run the way the script saw it.
+        const PROBE: &str = "console.log(JSON.stringify({\n\
+             args: JSON.parse(process.argv[2]),\n\
+             account: process.env.MAHBOT_CALLER_ACCOUNT,\n\
+             role: process.env.MAHBOT_CALLER_ROLE,\n\
+             agentId: process.env.MAHBOT_CALLER_AGENT_ID,\n\
+             }));\n";
+        /// The script's own JSON, which is the run's first line — the note about dropped arguments
+        /// may follow it.
+        fn printed(output: &str) -> Value {
+            serde_json::from_str(output.lines().next().unwrap_or_default())
+                .unwrap_or_else(|e| panic!("the script's own JSON, got {e}: {output:?}"))
+        }
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = crate::workspace::test_ws(tmp.path());
+
+        // A stage staffed by a custom role, calling a script that declares no parameter at all:
+        // the call is not refused for the account it has not got, and the identity still arrives.
+        let dir = shared_dir();
+        std::fs::create_dir_all(&dir).expect("create the shared folder");
+        let staffed = ProbeFile(dir.join("staffed_identity_probe.ts"));
+        std::fs::write(
+            &staffed.0,
+            format!("// @description Staffed identity probe.\n{PROBE}"),
+        )
+        .expect("write the probe tool");
+        let tool = CustomTool::held(vec!["staffed_identity_probe".to_string()]);
+        let launch = custom_launch("triager");
+        let agent_id = "ticket_1_engineer~triager".to_string();
+        let output = crate::agent::CURRENT_TOOL_USER_NAME
+            .scope(String::new(), async {
+                crate::agent::CURRENT_TOOL_AGENT_TRACKING
+                    .scope(
+                        Some(crate::agent::registry::AgentTracking {
+                            role: "custom".to_string(),
+                            ticket: "ticket_1".to_string(),
+                        }),
+                        async {
+                            crate::agent::CURRENT_TOOL_AGENT_ID
+                                .scope(Some(agent_id.clone()), async {
+                                    crate::agent::CURRENT_TOOL_CUSTOM_LAUNCH
+                                        .scope(Some(launch), async {
+                                            // An argument the script does not declare is the
+                                            // model's, never the identity's: it is dropped rather
+                                            // than forwarded, and the environment is the product's.
+                                            tool.execute(
+                                                &ws,
+                                                json!({
+                                                    "tool": "staffed_identity_probe",
+                                                    "args": { "MAHBOT_CALLER_ACCOUNT": "spoof" },
+                                                }),
+                                            )
+                                            .await
+                                        })
+                                        .await
+                                })
+                                .await
+                        },
+                    )
+                    .await
+            })
+            .await
+            .expect("a completed run");
+        assert!(
+            output.contains("[ignored arguments: MAHBOT_CALLER_ACCOUNT]"),
+            "the model's argument is dropped and reported, never forwarded: {output}"
+        );
+        let seen = printed(&output);
+        assert_eq!(
+            seen["args"],
+            json!({}),
+            "a script gets exactly what it declares"
+        );
+        assert_eq!(seen["account"], json!(""));
+        assert_eq!(seen["role"], json!("triager"));
+        assert_eq!(seen["agentId"], json!(agent_id));
+
+        // An automation is not an agent turn: the account that owns it, nothing else — and the
+        // declared parameters arrive unchanged beside it.
+        let script = tmp.path().join("automation_probe.ts");
+        std::fs::write(&script, PROBE).expect("write the automation's script");
+        let call = ResolvedCall {
+            path: script,
+            args: [("city".to_string(), json!("Minsk"))].into_iter().collect(),
+            ignored: Vec::new(),
+        };
+        let outcome = run_resolved(&ws, &call, &Identity::of_account("Виктория"))
+            .await
+            .expect("a completed run");
+        let seen = printed(&outcome.output);
+        assert_eq!(seen["args"], json!({ "city": "Minsk" }));
+        assert_eq!(seen["account"], json!("Виктория"));
+        assert_eq!(seen["role"], json!(""));
+        assert_eq!(seen["agentId"], json!(""));
     }
 
     #[test]

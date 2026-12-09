@@ -40,6 +40,24 @@ pub(crate) fn tool_user_name() -> String {
         .unwrap_or_default()
 }
 
+/// Synchronous read of the role this turn runs as, named the way a person names it: a custom role's
+/// OWN name (its launch's), a built-in role's token otherwise. The generic `custom` token is never
+/// reported. Empty outside an agent run.
+pub(crate) fn tool_role_name() -> String {
+    let launch = CURRENT_TOOL_CUSTOM_LAUNCH
+        .try_with(std::clone::Clone::clone)
+        .unwrap_or(None);
+    match launch {
+        Some(launch) if launch.role == crate::Role::Custom && !launch.name.is_empty() => {
+            launch.name
+        }
+        _ => CURRENT_TOOL_AGENT_TRACKING
+            .try_with(|tracking| tracking.as_ref().map(|tracking| tracking.role.clone()))
+            .unwrap_or(None)
+            .unwrap_or_default(),
+    }
+}
+
 /// The calling agent's session id alone — the identity a session-scoped action
 /// needs when the user is not part of it: a Manager session driven by pipeline
 /// ticket notifications carries no user name, so [`tool_identity`] refuses those

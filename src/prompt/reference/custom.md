@@ -13,6 +13,20 @@ A key the block does not declare is ignored, not refused: the run still happens 
 
 The script runs with the managed runtime, from your workspace root, never through a shell — nothing in the call can be read as shell syntax. It sees the arguments as one JSON argument, so what the tool declares is what it gets.
 
+## Who called
+
+Beside its arguments, every script receives its caller's identity in three environment variables. Each is an independent fact about the turn that made the call, and each is empty when the turn does not have that fact — nothing is filled in from a default:
+
+- `MAHBOT_CALLER_ACCOUNT` — the account acting: the owner's name, or a guest's. It is the literal text `the command line` when the turn started from a shell (a message handed over by `mahbot send`), even though that turn acts with the owner's authority — the origin and the account are different facts, and the script gets the true one.
+- `MAHBOT_CALLER_ROLE` — the role the turn runs as: a custom role's own name, or a built-in role's (`assistant`, `engineer`, `reviewer`, …). Empty for an automation's script, which is not an agent turn.
+- `MAHBOT_CALLER_AGENT_ID` — the id of the agent executing the turn. Empty for an automation's script.
+
+So the owner's Assistant reports the owner; a guest's Assistant reports that guest, never the owner; a custom role launched by the owner reports the owner, its own name and its agent id; a custom role staffing a pipeline stage reports an empty account, its own name and its agent id; an automation's script reports the account that owns the automation and nothing else.
+
+The product sets these from the turn that is actually running: nothing in the call can supply or override them, and they never appear among the declared arguments. The identity is not a secret — a script may log it — but it is not an authorization input either: it describes the caller, it grants nothing.
+
+Account and role names are arbitrary text, non-ASCII included.
+
 ## Refusals
 
 - The tool does not exist, or its definition cannot be read (a malformed header is never repaired).
