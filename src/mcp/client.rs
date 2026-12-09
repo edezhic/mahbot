@@ -1,6 +1,7 @@
 //! The connection itself: one live client per server, started on first use, with every call bounded
-//! by its own timeout. A connection that dies is dropped, and the next call reconnects after the
-//! backoff its failures earned.
+//! by its own timeout. A connection that dies is dropped, and the next call that needs the server
+//! starts it again. A death a call cannot carry through is recorded with the tail of the server's
+//! own error output, whether the exit monitor or that call was the one that noticed it.
 //!
 //! Era negotiation is explicit: the current revision ([`ProtocolVersion::V_2026_07_28`]) is probed
 //! first, and the older `initialize` handshake ([`ProtocolVersion::V_2025_11_25`]) is the fallback —
@@ -51,7 +52,9 @@ pub(crate) struct Connection {
     service: tokio::sync::Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
     /// A local server's child, kept so a stop can reach its process group.
     child: tokio::sync::Mutex<Option<LocalProcess>>,
-    /// Set by [`Connection::stop`], so the exit monitor knows a child's death was intentional.
+    /// Whether this connection's end was asked for rather than found. Every caller removes the
+    /// connection from the cache before it stops it, so a connection still in the cache is one no
+    /// stop has claimed.
     stopped: std::sync::atomic::AtomicBool,
 }
 
@@ -70,11 +73,12 @@ fn connections() -> &'static tokio::sync::Mutex<HashMap<String, Arc<Connection>>
     CONNECTIONS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
-/// Consecutive restart attempts per server, for the backoff.
-static RESTART_ATTEMPTS: OnceLock<tokio::sync::Mutex<HashMap<String, u32>>> = OnceLock::new();
+/// Consecutive failed starts per server: a caller that keeps asking for a server which will not
+/// start is paced, never retried on a schedule.
+static START_ATTEMPTS: OnceLock<tokio::sync::Mutex<HashMap<String, u32>>> = OnceLock::new();
 
-fn restart_attempts() -> &'static tokio::sync::Mutex<HashMap<String, u32>> {
-    RESTART_ATTEMPTS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+fn start_attempts() -> &'static tokio::sync::Mutex<HashMap<String, u32>> {
+    START_ATTEMPTS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
 /// The client identity every handshake reports.
@@ -93,9 +97,9 @@ fn lifecycle() -> ClientLifecycleMode {
     }
 }
 
-/// Drop a cached connection, stopping a local child first. A later call reconnects, and pays the
-/// backoff the last failures earned. The record stops saying `connected` — nothing holds a
-/// connection any more — while keeping the catalogue the last start reported.
+/// Drop a cached connection, stopping a local child first. A later call starts the server again if it
+/// needs it. The record stops saying `connected` — nothing holds a connection any more — while
+/// keeping the catalogue the last start reported.
 pub(crate) async fn forget(name: &str) {
     // The map guard is released before the stop: a server holding its stream open must not hold
     // every other connection's lookup behind it.
@@ -106,25 +110,27 @@ pub(crate) async fn forget(name: &str) {
     mark_dropped(name).await;
 }
 
-/// The live connection for `name`, when one is cached and its service loop is still running. One
-/// whose loop ended on its own — a remote transport closed, a local child gone — is dropped here, so
-/// the record's `connected` never outlives the connection that justified it and no call is handed a
-/// dead peer.
+/// The live connection for `name`, when one is cached and still serving. One the product closed, or
+/// whose local child has already exited, is dropped here, so the record's `connected` never outlives
+/// the connection that justified it: the call that finds it starts the server again.
 async fn live(name: &str) -> Option<Arc<Connection>> {
     let cached = connections().lock().await.get(name).cloned()?;
-    if !cached.is_closed().await {
+    if !cached.was_stopped() && !cached.child_exited().await {
         return Some(cached);
     }
     let mut map = connections().lock().await;
-    if map
+    let ours = map
         .get(name)
-        .is_some_and(|entry| Arc::ptr_eq(entry, &cached))
-    {
+        .is_some_and(|entry| Arc::ptr_eq(entry, &cached));
+    if ours {
         map.remove(name);
     }
     drop(map);
     cached.stop().await;
-    mark_dropped(name).await;
+    // A connection an owner action already took is not this one's record to demote.
+    if ours {
+        mark_dropped(name).await;
+    }
     None
 }
 
@@ -137,13 +143,13 @@ async fn mark_dropped(name: &str) {
     }
 }
 
-/// Drop a cached connection and the failure counter behind it. A record that is removed, disabled
-/// or reconfigured must not hand its old backoff to the connection that replaces it. The connect
-/// lock entry stays: a start in flight holds a clone, and a new entry would let a second start open
-/// the same server twice.
+/// Drop a cached connection and the start-attempt counter behind it. A record that is removed,
+/// disabled or reconfigured must not hand its old pacing to the connection that replaces it. The
+/// connect lock entry stays: a start in flight holds a clone, and a new entry would let a second
+/// start open the same server twice.
 pub(crate) async fn forget_all(name: &str) {
     forget(name).await;
-    restart_attempts().lock().await.remove(name);
+    start_attempts().lock().await.remove(name);
 }
 
 /// Stop every live connection, and record that nothing holds them when `demote` says so. The closing
@@ -161,16 +167,21 @@ pub(crate) async fn stop_all(demote: bool) {
 }
 
 impl Connection {
-    /// Whether this connection's service loop has ended: the transport closed, the child died, or
-    /// the connection was stopped. A peer that cannot run a call must not be handed out.
-    async fn is_closed(&self) -> bool {
-        self.service
-            .lock()
-            .await
-            .as_ref()
-            .is_none_or(rmcp::service::RunningService::is_closed)
+    /// Whether this connection's local child has already exited. The service loop may not have
+    /// noticed yet — the exit monitor polls — so a call that finds this starts the server again
+    /// instead of sending into a transport that is already gone. A remote connection has no child.
+    async fn child_exited(&self) -> bool {
+        let mut child = self.child.lock().await;
+        child.as_mut().is_some_and(LocalProcess::exited)
     }
 
+    fn was_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Stop the connection — its child, then its service loop, both bounded. Every caller removes it
+    /// from the cache first; [`take_back`] and [`live`] rely on that to tell a stop the product
+    /// asked for from a death.
     async fn stop(&self) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -185,6 +196,12 @@ impl Connection {
 }
 
 impl LocalProcess {
+    /// Whether the process has exited. Reaping it here is safe: `try_wait` keeps reporting the same
+    /// status, so the exit monitor and a call can both ask.
+    fn exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
     fn stop(&mut self) {
         #[cfg(unix)]
         {
@@ -230,8 +247,9 @@ async fn connect_lock(name: &str) -> Arc<tokio::sync::Mutex<()>> {
 const EXIT_POLL: Duration = Duration::from_secs(2);
 
 /// Watch a local server's child and, when it dies on its own, drop the connection and report the
-/// failure with the tail of its error output. A stop this product asked for is not a death, and a
-/// credential the owner changed while the child was dying owns the state.
+/// failure with the tail of its error output. A stop this product asked for takes the child away
+/// before this sees it; a credential the owner changed while the child was dying owns the state; and
+/// a call that already found this death and started the server again owns it, so one writer wins.
 fn spawn_exit_monitor(
     name: &str,
     connection: std::sync::Weak<Connection>,
@@ -244,42 +262,22 @@ fn spawn_exit_monitor(
             let Some(connection) = connection.upgrade() else {
                 return;
             };
-            if connection
-                .stopped
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return;
-            }
             let exited = {
                 let mut child = connection.child.lock().await;
                 match child.as_mut() {
-                    Some(process) => matches!(process.child.try_wait(), Ok(Some(_))),
+                    Some(process) => process.exited(),
                     None => return,
                 }
             };
             if !exited {
                 continue;
             }
-            let current = connections()
-                .lock()
-                .await
-                .get(&name)
-                .is_some_and(|cached| Arc::ptr_eq(cached, &connection));
-            drop(connection);
             // An owner action that changed the credential or the record while the child was dying
             // owns the state; this death is about a connection that is no longer the one in force.
-            if !current || !store::claim_holds(&owner).await {
+            if !store::claim_holds(&owner).await {
                 return;
             }
-            forget(&name).await;
-            let suffix = match log_path(&name) {
-                Ok(path) => tail_suffix(&path).await,
-                Err(_) => String::new(),
-            };
-            let reason = format!("the local server exited{suffix}");
-            let _ = store::store()
-                .set_state(&owner, ServerState::Failed, Some(&reason))
-                .await;
+            let _ = take_back_and_report(&name, ServerKind::Local, &connection, &owner).await;
             return;
         }
     });
@@ -325,11 +323,10 @@ fn start_refusal(row: &ServerRow) -> Option<String> {
     }
 }
 
-/// Start (or return) the live connection for `name`.
+/// Start (or return) the live connection for `name`. The start lock is taken first, even for the
+/// cached lookup: the connection a lookup drops is then not one a start can replace before its
+/// record is written.
 pub(crate) async fn connect(name: &str) -> Result<Arc<Connection>> {
-    if let Some(existing) = live(name).await {
-        return Ok(existing);
-    }
     let lock = connect_lock(name).await;
     let _guard = lock.lock().await;
     if let Some(existing) = live(name).await {
@@ -353,16 +350,18 @@ pub(crate) async fn connect(name: &str) -> Result<Arc<Connection>> {
     // A stop that ran while this start was opening found nothing to take: a connection begun after
     // shutdown began must not outlive it, so this start takes its own back.
     if crate::shutdown::shutdown_token().is_cancelled() {
-        take_back(name, &connection).await;
-        mark_dropped(name).await;
+        if take_back(name, &connection).await {
+            mark_dropped(name).await;
+        }
         anyhow::bail!("the product is shutting down");
     }
     // A disable, a removal or a reconfiguration that landed while this start finished owns the
     // connection: a disabled server must not keep a live child behind a record that says it is off.
     // Only this start's own entry is taken back — an owner action may already have replaced it.
     if !store::claim_holds(&claim).await {
-        take_back(name, &connection).await;
-        mark_dropped(name).await;
+        if take_back(name, &connection).await {
+            mark_dropped(name).await;
+        }
         anyhow::bail!("'{name}' changed while it was starting — try again");
     }
     if row.kind == ServerKind::Local {
@@ -371,35 +370,69 @@ pub(crate) async fn connect(name: &str) -> Result<Arc<Connection>> {
     Ok(connection)
 }
 
-/// Take this start's own entry out of the cache and stop it, unless an owner action already
-/// replaced the entry.
-async fn take_back(name: &str, connection: &Arc<Connection>) {
+/// Take `connection` out of the cache and stop it, unless an owner action or a later call already
+/// replaced the entry. Returns whether this writer took it: the one that does owns the record its
+/// end leaves behind, so a late notice cannot mark as failed a connection that is already serving.
+/// A stop the product asked for has already taken its entry, so a connection still in the cache is
+/// one no stop has claimed.
+async fn take_back(name: &str, connection: &Arc<Connection>) -> bool {
     let mut cached = connections().lock().await;
-    if cached
+    if !cached
         .get(name)
         .is_some_and(|cached| Arc::ptr_eq(cached, connection))
     {
-        cached.remove(name);
-        drop(cached);
-        connection.stop().await;
+        return false;
     }
+    cached.remove(name);
+    drop(cached);
+    connection.stop().await;
+    true
 }
 
-/// Open the connection, honouring the backoff the previous failures earned.
+/// Take a connection out of the cache and, when that ends a local server's life, record the death:
+/// `failed` with the tail of its own error output. The server's start is held back across the take
+/// and the write, so a call that starts the server again cannot have its `connected` overwritten by
+/// this death's `failed`. Returns the reason when a death was recorded.
+async fn take_back_and_report(
+    name: &str,
+    kind: ServerKind,
+    connection: &Arc<Connection>,
+    owner: &store::WriteClaim,
+) -> Option<String> {
+    // Read before the take: taking the connection back stops it and takes its child.
+    let exited = connection.child_exited().await;
+    let lock = connect_lock(name).await;
+    let _guard = lock.lock().await;
+    if !take_back(name, connection).await {
+        return None;
+    }
+    mark_dropped(name).await;
+    if !reports_death(kind, exited) {
+        return None;
+    }
+    let reason = death_reason(name).await;
+    let _ = store::store()
+        .set_state(owner, ServerState::Failed, Some(&reason))
+        .await;
+    Some(reason)
+}
+
+/// Open the connection, pacing it after the failed starts that came before it: a throttle on
+/// repeated attempts, never a schedule.
 async fn open(row: &ServerRow, claim: &store::WriteClaim) -> Result<Connection> {
     let attempt = {
-        let mut attempts = restart_attempts().lock().await;
+        let mut attempts = start_attempts().lock().await;
         let attempt = *attempts.get(&row.name).unwrap_or(&0);
         *attempts.entry(row.name.clone()).or_insert(0) += 1;
         attempt
     };
     if attempt > 0 {
-        let backoff = Duration::from_millis(100 * 2u64.pow(attempt.min(5)));
-        tokio::time::sleep(backoff).await;
+        let pacing = Duration::from_millis(100 * 2u64.pow(attempt.min(5)));
+        tokio::time::sleep(pacing).await;
     }
     match open_once(row, claim).await {
         Ok(connection) => {
-            restart_attempts().lock().await.remove(&row.name);
+            start_attempts().lock().await.remove(&row.name);
             Ok(connection)
         }
         Err(StartFailure {
@@ -920,6 +953,16 @@ async fn tail_suffix(path: &std::path::Path) -> String {
     }
 }
 
+/// The reason a local server's death leaves, spelled once for every writer that records one: the
+/// tail of its own error output, or plainly that it exited when it wrote none.
+async fn death_reason(name: &str) -> String {
+    let suffix = match log_path(name) {
+        Ok(path) => tail_suffix(&path).await,
+        Err(_) => String::new(),
+    };
+    format!("the local server exited{suffix}")
+}
+
 /// Delete a local server's error file. Called when the connection is removed, so a connection
 /// re-added under the same name does not inherit the old server's history. A connection that never
 /// started has no file and no directory is created for it.
@@ -946,7 +989,7 @@ pub(crate) async fn describe_tool(server: &str, tool: &str) -> Result<String> {
                     " — describe the server without a tool name to start it and list its tools"
                 }
                 ServerState::Failed => {
-                    " — describe the server without a tool name to see why its start failed"
+                    " — describe the server without a tool name to start it again and see why it failed"
                 }
                 _ => "",
             };
@@ -991,7 +1034,14 @@ pub(crate) async fn call_tool(
     let result = match tokio::time::timeout(CALL_TIMEOUT, connection.peer.call_tool(params)).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
-            return Err(call_failure(server, &format!("calling '{tool}'"), &owner, error).await);
+            return Err(call_failure(
+                &row,
+                &connection,
+                &format!("calling '{tool}'"),
+                &owner,
+                error,
+            )
+            .await);
         }
         Err(_) => return Err(timed_out(server, &format!("calling '{tool}'")).await),
     };
@@ -1012,7 +1062,14 @@ pub(crate) async fn read_resource(
         match tokio::time::timeout(CALL_TIMEOUT, connection.peer.read_resource(params)).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
-                return Err(call_failure(server, &format!("reading '{uri}'"), &owner, error).await);
+                return Err(call_failure(
+                    &row,
+                    &connection,
+                    &format!("reading '{uri}'"),
+                    &owner,
+                    error,
+                )
+                .await);
             }
             Err(_) => return Err(timed_out(server, &format!("reading '{uri}'")).await),
         };
@@ -1040,9 +1097,14 @@ pub(crate) async fn get_prompt(
     {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
-            return Err(
-                call_failure(server, &format!("getting prompt '{prompt}'"), &owner, error).await,
-            );
+            return Err(call_failure(
+                &row,
+                &connection,
+                &format!("getting prompt '{prompt}'"),
+                &owner,
+                error,
+            )
+            .await);
         }
         Err(_) => return Err(timed_out(server, &format!("getting prompt '{prompt}'")).await),
     };
@@ -1074,13 +1136,16 @@ async fn timed_out(server: &str, what: &str) -> anyhow::Error {
 /// a request the server may have received is never re-sent — the protocol has no idempotency key —
 /// so the answer says the outcome is unknown. A call the owner changed the connection under —
 /// a sign-out, a replacement token, a reconfiguration, a disable — writes no state: that action
-/// owns it.
+/// owns it. A local server's death is recorded where its owner reads it, with the tail of its own
+/// error output, whether this call or the exit monitor was the first to notice.
 async fn call_failure(
-    server: &str,
+    row: &ServerRow,
+    connection: &Arc<Connection>,
     what: &str,
     owner: &store::WriteClaim,
     error: rmcp::service::ServiceError,
 ) -> anyhow::Error {
+    let server = &row.name;
     if !store::claim_holds(owner).await {
         return anyhow::anyhow!(
             "{what} on '{server}' failed: the connection changed while the call ran — try again"
@@ -1099,10 +1164,14 @@ async fn call_failure(
         rmcp::service::ServiceError::TransportClosed
             | rmcp::service::ServiceError::TransportSend(_)
     ) {
-        forget(server).await;
+        let reported = match take_back_and_report(server, row.kind, connection, owner).await {
+            // The server's own output: one line, so it cannot forge a line of the answer.
+            Some(reason) => format!(" — {}", render::one_line(&reason)),
+            None => String::new(),
+        };
         return anyhow::anyhow!(
-            "the connection to '{server}' closed while {what} — the server may not have run it; \
-             check the result before trying again"
+            "the connection to '{server}' closed while {what}{reported} — the server may not have \
+             run it; check the result before trying again"
         );
     }
     // The server's own words: one line, so a reply cannot forge a line of the answer.
@@ -1110,6 +1179,13 @@ async fn call_failure(
         "{what} on '{server}' failed: {}",
         render::one_line(&error.to_string())
     )
+}
+
+/// Whether a connection this writer took back ended a local server's life. Only a local server has a
+/// child whose exit this describes; that the writer took the connection — and that the product had
+/// not asked for its end — is what [`take_back`] decided before this is asked.
+fn reports_death(kind: ServerKind, exited: bool) -> bool {
+    kind == ServerKind::Local && exited
 }
 
 /// The refusal a connection in a state no call can change gets: it is switched off, or it is
@@ -1410,5 +1486,63 @@ mod tests {
             refused_authorization(false, &fallback),
             "the fallback is read too"
         );
+    }
+
+    /// A death is a local child that actually exited: a child still running has not died, and a
+    /// remote connection has no child whose exit this could describe.
+    #[test]
+    fn a_death_is_a_local_child_that_exited() {
+        assert!(reports_death(ServerKind::Local, true));
+        assert!(
+            !reports_death(ServerKind::Local, false),
+            "a child still running has not exited"
+        );
+        assert!(
+            !reports_death(ServerKind::Remote, true),
+            "a remote connection has no child whose exit this could describe"
+        );
+    }
+
+    /// A death is recorded from one spelling, whoever noticed it: the tail of the server's own error
+    /// output, or plainly that it exited when it wrote none.
+    #[tokio::test]
+    async fn a_death_reason_quotes_the_error_tail_and_a_silent_exit_plainly() {
+        crate::util::test::init_test_stores().await;
+        let name = "mcp-client-death-reason";
+        let path = log_path(name).expect("the error log's path");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(death_reason(name).await, "the local server exited");
+
+        std::fs::write(&path, "boom: the server refused to start\n").expect("write the log");
+        let reason = death_reason(name).await;
+        assert!(reason.starts_with("the local server exited: "), "{reason}");
+        assert!(
+            reason.contains("boom: the server refused to start"),
+            "{reason}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A local child's exit is read from the process itself: `try_wait` keeps reporting the same
+    /// status, so the exit monitor and a call can both ask.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_child_reports_its_own_exit() {
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a local server");
+        let pid = child.id().expect("a live child");
+        let mut process = LocalProcess {
+            name: "mcp-client-exit".to_string(),
+            child,
+            pid,
+            log_path: PathBuf::from("unused"),
+        };
+        assert!(!process.exited(), "a running child is alive");
+        process.child.kill().await.expect("kill the child");
+        assert!(process.exited(), "a child that has exited is not alive");
     }
 }

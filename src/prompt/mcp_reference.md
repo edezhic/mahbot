@@ -1,6 +1,6 @@
 # `mahbot mcp` — MCP connections
 
-Every command runs inside the running product and takes effect at once. A connection is a named server: a remote URL, or a local command run on this machine. Its state is `connected`, `awaiting sign-in`, `not started`, `failed` (with the reason) or `disabled`. A local server starts on first use, not at boot; a connection that dies is dropped, and the next call reconnects after the backoff its failures earned. A command that cannot use a connection — it is disabled, it awaits a sign-in, or its start failed — exits non-zero with the reason, never as a healthy empty answer.
+Every command runs inside the running product and takes effect at once. A connection is a named server: a remote URL, or a local command run on this machine. Its state is `connected`, `awaiting sign-in`, `not started`, `failed` (with the reason) or `disabled`. A local server starts on first use, not at boot, and one that has died is started again by the next call that needs it. A command that cannot use a connection — it is disabled, it awaits a sign-in, or its start failed — exits non-zero with the reason, never as a healthy empty answer.
 
 The model-visible `mcp` tool is a dispatcher (`describe`, `call`, `read_resource`, `get_prompt`). The actions below are the command line's own and are not part of that tool's schema.
 
@@ -40,7 +40,7 @@ Remove a connection, its credentials and every grant of it.
 
 ### `tools`
 
-`--server <name>` lists the server's tools with `on`/`off`. A server that has never started is started here — this is the first call that needs it — and a failed one is retried, so the listing reports what it actually offers. A connection that cannot be used is a failure of this command: it exits non-zero with the reason the record carries, rather than printing an empty catalogue. Add `--tool <name>` and exactly one of `--on` / `--off` to switch one tool without touching the rest.
+`--server <name>` lists the server's tools with `on`/`off`. A server that has never started is started here — this is the first call that needs it — and a failed one is started again, so the listing reports what it actually offers. A connection that cannot be used is a failure of this command: it exits non-zero with the reason the record carries, rather than printing an empty catalogue. Add `--tool <name>` and exactly one of `--on` / `--off` to switch one tool without touching the rest.
 
 ### `status`
 

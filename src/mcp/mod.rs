@@ -13,9 +13,9 @@
 //! shape when a connection does. The official registry's search is [`registry`], and what a result
 //! looks like — spilled files, media markers — is [`render`].
 //!
-//! A local server starts on first use, not at boot; the next call after one dies reconnects, after
-//! the backoff its failures earned; its error output is a file under the storage root whose tail is
-//! quoted in the state. Every local server is stopped on shutdown and before a self-update, and one
+//! A local server starts on first use, not at boot, and one that has died is started again by the
+//! next call that needs it; its error output is a file under the storage root whose tail is quoted
+//! in the state. Every local server is stopped on shutdown and before a self-update, and one
 //! the product left behind is reaped on the next start ([`supervisor`]). Decoded media is written to
 //! `generated/mcp` in the account's personal folder, where the ordinary media sweep already cleans
 //! it; a spilled answer goes to the caller's own `generated/mcp`, where its `read` can reach it.
