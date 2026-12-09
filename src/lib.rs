@@ -353,9 +353,6 @@ pub struct Workspace {
     pub maintainer_last_run_at: Option<String>,
     /// JSON blob of discovered dev commands; `None` before the first discovery run.
     pub diagnostics: Option<String>,
-    /// Freeform user-curated context notes appended to every agent's system prompt,
-    /// max 4000 characters. Survives `rediscover()` — never touched by analysis.
-    pub notes: String,
     /// The git HEAD commit captured after the last successful discovery, read by the
     /// nightly re-analysis check; `None` if not a git repository or no commits.
     pub last_analyzed_commit: Option<String>,
@@ -376,7 +373,6 @@ impl Default for Workspace {
             paused: bool::default(),
             maintainer_last_run_at: Option::default(),
             diagnostics: Option::default(),
-            notes: String::default(),
             last_analyzed_commit: Option::default(),
             profile_confirmed: bool::default(),
             profile: Option::default(),

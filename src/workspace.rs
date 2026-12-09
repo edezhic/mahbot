@@ -44,7 +44,6 @@ crate::columns! {
         PAUSED                => "paused",
         MAINTAINER_LAST_RUN_AT  => "maintainer_last_run_at",
         DIAGNOSTICS           => "diagnostics",
-        NOTES                  => "notes",
         LAST_ANALYZED_COMMIT   => "last_analyzed_commit",
         PROFILE_CONFIRMED      => "profile_confirmed",
         PROFILE                => "profile",
@@ -851,7 +850,6 @@ fn workspace_from_row(row: &db::Row) -> anyhow::Result<Workspace> {
         paused: row.get::<bool>(COL_WS_PAUSED)?,
         maintainer_last_run_at: row.get::<Option<String>>(COL_WS_MAINTAINER_LAST_RUN_AT)?,
         diagnostics: row.get::<Option<String>>(COL_WS_DIAGNOSTICS)?,
-        notes: row.get::<String>(COL_WS_NOTES)?,
         last_analyzed_commit: row.get::<Option<String>>(COL_WS_LAST_ANALYZED_COMMIT)?,
         profile_confirmed: row.get::<bool>(COL_WS_PROFILE_CONFIRMED)?,
         profile: row.get::<Option<String>>(COL_WS_PROFILE)?,
@@ -994,17 +992,6 @@ pub(crate) fn holder_name(role: &str) -> String {
         // nothing.
         Ok(_) | Err(_) => format!("the {role}"),
     }
-}
-
-/// Max length of workspace notes in chars (char-level truncation — never
-/// byte-slice, which would panic on multi-byte characters at the boundary).
-pub(crate) const MAX_WORKSPACE_NOTES_CHARS: usize = 4000;
-
-/// Single source of truth for the notes char-cap — plain char-boundary take
-/// (no ellipsis, unlike `util::truncate`), shared by DB write, prompt build,
-/// and GUI editor.
-pub(crate) fn truncate_workspace_notes(s: &str) -> String {
-    s.chars().take(MAX_WORKSPACE_NOTES_CHARS).collect()
 }
 
 impl WorkspaceStore {
@@ -1512,17 +1499,6 @@ impl WorkspaceStore {
             .await?
             .flatten();
         Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
-    }
-
-    /// Set freeform user-curated context notes for a workspace.
-    ///
-    /// Truncates to `MAX_WORKSPACE_NOTES_CHARS` characters as defense-in-depth
-    /// against prompt bloat. Notes are appended to every agent's system prompt.
-    pub async fn set_notes(&self, name: &str, notes: &str) -> Result<()> {
-        let notes = truncate_workspace_notes(notes);
-        self.exec_update_with_updated_at("notes = ?", vec![Value::from(notes)], name)
-            .await
-            .map(|_| ())
     }
 
     /// Clear all workspace context rows (role-keyed and the general NULL-role
@@ -2070,7 +2046,6 @@ mod tests {
             paused,
             maintainer_last_run_at: None,
             diagnostics: None,
-            notes: String::new(),
             last_analyzed_commit: None,
             profile_confirmed: true,
             profile: None,
@@ -2192,89 +2167,6 @@ mod tests {
                 .set_maintenance_enabled("no_such_ws", true)
                 .await
                 .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn set_notes_roundtrip() {
-        let (store, _tmp) = test_store().await;
-        insert_direct(&store, "notes_test", "/tmp/notes_test", true, false, 0, 0).await;
-
-        // Initial state should be empty string (NOT NULL DEFAULT '')
-        let ws = store
-            .get_by_name("notes_test")
-            .await
-            .expect("fetch")
-            .expect("exists");
-        assert!(ws.notes.is_empty(), "New workspace should have empty notes");
-
-        let test_notes = "These are important context notes for agents.";
-        store
-            .set_notes("notes_test", test_notes)
-            .await
-            .expect("set_notes");
-        let ws = store
-            .get_by_name("notes_test")
-            .await
-            .expect("fetch")
-            .expect("exists");
-        assert_eq!(ws.notes, test_notes, "Notes should round-trip correctly");
-
-        let updated_notes = "Updated notes with more context.";
-        store
-            .set_notes("notes_test", updated_notes)
-            .await
-            .expect("set_notes");
-        let ws = store
-            .get_by_name("notes_test")
-            .await
-            .expect("fetch")
-            .expect("exists");
-        assert_eq!(
-            ws.notes, updated_notes,
-            "Notes update should round-trip correctly"
-        );
-
-        let long_notes = "x".repeat(MAX_WORKSPACE_NOTES_CHARS + 1000);
-        store
-            .set_notes("notes_test", &long_notes)
-            .await
-            .expect("set_notes");
-        let ws = store
-            .get_by_name("notes_test")
-            .await
-            .expect("fetch")
-            .expect("exists");
-        assert_eq!(
-            ws.notes.chars().count(),
-            MAX_WORKSPACE_NOTES_CHARS,
-            "Notes should be truncated to {MAX_WORKSPACE_NOTES_CHARS} chars"
-        );
-        assert_eq!(
-            ws.notes,
-            "x".repeat(MAX_WORKSPACE_NOTES_CHARS),
-            "Notes content should match truncated"
-        );
-
-        let multi_byte = "é".repeat(MAX_WORKSPACE_NOTES_CHARS + 1000);
-        store
-            .set_notes("notes_test", &multi_byte)
-            .await
-            .expect("set_notes");
-        let ws = store
-            .get_by_name("notes_test")
-            .await
-            .expect("fetch")
-            .expect("exists");
-        assert_eq!(
-            ws.notes.chars().count(),
-            MAX_WORKSPACE_NOTES_CHARS,
-            "Notes should be truncated to {MAX_WORKSPACE_NOTES_CHARS} chars (multi-byte)"
-        );
-        assert_eq!(
-            ws.notes,
-            "é".repeat(MAX_WORKSPACE_NOTES_CHARS),
-            "Notes content should match truncated (multi-byte, no broken chars)"
         );
     }
 

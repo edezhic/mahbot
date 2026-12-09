@@ -11,7 +11,7 @@ Mahbot(i.e. __my bot__) is an agentic system that automates coding, office work 
 - __Work from anywhere__ through a Telegram bot, smooth GUI or voice control with full sync between their states, without context switches for you
 - __Work with anything__ using the custom tools & integrations that the agents can build themselves on-the-fly to serve your needs
 - __Tightly optimized__ LLM cache and device resources usage for lower costs and wider support
-- __Out-of-the-box__ without skills, plugins, AGENTS/CLAUDE/other.md files or manual configurations
+- __Out-of-the-box__ without skills, plugins or manual configurations
 
 OpenRouter is the default provider, and DeepSeek V4.1 Flash is the default model. A custom self-hosted OpenAI-compatible endpoint (llama.cpp, vLLM, or alike) can be configured in Settings for chat requests. Note that media generation/editing tools are currently tied to OpenRouter — so its key is still needed for them even when a custom endpoint is used for the agents. Also, should work quite well with smaller models like Qwen 3.8 27b, and local + open-source mode is the primary long-term focus.
 
@@ -74,9 +74,9 @@ including its local Bot API mode, the audio switches, auto-update and start-at-l
 manages the accounts, their tool grants and the custom roles. `mahbot config reference`
 prints every action and every setting name in full. `mahbot workspace` does the same for the
 managed projects: add or delete one, re-analyse it or re-detect its diagnostics commands, write
-those commands and the project rules by hand, choose the active project, and turn its background
-maintainer on or off. The assistant in the bot can do all of it too, and can explain anything
-left to set up. A host with a display manager gets the window from the same install at login
+those commands by hand, choose the active project, and turn its background maintainer on or off.
+The assistant in the bot can do all of it too, and can explain anything left to set up. A host
+with a display manager gets the window from the same install at login
 instead, with the same service behaviour underneath: the same updates, the same pause and resume.
 
 # Software development

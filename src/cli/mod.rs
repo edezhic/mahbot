@@ -854,7 +854,7 @@ pub(crate) const FAMILIES: &[Family] = &[
         // [`CALL_STORE_PROFILE_STAGES`](crate::db::ipc::CALL_STORE_PROFILE_STAGES).
         protocol: crate::db::ipc::CALL_STORE_PROFILE_STAGES,
         purpose: "Work with the running product's workspaces — add, delete or re-analyse one, \
-                  its commands and rules, its profile, the active project and its maintenance — \
+                  its commands, its profile, the active project and its maintenance — \
                   plus their tickets and board",
         surface: Surface::Operations(&[
             Operation {
@@ -874,7 +874,7 @@ pub(crate) const FAMILIES: &[Family] = &[
             },
             Operation {
                 action: Some("show"),
-                purpose: "Show one managed workspace: its path, status, rules and commands",
+                purpose: "Show one managed workspace: its path, status and commands",
                 flags: &[Flag {
                     arg: "workspace",
                     kind: FlagKind::Value,
@@ -1027,23 +1027,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                         kind: FlagKind::Value,
                         purpose: "The unit-test command; omit it to keep the stored one, write \
                                   '--unit-test=' to clear it",
-                    },
-                ],
-            },
-            Operation {
-                action: Some("set_rules"),
-                purpose: "Write a workspace's project rules, which every agent there is told",
-                flags: &[
-                    Flag {
-                        arg: "workspace",
-                        kind: FlagKind::Value,
-                        purpose: "The managed workspace whose rules are written",
-                    },
-                    Flag {
-                        arg: "rules",
-                        kind: FlagKind::Value,
-                        purpose: "The rules text; write `@file` to read it from a file — an \
-                                  empty value clears them",
                     },
                 ],
             },

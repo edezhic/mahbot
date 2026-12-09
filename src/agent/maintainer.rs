@@ -516,7 +516,6 @@ mod tests {
             paused: false,
             maintainer_last_run_at: last_run_at.map(String::from),
             diagnostics: None,
-            notes: String::new(),
             last_analyzed_commit: None,
             profile_confirmed: true,
             profile: None,

@@ -75,6 +75,8 @@
 //! - `95` — retires the image-generation model the shipped list no longer offers, moving the
 //!   picker list, the account picks and the routing row onto its successor (see
 //!   [`run_retire_image_gen_model`]), arriving with the same release.
+//! - `96` — drops `workspaces.notes`, the retired free-text rules field the project's own markdown
+//!   files replace (see [`run_drop_workspace_notes`]), arriving with the same release.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -104,7 +106,9 @@
 //! - `94` — a record's stored answer and its delivery choice; no shipped build records it.
 //! - `95` — the image-generation model's successor on the picker list, the account picks and the
 //!   routing table; no shipped build records it.
-//! - Next id: `96`.
+//! - `96` — the drop of `workspaces.notes`, the retired free-text rules field; no shipped build
+//!   records it.
+//! - Next id: `97`.
 //!
 //! Retired, and never to be reused:
 //!
@@ -414,7 +418,6 @@ CREATE TABLE IF NOT EXISTS workspaces (
     maintainer_recommendations TEXT,
     diagnostics TEXT,
     diagnostics_generation INTEGER NOT NULL DEFAULT 0,
-    notes TEXT NOT NULL DEFAULT '',
     last_analyzed_commit TEXT,
     discovery_generation INTEGER NOT NULL DEFAULT 0,
     profile_confirmed INTEGER NOT NULL DEFAULT 0,
@@ -809,7 +812,7 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// Split by the module header's rule: the fresh-install half is `24` and `26`; the upgrade half is
-/// `79`–`85` and `87`–`95` — the entries that can still be pending on a store that has run a 0.10.x
+/// `79`–`85` and `87`–`96` — the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69` and `86` are retired (see the module header) and are never reused. The header also
 /// carries the id → release record and the retired ids.
 ///
@@ -847,6 +850,8 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
 /// - `95` retires the image-generation model the shipped list no longer offers, moving the picker
 ///   list, the account picks and the routing row onto its successor (see
 ///   [`run_retire_image_gen_model`]).
+/// - `96` drops `workspaces.notes`, the per-workspace free-text rules field the markdown files
+///   replaced (see [`run_drop_workspace_notes`]).
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -937,6 +942,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "95",
         target: TargetDb::Core,
         body: MigrationBody::Rust(retire_image_gen_model),
+    },
+    Migration {
+        id: "96",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(drop_workspace_notes),
     },
 ];
 
@@ -1326,6 +1336,25 @@ async fn run_retire_image_gen_model(conn: &Connection) -> anyhow::Result<()> {
     )
     .await
     .context("Failed to drop the retired image-generation model's routing row")?;
+    Ok(())
+}
+
+fn drop_workspace_notes(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_drop_workspace_notes(conn))
+}
+
+/// Entry `96`: drop `workspaces.notes`, the per-workspace free-text rules field that used to be
+/// appended to every session's prompt. The markdown files a workspace already carries replaced it,
+/// and the owner declined any transfer of the stored texts, so nothing is copied out first.
+///
+/// Guarded by [`column_exists`], so a store that never had the column (a fresh install, whose
+/// baseline `24` no longer declares it) is a no-op.
+async fn run_drop_workspace_notes(conn: &Connection) -> anyhow::Result<()> {
+    if column_exists(conn, "workspaces", "notes").await? {
+        conn.execute("ALTER TABLE workspaces DROP COLUMN notes", ())
+            .await
+            .context("Failed to drop workspaces.notes")?;
+    }
     Ok(())
 }
 
@@ -1726,7 +1755,6 @@ mod tests {
                 "maintainer_recommendations",
                 "diagnostics",
                 "diagnostics_generation",
-                "notes",
                 "last_analyzed_commit",
                 "discovery_generation",
                 "profile_confirmed",
@@ -1948,7 +1976,7 @@ mod tests {
             applied,
             [
                 "24", "79", "80", "81", "82", "83", "84", "85", "87", "88", "89", "91", "92", "93",
-                "94", "95"
+                "94", "95", "96"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -2779,6 +2807,52 @@ CREATE TABLE IF NOT EXISTS llm_failures (
             .and_then(|row| row.get::<i64>(0).ok())
             .unwrap_or_default();
         assert_eq!(table_left, 0, "the second record is gone, not kept beside");
+    }
+
+    /// Entry `96`: a store that carries the retired free-text rules column loses it, and the
+    /// workspace rows around it survive untouched — the column goes, not the row.
+    #[tokio::test]
+    async fn dropping_the_workspace_rules_column_keeps_the_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = v0_10_0_store(
+            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::CONSOLIDATED_DB_NAME),
+            V0_10_0_CORE_SCHEMA,
+            V0_10_0_CORE_IDS,
+        )
+        .await;
+        conn.execute(
+            "INSERT INTO workspaces (name, path, created_at, updated_at, notes) \
+             VALUES ('retired_rules', '/tmp/retired_rules', ?1, ?1, 'never touch the live store')",
+            params![crate::db::now()],
+        )
+        .await
+        .expect("seed a workspace carrying the retired field");
+        assert!(
+            column_exists(&conn, "workspaces", "notes").await.unwrap(),
+            "the fixture predates the drop"
+        );
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("upgrade the store");
+
+        assert!(
+            !column_exists(&conn, "workspaces", "notes").await.unwrap(),
+            "the retired field is gone, not left behind"
+        );
+        let kept = conn
+            .query(
+                "SELECT name FROM workspaces WHERE name = 'retired_rules'",
+                (),
+            )
+            .await
+            .expect("read the workspace row");
+        assert_eq!(kept.len(), 1, "the row survives its column");
+
+        // The body's own guard: a store without the column is a no-op, never a failed read.
+        run_drop_workspace_notes(&conn)
+            .await
+            .expect("a second run is a no-op");
     }
 
     /// The logs half: a v0.10.0 logs store already carries the whole logs

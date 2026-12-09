@@ -367,13 +367,6 @@ impl EditorBuffer {
         self.has_selection.set(false);
     }
 
-    /// Move the cursor to the end of the buffer and clear any selection — where
-    /// a field opened over existing text starts, so the first keystroke appends.
-    pub fn move_to_end(&self) {
-        let last_line = self.line_count().saturating_sub(1);
-        self.move_to(last_line, self.line_char_len(last_line));
-    }
-
     fn set_cursor_pos(&self, line: usize, col: usize) {
         let max_line = self.line_count().saturating_sub(1);
         let line = line.min(max_line);

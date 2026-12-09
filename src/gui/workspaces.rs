@@ -1,7 +1,6 @@
 //! Workspaces dashboard page.
 
 use crate::Workspace;
-use crate::workspace::truncate_workspace_notes;
 use crate::workspace_profile::{BUILTIN, Edit, NONE, Profile, Runs, Slot, SlotRole, Staffing};
 
 use iced::Task;
@@ -22,7 +21,18 @@ pub enum WorkspacesMessage {
     Reanalyze(String),
     ReanalyzeResult(Result<(), String>),
 
-    ShowDiagnostics(String),
+    /// Open the combined settings dialog for a workspace: its diagnostics commands from the row,
+    /// and its profile from the store. The backdrop covers the page, so it is the only surface
+    /// reachable until it closes.
+    OpenSettings(String),
+    /// The workspace the profile read was for, and its answer — or the failure, in which case the
+    /// dialog stays open with the diagnostics half usable and `profile_error` set. The name rides
+    /// the message so both arms can drop an answer the owner has moved on from.
+    SettingsProfileOpened(String, Result<ProfileLoaded, String>),
+    /// Close the dialog and drop every draft: the corner cross, which always closes.
+    SettingsDiscard,
+    /// Escape or a click outside the dialog: close it only when neither half is unsaved.
+    SettingsDismiss,
 
     DiagnosticsFieldEdited(String, usize, EditorAction),
     SaveDiagnostics(String),
@@ -34,23 +44,6 @@ pub enum WorkspacesMessage {
 
     Toast(super::ToastMessage),
 
-    /// Open the rules popup for a workspace. The popup's backdrop covers the page, so it is the
-    /// only surface reachable until it closes.
-    OpenRules(String),
-    RulesEdited(super::editor_widget::EditorAction),
-    SaveRules,
-    RulesSaved(String, Result<(), String>),
-    RulesDiscard,
-    /// Escape or a click outside the popup: close it only when nothing is unsaved.
-    RulesDismiss,
-
-    /// Open the profile popup for a workspace. Its backdrop covers the page, so it is the only
-    /// surface reachable until it closes.
-    OpenProfile(String),
-    /// The workspace the read was for, and its answer — or the failure, in which case nothing
-    /// opens. The name rides the message so both arms can drop an answer the owner has moved on
-    /// from.
-    ProfileOpened(String, Result<ProfileLoaded, String>),
     /// A stage's picker changed: the value is the option's own (`builtin`, `none` or a role name).
     ProfileRolePicked(Slot, String),
     ProfileCriteriaEdited(Slot, super::editor_widget::EditorAction),
@@ -58,12 +51,8 @@ pub enum WorkspacesMessage {
     /// Return the whole profile to the default — the only action an unreadable document offers.
     ResetProfile,
     /// A save or a reset landed: the workspace it was for, and whether it was written. On success
-    /// the popup re-reads, so it shows what was actually stored.
+    /// the profile half re-reads, so it shows what was actually stored.
     ProfileWritten(String, Result<(), String>),
-    /// Discard the popup and its drafts: the corner cross, which always closes.
-    ProfileDiscard,
-    /// Escape or a click outside the popup: close it only when nothing is unsaved.
-    ProfileDismiss,
 }
 
 pub struct WorkspacesState {
@@ -74,66 +63,113 @@ pub struct WorkspacesState {
     pub(crate) load_state: super::common::AsyncLoadState,
     pub(crate) delete_target: Option<String>,
 
-    pub(crate) diagnostics_modal: Option<String>,
-    pub(crate) diagnostics_edit_buffers:
-        HashMap<String, [SingleLineEditorState; crate::DiagnosticsCommands::COMMAND_COUNT]>,
-    pub(crate) diagnostics_busy: bool,
-    pub(crate) diagnostics_error: Option<String>,
-
-    /// The open rules popup, or nothing — one at a time, so its buffer and undo stack live here
+    /// The open settings dialog, or nothing — one at a time, so both halves' drafts live here
     /// rather than in a per-workspace map.
-    pub(crate) rules_editor: Option<RulesEditor>,
-
-    /// The open profile popup, or nothing — one at a time, for the same reason.
-    pub(crate) profile_editor: Option<ProfileEditor>,
-    /// The workspace whose profile popup is being read: an answer for any other is stale — the
-    /// owner closed the popup or opened another row while the read was in flight.
+    pub(crate) settings: Option<WorkspaceSettings>,
+    /// The workspace whose profile half is being read: an answer for any other is stale — the
+    /// owner closed the dialog or opened another row while the read was in flight.
     pending_profile: Option<String>,
 }
 
-pub(crate) const RULES_EDITOR_ID: &str = "workspace_rules";
-
-pub(crate) struct RulesEditor {
+/// The combined settings dialog: a workspace's diagnostics commands and its profile in one
+/// surface, reached by the row's one settings button.
+pub(crate) struct WorkspaceSettings {
     pub(crate) workspace: String,
-    saved: String,
-    pub(crate) buffer: super::editor_widget::EditorBuffer,
-    pub(crate) undo: super::common::UndoStack,
+    pub(crate) diagnostics: DiagnosticsDraft,
+    /// The profile half; `None` while its read is out, or after the read failed.
+    pub(crate) profile: Option<ProfileEditor>,
+    /// Why the profile half could not be read; the diagnostics half stays usable.
+    pub(crate) profile_error: Option<String>,
+}
+
+impl WorkspaceSettings {
+    fn is_dirty(&self) -> bool {
+        self.diagnostics.is_dirty() || self.profile.as_ref().is_some_and(ProfileEditor::is_dirty)
+    }
+}
+
+/// The diagnostics half's draft: one buffer per command category, and the stored commands it
+/// compares against.
+pub(crate) struct DiagnosticsDraft {
+    pub(crate) buffers: [SingleLineEditorState; crate::DiagnosticsCommands::COMMAND_COUNT],
+    /// The stored commands as the view opened (and after each successful save): what `is_dirty`
+    /// compares against.
+    saved: [String; crate::DiagnosticsCommands::COMMAND_COUNT],
+    pub(crate) busy: bool,
     pub(crate) error: Option<String>,
 }
 
-impl RulesEditor {
-    fn new(workspace: String, saved: String) -> Self {
-        let buffer = super::editor_widget::EditorBuffer::with_text(
-            &saved,
-            Some(super::highlight::HighlightLanguage::Markdown),
+impl DiagnosticsDraft {
+    /// Seed the buffers from the row's stored blob. An absent or empty blob is legitimately empty;
+    /// a non-empty blob that fails to parse must surface instead of rendering as the "(skipped)"
+    /// placeholders.
+    fn from_row(row: &Workspace) -> Self {
+        let commands = match row
+            .diagnostics
+            .as_deref()
+            .filter(|json| !json.trim().is_empty())
+        {
+            Some(json) => match serde_json::from_str::<crate::DiagnosticsCommands>(json) {
+                Ok(commands) => Some(commands),
+                Err(error) => {
+                    return Self {
+                        error: Some(format!("failed to parse saved diagnostics: {error}")),
+                        ..Self::empty()
+                    };
+                }
+            },
+            None => None,
+        };
+        let saved: [String; crate::DiagnosticsCommands::COMMAND_COUNT] = commands.map_or_else(
+            || [const { String::new() }; crate::DiagnosticsCommands::COMMAND_COUNT],
+            |commands| {
+                std::array::from_fn(|i| {
+                    commands.commands()[i]
+                        .1
+                        .map_or_else(String::new, ToString::to_string)
+                })
+            },
         );
-        // Opened over existing rules to add to them: the caret goes to the end so the first
-        // keystroke appends instead of rewriting the first line.
-        buffer.move_to_end();
         Self {
-            workspace,
+            buffers: std::array::from_fn(|i| SingleLineEditorState::new(&saved[i])),
             saved,
-            buffer,
-            undo: super::common::UndoStack::new(),
+            busy: false,
             error: None,
         }
     }
 
+    fn empty() -> Self {
+        Self {
+            buffers: std::array::from_fn(|_| SingleLineEditorState::new("")),
+            saved: [const { String::new() }; crate::DiagnosticsCommands::COMMAND_COUNT],
+            busy: false,
+            error: None,
+        }
+    }
+
+    fn texts(&self) -> [String; crate::DiagnosticsCommands::COMMAND_COUNT] {
+        std::array::from_fn(|i| self.buffers[i].text())
+    }
+
     fn is_dirty(&self) -> bool {
-        self.buffer.text() != self.saved
+        self.texts() != self.saved
+    }
+
+    fn rebaseline(&mut self) {
+        self.saved = self.texts();
     }
 }
 
-/// What the popup's loader read, on its way through a [`WorkspacesMessage`]: the editor holds text
-/// buffers, which are not `Clone`, so the loader hands over what the controls are built from and
-/// [`ProfileEditor::new`] builds them.
+/// What the profile half's loader read, on its way through a [`WorkspacesMessage`]: the editor
+/// holds text buffers, which are not `Clone`, so the loader hands over what the controls are built
+/// from and [`ProfileEditor::new`] builds them.
 #[derive(Debug, Clone)]
 pub(crate) struct ProfileLoaded {
     /// Whether the profile still waits for the owner's confirmation, without which the workspace's
     /// pipeline does not run.
     pub(crate) unconfirmed: bool,
-    /// `Some` when the stored document cannot be read at all: the popup says so and offers only the
-    /// whole-profile reset.
+    /// `Some` when the stored document cannot be read at all: the dialog says so and offers only
+    /// the whole-profile reset.
     pub(crate) unreadable: Option<String>,
     /// The profile in force, and who runs each stage.
     profile: Profile,
@@ -142,13 +178,13 @@ pub(crate) struct ProfileLoaded {
     custom_roles: Vec<String>,
 }
 
-/// The open profile popup: one row per stage, and the last refusal or failure. It keeps no copy of
-/// the stored document: a save applies its edits to the document as it is then, so an entry the
-/// popup cannot represent survives and a change made meanwhile is not overwritten.
+/// The settings dialog's profile half: one row per stage, and the last refusal or failure. It keeps
+/// no copy of the stored document: a save applies its edits to the document as it is then, so an
+/// entry the dialog cannot represent survives and a change made meanwhile is not overwritten.
 pub(crate) struct ProfileEditor {
-    /// The workspace the popup is for — its title, and what a save and a reset write to.
+    /// The workspace the half is for — what a save and a reset write to.
     pub(crate) workspace: String,
-    /// Why the stored document cannot be read, when it cannot: the popup reports it and offers
+    /// Why the stored document cannot be read, when it cannot: the dialog reports it and offers
     /// only the whole-profile reset.
     pub(crate) unreadable: Option<String>,
     /// Whether the profile still waits for confirmation — an edit takes effect only after it.
@@ -219,8 +255,8 @@ impl ProfileEditor {
         }
     }
 
-    /// The edits this popup would write: a stage whose pick differs from what was opened, and a
-    /// criteria buffer whose text differs from its seed. An untouched popup produces none, so a
+    /// The edits this half would write: a stage whose pick differs from what was opened, and a
+    /// criteria buffer whose text differs from its seed. An untouched half produces none, so a
     /// save of it writes nothing.
     fn edits(&self) -> Vec<Edit> {
         let mut edits = Vec::new();
@@ -371,7 +407,7 @@ impl CriteriaEditor {
     }
 }
 
-/// The workspace a popup operation names, or the refusal both entry points spell.
+/// The workspace a profile operation names, or the refusal both entry points spell.
 async fn workspace_named(name: &str) -> Result<Workspace, String> {
     crate::workspace::get_by_name(name)
         .await
@@ -379,8 +415,8 @@ async fn workspace_named(name: &str) -> Result<Workspace, String> {
         .ok_or_else(|| format!("no managed workspace named '{name}'"))
 }
 
-/// Write the popup's edits: applied to the document as it is now, so a change made meanwhile
-/// through the assistant or the command line survives, and so does an entry the popup cannot
+/// Write the profile half's edits: applied to the document as it is now, so a change made meanwhile
+/// through the assistant or the command line survives, and so does an entry the dialog cannot
 /// represent.
 async fn save_profile(name: String, edits: Vec<Edit>) -> Result<(), String> {
     let ws = workspace_named(&name).await?;
@@ -389,8 +425,8 @@ async fn save_profile(name: String, edits: Vec<Edit>) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Read what the profile popup shows: the stored document's state and every stage resolved against
-/// the custom roles that exist. A document this build cannot parse is the popup's own error — the
+/// Read what the profile half shows: the stored document's state and every stage resolved against
+/// the custom roles that exist. A document this build cannot parse is the half's own error — the
 /// owner still needs the reset — so it is not a failed open, and it is reported whatever the
 /// workspace's confirmation says: [`crate::workspace_profile::read`] reads an unconfirmed workspace
 /// leniently and would swallow it.
@@ -430,12 +466,7 @@ impl WorkspacesState {
             profile_states: HashMap::new(),
             load_state: super::common::AsyncLoadState::new(),
             delete_target: None,
-            diagnostics_modal: None,
-            diagnostics_edit_buffers: HashMap::new(),
-            diagnostics_busy: false,
-            diagnostics_error: None,
-            rules_editor: None,
-            profile_editor: None,
+            settings: None,
             pending_profile: None,
         }
     }
@@ -490,74 +521,91 @@ impl WorkspacesState {
                 self.load_state.fail(e.clone());
                 Task::done(WorkspacesMessage::Toast(super::ToastMessage::Error(e)))
             }
-            WorkspacesMessage::ShowDiagnostics(name) => {
-                self.diagnostics_modal = Some(name.clone());
-                self.diagnostics_busy = false;
-                self.diagnostics_error = None;
-
-                // Populate edit buffers from current diagnostics. An absent or empty blob is
-                // legitimately empty; a non-empty blob that fails to parse must surface instead of
-                // rendering as the "(skipped)" placeholders.
-                let raw = self
-                    .workspaces
-                    .iter()
-                    .find(|w| w.name == name)
-                    .and_then(|w| w.diagnostics.clone());
-                let commands = match raw.as_deref().filter(|json| !json.trim().is_empty()) {
-                    Some(json) => match serde_json::from_str::<crate::DiagnosticsCommands>(json) {
-                        Ok(cmds) => Some(cmds),
-                        Err(e) => {
-                            self.diagnostics_error =
-                                Some(format!("failed to parse saved diagnostics: {e}"));
-                            None
-                        }
-                    },
-                    None => None,
+            WorkspacesMessage::OpenSettings(name) => {
+                let Some(row) = self.workspaces.iter().find(|w| w.name == name) else {
+                    return Task::none();
                 };
-                let fields = commands.map_or(
-                    std::array::from_fn(|_| SingleLineEditorState::new("")),
-                    |cmds| {
-                        std::array::from_fn(|i| {
-                            cmds.commands()[i].1.map_or_else(
-                                || SingleLineEditorState::new(""),
-                                SingleLineEditorState::new,
-                            )
-                        })
-                    },
-                );
-                self.diagnostics_edit_buffers.insert(name, fields);
+                self.settings = Some(WorkspaceSettings {
+                    workspace: name.clone(),
+                    diagnostics: DiagnosticsDraft::from_row(row),
+                    profile: None,
+                    profile_error: None,
+                });
+                self.pending_profile = Some(name.clone());
+                let asked = name.clone();
+                Task::perform(async move { read_profile(&name).await }, move |result| {
+                    WorkspacesMessage::SettingsProfileOpened(asked, result)
+                })
+            }
+            WorkspacesMessage::SettingsProfileOpened(workspace, Ok(read)) => {
+                // An answer for a dialog the owner has since closed, or for a row opened after
+                // this read started, is dropped rather than showing the wrong workspace's stages.
+                if self.pending_profile.as_deref() != Some(workspace.as_str()) {
+                    return Task::none();
+                }
+                self.pending_profile = None;
+                if let Some(settings) = self.settings.as_mut()
+                    && settings.workspace == workspace
+                {
+                    settings.profile = Some(ProfileEditor::new(workspace, read));
+                    settings.profile_error = None;
+                }
                 Task::none()
             }
+            WorkspacesMessage::SettingsProfileOpened(workspace, Err(e)) => {
+                // The same guard as the success arm: a failure for a dialog the owner has closed,
+                // or for a row superseded by a later click, belongs to nobody — and must not
+                // consume the pending marker that later click owns.
+                if self.pending_profile.as_deref() != Some(workspace.as_str()) {
+                    return Task::none();
+                }
+                self.pending_profile = None;
+                if let Some(settings) = self.settings.as_mut()
+                    && settings.workspace == workspace
+                {
+                    // The view stays open: the diagnostics half is local and stays usable.
+                    settings.profile = None;
+                    settings.profile_error = Some(e);
+                }
+                Task::none()
+            }
+            WorkspacesMessage::SettingsDiscard => {
+                self.settings = None;
+                self.pending_profile = None;
+                Task::none()
+            }
+            // Escape and a click outside are not ways out of unsaved edits: only the corner cross
+            // is.
+            WorkspacesMessage::SettingsDismiss => self.dismiss_settings(),
+
             WorkspacesMessage::DiagnosticsFieldEdited(name, idx, action) => {
                 if let Some(task) = super::common::focus_navigation_task(&action) {
                     return task;
                 }
-                if let Some(buffers) = self.diagnostics_edit_buffers.get_mut(&name) {
-                    if idx < crate::DiagnosticsCommands::COMMAND_COUNT {
-                        buffers[idx].apply_action(action);
-                    }
+                if let Some(settings) = self.settings.as_mut()
+                    && settings.workspace == name
+                    && idx < crate::DiagnosticsCommands::COMMAND_COUNT
+                {
+                    settings.diagnostics.buffers[idx].apply_action(action);
                 }
                 Task::none()
             }
             WorkspacesMessage::SaveDiagnostics(name) => {
-                self.diagnostics_busy = true;
-                self.diagnostics_error = None;
-
-                let buffers: [String; crate::DiagnosticsCommands::COMMAND_COUNT] = match self
-                    .diagnostics_edit_buffers
-                    .get(&name)
-                {
-                    Some(buffers) => std::array::from_fn(|i| buffers[i].text()),
-                    None => [const { String::new() }; crate::DiagnosticsCommands::COMMAND_COUNT],
+                let Some(settings) = self.settings.as_mut() else {
+                    return Task::none();
                 };
-
-                let cmds = crate::DiagnosticsCommands::from_buffers(&buffers);
-
-                let name_clone = name.clone();
+                if settings.workspace != name {
+                    return Task::none();
+                }
+                settings.diagnostics.busy = true;
+                settings.diagnostics.error = None;
+                let commands =
+                    crate::DiagnosticsCommands::from_buffers(&settings.diagnostics.texts());
+                let name_for_task = name.clone();
                 Task::perform(
                     async move {
                         crate::workspace::store()
-                            .set_diagnostics(&name_clone, &cmds)
+                            .set_diagnostics(&name_for_task, &commands)
                             .await
                             .map_err(|e| e.to_string())
                     },
@@ -565,19 +613,47 @@ impl WorkspacesState {
                 )
             }
             WorkspacesMessage::DiagnosticsSaved(name, Ok(())) => {
-                self.diagnostics_busy = false;
-                self.diagnostics_edit_buffers.remove(&name);
-                self.diagnostics_modal = None;
+                // Saving one half never closes the dialog: the other half's draft is still the
+                // owner's.
+                if let Some(settings) = self.settings.as_mut()
+                    && settings.workspace == name
+                {
+                    settings.diagnostics.busy = false;
+                    settings.diagnostics.error = None;
+                    settings.diagnostics.rebaseline();
+                }
                 Task::none()
             }
-            WorkspacesMessage::DiagnosticsSaved(_name, Err(e)) => {
-                self.diagnostics_busy = false;
-                self.diagnostics_error = Some(e.clone());
+            WorkspacesMessage::DiagnosticsSaved(name, Err(e)) => {
+                if let Some(settings) = self.settings.as_mut()
+                    && settings.workspace == name
+                {
+                    settings.diagnostics.busy = false;
+                    settings.diagnostics.error = Some(e.clone());
+                }
                 Task::done(WorkspacesMessage::Toast(super::ToastMessage::Error(e)))
             }
             WorkspacesMessage::RediscoverDiagnostics(name) => {
-                self.diagnostics_busy = true;
-                self.diagnostics_error = None;
+                let Some(settings) = self.settings.as_mut() else {
+                    return Task::none();
+                };
+                if settings.workspace != name {
+                    return Task::none();
+                }
+                // The dialog closes when the re-discover lands, so a dirty profile half would go
+                // with it: refuse instead. The diagnostics half is what the command replaces.
+                if settings
+                    .profile
+                    .as_ref()
+                    .is_some_and(ProfileEditor::is_dirty)
+                {
+                    return Task::done(WorkspacesMessage::Toast(super::ToastMessage::Warning(
+                        "Save or discard the profile before re-discovering the commands"
+                            .to_string(),
+                    )));
+                }
+                settings.diagnostics.busy = true;
+                settings.diagnostics.error = None;
                 let name_for_task = name.clone();
                 Task::perform(
                     async move {
@@ -590,125 +666,28 @@ impl WorkspacesState {
                 )
             }
             WorkspacesMessage::RediscoverDiagnosticsResult(name, Ok(())) => {
-                self.diagnostics_busy = false;
-                self.diagnostics_modal = None;
-                self.diagnostics_edit_buffers.remove(&name);
+                // The store cleared the commands and detection lands in the background: closing
+                // the dialog keeps no draft of ours alive to write over what the detector stores.
+                if self.settings.as_ref().is_some_and(|s| s.workspace == name) {
+                    self.settings = None;
+                    self.pending_profile = None;
+                }
                 Task::none()
             }
-            WorkspacesMessage::RediscoverDiagnosticsResult(_name, Err(e)) => {
-                self.diagnostics_busy = false;
-                self.diagnostics_error = Some(e.clone());
+            WorkspacesMessage::RediscoverDiagnosticsResult(name, Err(e)) => {
+                if let Some(settings) = self.settings.as_mut()
+                    && settings.workspace == name
+                {
+                    settings.diagnostics.busy = false;
+                    settings.diagnostics.error = Some(e.clone());
+                }
                 Task::done(WorkspacesMessage::Toast(super::ToastMessage::Error(e)))
             }
 
-            WorkspacesMessage::OpenRules(workspace) => {
-                let saved = self
-                    .workspaces
-                    .iter()
-                    .find(|w| w.name == workspace)
-                    .map_or_else(String::new, |w| w.notes.clone());
-                self.rules_editor = Some(RulesEditor::new(workspace, saved));
-                iced::widget::operation::focus(iced::widget::Id::from(RULES_EDITOR_ID))
-            }
-            WorkspacesMessage::RulesEdited(action) => {
-                let Some(rules) = self.rules_editor.as_mut() else {
-                    return Task::none();
-                };
-                super::common::apply_editor_action(&mut rules.buffer, &mut rules.undo, action);
-                // The store cuts at the cap; the buffer must not grow past it, or the counter would
-                // promise what a save throws away.
-                let current = rules.buffer.text();
-                let truncated = truncate_workspace_notes(&current);
-                if truncated.len() < current.len() {
-                    rules.buffer.set_text(&truncated);
-                    rules.buffer.move_to_end();
-                }
-                Task::none()
-            }
-            WorkspacesMessage::SaveRules => {
-                let Some(rules) = self.rules_editor.as_mut() else {
-                    return Task::none();
-                };
-                rules.error = None;
-                let name = rules.workspace.clone();
-                let text = rules.buffer.text();
-                let name_clone = name.clone();
-                Task::perform(
-                    async move {
-                        crate::workspace::store()
-                            .set_notes(&name_clone, &text)
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
-                    move |result| WorkspacesMessage::RulesSaved(name, result),
-                )
-            }
-            WorkspacesMessage::RulesSaved(workspace, Ok(())) => {
-                if self
-                    .rules_editor
-                    .as_ref()
-                    .is_some_and(|rules| rules.workspace == workspace)
-                {
-                    self.rules_editor = None;
-                }
-                Task::none()
-            }
-            WorkspacesMessage::RulesSaved(workspace, Err(e)) => {
-                if let Some(rules) = self.rules_editor.as_mut()
-                    && rules.workspace == workspace
-                {
-                    rules.error = Some(e);
-                }
-                Task::none()
-            }
-            WorkspacesMessage::RulesDiscard => {
-                self.rules_editor = None;
-                Task::none()
-            }
-            // Escape and a click outside are not ways out of unsaved text: only Save and the corner
-            // cross are.
-            WorkspacesMessage::RulesDismiss => self.dismiss_rules(),
-            WorkspacesMessage::OpenProfile(workspace) => {
-                self.pending_profile = Some(workspace.clone());
-                let asked = workspace.clone();
-                Task::perform(
-                    async move { read_profile(&workspace).await },
-                    move |result| WorkspacesMessage::ProfileOpened(asked.clone(), result),
-                )
-            }
-            WorkspacesMessage::ProfileOpened(workspace, Ok(read)) => {
-                // An answer for a popup the owner has since closed, or for a row opened after this
-                // read started, is dropped rather than opening the wrong workspace's stages.
-                if self.pending_profile.as_deref() != Some(workspace.as_str()) {
-                    return Task::none();
-                }
-                self.pending_profile = None;
-                self.profile_editor = Some(ProfileEditor::new(workspace, read));
-                Task::none()
-            }
-            WorkspacesMessage::ProfileOpened(workspace, Err(e)) => {
-                // The same guard as the success arm: a failure for a popup the owner has closed,
-                // or for a row superseded by a later click, belongs to nobody — and must not
-                // consume the pending marker that later click owns.
-                if self.pending_profile.as_deref() != Some(workspace.as_str()) {
-                    return Task::none();
-                }
-                self.pending_profile = None;
-                // A refresh that fails leaves an open popup with its state — the save already
-                // landed — and reports the failure in it. With no popup open there is nothing to
-                // edit, so the section's banner carries it.
-                if let Some(editor) = self.profile_editor.as_mut() {
-                    editor.busy = false;
-                    editor.error = Some(e);
-                } else {
-                    self.load_state.fail(e);
-                }
-                Task::none()
-            }
             WorkspacesMessage::ProfileRolePicked(slot, role) => {
                 // A save in flight is about to rebuild these controls from what was stored, so a
-                // change made now would be dropped by the reopen: refuse it instead of losing it.
-                if let Some(editor) = self.profile_editor.as_mut()
+                // change made now would be dropped by the re-read: refuse it instead of losing it.
+                if let Some(editor) = self.settings.as_mut().and_then(|s| s.profile.as_mut())
                     && !editor.busy
                     && let Some(entry) = editor.slots.iter_mut().find(|entry| entry.slot == slot)
                 {
@@ -717,7 +696,7 @@ impl WorkspacesState {
                 Task::none()
             }
             WorkspacesMessage::ProfileCriteriaEdited(slot, action) => {
-                let Some(editor) = self.profile_editor.as_mut() else {
+                let Some(editor) = self.settings.as_mut().and_then(|s| s.profile.as_mut()) else {
                     return Task::none();
                 };
                 if editor.busy {
@@ -731,8 +710,8 @@ impl WorkspacesState {
                 else {
                     return Task::none();
                 };
-                // Never cut at the cap: the write refuses an over-long text and the popup shows the
-                // refusal, so the owner sees what a save would do instead of losing the tail.
+                // Never cut at the cap: the write refuses an over-long text and the dialog shows
+                // the refusal, so the owner sees what a save would do instead of losing the tail.
                 super::common::apply_editor_action(
                     &mut criteria.buffer,
                     &mut criteria.undo,
@@ -741,20 +720,30 @@ impl WorkspacesState {
                 Task::none()
             }
             WorkspacesMessage::SaveProfile => {
-                let Some(editor) = self.profile_editor.as_mut() else {
+                let Some(settings) = self.settings.as_mut() else {
+                    return Task::none();
+                };
+                let Some(editor) = settings.profile.as_mut() else {
                     return Task::none();
                 };
                 editor.error = None;
-                // The controls stay locked until the reopened popup lands, so an edit typed during
-                // the write or the re-read is refused instead of discarded by the editor that
-                // replaces this one.
+                // The controls stay locked until the re-read lands, so an edit typed during the
+                // write or the read is refused instead of discarded by the editor that replaces
+                // this one.
                 editor.busy = true;
                 let name = editor.workspace.clone();
                 let edits = editor.edits();
                 if edits.is_empty() {
                     // Nothing changed: re-read rather than write, which would only bump the row's
-                    // timestamp.
-                    return Task::done(WorkspacesMessage::OpenProfile(name));
+                    // timestamp. Only the profile half is replaced; the diagnostics draft stays.
+                    settings.profile = None;
+                    settings.profile_error = None;
+                    self.pending_profile = Some(name.clone());
+                    let asked = name.clone();
+                    return Task::perform(
+                        async move { read_profile(&name).await },
+                        move |result| WorkspacesMessage::SettingsProfileOpened(asked, result),
+                    );
                 }
                 let reopen = name.clone();
                 Task::perform(save_profile(name, edits), move |result| {
@@ -765,7 +754,7 @@ impl WorkspacesState {
                 self.finish_profile(workspace, result)
             }
             WorkspacesMessage::ResetProfile => {
-                let Some(editor) = self.profile_editor.as_mut() else {
+                let Some(editor) = self.settings.as_mut().and_then(|s| s.profile.as_mut()) else {
                     return Task::none();
                 };
                 editor.error = None;
@@ -782,28 +771,11 @@ impl WorkspacesState {
                 )
             }
 
-            WorkspacesMessage::ProfileDiscard => {
-                self.profile_editor = None;
-                self.pending_profile = None;
-                Task::none()
-            }
-            // Escape and a click outside are not ways out of unsaved settings: only Save, Discard
-            // and the corner cross are.
-            WorkspacesMessage::ProfileDismiss => self.dismiss_profile(),
-
             // One dismissal closes one surface — the topmost that is open — and leaves the others
-            // alone. Unsaved rules and unsaved profile settings survive it.
+            // alone. Unsaved settings survive it.
             WorkspacesMessage::Escape => {
-                if self.profile_editor.is_some() {
-                    self.dismiss_profile()
-                } else if self.rules_editor.is_some() {
-                    self.dismiss_rules()
-                } else if self.diagnostics_modal.is_some() {
-                    self.diagnostics_modal = None;
-                    self.diagnostics_edit_buffers.clear();
-                    self.diagnostics_busy = false;
-                    self.diagnostics_error = None;
-                    Task::none()
+                if self.settings.is_some() {
+                    self.dismiss_settings()
                 } else {
                     self.delete_target = None;
                     Task::none()
@@ -813,66 +785,72 @@ impl WorkspacesState {
         }
     }
 
-    /// Close the rules popup unless it holds unsaved text — the one place that decides what
-    /// "unsaved" means for a dismissal. A refused dismissal puts the focus back in the editor: a
-    /// click outside has just taken it away.
-    fn dismiss_rules(&mut self) -> Task<WorkspacesMessage> {
-        let Some(rules) = self.rules_editor.as_ref() else {
+    /// Close the dialog unless either half holds something unsaved — the one place that decides
+    /// what "unsaved" means for a dismissal. A refused dismissal puts the caret back in the first
+    /// editor of a dirty half: a click outside has just taken it away.
+    fn dismiss_settings(&mut self) -> Task<WorkspacesMessage> {
+        let Some(settings) = self.settings.as_ref() else {
             return Task::none();
         };
-        if rules.is_dirty() {
-            iced::widget::operation::focus(iced::widget::Id::from(RULES_EDITOR_ID))
-        } else {
-            self.rules_editor = None;
-            Task::none()
+        if !settings.is_dirty() {
+            self.settings = None;
+            self.pending_profile = None;
+            return Task::none();
         }
+        let profile_dirty = settings
+            .profile
+            .as_ref()
+            .is_some_and(ProfileEditor::is_dirty);
+        let id = if profile_dirty {
+            settings
+                .profile
+                .as_ref()
+                .and_then(ProfileEditor::first_criteria_id)
+        } else {
+            Some(format!("diagnostics:{}:0", settings.workspace))
+        };
+        id.map_or_else(Task::none, |id| {
+            iced::widget::operation::focus(iced::widget::Id::from(id))
+        })
     }
 
-    /// Close the profile popup unless it holds something unsaved. A save and a reset both land
-    /// here: on success the popup stays locked and re-reads, so it shows what was actually stored
-    /// and a change typed meanwhile cannot be lost by the editor that replaces it.
+    /// A save and a reset both land here: on success the profile half re-reads, so it shows what
+    /// was actually stored; the diagnostics draft is left alone.
     fn finish_profile(
         &mut self,
         workspace: String,
         result: Result<(), String>,
     ) -> Task<WorkspacesMessage> {
-        let Some(editor) = self.profile_editor.as_mut() else {
-            // The popup closed while the write was out — the corner cross always closes — so the
-            // refusal has no popup to land in and is reported in the section instead of being lost.
+        let Some(settings) = self.settings.as_mut() else {
+            // The dialog closed while the write was out — the corner cross always closes — so the
+            // refusal has no view to land in and is reported in the section instead of being lost.
             if let Err(e) = result {
                 self.load_state.fail(e);
             }
             return Task::none();
         };
-        if editor.workspace != workspace {
+        if settings.workspace != workspace {
             return Task::none();
         }
         match result {
-            Ok(()) => Task::done(WorkspacesMessage::OpenProfile(workspace)),
+            Ok(()) => {
+                settings.profile = None;
+                settings.profile_error = None;
+                self.pending_profile = Some(workspace.clone());
+                let asked = workspace.clone();
+                Task::perform(
+                    async move { read_profile(&workspace).await },
+                    move |result| WorkspacesMessage::SettingsProfileOpened(asked, result),
+                )
+            }
             Err(e) => {
-                // A refusal changes nothing: the popup stays open with the owner's values in place.
-                editor.busy = false;
-                editor.error = Some(e);
+                // A refusal changes nothing: the half stays open with the owner's values in place.
+                if let Some(editor) = settings.profile.as_mut() {
+                    editor.busy = false;
+                    editor.error = Some(e);
+                }
                 Task::none()
             }
-        }
-    }
-
-    /// Close the profile popup unless it holds something unsaved — the one place that decides what
-    /// "unsaved" means for a dismissal. A refused dismissal puts the caret back in the first
-    /// criteria editor: a click outside has just taken it away.
-    fn dismiss_profile(&mut self) -> Task<WorkspacesMessage> {
-        let Some(editor) = self.profile_editor.as_ref() else {
-            return Task::none();
-        };
-        if editor.is_dirty() {
-            editor.first_criteria_id().map_or_else(Task::none, |id| {
-                iced::widget::operation::focus(iced::widget::Id::from(id))
-            })
-        } else {
-            self.profile_editor = None;
-            self.pending_profile = None;
-            Task::none()
         }
     }
 }
@@ -891,39 +869,8 @@ mod tests {
         state
     }
 
-    #[test]
-    fn unsaved_rules_survive_escape_and_only_discard_drops_them() {
-        let mut state = state_with_diagnostics(None);
-        state.workspaces[0].notes = "stored rules".to_string();
-
-        let _ = state.update(WorkspacesMessage::OpenRules("ws".to_string()));
-        let _ = state.update(WorkspacesMessage::RulesEdited(EditorAction::Insert('!')));
-
-        let _ = state.update(WorkspacesMessage::Escape);
-        assert!(
-            state.rules_editor.is_some(),
-            "escape must not throw unsaved rules away"
-        );
-        let _ = state.update(WorkspacesMessage::RulesDismiss);
-        assert!(
-            state.rules_editor.is_some(),
-            "a click outside must not throw unsaved rules away"
-        );
-
-        let _ = state.update(WorkspacesMessage::RulesDiscard);
-        assert!(state.rules_editor.is_none(), "discard is the way out");
-
-        // A popup the user has not touched closes on the same dismissals.
-        let _ = state.update(WorkspacesMessage::OpenRules("ws".to_string()));
-        let _ = state.update(WorkspacesMessage::Escape);
-        assert!(
-            state.rules_editor.is_none(),
-            "a clean popup closes on escape"
-        );
-    }
-
-    /// A profile popup's contents, as the loader would hand them over: three stages on their
-    /// shipped roles, and one custom role to pick.
+    /// A profile half's contents, as the loader would hand them over: three stages on their shipped
+    /// roles, and one custom role to pick.
     fn profile_read() -> ProfileLoaded {
         let profile = Profile::default();
         ProfileLoaded {
@@ -943,75 +890,187 @@ mod tests {
         }
     }
 
-    fn opened_profile(state: &mut WorkspacesState) {
-        state.pending_profile = Some("ws".to_string());
-        let _ = state.update(WorkspacesMessage::ProfileOpened(
+    /// Open the combined dialog for "ws" and land its profile read.
+    fn opened_settings(state: &mut WorkspacesState) {
+        let _ = state.update(WorkspacesMessage::OpenSettings("ws".to_string()));
+        let _ = state.update(WorkspacesMessage::SettingsProfileOpened(
             "ws".to_string(),
             Ok(profile_read()),
         ));
     }
 
     #[test]
-    fn unsaved_profile_settings_survive_escape_and_only_discard_drops_them() {
+    fn unsaved_settings_in_either_half_survive_escape_and_only_discard_drops_them() {
         let mut state = state_with_diagnostics(None);
-        opened_profile(&mut state);
+        opened_settings(&mut state);
+
+        // The diagnostics half.
+        let _ = state.update(WorkspacesMessage::DiagnosticsFieldEdited(
+            "ws".to_string(),
+            0,
+            EditorAction::Insert('!'),
+        ));
+        let _ = state.update(WorkspacesMessage::Escape);
+        assert!(
+            state.settings.is_some(),
+            "escape must not throw an unsaved command away"
+        );
+        let _ = state.update(WorkspacesMessage::SettingsDismiss);
+        assert!(
+            state.settings.is_some(),
+            "a click outside must not throw an unsaved command away"
+        );
+        let _ = state.update(WorkspacesMessage::SettingsDiscard);
+        assert!(state.settings.is_none(), "discard is the way out");
+
+        // The profile half.
+        opened_settings(&mut state);
         let _ = state.update(WorkspacesMessage::ProfileCriteriaEdited(
             Slot::Reviewer,
             EditorAction::Insert('!'),
         ));
-
         let _ = state.update(WorkspacesMessage::Escape);
         assert!(
-            state.profile_editor.is_some(),
+            state.settings.is_some(),
             "escape must not throw an unsaved criteria text away"
         );
-        let _ = state.update(WorkspacesMessage::ProfileDismiss);
+        let _ = state.update(WorkspacesMessage::SettingsDismiss);
         assert!(
-            state.profile_editor.is_some(),
+            state.settings.is_some(),
             "a click outside must not throw an unsaved criteria text away"
         );
-        let _ = state.update(WorkspacesMessage::ProfileDiscard);
-        assert!(state.profile_editor.is_none(), "discard is the way out");
+        let _ = state.update(WorkspacesMessage::SettingsDiscard);
+        assert!(state.settings.is_none(), "discard is the way out");
 
         // A changed pick is unsaved too, even with every criteria field untouched.
-        opened_profile(&mut state);
+        opened_settings(&mut state);
         let _ = state.update(WorkspacesMessage::ProfileRolePicked(
             Slot::Tester,
             "helper".to_string(),
         ));
         let _ = state.update(WorkspacesMessage::Escape);
         assert!(
-            state.profile_editor.is_some(),
+            state.settings.is_some(),
             "escape must not throw a changed pick away"
         );
+        let _ = state.update(WorkspacesMessage::SettingsDiscard);
 
-        // A popup the user has not touched closes on the same dismissals.
-        opened_profile(&mut state);
+        // A dialog the user has not touched closes on the same dismissals.
+        opened_settings(&mut state);
         let _ = state.update(WorkspacesMessage::Escape);
+        assert!(state.settings.is_none(), "a clean dialog closes on escape");
+        opened_settings(&mut state);
+        let _ = state.update(WorkspacesMessage::SettingsDismiss);
         assert!(
-            state.profile_editor.is_none(),
-            "a clean popup closes on escape"
+            state.settings.is_none(),
+            "a clean dialog closes on an outside click"
         );
-        opened_profile(&mut state);
-        let _ = state.update(WorkspacesMessage::ProfileDismiss);
+    }
+
+    /// Saving one half never closes the dialog: the other half's draft is still the owner's.
+    #[test]
+    fn a_successful_diagnostics_save_keeps_the_dialog_open_and_clears_the_dirty_flag() {
+        let mut state = state_with_diagnostics(None);
+        opened_settings(&mut state);
+        let _ = state.update(WorkspacesMessage::DiagnosticsFieldEdited(
+            "ws".to_string(),
+            0,
+            EditorAction::Insert('!'),
+        ));
         assert!(
-            state.profile_editor.is_none(),
-            "a clean popup closes on an outside click"
+            state.settings.as_ref().expect("open").is_dirty(),
+            "the edit is unsaved"
+        );
+
+        let _ = state.update(WorkspacesMessage::SaveDiagnostics("ws".to_string()));
+        let _ = state.update(WorkspacesMessage::DiagnosticsSaved(
+            "ws".to_string(),
+            Ok(()),
+        ));
+
+        let settings = state
+            .settings
+            .as_ref()
+            .expect("saving one half must not close the dialog");
+        assert!(
+            !settings.is_dirty(),
+            "the saved draft becomes the new baseline"
+        );
+        assert!(!settings.diagnostics.busy, "the save has landed");
+    }
+
+    /// A re-discover replaces the commands in the background, so the dialog closes rather than
+    /// keeping a draft that could write over what the detector stores — unless the profile half
+    /// is unsaved, which would go with it.
+    #[test]
+    fn a_re_discover_closes_the_dialog_unless_the_profile_half_is_unsaved() {
+        let mut state = state_with_diagnostics(None);
+        opened_settings(&mut state);
+        let _ = state.update(WorkspacesMessage::ProfileRolePicked(
+            Slot::Tester,
+            "helper".to_string(),
+        ));
+        let _ = state.update(WorkspacesMessage::RediscoverDiagnostics("ws".to_string()));
+        assert!(
+            state.settings.is_some(),
+            "a dirty profile is not thrown away with the dialog"
+        );
+        let _ = state.update(WorkspacesMessage::SettingsDiscard);
+
+        opened_settings(&mut state);
+        let _ = state.update(WorkspacesMessage::RediscoverDiagnostics("ws".to_string()));
+        let _ = state.update(WorkspacesMessage::RediscoverDiagnosticsResult(
+            "ws".to_string(),
+            Ok(()),
+        ));
+        assert!(
+            state.settings.is_none(),
+            "the detector's own write must not meet a draft of ours"
+        );
+    }
+
+    /// A failed profile read is the half's own error: the diagnostics half is local, so the dialog
+    /// stays open and takes its edits.
+    #[test]
+    fn a_failed_profile_read_keeps_the_dialog_open_with_the_diagnostics_usable() {
+        let mut state = state_with_diagnostics(None);
+        let _ = state.update(WorkspacesMessage::OpenSettings("ws".to_string()));
+        let _ = state.update(WorkspacesMessage::SettingsProfileOpened(
+            "ws".to_string(),
+            Err("the store is busy".to_string()),
+        ));
+
+        let settings = state
+            .settings
+            .as_ref()
+            .expect("the diagnostics half is local, so the dialog opens");
+        assert!(settings.profile.is_none(), "the failed half has no editor");
+        assert_eq!(settings.profile_error.as_deref(), Some("the store is busy"));
+
+        let _ = state.update(WorkspacesMessage::DiagnosticsFieldEdited(
+            "ws".to_string(),
+            0,
+            EditorAction::Insert('!'),
+        ));
+        assert!(
+            state.settings.as_ref().expect("open").is_dirty(),
+            "the diagnostics half still takes edits"
         );
     }
 
     #[test]
     fn a_profile_save_carries_only_what_the_owner_changed() {
         let mut state = state_with_diagnostics(None);
-        opened_profile(&mut state);
+        opened_settings(&mut state);
         let edits = state
-            .profile_editor
+            .settings
             .as_ref()
+            .and_then(|settings| settings.profile.as_ref())
             .map(ProfileEditor::edits)
             .unwrap_or_default();
         assert!(
             edits.is_empty(),
-            "an untouched popup must produce no edit at all"
+            "an untouched half must produce no edit at all"
         );
 
         let _ = state.update(WorkspacesMessage::ProfileRolePicked(
@@ -1019,8 +1078,9 @@ mod tests {
             "helper".to_string(),
         ));
         let edits = state
-            .profile_editor
+            .settings
             .as_ref()
+            .and_then(|settings| settings.profile.as_ref())
             .map(ProfileEditor::edits)
             .unwrap_or_default();
         assert_eq!(edits.len(), 1, "only the changed pick is an edit");
@@ -1034,14 +1094,15 @@ mod tests {
 
         // A criteria buffer that differs from its seed is an edit; the untouched one beside it is
         // not.
-        opened_profile(&mut state);
+        opened_settings(&mut state);
         let _ = state.update(WorkspacesMessage::ProfileCriteriaEdited(
             Slot::Tester,
             EditorAction::Insert('!'),
         ));
         let edits = state
-            .profile_editor
+            .settings
             .as_ref()
+            .and_then(|settings| settings.profile.as_ref())
             .map(ProfileEditor::edits)
             .unwrap_or_default();
         assert_eq!(edits.len(), 1, "only the touched criteria field is an edit");
@@ -1054,8 +1115,8 @@ mod tests {
     #[test]
     fn an_unreadable_profile_opens_with_its_error_and_only_the_reset() {
         let mut state = state_with_diagnostics(None);
-        state.pending_profile = Some("ws".to_string());
-        let _ = state.update(WorkspacesMessage::ProfileOpened(
+        let _ = state.update(WorkspacesMessage::OpenSettings("ws".to_string()));
+        let _ = state.update(WorkspacesMessage::SettingsProfileOpened(
             "ws".to_string(),
             Ok(ProfileLoaded {
                 unconfirmed: false,
@@ -1066,13 +1127,14 @@ mod tests {
             }),
         ));
         let editor = state
-            .profile_editor
+            .settings
             .as_ref()
-            .expect("the popup still opens: the owner needs the reset");
+            .and_then(|settings| settings.profile.as_ref())
+            .expect("the profile half still opens: the owner needs the reset");
         assert_eq!(
             editor.unreadable.as_deref(),
             Some("expected value at line 1"),
-            "the popup says why the profile cannot be read"
+            "the half says why the profile cannot be read"
         );
         assert!(
             editor.slots.is_empty(),
@@ -1152,12 +1214,17 @@ mod tests {
     }
 
     /// A save in flight is about to rebuild the controls from what was stored, so an edit made
-    /// meanwhile is refused rather than silently dropped by the reopen.
+    /// meanwhile is refused rather than silently dropped by the re-read.
     #[test]
     fn a_change_made_while_a_save_is_in_flight_is_refused() {
         let mut state = state_with_diagnostics(None);
-        opened_profile(&mut state);
-        state.profile_editor.as_mut().expect("open").busy = true;
+        opened_settings(&mut state);
+        state
+            .settings
+            .as_mut()
+            .and_then(|settings| settings.profile.as_mut())
+            .expect("open")
+            .busy = true;
 
         let _ = state.update(WorkspacesMessage::ProfileRolePicked(
             Slot::Tester,
@@ -1169,46 +1236,69 @@ mod tests {
         ));
         assert!(
             state
-                .profile_editor
+                .settings
                 .as_ref()
+                .and_then(|settings| settings.profile.as_ref())
                 .expect("still open")
                 .edits()
                 .is_empty(),
-            "an edit that the reopen would discard must not enter the popup"
+            "an edit that the re-read would discard must not enter the half"
         );
     }
 
-    /// The lock a save takes lasts until the reopened popup lands, not just until the write
-    /// returns: the re-read replaces the editor too, so an edit typed while it is out would be
-    /// lost the same way.
+    /// The lock a save takes lasts until the re-read lands, not just until the write returns: the
+    /// re-read replaces the editor too, so an edit typed while it is out would be lost the same way.
     #[test]
-    fn the_popup_stays_locked_until_the_reopened_profile_lands() {
+    fn the_dialog_stays_locked_until_the_reopened_profile_lands() {
         let mut state = state_with_diagnostics(None);
-        opened_profile(&mut state);
+        opened_settings(&mut state);
+        // A diagnostics draft the owner typed: the profile re-read must not drop it.
+        let _ = state.update(WorkspacesMessage::DiagnosticsFieldEdited(
+            "ws".to_string(),
+            0,
+            EditorAction::Insert('!'),
+        ));
         let _ = state.update(WorkspacesMessage::ProfileCriteriaEdited(
             Slot::Tester,
             EditorAction::Insert('!'),
         ));
         let _ = state.update(WorkspacesMessage::SaveProfile);
         assert!(
-            state.profile_editor.as_ref().expect("open").busy,
-            "the save and its re-read are still out"
+            state
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.profile.as_ref())
+                .expect("open")
+                .busy,
+            "the save is still out"
         );
 
         // The write landed; the re-read it started is still out.
         let _ = state.update(WorkspacesMessage::ProfileWritten("ws".to_string(), Ok(())));
         assert!(
-            state.profile_editor.as_ref().expect("open").busy,
-            "the re-read has not landed yet"
+            state.settings.as_ref().expect("open").profile.is_none(),
+            "the profile half is being re-read"
+        );
+        assert!(
+            state
+                .settings
+                .as_ref()
+                .expect("open")
+                .diagnostics
+                .is_dirty(),
+            "the re-read must not drop the diagnostics draft"
         );
 
-        state.pending_profile = Some("ws".to_string());
-        let _ = state.update(WorkspacesMessage::ProfileOpened(
+        let _ = state.update(WorkspacesMessage::SettingsProfileOpened(
             "ws".to_string(),
             Ok(profile_read()),
         ));
-        let editor = state.profile_editor.as_ref().expect("reopened");
-        assert!(!editor.busy, "the reopened popup takes edits again");
+        let editor = state
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.profile.as_ref())
+            .expect("reopened");
+        assert!(!editor.busy, "the reopened half takes edits again");
         assert!(
             editor.edits().is_empty(),
             "it shows what was stored, not the discarded draft"
@@ -1218,10 +1308,10 @@ mod tests {
     /// The corner cross always closes, so a refusal for a save that was out when it did lands in
     /// the section instead of being dropped.
     #[test]
-    fn a_refusal_for_a_popup_that_closed_lands_in_the_section() {
+    fn a_refusal_for_a_dialog_that_closed_lands_in_the_section() {
         let mut state = state_with_diagnostics(None);
-        opened_profile(&mut state);
-        let _ = state.update(WorkspacesMessage::ProfileDiscard);
+        opened_settings(&mut state);
+        let _ = state.update(WorkspacesMessage::SettingsDiscard);
         let _ = state.update(WorkspacesMessage::ProfileWritten(
             "ws".to_string(),
             Err("the store is busy".to_string()),
@@ -1233,7 +1323,7 @@ mod tests {
         );
     }
 
-    /// A save applies the popup's deltas to the document as it is now: a change made meanwhile
+    /// A save applies the half's deltas to the document as it is now: a change made meanwhile
     /// through the assistant or the command line survives, and so does an entry this build cannot
     /// represent.
     #[tokio::test]
@@ -1242,14 +1332,14 @@ mod tests {
         crate::util::test::init_test_stores().await;
         crate::util::test::create_test_workspace("/tmp/ws_profile_merge", "ws_profile_merge").await;
         let store = crate::workspace::store();
-        // The assistant staffs the reviewer while the popup is open.
+        // The assistant staffs the reviewer while the dialog is open.
         store
             .set_profile(
                 "ws_profile_merge",
                 Some(r#"{"roles":{"reviewer":"meanwhile"},"future":{"k":1}}"#),
             )
             .await
-            .expect("change the profile behind the popup");
+            .expect("change the profile behind the dialog");
 
         save_profile(
             "ws_profile_merge".to_string(),
@@ -1269,7 +1359,7 @@ mod tests {
             .expect("the profile is not the default");
         assert!(
             stored.contains(r#""reviewer":"meanwhile""#),
-            "the popup must not put its own stale staffing back: {stored}"
+            "the dialog must not put its own stale staffing back: {stored}"
         );
         assert!(
             stored.contains(r#""future":{"k":1}"#),
@@ -1281,67 +1371,74 @@ mod tests {
         );
     }
 
-    /// A read that lands after the owner moved on is dropped: a popup the owner closed does not
+    /// A read that lands after the owner moved on is dropped: a dialog the owner closed does not
     /// reopen, and a row opened after the read started does not show the first one's stages.
     #[test]
     fn a_profile_read_that_lands_after_the_owner_moved_on_is_dropped() {
         let mut state = state_with_diagnostics(None);
 
         // Discarded while the read was in flight.
-        state.pending_profile = Some("ws".to_string());
-        let _ = state.update(WorkspacesMessage::ProfileDiscard);
-        let _ = state.update(WorkspacesMessage::ProfileOpened(
+        let _ = state.update(WorkspacesMessage::OpenSettings("ws".to_string()));
+        let _ = state.update(WorkspacesMessage::SettingsDiscard);
+        let _ = state.update(WorkspacesMessage::SettingsProfileOpened(
             "ws".to_string(),
             Ok(profile_read()),
         ));
         assert!(
-            state.profile_editor.is_none(),
-            "a popup the owner closed must not reopen"
+            state.settings.is_none(),
+            "a dialog the owner closed must not reopen"
         );
 
         // Another row opened while this read was in flight.
-        state.pending_profile = Some("other".to_string());
-        let _ = state.update(WorkspacesMessage::ProfileOpened(
+        state.workspaces.push(Workspace {
+            name: "other".to_string(),
+            ..Workspace::default()
+        });
+        let _ = state.update(WorkspacesMessage::OpenSettings("other".to_string()));
+        let _ = state.update(WorkspacesMessage::SettingsProfileOpened(
             "ws".to_string(),
             Ok(profile_read()),
         ));
         assert!(
-            state.profile_editor.is_none(),
-            "the stale answer must not open the wrong workspace"
+            state.settings.as_ref().expect("open").profile.is_none(),
+            "the stale answer must not fill the wrong workspace's half"
         );
 
         // A failure for the superseded row must not consume the marker the newer row owns — the
         // read that is still wanted has to open.
-        state.pending_profile = Some("other".to_string());
-        let _ = state.update(WorkspacesMessage::ProfileOpened(
+        let _ = state.update(WorkspacesMessage::SettingsProfileOpened(
             "ws".to_string(),
             Err("the store is busy".to_string()),
         ));
         assert_eq!(
             state.pending_profile.as_deref(),
             Some("other"),
-            "the newer read still owns the popup"
+            "the newer read still owns the dialog"
         );
         assert!(
-            state.profile_editor.is_none(),
-            "a stale failure must not open anything"
+            state
+                .settings
+                .as_ref()
+                .expect("open")
+                .profile_error
+                .is_none(),
+            "a stale failure must not land in the open dialog"
         );
-        let _ = state.update(WorkspacesMessage::ProfileOpened(
+        let _ = state.update(WorkspacesMessage::SettingsProfileOpened(
             "other".to_string(),
             Ok(profile_read()),
         ));
         assert!(
-            state.profile_editor.is_some(),
+            state.settings.as_ref().expect("open").profile.is_some(),
             "the read the owner is waiting for still opens"
         );
 
         // The answer for the row actually asked for opens.
-        state.profile_editor = None;
-        state.pending_profile = Some("ws".to_string());
-        let _ = state.update(WorkspacesMessage::ProfileOpened(
+        let _ = state.update(WorkspacesMessage::OpenSettings("ws".to_string()));
+        let _ = state.update(WorkspacesMessage::SettingsProfileOpened(
             "ws".to_string(),
             Ok(profile_read()),
         ));
-        assert!(state.profile_editor.is_some());
+        assert!(state.settings.as_ref().expect("open").profile.is_some());
     }
 }

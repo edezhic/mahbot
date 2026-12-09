@@ -111,6 +111,13 @@ fn append_file_section(out: &mut String, name: &str, content: &str, limit: usize
 /// context for another role or another account.
 pub(crate) const MEMORY_FILE: &str = "MEMORY.md";
 
+/// The project's own words: what it says about itself, then its agent instructions.
+const README_FILE: &str = "README.md";
+/// The agent-instruction file, read in preference to [`CLAUDE_FILE`].
+const AGENTS_FILE: &str = "AGENTS.md";
+/// The agent-instruction file read only when `AGENTS.md` is absent altogether.
+const CLAUDE_FILE: &str = "CLAUDE.md";
+
 /// How much of a workspace context file a render keeps, in characters (Unicode scalar values),
 /// not bytes. The root [`MEMORY_FILE`] has a larger ceiling of its own —
 /// [`MAX_MEMORY_FILE_CHARS`].
@@ -125,46 +132,35 @@ pub(crate) const MAX_MEMORY_FILE_CHARS: usize = 20_000;
 /// still reaches it whole.
 pub(crate) const MEMORY_TIDY_TRIGGER_CHARS: usize = 10_000;
 
-const WORKSPACE_FILES: &[&str] = &[
-    "README.md",
-    "BOOTSTRAP.md",
-    MEMORY_FILE,
-    "CLAUDE.md",
-    "AGENTS.md",
-    "AGENTS.local.md",
-    "CLAUDE.local.md",
-    ".cursorrules",
-    "copilot-instructions.md",
-    ".github/copilot-instructions.md",
-];
-
-/// The render ceiling for one context file: the root [`MEMORY_FILE`] has its own, larger one,
-/// and everything else keeps [`MAX_WORKSPACE_FILE_CHARS`] — a `.claude/rules/MEMORY.md` carries
-/// its directory in `name`, so only the root file matches.
-fn render_limit(name: &str) -> usize {
-    if name == MEMORY_FILE {
-        MAX_MEMORY_FILE_CHARS
-    } else {
-        MAX_WORKSPACE_FILE_CHARS
-    }
+/// One workspace file's text, or `None` when it is absent or cannot be read.
+async fn read_workspace_file(workspace: &Path, name: &str) -> Option<String> {
+    tokio::fs::read_to_string(workspace.join(name)).await.ok()
 }
 
-/// Build workspace context content from workspace files. `personal_memory` admits the
+/// Build workspace context content from the workspace's own files. `personal_memory` admits the
 /// [`MEMORY_FILE`] section: only the Assistant of the account whose personal folder this is
 /// passes `true`, so this builder never renders a continuity record for anyone else.
 pub(crate) async fn build_workspace_context(workspace: &Path, personal_memory: bool) -> String {
     let mut out = String::new();
-    for &filename in WORKSPACE_FILES {
-        if filename == MEMORY_FILE && !personal_memory {
-            continue;
-        }
-        let path = workspace.join(filename);
-        if let Ok(raw) = tokio::fs::read_to_string(&path).await {
-            append_file_section(&mut out, filename, &raw, render_limit(filename));
-        }
+    if let Some(text) = read_workspace_file(workspace, README_FILE).await {
+        append_file_section(&mut out, README_FILE, &text, MAX_WORKSPACE_FILE_CHARS);
     }
-    for (rel_path, content) in discover_claude_rules(workspace).await {
-        append_file_section(&mut out, &rel_path, &content, render_limit(&rel_path));
+    // `AGENTS.md` is the agent-instruction file, and `CLAUDE.md` stands in for it only when
+    // `AGENTS.md` is absent altogether: one that exists is the answer even when it is empty (a
+    // deliberate "nothing to say") or unreadable, and never a reason to substitute another file.
+    let instructions = if tokio::fs::metadata(workspace.join(AGENTS_FILE))
+        .await
+        .is_ok()
+    {
+        AGENTS_FILE
+    } else {
+        CLAUDE_FILE
+    };
+    if let Some(text) = read_workspace_file(workspace, instructions).await {
+        append_file_section(&mut out, instructions, &text, MAX_WORKSPACE_FILE_CHARS);
+    }
+    if personal_memory && let Some(text) = read_workspace_file(workspace, MEMORY_FILE).await {
+        append_file_section(&mut out, MEMORY_FILE, &text, MAX_MEMORY_FILE_CHARS);
     }
     out
 }
@@ -290,40 +286,6 @@ fn push_truncated(out: &mut String, text: &str, limit: usize) {
     }
 }
 
-/// Discover `.claude/rules/*.md` files and return their relative paths with their content, in
-/// deterministic byte-sorted name order (not `read_dir` order), so identical rules render
-/// byte-identically and the workspace-context block stays stable across renders. Names within
-/// one directory are unique, so the sort cannot tie.
-async fn discover_claude_rules(workspace: &Path) -> Vec<(String, String)> {
-    let rules_dir = workspace.join(".claude").join("rules");
-
-    let Ok(mut entries) = tokio::fs::read_dir(&rules_dir).await else {
-        return Vec::new();
-    };
-
-    let mut files = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "md") {
-            files.push(path);
-        }
-    }
-    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-
-    let mut rules = Vec::new();
-    for path in files {
-        if let Ok(content) = tokio::fs::read_to_string(&path).await {
-            let rel_path = path
-                .strip_prefix(workspace)
-                .unwrap_or(&path)
-                .display()
-                .to_string();
-            rules.push((rel_path, content));
-        }
-    }
-    rules
-}
-
 /// Single-pass template substitution: all `{{key}}` patterns are replaced at once from
 /// `replacements`, so values are never re-substituted — a value containing a later key appears
 /// literally.
@@ -443,58 +405,87 @@ mod tests {
         assert_eq!(result, "First: value-{{b}}, Second: actual-b");
     }
 
-    /// Only the `.md` rules are discovered, and a rule the loader cannot read (a directory
-    /// named `*.md`) is skipped rather than failing the scan.
+    /// The instruction file the workspace chose: `AGENTS.md` when it is there, `CLAUDE.md` only
+    /// when `AGENTS.md` is absent altogether, and `README.md` beside either.
     #[tokio::test]
-    async fn discover_claude_rules_finds_only_readable_md_files() {
+    async fn the_instruction_file_follows_agents_then_claude() {
         let dir = tempfile::tempdir().unwrap();
-        let rules_dir = dir.path().join(".claude").join("rules");
-        std::fs::create_dir_all(&rules_dir).unwrap();
-        std::fs::write(rules_dir.join("testing.md"), "Test content").unwrap();
-        std::fs::write(rules_dir.join("style.md"), "Style rules").unwrap();
-        std::fs::write(rules_dir.join("notes.txt"), "irrelevant").unwrap();
-        std::fs::create_dir(rules_dir.join("broken.md")).unwrap();
+        std::fs::write(dir.path().join(README_FILE), "READ-ME").unwrap();
+        std::fs::write(dir.path().join(CLAUDE_FILE), "CLAUDE-TEXT").unwrap();
 
-        let rules = discover_claude_rules(dir.path()).await;
-        let paths: Vec<&str> = rules.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(
-            paths,
-            [".claude/rules/style.md", ".claude/rules/testing.md"],
-            "only the readable .md rules are discovered"
+        let claude_only = build_workspace_context(dir.path(), false).await;
+        assert!(
+            claude_only.contains("--- README.md ---") && claude_only.contains("READ-ME"),
+            "the project's own words are read: {claude_only}"
+        );
+        assert!(
+            claude_only.contains("--- CLAUDE.md ---") && claude_only.contains("CLAUDE-TEXT"),
+            "CLAUDE.md stands in when AGENTS.md is absent: {claude_only}"
+        );
+
+        std::fs::write(dir.path().join(AGENTS_FILE), "AGENTS-TEXT").unwrap();
+        let both = build_workspace_context(dir.path(), false).await;
+        assert!(
+            both.contains("--- AGENTS.md ---") && both.contains("AGENTS-TEXT"),
+            "AGENTS.md wins when both are there: {both}"
+        );
+        assert!(
+            !both.contains("CLAUDE-TEXT"),
+            "CLAUDE.md is not read beside an AGENTS.md: {both}"
         );
     }
 
+    /// An `AGENTS.md` that exists is the answer even when it says nothing: an empty one is a
+    /// deliberate "nothing to say" and never falls back to `CLAUDE.md`.
     #[tokio::test]
-    async fn discover_claude_rules_missing_dir() {
+    async fn an_empty_agents_file_suppresses_claude() {
         let dir = tempfile::tempdir().unwrap();
-        let rules = discover_claude_rules(dir.path()).await;
-        assert!(rules.is_empty());
+        std::fs::write(dir.path().join(CLAUDE_FILE), "CLAUDE-TEXT").unwrap();
+        std::fs::write(dir.path().join(AGENTS_FILE), "  \n\n").unwrap();
+
+        let ctx = build_workspace_context(dir.path(), false).await;
+        assert!(ctx.trim().is_empty(), "neither file is rendered: {ctx}");
     }
 
+    /// Nothing but the two project files and the personal memory is read: the other names the
+    /// product used to take — five at the folder root and one under `.github/` — and the whole
+    /// `.claude/rules/` set are gone.
     #[tokio::test]
-    async fn discover_claude_rules_returns_sorted_order() {
+    async fn no_other_workspace_file_reaches_the_context() {
         let dir = tempfile::tempdir().unwrap();
-        let rules_dir = dir.path().join(".claude").join("rules");
-        std::fs::create_dir_all(&rules_dir).unwrap();
-        // Scrambled creation order — `read_dir` order is not guaranteed, so the loader must
-        // return rules byte-sorted for a stable render.
-        for name in ["zebra", "alpha", "middle"] {
-            std::fs::write(
-                rules_dir.join(format!("{name}.md")),
-                format!("{name} rules"),
-            )
-            .unwrap();
-        }
+        std::fs::write(dir.path().join("BOOTSTRAP.md"), "BOOTSTRAP-TEXT").unwrap();
+        std::fs::write(dir.path().join("AGENTS.local.md"), "AGENTS-LOCAL").unwrap();
+        std::fs::write(dir.path().join("CLAUDE.local.md"), "CLAUDE-LOCAL").unwrap();
+        std::fs::write(dir.path().join(".cursorrules"), "CURSOR-RULES").unwrap();
+        std::fs::write(dir.path().join("copilot-instructions.md"), "COPILOT").unwrap();
+        let nested = dir.path().join(".github");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("copilot-instructions.md"), "COPILOT-NESTED").unwrap();
+        let rules = dir.path().join(".claude").join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("style.md"), "RULE-STYLE").unwrap();
 
-        let rules = discover_claude_rules(dir.path()).await;
-        let paths: Vec<&str> = rules.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(
-            paths,
-            [
-                ".claude/rules/alpha.md",
-                ".claude/rules/middle.md",
-                ".claude/rules/zebra.md",
-            ]
+        let ctx = build_workspace_context(dir.path(), true).await;
+        assert!(ctx.trim().is_empty(), "nothing else is read: {ctx}");
+    }
+
+    /// The memory still reaches the account's own Assistant, and still only that one.
+    #[tokio::test]
+    async fn the_memory_reaches_only_the_owning_assistant() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MEMORY_FILE), "MEMORY-TEXT").unwrap();
+
+        let own = build_workspace_context(dir.path(), true).await;
+        assert!(
+            own.contains("--- MEMORY.md ---") && own.contains("MEMORY-TEXT"),
+            "the owning Assistant reads its memory: {own}"
+        );
+        assert!(
+            build_workspace_context(dir.path(), false)
+                .await
+                .trim()
+                .is_empty(),
+            "no other role reads it"
         );
     }
 
@@ -549,22 +540,6 @@ mod tests {
         assert!(
             ctx.contains("truncated at 10000 chars"),
             "the marker names the ordinary ceiling: {ctx}"
-        );
-    }
-
-    /// Only the root `MEMORY.md` gets the memory ceiling: a rules file that happens to carry the
-    /// same name is an ordinary file.
-    #[tokio::test]
-    async fn a_nested_memory_rule_keeps_the_ordinary_ceiling() {
-        let dir = tempfile::tempdir().unwrap();
-        let rules = dir.path().join(".claude").join("rules");
-        std::fs::create_dir_all(&rules).unwrap();
-        std::fs::write(rules.join(MEMORY_FILE), "a".repeat(10_001)).unwrap();
-
-        let ctx = build_workspace_context(dir.path(), true).await;
-        assert!(
-            ctx.contains("truncated at 10000 chars"),
-            "a nested MEMORY.md keeps the ordinary ceiling: {ctx}"
         );
     }
 

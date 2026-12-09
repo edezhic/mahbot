@@ -20,7 +20,7 @@ use crate::pipeline::board::BOARD;
 use crate::prompt::{build_workspace_context, format_ticket_block, load_prompt, substitute};
 use crate::runtime_events::RuntimeEvent;
 use crate::tools::custom::AccountTools;
-use crate::workspace::{WORKSPACES, truncate_workspace_notes};
+use crate::workspace::WORKSPACES;
 
 use crate::agent::skills;
 use crate::automations::Automation;
@@ -933,8 +933,8 @@ impl Session {
                     msgs.push(ChatMessage::system(block));
                 }
             }
-            // A custom role staffing a stage keeps the stage's tail — its notes, skills and ticket —
-            // but the workspace context in it is the general summary: a custom role has no
+            // A custom role staffing a stage keeps the stage's tail — its workspace context, skills
+            // and ticket — but the context in it is the general summary: a custom role has no
             // discovered context of its own.
             if staffs_stage {
                 msgs.extend(Self::workspace_tail(ws, role, user_name, account, work).await);
@@ -984,7 +984,7 @@ impl Session {
     /// working role's workspace context, the skills, the Assistant's own snapshots (never for a
     /// custom role), the board context (the Manager's) and the work unit's `<current-ticket>` block.
     /// `role` decides every block that belongs to one role — including which workspace summary the
-    /// boilerplate carries.
+    /// boilerplate carries beside the project's own files.
     async fn workspace_tail(
         ws: &Workspace,
         role: &Role,
@@ -998,28 +998,24 @@ impl Session {
             build_board_context(ws, role),
         );
 
-        let workspace_context = if let Some(ctx) = stored_context.as_deref() {
-            ctx.to_owned()
-        } else {
-            let personal_memory = carries_personal_memory(ws, *role, user_name);
-            build_workspace_context(ws.as_path(), personal_memory).await
-        };
-
-        let workspace_context = {
-            let mut ctx = String::new();
-
-            ctx.push_str(&crate::prompt::wrap_workspace_context(&workspace_context));
-
-            // User-curated manual notes block (survives rediscover). NOTE: changes to `ws.notes` do
-            // not reach an in-flight session until a compaction rebuilds the prompt — the
-            // documented caching contract.
-            if !ws.notes.trim().is_empty() {
-                let notes = truncate_workspace_notes(&ws.notes);
-                let _ = write!(ctx, "\n<user-notes>\n{notes}\n</user-notes>\n");
+        // The discovered summary and the project's own files, never one instead of the other: the
+        // files come last, so what the project says about itself is not buried under a summary
+        // derived from them.
+        let files =
+            build_workspace_context(ws.as_path(), carries_personal_memory(ws, *role, user_name))
+                .await;
+        let mut context = stored_context
+            .as_deref()
+            .filter(|stored| !stored.trim().is_empty())
+            .unwrap_or_default()
+            .to_string();
+        if !files.trim().is_empty() {
+            if !context.is_empty() {
+                context.push_str("\n\n");
             }
-
-            ctx
-        };
+            context.push_str(&files);
+        }
+        let workspace_context = crate::prompt::wrap_workspace_context(&context);
 
         let workspace_boilerplate = substitute(
             &load_prompt("context/workspace.md"),
@@ -1520,7 +1516,7 @@ async fn fetch_personal_files(user_name: &str) -> Option<String> {
 
 /// The discovered workspace summary the working role reads: its own, or — a custom role has no
 /// discovered context of its own — the general summary a single non-agent model call receives.
-/// `None` when no summary exists, so the caller falls back to the file-derived context.
+/// `None` when no summary exists; the project's own files reach the prompt either way.
 async fn lookup_workspace_context(ws: &Workspace, role: &Role) -> Option<String> {
     if matches!(role, Role::Custom) {
         return crate::prompt::stored_general_context(ws).await;
@@ -1534,6 +1530,30 @@ async fn lookup_workspace_context(ws: &Workspace, role: &Role) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session's rendered messages, joined: what the prompt actually says.
+    async fn rendered(
+        ws: &Workspace,
+        role: Role,
+        launch: Option<&crate::Launch>,
+        staffs_stage: bool,
+    ) -> String {
+        Session::build_context_messages(
+            ws,
+            &role,
+            &crate::work_unit::WorkUnit::Turn,
+            &AccountTools::default(),
+            "admin",
+            launch,
+            staffs_stage,
+        )
+        .await
+        .0
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
 
     /// The persisted automation lines the assistant sees: one statement of the timing per call, the
     /// tool trigger's arguments verbatim, and the custom-role branch address.
@@ -2420,29 +2440,6 @@ mod tests {
             chain: None,
             extract: None,
         };
-        async fn rendered(
-            ws: &Workspace,
-            role: Role,
-            launch: Option<&crate::Launch>,
-            staffs_stage: bool,
-        ) -> String {
-            Session::build_context_messages(
-                ws,
-                &role,
-                &crate::work_unit::WorkUnit::Turn,
-                &AccountTools::default(),
-                "admin",
-                launch,
-                staffs_stage,
-            )
-            .await
-            .0
-            .iter()
-            .map(|message| message.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-        }
-
         // A shipped role reads its own summary, whatever stage it works.
         for role in [
             crate::Role::Engineer,
@@ -2486,10 +2483,10 @@ mod tests {
         );
     }
 
-    /// A custom role's workspace context falls back to the file-derived context when the general
-    /// summary is absent — and a blank stored row counts as absent.
+    /// The stored summary never suppresses the project's own files: both reach the session, the
+    /// summary first and the files after it. A blank stored row counts as absent.
     #[tokio::test]
-    async fn a_missing_general_summary_falls_back_to_the_file_derived_context() {
+    async fn the_project_files_reach_a_session_beside_the_stored_summary() {
         crate::util::test::init_test_stores().await;
         let launch = crate::Launch {
             role: crate::Role::Custom,
@@ -2509,49 +2506,37 @@ mod tests {
             "no_general_ws",
         )
         .await;
-        let body = |messages: Vec<ChatMessage>| {
-            messages
-                .iter()
-                .map(|message| message.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let render = || rendered(&ws, crate::Role::Custom, Some(&launch), true);
 
-        let absent = body(
-            Session::build_context_messages(
-                &ws,
-                &crate::Role::Custom,
-                &crate::work_unit::WorkUnit::Turn,
-                &AccountTools::default(),
-                "admin",
-                Some(&launch),
-                true,
-            )
-            .await
-            .0,
-        );
+        let absent = render().await;
         assert!(
             absent.contains("<workspace-context>") && absent.contains("FILE-DERIVED"),
-            "a missing general summary falls back to the file-derived context: {absent}"
+            "with no summary the files are the whole context: {absent}"
+        );
+
+        crate::workspace::store()
+            .set_general_context(&ws.name, "GENERAL-SUMMARY")
+            .await
+            .expect("seed the general summary");
+        let beside = render().await;
+        assert!(
+            beside.contains("GENERAL-SUMMARY") && beside.contains("FILE-DERIVED"),
+            "the stored summary never replaces the files: {beside}"
+        );
+        let summary_at = beside
+            .find("GENERAL-SUMMARY")
+            .expect("the summary is rendered");
+        let files_at = beside.find("FILE-DERIVED").expect("the files are rendered");
+        assert!(
+            summary_at < files_at,
+            "the project's own words come after the summary: {beside}"
         );
 
         crate::workspace::store()
             .set_general_context(&ws.name, "  \n")
             .await
             .expect("seed a blank general row");
-        let blank = body(
-            Session::build_context_messages(
-                &ws,
-                &crate::Role::Custom,
-                &crate::work_unit::WorkUnit::Turn,
-                &AccountTools::default(),
-                "admin",
-                Some(&launch),
-                true,
-            )
-            .await
-            .0,
-        );
+        let blank = render().await;
         assert!(
             blank.contains("<workspace-context>") && blank.contains("FILE-DERIVED"),
             "a blank general row counts as absent: {blank}"

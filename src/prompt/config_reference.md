@@ -124,8 +124,8 @@ Bracketed fields are the ones the action reads.
   active one is marked, or the listing says none is. Without `workspace`, every managed workspace;
   with it, only the one named. Use it for any question about current state — the
   `<managed-workspaces>` block is a session-start snapshot and carries neither state.
-- `show` (`workspace`) — one workspace: path, status, pipeline, maintenance, active, rules,
-  commands. The `- pipeline:` line is `running`, `paused`, `waiting for its profile to be confirmed`,
+- `show` (`workspace`) — one workspace: path, status, pipeline, maintenance, active, commands.
+  The `- pipeline:` line is `running`, `paused`, `waiting for its profile to be confirmed`,
   `nothing to claim` while its first discovery has not run or has failed, or `<agent> is editing the
   folder, so the stages that edit the folder wait` while another agent holds it — the hold covers the
   development claim, sanitation and every stage whose staffed role can change the tree, while
@@ -164,9 +164,6 @@ Bracketed fields are the ones the action reads.
 - `set_diagnostics` (`workspace`, `format`, `format_check`, `lint`, `lint_fix`, `type_check`,
   `build`, `unit_test`) — write the project's commands by hand: omit a field to keep it, pass an
   empty string to clear it, and name at least one.
-- `set_rules` (`workspace`, `rules`) — write the project rules, at most 4000 characters (longer
-  text is truncated). They reach a session's prompt when it is built or next compacted, not a
-  running one.
 - `profile` (`workspace`) — read a workspace's profile: who staffs development, the reviewer and
   the tester, the criteria the reviewer and tester judge by, and the project's checks. Each list is
   printed whole, or — when one is too long for a single answer — its line says it is omitted and

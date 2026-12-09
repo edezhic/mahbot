@@ -146,19 +146,13 @@ fn diagnostics_badge_icon() -> iced::widget::Text<'static, iced::Theme, iced::Re
     lucide::stethoscope()
 }
 
-/// The commands the project runs: the workspace card's `diagnostics` control.
+/// The commands the project runs: the settings dialog's diagnostics section header.
 #[must_use]
 pub fn workspace_diagnostics_icon() -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
     lucide::square_terminal()
 }
 
-/// A written list of instructions: the workspace card's `rules` control.
-#[must_use]
-pub fn workspace_rules_icon() -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
-    lucide::scroll_text()
-}
-
-/// Who staffs the pipeline's stages: the workspace card's `profile` control.
+/// Who staffs the pipeline's stages: the settings dialog's profile section header.
 #[must_use]
 pub fn workspace_profile_icon() -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
     lucide::users_round()

@@ -1420,7 +1420,7 @@ impl Dashboard {
             _ => {}
         }
         // Any successful Settings-side workspace mutation (add, delete, reanalyze,
-        // diagnostics/rules/profile edits) refreshes the managed-workspace map from one full DB
+        // diagnostics/profile edits) refreshes the managed-workspace map from one full DB
         // read — the map is the source of truth, and syncing the Settings list from it gives the
         // page immediate feedback.
         let needs_global_reload = matches!(
@@ -1430,7 +1430,6 @@ impl Dashboard {
                     | workspaces::WorkspacesMessage::ReanalyzeResult(Ok(()))
                     | workspaces::WorkspacesMessage::DiagnosticsSaved(_, Ok(()))
                     | workspaces::WorkspacesMessage::RediscoverDiagnosticsResult(_, Ok(()))
-                    | workspaces::WorkspacesMessage::RulesSaved(_, Ok(()))
                     | workspaces::WorkspacesMessage::ProfileWritten(_, Ok(()))
             ) | settings::SettingsMessage::AddWorkspaceResult(Ok(_))
         );

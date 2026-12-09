@@ -20,7 +20,6 @@ use crate::tools::custom::ToolListing;
 use crate::tools::media_catalog::image::validate_image_model;
 use crate::users::telegram;
 use crate::util::model_state::ModelState;
-use crate::workspace::MAX_WORKSPACE_NOTES_CHARS;
 use crate::workspace_profile::MAX_CRITERIA_BYTES;
 use strum::EnumCount;
 
@@ -434,79 +433,27 @@ pub enum SettingsMessage {
     TtsRetryModels,
 }
 
-/// The three controls a workspace card offers under its folder address, in this order. Each is one
-/// icon and one lowercase word; the icons carry the meaning, so a hover names the surface in full.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkspaceControl {
-    Diagnostics,
-    Rules,
-    Profile,
+/// The row's one control, naming itself on hover: it opens the workspace's combined settings.
+const WORKSPACE_SETTINGS_TOOLTIP: &str = "Workspace settings";
+
+fn workspace_settings_message(workspace: &str) -> SettingsMessage {
+    SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::OpenSettings(
+        workspace.to_string(),
+    ))
 }
 
-impl WorkspaceControl {
-    const ALL: [Self; 3] = [Self::Diagnostics, Self::Rules, Self::Profile];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Diagnostics => "diagnostics",
-            Self::Rules => "rules",
-            Self::Profile => "profile",
-        }
-    }
-
-    /// What a hover reveals; the visible label stays the single word.
-    fn full_name(self) -> &'static str {
-        match self {
-            Self::Diagnostics => "Detected project commands",
-            Self::Rules => "Project rules",
-            Self::Profile => "Workspace profile",
-        }
-    }
-
-    fn icon(self) -> Text<'static, iced::Theme, iced::Renderer> {
-        match self {
-            Self::Diagnostics => theme::workspace_diagnostics_icon(),
-            Self::Rules => theme::workspace_rules_icon(),
-            Self::Profile => theme::workspace_profile_icon(),
-        }
-    }
-
-    fn message(self, workspace: &str) -> SettingsMessage {
-        let workspace = workspace.to_string();
-        SettingsMessage::WorkspaceMsg(match self {
-            Self::Diagnostics => workspaces::WorkspacesMessage::ShowDiagnostics(workspace),
-            Self::Rules => workspaces::WorkspacesMessage::OpenRules(workspace),
-            Self::Profile => workspaces::WorkspacesMessage::OpenProfile(workspace),
-        })
-    }
-
-    /// The card's second line: the three controls, one colour for icon and word alike.
-    fn row(workspace: &str) -> Element<'static, SettingsMessage> {
-        let mut controls = Row::new()
-            .spacing(theme::SPACE_4)
-            .align_y(Alignment::Center);
-        for control in Self::ALL {
-            controls = controls.push(widgets::icon_tooltip_button(
-                row![
-                    control
-                        .icon()
-                        .size(theme::TEXT_14)
-                        .color(theme::TEXT_SECONDARY),
-                    text(control.label())
-                        .size(theme::TEXT_14)
-                        .color(theme::TEXT_SECONDARY),
-                ]
-                .spacing(theme::SPACE_4)
-                .align_y(Alignment::Center),
-                control.full_name(),
-                Some(control.message(workspace)),
-                button::DEFAULT_PADDING,
-                theme::button_text,
-                tooltip::Position::Top,
-            ));
-        }
-        controls.into()
-    }
+/// The row's one control: a gear before the name, icon only, naming itself on hover.
+fn workspace_settings_button(workspace: &str) -> Element<'static, SettingsMessage> {
+    widgets::icon_tooltip_button(
+        lucide::settings()
+            .size(theme::TEXT_14)
+            .color(theme::TEXT_SECONDARY),
+        WORKSPACE_SETTINGS_TOOLTIP,
+        Some(workspace_settings_message(workspace)),
+        button::DEFAULT_PADDING,
+        theme::button_text,
+        tooltip::Position::Top,
+    )
 }
 
 /// Debounce for text inputs: persist once typing pauses this long, or at once on Enter.
@@ -1849,76 +1796,71 @@ impl SettingsState {
         } else {
             for ws_item in &ws.workspaces {
                 let ws_row = container(
-                    column![
-                        // Line 1 — name, status pill, path; maintainer/pause toggles live below.
-                        row![
-                            text(&ws_item.name)
-                                .size(theme::TEXT_14)
-                                .color(theme::TEXT_PRIMARY),
-                            widgets::tooltip_hint(
-                                widgets::badge_pill(
-                                    ws_item.status.to_string(),
-                                    theme::workspace_status_color(ws_item.status),
-                                    widgets::PILL_MODAL,
-                                ),
-                                "Status",
+                    row![
+                        workspace_settings_button(&ws_item.name),
+                        text(&ws_item.name)
+                            .size(theme::TEXT_14)
+                            .color(theme::TEXT_PRIMARY),
+                        widgets::tooltip_hint(
+                            widgets::badge_pill(
+                                ws_item.status.to_string(),
+                                theme::workspace_status_color(ws_item.status),
+                                widgets::PILL_MODAL,
                             ),
-                            // An unconfirmed profile is the workspace waiting, so the row says it
-                            // beside the status it is not — the pipeline starts nothing until the
-                            // owner confirms. A confirmed profile this build cannot read is the
-                            // other state the owner must see: the workspace runs on the default.
-                            match ws.profile_states.get(&ws_item.name) {
-                                Some(crate::workspace_profile::ProfileState::Unconfirmed) => {
-                                    Some(widgets::tooltip_hint(
-                                        widgets::badge_pill(
-                                            "profile".to_string(),
-                                            (theme::TEXT_SECONDARY, theme::HOVER),
-                                            widgets::PILL_MODAL,
+                            "Status",
+                        ),
+                        // An unconfirmed profile is the workspace waiting, so the row says it
+                        // beside the status it is not — the pipeline starts nothing until the
+                        // owner confirms. A confirmed profile this build cannot read is the
+                        // other state the owner must see: the workspace runs on the default.
+                        match ws.profile_states.get(&ws_item.name) {
+                            Some(crate::workspace_profile::ProfileState::Unconfirmed) => {
+                                Some(widgets::tooltip_hint(
+                                    widgets::badge_pill(
+                                        "profile".to_string(),
+                                        (theme::TEXT_SECONDARY, theme::HOVER),
+                                        widgets::PILL_MODAL,
+                                    ),
+                                    "Waiting for its profile to be confirmed",
+                                ))
+                            }
+                            Some(crate::workspace_profile::ProfileState::Invalid(error)) => {
+                                Some(widgets::tooltip_hint(
+                                    widgets::badge_pill(
+                                        "profile invalid".to_string(),
+                                        theme::workspace_status_color(
+                                            crate::WorkspaceStatus::Failed,
                                         ),
-                                        "Waiting for its profile to be confirmed",
-                                    ))
-                                }
-                                Some(crate::workspace_profile::ProfileState::Invalid(error)) => {
-                                    Some(widgets::tooltip_hint(
-                                        widgets::badge_pill(
-                                            "profile invalid".to_string(),
-                                            theme::workspace_status_color(
-                                                crate::WorkspaceStatus::Failed,
-                                            ),
-                                            widgets::PILL_MODAL,
-                                        ),
-                                        format!(
-                                            "The confirmed profile is invalid ({error}) — the \
-                                             workspace runs on the default profile until it is \
-                                             fixed"
-                                        ),
-                                    ))
-                                }
-                                _ => None,
-                            },
-                            // The path hugs the row's right edge, clipped at the
-                            // left when it is too long for the column: the
-                            // paragraph's own right alignment keeps both cases
-                            // true (`Wrapping::None` keeps it on one line at any
-                            // width — iced text has no ellipsis).
-                            container(
-                                text(&ws_item.path)
-                                    .size(theme::TEXT_12)
-                                    .color(theme::TEXT_SECONDARY)
-                                    .wrapping(text::Wrapping::None)
-                                    .width(Length::Fill)
-                                    .align_x(text::Alignment::Right),
-                            )
-                            .width(Length::Fill)
-                            .clip(true)
-                            .align_y(Alignment::Center),
-                        ]
-                        .spacing(theme::SPACE_10)
+                                        widgets::PILL_MODAL,
+                                    ),
+                                    format!(
+                                        "The confirmed profile is invalid ({error}) — the \
+                                         workspace runs on the default profile until it is \
+                                         fixed"
+                                    ),
+                                ))
+                            }
+                            _ => None,
+                        },
+                        // The path hugs the row's right edge, clipped at the
+                        // left when it is too long for the column: the
+                        // paragraph's own right alignment keeps both cases
+                        // true (`Wrapping::None` keeps it on one line at any
+                        // width — iced text has no ellipsis).
+                        container(
+                            text(&ws_item.path)
+                                .size(theme::TEXT_12)
+                                .color(theme::TEXT_SECONDARY)
+                                .wrapping(text::Wrapping::None)
+                                .width(Length::Fill)
+                                .align_x(text::Alignment::Right),
+                        )
+                        .width(Length::Fill)
+                        .clip(true)
                         .align_y(Alignment::Center),
-                        // Line 2 — the three controls, each one icon and one lowercase word.
-                        WorkspaceControl::row(&ws_item.name),
                     ]
-                    .spacing(theme::SPACE_6),
+                    .spacing(theme::SPACE_10)
+                    .align_y(Alignment::Center),
                 )
                 .padding(theme::PAD_8)
                 .style(theme::surface_card_style);
@@ -2701,85 +2643,170 @@ impl SettingsState {
         None
     }
 
-    /// The workspace rules popup: editor, counter, Save and a failed save reported in place.
-    /// The corner cross discards the buffer; its backdrop cannot — see `RulesDismiss`.
-    fn rules_dialog(rules: &workspaces::RulesEditor) -> Element<'_, SettingsMessage> {
-        let char_count = rules.buffer.text().chars().count();
-        let editor: Element<'_, SettingsMessage> = container(
-            iced::Element::new(
-                super::editor_widget::EditorWidget::new(&rules.buffer)
-                    .show_gutter(false)
-                    .code_mode(false)
-                    .enter(super::editor_widget::EnterBehavior::Newline)
-                    .id(Id::from(workspaces::RULES_EDITOR_ID))
-                    .keyboard_passthrough(super::is_dashboard_shortcut)
-                    .placeholder(format!(
-                        "Add rules for every agent in this workspace… (max \
-                         {MAX_WORKSPACE_NOTES_CHARS} characters)"
-                    ))
-                    .min_height(160.0)
-                    .max_height(320.0)
-                    .padding(theme::PAD_5),
-            )
-            .map(|action| {
-                SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::RulesEdited(action))
-            }),
-        )
-        .width(Length::Fill)
-        .height(Length::Shrink)
-        .style(theme::elevated_card_style)
-        .into();
-
-        let mut body = column![editor].spacing(theme::SPACE_4);
-        if let Some(err) = rules.error.as_deref() {
-            body = body.push(widgets::error_banner(err));
-        }
-        body = body.push(
+    /// The combined workspace settings dialog: the diagnostics commands above the profile, one
+    /// scroll for both.
+    fn settings_dialog(editor: &workspaces::WorkspaceSettings) -> Element<'_, SettingsMessage> {
+        let body = column![
             row![
-                text(format!("{char_count}/{MAX_WORKSPACE_NOTES_CHARS}"))
-                    .size(theme::TEXT_11)
+                theme::workspace_diagnostics_icon()
+                    .size(theme::TEXT_14)
                     .color(theme::TEXT_SECONDARY),
-                Space::new().width(Length::Fill),
-                button(text("Save Rules").size(theme::TEXT_12))
-                    .style(theme::button_secondary)
-                    .on_press(SettingsMessage::WorkspaceMsg(
-                        workspaces::WorkspacesMessage::SaveRules,
-                    )),
+                text("Diagnostics commands")
+                    .size(theme::TEXT_13)
+                    .color(theme::TEXT_PRIMARY)
+                    .font(theme::FONT_BOLD),
             ]
+            .spacing(theme::SPACE_6)
             .align_y(Alignment::Center),
-        );
+            Self::settings_diagnostics_section(editor),
+            Space::new().height(8),
+            row![
+                theme::workspace_profile_icon()
+                    .size(theme::TEXT_14)
+                    .color(theme::TEXT_SECONDARY),
+                text("Workspace profile")
+                    .size(theme::TEXT_13)
+                    .color(theme::TEXT_PRIMARY)
+                    .font(theme::FONT_BOLD),
+            ]
+            .spacing(theme::SPACE_6)
+            .align_y(Alignment::Center),
+            Self::settings_profile_section(editor),
+        ]
+        .spacing(theme::SPACE_10)
+        .width(Length::Fill);
 
         dialog::dialog_shell(
             column![
                 dialog::dialog_title_row(
-                    dialog::dialog_title(format!("Rules: {}", rules.workspace)),
-                    SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::RulesDiscard),
+                    dialog::dialog_title(format!("Settings: {}", editor.workspace)),
+                    SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::SettingsDiscard),
                 ),
                 Space::new().height(16),
-                body,
+                widgets::vscroll_sized(body, Length::Fill, Length::Fixed(520.0)),
             ]
             .spacing(theme::SPACE_4)
             .width(Length::Fill),
-            620.0,
+            720.0,
             24.0,
         )
         .into()
     }
 
-    /// The workspace profile popup: one block per stage — what runs it, the picker that changes it,
-    /// and for verification's roles the list in force beside the owner's own criteria. A document
-    /// this build cannot read shows its error and the whole-profile reset alone. A refusal is
-    /// reported in place and leaves the owner's values where they are.
-    fn profile_dialog(editor: &workspaces::ProfileEditor) -> Element<'_, SettingsMessage> {
+    /// The diagnostics half: one labelled editor per command category, a failed save reported in
+    /// place, and the re-discover/save actions.
+    fn settings_diagnostics_section(
+        editor: &workspaces::WorkspaceSettings,
+    ) -> Element<'_, SettingsMessage> {
+        let ws_name = editor.workspace.clone();
+        let draft = &editor.diagnostics;
+        let mut rows_col = Column::new().spacing(theme::SPACE_8);
+
+        if let Some(err) = draft.error.as_deref() {
+            rows_col = rows_col.push(widgets::error_banner(err));
+        }
+
+        for (i, label) in crate::DiagnosticsCommands::COMMAND_LABELS
+            .iter()
+            .enumerate()
+        {
+            rows_col = rows_col.push(
+                row![
+                    text(*label)
+                        .size(theme::TEXT_12)
+                        .color(theme::TEXT_SECONDARY)
+                        .width(Length::Fixed(120.0))
+                        .align_y(Alignment::Center),
+                    widgets::single_line_editor(
+                        &draft.buffers[i].buffer,
+                        "(skipped)",
+                        false,
+                        Length::Fill,
+                        Some(Id::from(format!("diagnostics:{ws_name}:{i}"))),
+                        {
+                            let name = ws_name.clone();
+                            move |action| {
+                                SettingsMessage::WorkspaceMsg(
+                                    workspaces::WorkspacesMessage::DiagnosticsFieldEdited(
+                                        name.clone(),
+                                        i,
+                                        action,
+                                    ),
+                                )
+                            }
+                        },
+                    ),
+                ]
+                .spacing(theme::SPACE_8)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        rows_col = rows_col.push(Space::new().height(8));
+        rows_col = rows_col.push(
+            row![
+                button(row![
+                    lucide::refresh_cw::<iced::Theme, iced::Renderer>()
+                        .size(theme::TEXT_12)
+                        .color(theme::TEXT_MUTED),
+                    Space::new().width(theme::SPACE_4),
+                    text("Re-discover").size(theme::TEXT_12),
+                ])
+                .style(theme::button_text)
+                .on_press(SettingsMessage::WorkspaceMsg(
+                    workspaces::WorkspacesMessage::RediscoverDiagnostics(ws_name.clone()),
+                )),
+                Space::new().width(Length::Fill),
+                button(
+                    text(if draft.busy { "Working…" } else { "Save" })
+                        .size(theme::TEXT_12)
+                        .color(if draft.busy {
+                            theme::TEXT_MUTED
+                        } else {
+                            theme::ACCENT
+                        }),
+                )
+                .style(theme::button_text)
+                .on_press_maybe(if draft.busy {
+                    None
+                } else {
+                    Some(SettingsMessage::WorkspaceMsg(
+                        workspaces::WorkspacesMessage::SaveDiagnostics(ws_name.clone()),
+                    ))
+                }),
+            ]
+            .align_y(Alignment::Center),
+        );
+
+        rows_col.into()
+    }
+
+    /// The profile half: one block per stage — what runs it, the picker that changes it, and for
+    /// verification's roles the list in force beside the owner's own criteria. A document this
+    /// build cannot read shows its error and the whole-profile reset alone. A refusal is reported
+    /// in place and leaves the owner's values where they are.
+    fn settings_profile_section(
+        editor: &workspaces::WorkspaceSettings,
+    ) -> Element<'_, SettingsMessage> {
+        if let Some(err) = editor.profile_error.as_deref() {
+            return widgets::error_banner(err);
+        }
+        let Some(profile) = editor.profile.as_ref() else {
+            return text("Reading the profile…")
+                .size(theme::TEXT_12)
+                .color(theme::TEXT_MUTED)
+                .into();
+        };
+
         let mut body = Column::new().spacing(theme::SPACE_10);
 
-        if let Some(err) = editor.error.as_deref() {
+        if let Some(err) = profile.error.as_deref() {
             body = body.push(widgets::error_banner(err));
         }
-        if let Some(err) = editor.unreadable.as_deref() {
+        if let Some(err) = profile.unreadable.as_deref() {
             body = body.push(widgets::error_banner(err));
             body = body.push(
-                text(if editor.unconfirmed {
+                text(if profile.unconfirmed {
                     "This profile cannot be read, and the workspace is not confirmed yet — reset \
                      it to the default to make it readable, then confirm it."
                 } else {
@@ -2790,7 +2817,7 @@ impl SettingsState {
                 .color(theme::TEXT_SECONDARY),
             );
         } else {
-            if editor.unconfirmed {
+            if profile.unconfirmed {
                 body = body.push(
                     text(
                         "This profile is not confirmed yet — the workspace's pipeline waits until \
@@ -2800,7 +2827,7 @@ impl SettingsState {
                     .color(theme::TEXT_SECONDARY),
                 );
             }
-            for slot in &editor.slots {
+            for slot in &profile.slots {
                 body = body.push(Self::profile_slot_block(slot));
             }
         }
@@ -2808,18 +2835,18 @@ impl SettingsState {
         let mut actions = Row::new()
             .spacing(theme::SPACE_8)
             .align_y(Alignment::Center);
-        if editor.unreadable.is_some() {
+        if profile.unreadable.is_some() {
             actions = actions.push(
                 button(text("Reset to the default").size(theme::TEXT_12))
                     .style(theme::button_secondary)
-                    .on_press_maybe((!editor.busy).then_some(SettingsMessage::WorkspaceMsg(
+                    .on_press_maybe((!profile.busy).then_some(SettingsMessage::WorkspaceMsg(
                         workspaces::WorkspacesMessage::ResetProfile,
                     ))),
             );
         } else {
             actions = actions.push(Space::new().width(Length::Fill)).push(
                 button(
-                    text(if editor.busy {
+                    text(if profile.busy {
                         "Saving…"
                     } else {
                         "Save Profile"
@@ -2827,31 +2854,17 @@ impl SettingsState {
                     .size(theme::TEXT_12),
                 )
                 .style(theme::button_secondary)
-                .on_press_maybe((!editor.busy).then_some(
+                .on_press_maybe((!profile.busy).then_some(
                     SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::SaveProfile),
                 )),
             );
         }
+        body = body.push(actions);
 
-        dialog::dialog_shell(
-            column![
-                dialog::dialog_title_row(
-                    dialog::dialog_title(format!("Profile: {}", editor.workspace)),
-                    SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::ProfileDiscard),
-                ),
-                Space::new().height(16),
-                widgets::vscroll_sized(body, Length::Fill, Length::Fixed(480.0)),
-                actions,
-            ]
-            .spacing(theme::SPACE_4)
-            .width(Length::Fill),
-            720.0,
-            24.0,
-        )
-        .into()
+        body.into()
     }
 
-    /// One stage of the profile popup: the label, what runs it and where that came from, the
+    /// One stage of the profile half: the label, what runs it and where that came from, the
     /// picker, and — for verification's roles — the list in force above the owner's own criteria.
     fn profile_slot_block(slot: &workspaces::SlotEditor) -> Element<'_, SettingsMessage> {
         let selected = slot
@@ -2974,23 +2987,10 @@ impl SettingsState {
                 SettingsMessage::UserMsg(users::UsersMessage::CancelDelete),
                 0.5,
             )
-        } else if let Some(profile) = self.workspaces_state.profile_editor.as_ref() {
+        } else if let Some(editor) = self.workspaces_state.settings.as_ref() {
             widgets::modal_backdrop(
-                Self::profile_dialog(profile),
-                SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::ProfileDismiss),
-                0.5,
-            )
-        } else if let Some(rules) = self.workspaces_state.rules_editor.as_ref() {
-            widgets::modal_backdrop(
-                Self::rules_dialog(rules),
-                SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::RulesDismiss),
-                0.5,
-            )
-        } else if let Some(ref diag_ws_name) = self.workspaces_state.diagnostics_modal {
-            let dialog = self.diagnostics_dialog(diag_ws_name);
-            widgets::modal_backdrop(
-                dialog,
-                SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::Escape),
+                Self::settings_dialog(editor),
+                SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::SettingsDismiss),
                 0.5,
             )
         } else if let Some(tool) = self.custom_tools_state.details() {
@@ -3112,115 +3112,6 @@ impl SettingsState {
         )
     }
 
-    fn diagnostics_dialog(&self, diag_ws_name: &str) -> Element<'_, SettingsMessage> {
-        let ws_name = diag_ws_name.to_string();
-        let ws_state = &self.workspaces_state;
-
-        let is_busy = ws_state.diagnostics_busy;
-        let error = ws_state.diagnostics_error.as_deref();
-
-        // The buffers exist whenever the modal is open (inserted before it is flagged).
-        let buffers: &[SingleLineEditorState; crate::DiagnosticsCommands::COMMAND_COUNT] = ws_state
-            .diagnostics_edit_buffers
-            .get(&ws_name)
-            .expect("diagnostics edit buffers inserted when the modal opens");
-
-        // Static labels from DiagnosticsCommands, so the mapping lives in one place.
-        let labels = &crate::DiagnosticsCommands::COMMAND_LABELS;
-
-        let mut rows_col = Column::new().spacing(theme::SPACE_8);
-
-        if let Some(err) = error {
-            rows_col = rows_col.push(widgets::error_banner(err));
-        }
-
-        for (i, label) in labels.iter().enumerate() {
-            rows_col = rows_col.push(
-                row![
-                    text(*label)
-                        .size(theme::TEXT_12)
-                        .color(theme::TEXT_SECONDARY)
-                        .width(Length::Fixed(120.0))
-                        .align_y(Alignment::Center),
-                    widgets::single_line_editor(
-                        &buffers[i].buffer,
-                        "(skipped)",
-                        false,
-                        Length::Fill,
-                        Some(Id::from(format!("diagnostics:{ws_name}:{i}"))),
-                        {
-                            let name = ws_name.clone();
-                            move |action| {
-                                SettingsMessage::WorkspaceMsg(
-                                    workspaces::WorkspacesMessage::DiagnosticsFieldEdited(
-                                        name.clone(),
-                                        i,
-                                        action,
-                                    ),
-                                )
-                            }
-                        },
-                    ),
-                ]
-                .spacing(theme::SPACE_8)
-                .align_y(Alignment::Center),
-            );
-        }
-
-        rows_col = rows_col.push(Space::new().height(8));
-
-        rows_col = rows_col.push(
-            row![
-                button(row![
-                    lucide::refresh_cw::<iced::Theme, iced::Renderer>()
-                        .size(theme::TEXT_12)
-                        .color(theme::TEXT_MUTED),
-                    Space::new().width(theme::SPACE_4),
-                    text("Re-discover").size(theme::TEXT_12),
-                ])
-                .style(theme::button_text)
-                .on_press(SettingsMessage::WorkspaceMsg(
-                    workspaces::WorkspacesMessage::RediscoverDiagnostics(ws_name.clone(),),
-                )),
-                Space::new().width(Length::Fill),
-                button(
-                    text(if is_busy { "Working…" } else { "Save" })
-                        .size(theme::TEXT_12)
-                        .color(if is_busy {
-                            theme::TEXT_MUTED
-                        } else {
-                            theme::ACCENT
-                        }),
-                )
-                .style(theme::button_text)
-                .on_press_maybe(if is_busy {
-                    None
-                } else {
-                    Some(SettingsMessage::WorkspaceMsg(
-                        workspaces::WorkspacesMessage::SaveDiagnostics(ws_name.clone()),
-                    ))
-                }),
-            ]
-            .align_y(Alignment::Center),
-        );
-
-        let modal_title = format!("Diagnostics: {ws_name}");
-        dialog::dialog_shell(
-            column![
-                dialog::dialog_title_row(
-                    dialog::dialog_title(modal_title),
-                    SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::Escape),
-                ),
-                Space::new().height(16),
-                rows_col,
-            ]
-            .spacing(theme::SPACE_8)
-            .width(Length::Fill),
-            620.0,
-            24.0,
-        )
-        .into()
-    }
     // Field ids are always `config:<key>`, derived from the `CONFIG_KEY_*` const.
 
     fn config_text_field<'a>(
@@ -4564,32 +4455,14 @@ fn modal_dialog<'a>(
 mod tests {
     use super::*;
 
-    /// The workspace card's control row is exactly the three named words, in order, and each one
-    /// opens the surface it names.
+    /// The workspace card's one control opens the combined settings dialog.
     #[test]
-    fn the_workspace_card_offers_only_diagnostics_rules_and_profile() {
-        assert_eq!(
-            WorkspaceControl::ALL.map(WorkspaceControl::label),
-            ["diagnostics", "rules", "profile"]
-        );
-
-        for control in WorkspaceControl::ALL {
-            let opened = match control.message("ws") {
-                SettingsMessage::WorkspaceMsg(msg) => msg,
-                other => panic!("{control:?} must open a workspace surface, got {other:?}"),
-            };
-            let name = match (control, opened) {
-                (
-                    WorkspaceControl::Diagnostics,
-                    workspaces::WorkspacesMessage::ShowDiagnostics(name),
-                )
-                | (WorkspaceControl::Rules, workspaces::WorkspacesMessage::OpenRules(name))
-                | (WorkspaceControl::Profile, workspaces::WorkspacesMessage::OpenProfile(name)) => {
-                    name
-                }
-                (control, opened) => panic!("{control:?} opened the wrong surface: {opened:?}"),
-            };
-            assert_eq!(name, "ws");
+    fn the_workspace_card_offers_one_settings_button() {
+        match workspace_settings_message("ws") {
+            SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::OpenSettings(name)) => {
+                assert_eq!(name, "ws");
+            }
+            other => panic!("the settings button must open the workspace settings, got {other:?}"),
         }
     }
 

@@ -1,6 +1,6 @@
 //! The admin's own view into the managed workspaces: list them, add one (which activates
 //! it), inspect one, delete one, freeze/unfreeze their pipelines, switch maintenance on or
-//! off, restart discovery, write their rules and their diagnostics commands, read and change
+//! off, restart discovery, write their diagnostics commands, read and change
 //! their profile, make one the active project, read a board and a single ticket, and leave a
 //! clarification note on a ticket.
 //!
@@ -45,7 +45,7 @@ const NO_WORKSPACE: &str = "No managed workspaces exist.";
 
 /// The `workspace` tool: the admin's project view and the settings of each project —
 /// `reference`, `list`, `show`, `add`, `delete`, `pause`, `resume`, `maintenance`,
-/// `rediscover`, `rediscover_diagnostics`, `set_diagnostics`, `set_rules`, `use`, `profile`,
+/// `rediscover`, `rediscover_diagnostics`, `set_diagnostics`, `use`, `profile`,
 /// `confirm_profile`, `set_profile`, `reset_profile`, `board`, `ticket`, `comment`.
 pub(crate) struct WorkspaceTool;
 
@@ -57,7 +57,7 @@ fn schema() -> &'static serde_json::Value {
 }
 
 /// Every action the tool serves, in the order the struct doc lists them.
-const ACTIONS: [&str; 20] = [
+const ACTIONS: [&str; 19] = [
     "reference",
     "list",
     "show",
@@ -69,7 +69,6 @@ const ACTIONS: [&str; 20] = [
     "rediscover",
     "rediscover_diagnostics",
     "set_diagnostics",
-    "set_rules",
     "use",
     "profile",
     "confirm_profile",
@@ -129,10 +128,6 @@ fn build_schema() -> serde_json::Value {
         "content": {
             "type": "string",
             "description": "(comment) The note to leave."
-        },
-        "rules": {
-            "type": "string",
-            "description": "(set_rules) Project rules; empty clears."
         },
         "maintenance": {
             "type": "boolean",
@@ -242,7 +237,6 @@ impl WorkspaceTool {
                 rediscover_diagnostics(super::get_str(&args, "workspace")?).await?,
             )),
             "set_diagnostics" => Ok(ToolAnswer::done(set_diagnostics(&args).await?)),
-            "set_rules" => Ok(ToolAnswer::done(set_rules(&args).await?)),
             "profile" => Ok(ToolAnswer::done(
                 show_profile(super::get_str(&args, "workspace")?).await?,
             )),
@@ -469,12 +463,10 @@ fn pipeline_line(ws: &crate::Workspace, read: &workspace_profile::ProfileRead) -
     "running".to_string()
 }
 
-/// One workspace in full: what `list` shows, plus the rules and the diagnostics commands, so
-/// the admin can see what an agent there is told and what verification will run.
+/// One workspace in full: what `list` shows, plus the diagnostics commands, so the admin can see
+/// what verification will run.
 ///
-/// The rules are the admin's own text, printed verbatim under an indented block (the store caps
-/// them at [`MAX_WORKSPACE_NOTES_CHARS`](crate::workspace::MAX_WORKSPACE_NOTES_CHARS)), and the
-/// commands come out label by label, an absent one spelled "not discovered".
+/// The commands come out label by label, an absent one spelled "not discovered".
 async fn show_workspace(name: &str) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
     // The read's two negatives are different facts: for the admin a successful read always yields
@@ -509,14 +501,6 @@ async fn show_workspace(name: &str) -> anyhow::Result<String> {
             None => "unknown (the selection could not be read)",
         }
     );
-    if ws.notes.trim().is_empty() {
-        let _ = writeln!(out, "- rules: none");
-    } else {
-        let _ = writeln!(out, "- rules:");
-        for line in ws.notes.lines() {
-            let _ = writeln!(out, "  {line}");
-        }
-    }
     match commands.as_ref().filter(|commands| !commands.is_empty()) {
         Some(commands) => {
             let _ = writeln!(out, "- diagnostics:");
@@ -963,36 +947,6 @@ async fn set_diagnostics(args: &serde_json::Value) -> anyhow::Result<String> {
         "\nWriting invalidated any diagnostics discovery already in flight, so its stale result \
          cannot overwrite these."
     );
-    Ok(out)
-}
-
-/// Write the project rules.
-///
-/// The store caps them at [`MAX_WORKSPACE_NOTES_CHARS`](crate::workspace::MAX_WORKSPACE_NOTES_CHARS)
-/// characters, so a longer input is reported as truncated rather than silently shortened.
-async fn set_rules(args: &serde_json::Value) -> anyhow::Result<String> {
-    let rules = super::get_str(args, "rules")?;
-    let ws = managed_workspace(super::get_str(args, "workspace")?).await?;
-    crate::workspace::store().set_notes(&ws.name, rules).await?;
-    // The stored length is the store's own truncation, read back through the same function it
-    // writes with, so the answer and the row cannot disagree.
-    let stored = crate::workspace::truncate_workspace_notes(rules);
-    let mut out = if stored.is_empty() {
-        format!("The rules of workspace '{}' are now empty.", ws.name)
-    } else {
-        format!(
-            "The rules of workspace '{}' are now {} characters long.",
-            ws.name,
-            stored.chars().count()
-        )
-    };
-    if rules.chars().count() > stored.chars().count() {
-        let _ = write!(
-            out,
-            " They were truncated to {} characters.",
-            crate::workspace::MAX_WORKSPACE_NOTES_CHARS
-        );
-    }
     Ok(out)
 }
 
@@ -1774,8 +1728,8 @@ mod tests {
         );
     }
 
-    /// `show` is the one read that carries a workspace's own settings: its address and state,
-    /// the rules an agent there is told, and the commands verification will run.
+    /// `show` is the one read that carries a workspace's own settings: its address and state and
+    /// the commands verification will run.
     #[tokio::test]
     async fn show_reports_a_workspaces_settings() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -1787,10 +1741,6 @@ mod tests {
             .set_maintenance_enabled("ws_show", true)
             .await
             .expect("maintenance on");
-        crate::workspace::store()
-            .set_notes("ws_show", "be nice to the fixtures")
-            .await
-            .expect("rules");
         crate::workspace::store()
             .set_diagnostics(
                 "ws_show",
@@ -1813,67 +1763,23 @@ mod tests {
             "- pipeline: nothing to claim while the workspace is pending",
             "- maintenance: on",
             "- active project: no",
-            "- rules:\n  be nice to the fixtures",
             "  - format: cargo fmt",
             "  - build: not discovered",
         ] {
             assert!(reply.contains(expected), "missing {expected:?} in: {reply}");
         }
 
-        // No rules and no commands yet: both are spelled out rather than left blank.
+        // No commands yet: spelled out rather than left blank.
         crate::util::test::create_test_workspace("/tmp/ws_show_bare", "ws_show_bare").await;
         let reply = tool
             .execute(&ws, tool_args("show", Some("ws_show_bare")))
             .await
             .expect("show bare");
-        assert!(reply.contains("- rules: none"), "got: {reply}");
         assert!(
             reply.contains("- diagnostics: not discovered"),
             "got: {reply}"
         );
         assert!(reply.contains("- maintenance: off"), "got: {reply}");
-    }
-
-    /// The store's 4000-character cap is reported, never applied silently.
-    #[tokio::test]
-    async fn set_rules_reports_the_stores_truncation() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
-        let tool = WorkspaceTool;
-        let ws = crate::workspace::test_ws("/tmp/ws_rules");
-        crate::util::test::create_test_workspace("/tmp/ws_rules", "ws_rules").await;
-        let cap = crate::workspace::MAX_WORKSPACE_NOTES_CHARS;
-
-        let short = tool
-            .execute(
-                &ws,
-                json!({ "action": "set_rules", "workspace": "ws_rules", "rules": "be nice" }),
-            )
-            .await
-            .expect("set rules");
-        assert!(
-            short.contains("now 7 characters long") && !short.contains("truncated"),
-            "got: {short}"
-        );
-
-        let long = "r".repeat(cap + 10);
-        let reply = tool
-            .execute(
-                &ws,
-                json!({ "action": "set_rules", "workspace": "ws_rules", "rules": long }),
-            )
-            .await
-            .expect("set long rules");
-        assert!(
-            reply.contains(&format!("now {cap} characters long"))
-                && reply.contains(&format!("truncated to {cap} characters")),
-            "got: {reply}"
-        );
-        let stored = crate::workspace::get_by_name("ws_rules")
-            .await
-            .expect("read")
-            .expect("exists");
-        assert_eq!(stored.notes.chars().count(), cap);
     }
 
     /// An absent command keeps what the row holds and an empty string clears it, so a partial
