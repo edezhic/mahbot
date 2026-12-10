@@ -1,5 +1,17 @@
-//! OAuth for a remote connection: PKCE over a fixed loopback listener, the server's authorization
-//! metadata, and the registration order the protocol prescribes.
+//! OAuth for a remote connection: PKCE over a fixed loopback listener, the server's own discovery
+//! documents, and the registration order the protocol prescribes.
+//!
+//! Discovery reads the protected resource's own document — at the well-known location for the
+//! resource's path, then at the origin root — and takes the authorization server and the rights to
+//! ask for from that one document, so the server and the rights never come from different places.
+//! The authorization server's metadata supplies scopes only when that document names none.
+//!
+//! Three deviations from the protocol's guidance are deliberate. The address a refused request
+//! names in `WWW-Authenticate` is not a discovery step: on some servers that header is only
+//! obtainable by calling a real tool, which would mean working on the owner's data to find out how
+//! to sign in. The resource document's `resource` field is not validated, and the whole advertised
+//! scope set is requested rather than a least-privilege subset — the consent screen is where the
+//! owner narrows it, and trimming it here would silently deny the server rights it needs.
 //!
 //! The order is: a pre-registered client if one was supplied, then the client metadata document,
 //! then dynamic registration. When none of the three is accepted the command reports what the
@@ -329,25 +341,16 @@ async fn write_token_response(
 async fn prepare(name: &str, row: &ServerRow, owner: &store::WriteClaim) -> Result<Prepared> {
     let existing = credentials::load(name).await?;
     let client = crate::util::http::build_no_redirect_http_client(HTTP_TIMEOUT);
-    let issuer = protected_resource_issuer(&client, &row.target).await;
-    let metadata = authorization_server_metadata(&client, &issuer).await?;
-    let authorization_endpoint = metadata["authorization_endpoint"]
-        .as_str()
-        .ok_or_else(|| {
-            anyhow::anyhow!("the server's authorization metadata names no authorization endpoint")
-        })?
-        .to_string();
-    let token_endpoint = metadata["token_endpoint"]
-        .as_str()
-        .ok_or_else(|| {
-            anyhow::anyhow!("the server's authorization metadata names no token endpoint")
-        })?
-        .to_string();
+    let Discovered {
+        metadata,
+        authorization_endpoint,
+        token_endpoint,
+        scopes,
+    } = discover(&client, &row.target).await?;
     transport::validate_server_url(&authorization_endpoint)?;
     transport::validate_server_url(&token_endpoint)?;
 
     let (client_id, client_secret) = choose_client(&client, &metadata, &existing, owner).await?;
-    let scopes = scopes_of(&metadata);
     let verifier = random_b64url(32);
     let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
     let state = random_b64url(16);
@@ -363,39 +366,148 @@ async fn prepare(name: &str, row: &ServerRow, owner: &store::WriteClaim) -> Resu
     })
 }
 
-/// The authorization server's issuer: the protected resource's metadata when it answers, else the
-/// server's own origin.
-async fn protected_resource_issuer(client: &reqwest::Client, server_url: &str) -> String {
-    let origin = origin_of(server_url);
-    let metadata_url = format!("{origin}/.well-known/oauth-protected-resource");
-    if let Some(metadata) = get_json(client, &metadata_url).await
-        && let Some(issuer) = metadata["authorization_servers"]
-            .as_array()
-            .and_then(|servers| servers.first())
-            .and_then(Value::as_str)
-    {
-        return issuer.to_string();
-    }
-    origin
+/// What a sign-in's discovery found: the authorization server's endpoints, the metadata a client
+/// choice reads, and the rights to ask for.
+struct Discovered {
+    metadata: Value,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    scopes: Option<String>,
 }
 
-async fn authorization_server_metadata(client: &reqwest::Client, issuer: &str) -> Result<Value> {
-    let issuer = issuer.trim_end_matches('/');
-    for path in [
-        "/.well-known/oauth-authorization-server",
-        "/.well-known/openid-configuration",
-    ] {
-        let url = format!("{issuer}{path}");
-        if let Some(metadata) = get_json(client, &url).await
-            && metadata["authorization_endpoint"].is_string()
-            && metadata["token_endpoint"].is_string()
+/// Find the authorization server and the rights to ask for: the resource's own document first, its
+/// named authorization server's metadata second.
+async fn discover(client: &reqwest::Client, server_url: &str) -> Result<Discovered> {
+    let resource_urls = resource_document_urls(server_url);
+    let found = resource_document(client, &resource_urls).await;
+    // A document that names no authorization server is not one, so a server that publishes nothing
+    // usable keeps the origin — its own host — as the authorization server, as it always had.
+    let issuer = found
+        .as_ref()
+        .and_then(|(_, document)| issuer_of(document))
+        .map_or_else(|| origin_of(server_url), str::to_string);
+    let server_urls = authorization_metadata_urls(&issuer);
+    let Some((metadata, authorization_endpoint, token_endpoint)) =
+        authorization_metadata(client, &server_urls).await
+    else {
+        return Err(discovery_refusal(
+            server_url,
+            found.as_ref().map(|(url, _)| url.as_str()),
+            &issuer,
+            &resource_urls,
+            &server_urls,
+        ));
+    };
+    let scopes = scopes_of_documents(found.as_ref().map(|(_, document)| document), &metadata);
+    Ok(Discovered {
+        metadata,
+        authorization_endpoint,
+        token_endpoint,
+        scopes,
+    })
+}
+
+/// Where a resource's own document may be: the well-known location for its path — RFC 9728 §3.1
+/// inserts it before the path — then the origin root, which is all a server mounted at the root
+/// publishes. A trailing slash is dropped from the path, which is the form servers publish it in.
+fn resource_document_urls(server_url: &str) -> Vec<String> {
+    let root = format!(
+        "{}/.well-known/oauth-protected-resource",
+        origin_of(server_url)
+    );
+    let path = url::Url::parse(server_url).map_or_else(
+        |_| String::new(),
+        |parsed| parsed.path().trim_end_matches('/').to_string(),
+    );
+    if path.is_empty() {
+        vec![root]
+    } else {
+        vec![format!("{root}{path}"), root]
+    }
+}
+
+/// The protected resource's document, at the first location that answers with one naming an
+/// authorization server. A document that answers without one is not this server's document, and its
+/// scopes are not read either: the server and the rights come from one place.
+async fn resource_document(client: &reqwest::Client, urls: &[String]) -> Option<(String, Value)> {
+    for url in urls {
+        if let Some(document) = get_json(client, url).await
+            && issuer_of(&document).is_some()
         {
-            return Ok(metadata);
+            return Some((url.clone(), document));
         }
     }
-    anyhow::bail!(
-        "the server at {issuer} publishes no authorization metadata — it may not support OAuth"
-    )
+    None
+}
+
+fn issuer_of(document: &Value) -> Option<&str> {
+    document["authorization_servers"]
+        .as_array()?
+        .first()?
+        .as_str()
+}
+
+/// The authorization server's metadata locations, in the order they are tried.
+fn authorization_metadata_urls(issuer: &str) -> Vec<String> {
+    let issuer = issuer.trim_end_matches('/');
+    [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+    ]
+    .map(|path| format!("{issuer}{path}"))
+    .to_vec()
+}
+
+/// The authorization server's metadata: the first location that answers with the two endpoints a
+/// sign-in needs, which are the fields it must carry.
+async fn authorization_metadata(
+    client: &reqwest::Client,
+    urls: &[String],
+) -> Option<(Value, String, String)> {
+    for url in urls {
+        let Some(metadata) = get_json(client, url).await else {
+            continue;
+        };
+        if let Some((authorization_endpoint, token_endpoint)) = endpoints_of(&metadata) {
+            return Some((metadata, authorization_endpoint, token_endpoint));
+        }
+    }
+    None
+}
+
+fn endpoints_of(metadata: &Value) -> Option<(String, String)> {
+    Some((
+        metadata["authorization_endpoint"].as_str()?.to_string(),
+        metadata["token_endpoint"].as_str()?.to_string(),
+    ))
+}
+
+/// The refusal for a discovery that found nothing. It names every address that was tried — the
+/// resource document's and the authorization server's — so a server whose own document is fine but
+/// whose named authorization server publishes nothing is not reported as if the server were at
+/// fault.
+fn discovery_refusal(
+    server_url: &str,
+    resource_document: Option<&str>,
+    issuer: &str,
+    resource_urls: &[String],
+    server_urls: &[String],
+) -> anyhow::Error {
+    let servers = format!(
+        "the authorization metadata at {}",
+        server_urls.join(" and ")
+    );
+    match resource_document {
+        Some(url) => anyhow::anyhow!(
+            "the authorization server at {issuer} publishes no authorization metadata — \
+             {server_url} names it in its resource document at {url}. Tried {servers}"
+        ),
+        None => anyhow::anyhow!(
+            "the server at {server_url} publishes no authorization metadata — it may not support \
+             OAuth. Tried the resource document at {} and {servers}",
+            resource_urls.join(" and ")
+        ),
+    }
 }
 
 /// The registration order: a pre-registered client, then the client metadata document, then
@@ -443,6 +555,12 @@ async fn choose_client(
     )
 }
 
+/// The rights to ask for: the resource document's, or the authorization server's when it names
+/// none.
+fn scopes_of_documents(resource: Option<&Value>, server: &Value) -> Option<String> {
+    resource.and_then(scopes_of).or_else(|| scopes_of(server))
+}
+
 fn scopes_of(metadata: &Value) -> Option<String> {
     let scopes = metadata["scopes_supported"].as_array()?;
     let joined = scopes
@@ -464,6 +582,12 @@ fn authorization_url(server_url: &str, prepared: &Prepared) -> Result<String> {
         query.append_pair("code_challenge", &prepared.challenge);
         query.append_pair("code_challenge_method", "S256");
         query.append_pair("state", &prepared.state);
+        // Long-lived access, so the connection outlives the first hour: `access_type=offline` is how
+        // Google issues a refresh token at all, and `prompt=consent` asks again on every sign-in so
+        // a returning connection receives one too. An authorization server ignores a parameter it
+        // does not know (RFC 6749 §3.1), so neither is gated on the provider.
+        query.append_pair("access_type", "offline");
+        query.append_pair("prompt", "consent");
         query.append_pair("resource", server_url);
         if let Some(scopes) = &prepared.scopes {
             query.append_pair("scope", scopes);
@@ -885,5 +1009,242 @@ mod tests {
         for name in [local, disabled] {
             let _ = store.remove(name).await;
         }
+    }
+
+    /// The resource document is looked for at the well-known location for the resource's own path
+    /// first, and at the origin root second — the root alone is what a server mounted there
+    /// publishes.
+    #[test]
+    fn the_resource_document_is_looked_for_at_its_path_then_the_root() {
+        assert_eq!(
+            resource_document_urls("https://gmailmcp.googleapis.com/mcp/v1"),
+            [
+                "https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1",
+                "https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource",
+            ]
+        );
+        assert_eq!(
+            resource_document_urls("https://example.test/mcp/"),
+            [
+                "https://example.test/.well-known/oauth-protected-resource/mcp",
+                "https://example.test/.well-known/oauth-protected-resource",
+            ]
+        );
+        assert_eq!(
+            resource_document_urls("https://example.test"),
+            ["https://example.test/.well-known/oauth-protected-resource"]
+        );
+    }
+
+    /// The rights come from the resource document; the authorization server's metadata is the
+    /// fallback for a document that names none, never the other way round.
+    #[test]
+    fn the_rights_come_from_the_resource_document() {
+        let resource = serde_json::json!({"scopes_supported": ["read", "write"]});
+        let server = serde_json::json!({"scopes_supported": ["mcp"]});
+        assert_eq!(
+            scopes_of_documents(Some(&resource), &server),
+            Some("read write".to_string())
+        );
+        assert_eq!(
+            scopes_of_documents(Some(&serde_json::json!({})), &server),
+            Some("mcp".to_string())
+        );
+        assert_eq!(scopes_of_documents(None, &server), Some("mcp".to_string()));
+        assert_eq!(
+            scopes_of_documents(Some(&resource), &serde_json::json!({})),
+            Some("read write".to_string())
+        );
+    }
+
+    /// A discovery that found nothing names every address it tried, and one whose resource document
+    /// was fine says so rather than blaming the server.
+    #[test]
+    fn a_failed_discovery_names_every_address_it_tried() {
+        let servers = authorization_metadata_urls("https://accounts.google.com/");
+        let document =
+            "https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1";
+        let message = discovery_refusal(
+            "https://gmailmcp.googleapis.com/mcp/v1",
+            Some(document),
+            "https://accounts.google.com/",
+            &resource_document_urls("https://gmailmcp.googleapis.com/mcp/v1"),
+            &servers,
+        )
+        .to_string();
+        assert!(message.contains(document), "{message} omits {document}");
+        for address in &servers {
+            assert!(
+                message.contains(address.as_str()),
+                "{message} omits {address}"
+            );
+        }
+        assert!(
+            message.contains("the authorization server at https://accounts.google.com/ publishes"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("the server at https://gmailmcp.googleapis.com/mcp/v1 publishes"),
+            "the server's own document answered, so the server is not at fault: {message}"
+        );
+
+        let resources = resource_document_urls("https://example.test/mcp");
+        let message = discovery_refusal(
+            "https://example.test/mcp",
+            None,
+            "https://example.test",
+            &resources,
+            &servers,
+        )
+        .to_string();
+        assert!(
+            message.contains("the server at https://example.test/mcp publishes no authorization"),
+            "{message}"
+        );
+        for address in resources.iter().chain(servers.iter()) {
+            assert!(
+                message.contains(address.as_str()),
+                "{message} omits {address}"
+            );
+        }
+    }
+
+    /// The authorization request asks for long-lived access and for consent on every sign-in, so a
+    /// returning connection receives a refresh token too.
+    #[test]
+    fn the_authorization_request_asks_for_a_refresh_token_and_consent() {
+        let prepared = Prepared {
+            authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+            token_endpoint: "https://oauth2.googleapis.com/token".to_string(),
+            client_id: "client".to_string(),
+            client_secret: None,
+            scopes: Some(
+                "https://mail.google.com/ https://www.googleapis.com/auth/gmail.send".to_string(),
+            ),
+            verifier: "verifier".to_string(),
+            challenge: "challenge".to_string(),
+            state: "state".to_string(),
+        };
+        let url =
+            authorization_url("https://gmailmcp.googleapis.com/mcp/v1", &prepared).expect("a URL");
+        let query: std::collections::HashMap<_, _> = url::Url::parse(&url)
+            .expect("a URL")
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(
+            query.get("access_type").map(String::as_str),
+            Some("offline")
+        );
+        assert_eq!(query.get("prompt").map(String::as_str), Some("consent"));
+        assert_eq!(
+            query.get("scope").map(String::as_str),
+            Some("https://mail.google.com/ https://www.googleapis.com/auth/gmail.send")
+        );
+        assert_eq!(
+            query.get("resource").map(String::as_str),
+            Some("https://gmailmcp.googleapis.com/mcp/v1")
+        );
+    }
+
+    /// A loopback server answering one body per path, 404 for the rest, so discovery is exercised
+    /// over the wire rather than through its own URL list.
+    async fn document_server(
+        answer: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a loopback listener");
+        let origin = format!(
+            "http://{}",
+            listener.local_addr().expect("the bound address")
+        );
+        let origin_for_server = origin.clone();
+        let answer = std::sync::Arc::new(answer);
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let origin = origin_for_server.clone();
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let read = stream.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body) = answer(path, &origin).map_or_else(
+                        || ("404 Not Found", "{}".to_string()),
+                        |body| ("200 OK", body),
+                    );
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (origin, task)
+    }
+
+    /// The document at the resource's path wins over the origin root, and the authorization server
+    /// and the rights both come from it.
+    #[tokio::test]
+    async fn the_path_document_wins_and_names_the_server_and_the_rights() {
+        let (origin, _server) = document_server(|path, origin| {
+            Some(match path {
+                "/.well-known/oauth-protected-resource/mcp/v1" => format!(
+                    r#"{{"authorization_servers":["{origin}/"],"scopes_supported":["read","write"]}}"#
+                ),
+                "/.well-known/oauth-protected-resource" => format!(
+                    r#"{{"authorization_servers":["{origin}/"],"scopes_supported":["root"]}}"#
+                ),
+                "/.well-known/oauth-authorization-server" => format!(
+                    r#"{{"authorization_endpoint":"{origin}/auth","token_endpoint":"{origin}/token","scopes_supported":["server"]}}"#
+                ),
+                _ => return None,
+            })
+        })
+        .await;
+        let client = crate::util::http::build_no_redirect_http_client(HTTP_TIMEOUT);
+        let discovered = discover(&client, &format!("{origin}/mcp/v1"))
+            .await
+            .expect("the path document answers");
+        assert_eq!(
+            discovered.metadata["authorization_endpoint"],
+            format!("{origin}/auth")
+        );
+        assert_eq!(discovered.scopes.as_deref(), Some("read write"));
+    }
+
+    /// A document at the path that names no authorization server is not one: the origin root is
+    /// used, and so are its rights.
+    #[tokio::test]
+    async fn a_path_document_that_names_no_server_falls_back_to_the_root() {
+        let (origin, _server) = document_server(|path, origin| {
+            Some(match path {
+                "/.well-known/oauth-protected-resource/mcp/v1" => {
+                    r#"{"resource":"x"}"#.to_string()
+                }
+                "/.well-known/oauth-protected-resource" => format!(
+                    r#"{{"authorization_servers":["{origin}"],"scopes_supported":["root"]}}"#
+                ),
+                "/.well-known/openid-configuration" => format!(
+                    r#"{{"authorization_endpoint":"{origin}/auth","token_endpoint":"{origin}/token","scopes_supported":["server"]}}"#
+                ),
+                _ => return None,
+            })
+        })
+        .await;
+        let client = crate::util::http::build_no_redirect_http_client(HTTP_TIMEOUT);
+        let discovered = discover(&client, &format!("{origin}/mcp/v1"))
+            .await
+            .expect("the root document answers");
+        assert_eq!(discovered.scopes.as_deref(), Some("root"));
     }
 }
