@@ -16,8 +16,10 @@ pub const BG_BASE: Color = Color::from_rgb(0.063, 0.059, 0.059); // #100f0f
 pub const BG_SURFACE: Color = Color::from_rgb(0.110, 0.106, 0.102); // #1c1b1a
 pub const BG_ELEVATED: Color = Color::from_rgb(0.157, 0.153, 0.149); // #282726
 
-pub const BORDER: Color = Color::from_rgba(0.808, 0.804, 0.765, 0.08);
-pub const BORDER_STRONG: Color = Color::from_rgba(0.808, 0.804, 0.765, 0.12);
+// Hairlines: the pale text colour at low alpha, so a surface reads as bounded without a hard line.
+// The RGB is shared with body text and the hover/pressed fills, so only the alpha sets the strength.
+pub const BORDER: Color = Color::from_rgba(0.808, 0.804, 0.765, 0.04);
+pub const BORDER_STRONG: Color = Color::from_rgba(0.808, 0.804, 0.765, 0.06);
 
 pub const TEXT_PRIMARY: Color = Color::from_rgb(0.808, 0.804, 0.765); // #cecdc3
 pub const TEXT_SECONDARY: Color = Color::from_rgb(0.529, 0.522, 0.502); // #878580
@@ -1226,6 +1228,55 @@ mod tests {
             };
             assert_eq!(toggler_style(&theme, status), expected);
         }
+    }
+
+    /// Hairlines keep the pale text colour, stay a visible step over every surface they are drawn
+    /// on, and stay ordered — only their alpha sets the strength.
+    #[test]
+    fn hairlines_keep_the_text_colour_and_stay_visible() {
+        // Relative luminance of a translucent line composited over an opaque surface, blended the
+        // way the renderer blends it: in linear light.
+        fn step(line: Color, surface: Color) -> f32 {
+            fn to_linear(c: f32) -> f32 {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            let mix = |line_c: f32, surface_c: f32| {
+                line.a * to_linear(line_c) + (1.0 - line.a) * to_linear(surface_c)
+            };
+            let lum = |r: f32, g: f32, b: f32| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let surface_lum = lum(
+                to_linear(surface.r),
+                to_linear(surface.g),
+                to_linear(surface.b),
+            );
+            lum(
+                mix(line.r, surface.r),
+                mix(line.g, surface.g),
+                mix(line.b, surface.b),
+            ) - surface_lum
+        }
+
+        for line in [BORDER, BORDER_STRONG] {
+            assert_eq!(
+                (line.r, line.g, line.b),
+                (TEXT_PRIMARY.r, TEXT_PRIMARY.g, TEXT_PRIMARY.b),
+                "a hairline keeps the pale text colour; only its alpha moves"
+            );
+            for surface in [BG_BASE, BG_SURFACE, BG_ELEVATED] {
+                // The faintest line (BORDER over BG_ELEVATED) steps 0.0235; under 0.02 it has
+                // sunk into the surface it bounds.
+                let step = step(line, surface);
+                assert!(
+                    step >= 0.02,
+                    "hairline step {step} over {surface:?} has sunk into the surface"
+                );
+            }
+        }
+        assert!(step(BORDER_STRONG, BG_ELEVATED) > step(BORDER, BG_ELEVATED));
     }
 
     #[test]
