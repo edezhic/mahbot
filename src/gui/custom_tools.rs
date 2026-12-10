@@ -78,6 +78,11 @@ impl CustomToolsState {
         let name = self.details.as_deref()?;
         self.list.entries().iter().find(|l| l.name() == name)
     }
+
+    /// Whether the details window is open.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.details().is_some()
+    }
 }
 
 #[cfg(test)]

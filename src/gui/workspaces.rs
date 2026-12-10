@@ -471,6 +471,11 @@ impl WorkspacesState {
         }
     }
 
+    /// Whether the workspace settings dialog or the delete confirmation is open.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.settings.is_some() || self.delete_target.is_some()
+    }
+
     #[expect(clippy::too_many_lines)]
     pub fn update(&mut self, msg: WorkspacesMessage) -> Task<WorkspacesMessage> {
         // Allow match_same_arms: separate error variants that happen to share the same

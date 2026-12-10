@@ -169,6 +169,11 @@ impl CustomRolesState {
         self.delete_target = None;
     }
 
+    /// Whether the editor or the delete confirmation is open.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.editor.is_some() || self.delete_target.is_some()
+    }
+
     #[expect(clippy::too_many_lines)]
     pub(crate) fn update(&mut self, msg: CustomRolesMessage) -> Task<CustomRolesMessage> {
         match msg {

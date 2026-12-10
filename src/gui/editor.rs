@@ -1880,7 +1880,7 @@ impl EditorState {
 
             EditorMessage::CloseOtherTabs(idx) => self.close_other_tabs(idx),
 
-            EditorMessage::Escape => self.escape(),
+            EditorMessage::Escape => self.escape().1,
 
             EditorMessage::GoToLineToggle => self.go_to_line_toggle(),
 
@@ -2481,8 +2481,9 @@ impl EditorState {
     }
 
     /// Escape dismisses, in priority order: the active modal overlay (clearing the `CloseDialog`/
-    /// `CloseOthers` state), the find/replace bar, tree focus, residual [`pending_close`].
-    fn escape(&mut self) -> Task<EditorMessage> {
+    /// `CloseOthers` state), the find/replace bar, tree focus, residual [`pending_close`]. `true`
+    /// when one of them was dismissed.
+    pub(crate) fn escape(&mut self) -> (bool, Task<EditorMessage>) {
         // Close modal overlays first.
         if let Some(modal) = self.active_modal.take() {
             match modal {
@@ -2491,14 +2492,14 @@ impl EditorState {
                 }
                 _ => {}
             }
-            return Task::none();
+            return (true, Task::none());
         }
 
         if let Some((_, path)) = self.active_tab() {
             if let Some(tab_data) = self.tab_contents.get_mut(&path) {
                 if tab_data.find_replace_state.is_some() {
                     tab_data.find_replace_state = None;
-                    return Task::none();
+                    return (true, Task::none());
                 }
             }
         }
@@ -2506,10 +2507,15 @@ impl EditorState {
         if self.file_tree.tree_focused {
             self.file_tree.tree_focused = false;
             self.pending_enter_dir = None;
-            return Task::none();
+            return (true, Task::none());
         }
-        self.pending_close = None;
-        Task::none()
+        let residual = self.pending_close.take().is_some();
+        (residual, Task::none())
+    }
+
+    /// Whether a modal of the editor page is open.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.active_modal.is_some()
     }
 
     /// Open or close the global search overlay, initialising the search engine.
@@ -4584,10 +4590,10 @@ impl EditorState {
 
         widgets::tab_scrollable(
             tab_buttons,
-            Some(self.tab_scroll_id.clone()),
-            Some(|viewport: scrollable::Viewport| {
+            self.tab_scroll_id.clone(),
+            |viewport: scrollable::Viewport| {
                 EditorMessage::TabBarScrolled(viewport.absolute_offset().x, viewport.bounds().width)
-            }),
+            },
         )
     }
 

@@ -258,6 +258,11 @@ pub const PAD_14: f32 = 14.0;
 pub const PAD_16: f32 = 16.0;
 pub const PAD_18: f32 = 18.0;
 pub const PAD_24: f32 = 24.0;
+/// The radius the platform rounds a window's own corners with: macOS at 10 pt, Windows 11 at
+/// 8 px (Windows 10 keeps square corners and ignores the request). The window's own chrome insets
+/// itself clear of it, and the floating hide control rounds its opposite corner with it.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub const WINDOW_CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 10.0 } else { 8.0 };
 /// Page-level base-container padding (the de-facto 24px inset shared by every page).
 pub const PAGE_PADDING: f32 = PAD_24;
 
@@ -514,13 +519,6 @@ pub fn vertical_scrollbar() -> scrollable::Direction {
     scrollable::Direction::Vertical(thin_scrollbar())
 }
 
-/// Returns a vertical [`scrollable::Direction`] that scrolls without drawing a scrollbar — for a
-/// container too narrow to spend its edge on a rail.
-#[must_use]
-pub fn hidden_vertical_scrollbar() -> scrollable::Direction {
-    scrollable::Direction::Vertical(scrollable::Scrollbar::hidden())
-}
-
 /// A horizontal [`scrollable::Direction`] with the thin scrollbar, embedded (zero spacing) so
 /// the rail occupies layout space: iced reserves it only while the content overflows.
 #[must_use]
@@ -609,8 +607,8 @@ pub fn icon_button_style(
     transparent_button_style(HOVER_STRONG, ACCENT_DIM, 6.0, disabled)
 }
 
-/// Label color for editor/shell tab bars: [`ACCENT`] on the active tab, [`TEXT_SECONDARY`] on
-/// the others.
+/// Label color for editor tab bars: [`ACCENT`] on the active tab, [`TEXT_SECONDARY`] on the
+/// others.
 #[must_use]
 pub fn tab_label_color(is_active: bool) -> Color {
     if is_active { ACCENT } else { TEXT_SECONDARY }
@@ -756,13 +754,38 @@ pub fn button_text_danger(
     button_text_style(status, STATUS_ERROR)
 }
 
-/// Text-only button (sidebar nav items, inline actions). Minimal Flexoki styling.
+/// Text-only button (inline actions, footer entries). Minimal Flexoki styling.
 #[must_use]
 pub fn button_text(
     _theme: &iced::Theme,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
     button_text_style(status, TEXT_PRIMARY)
+}
+
+/// The floating hide control's button: the platform rounds the window's own corner over its
+/// top-left, so the control carries a surface of its own that rounds the opposite corner with the
+/// same radius — the two read as one shape. The surface is opaque in every state, at rest included:
+/// a translucent one would take the page's colour under the pointer and stop reading as the
+/// window's corner.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[must_use]
+pub fn window_control_button(
+    theme: &iced::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    let mut style = button_text(theme, status);
+    style.background = Some(Background::Color(match status {
+        iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed => {
+            BG_ELEVATED
+        }
+        _ => BG_SURFACE,
+    }));
+    style.border = iced::Border {
+        radius: iced::border::radius(0.0).bottom_right(WINDOW_CORNER_RADIUS),
+        ..iced::Border::default()
+    };
+    style
 }
 
 #[must_use]
@@ -941,7 +964,7 @@ pub fn base_container_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_BASE, 0.0, 0.0, Color::TRANSPARENT)
 }
 
-/// Style for surface-only containers with no border — sidebar panels, tab bars, filter bars.
+/// Style for surface-only containers with no border — panels, tab bars, filter bars, the footer.
 #[must_use]
 pub fn surface_container_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_SURFACE, 0.0, 0.0, Color::TRANSPARENT)

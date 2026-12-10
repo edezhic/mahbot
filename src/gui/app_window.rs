@@ -231,7 +231,7 @@ pub(crate) fn opened() -> Task<Message> {
 
 /// The three window buttons, the separator, and the strip's own drag. The strip draws nothing and
 /// clicks still reach the content, but AppKit still moves the window on a drag anywhere in that
-/// band — over the tile's rail control included. The window keeps moving the way this app moves
+/// band — over the floating window control included. The window keeps moving the way this app moves
 /// it (`iced::window::drag`, which a window that cannot be moved still honours) and keeps the
 /// platform's corners and shadow.
 #[cfg(target_os = "macos")]

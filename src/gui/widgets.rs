@@ -513,7 +513,7 @@ pub fn selectable_text<'a, Message: 'a>(
     })
 }
 
-/// Close button for editor/shell tab bars: a 12px lucide X colored by tab
+/// Close button for editor tab bars: a 12px lucide X colored by tab
 /// active state (secondary vs faint text).
 #[must_use]
 pub fn tab_close_button<'a, Message: Clone + 'a>(
@@ -540,13 +540,12 @@ pub const SCROLL_H_PAD: f32 = 8.0;
 
 /// Wrap a tab strip in the shared scrollable + surface-container chrome: no space under the tabs
 /// while they fit, and the scrollbar band appears only once they overflow (see [`hscroll`]).
-/// `scroll_id` and `on_scroll` are optional — the editor passes both for scroll-to-active-tab; the
-/// shell passes `None`.
+/// `scroll_id` and `on_scroll` are the editor's scroll-to-active-tab wiring.
 #[must_use]
 pub fn tab_scrollable<'a, Message: 'a>(
     tab_buttons: Vec<Element<'a, Message>>,
-    scroll_id: Option<widget::Id>,
-    on_scroll: Option<impl Fn(scrollable::Viewport) -> Message + 'a>,
+    scroll_id: widget::Id,
+    on_scroll: impl Fn(scrollable::Viewport) -> Message + 'a,
 ) -> Element<'a, Message> {
     container(hscroll(
         row(tab_buttons).spacing(0).width(Length::Fill),
@@ -616,21 +615,17 @@ fn vscroll_base<'a, Message: 'a>(
 /// when a standalone horizontal-scroll site appears.
 fn hscroll<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    id: Option<widget::Id>,
-    on_scroll: Option<impl Fn(scrollable::Viewport) -> Message + 'a>,
+    id: widget::Id,
+    on_scroll: impl Fn(scrollable::Viewport) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let mut sc = scrollable(container(content.into()).width(Length::Fill))
+    scrollable(container(content.into()).width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Shrink)
         .direction(theme::horizontal_scrollbar())
-        .style(theme::scrollbar_style);
-    if let Some(id) = id {
-        sc = sc.id(id);
-    }
-    if let Some(on_scroll) = on_scroll {
-        sc = sc.on_scroll(on_scroll);
-    }
-    sc.into()
+        .style(theme::scrollbar_style)
+        .id(id)
+        .on_scroll(on_scroll)
+        .into()
 }
 
 /// Unified chat vertical rhythm: the composer's horizontal inset, reused as the Home inter-bubble
@@ -781,34 +776,44 @@ pub fn chat_composer<'a, M: Clone + 'a>(
 /// typically wrap it in a styled [`button()`] with an appropriate action message.
 #[must_use]
 pub fn diff_stats_row<'a, Message: 'a>(added: i64, removed: i64, size: f32) -> Row<'a, Message> {
+    diff_stats_row_with_width(added, removed, size).0
+}
+
+/// [`diff_stats_row`] with the width it takes — the one place the row's branches are written, so a
+/// caller that needs the width cannot measure a different row.
+fn diff_stats_row_with_width<'a, Message: 'a>(
+    added: i64,
+    removed: i64,
+    size: f32,
+) -> (Row<'a, Message>, f32) {
     let mut parts: Vec<Element<'a, Message>> = Vec::new();
+    let mut width = 0.0;
     if added > 0 {
-        parts.push(
-            text(format!("+{added}"))
-                .size(size)
-                .color(theme::STATUS_SUCCESS)
-                .into(),
-        );
+        let label = format!("+{added}");
+        width += mono_text_width(label.chars().count(), size);
+        parts.push(text(label).size(size).color(theme::STATUS_SUCCESS).into());
     }
     if added > 0 && removed > 0 {
+        width += mono_text_width(1, size);
         parts.push(text("/").size(size).color(theme::TEXT_MUTED).into());
     }
     if removed > 0 {
-        parts.push(
-            text(format!("\u{2212}{removed}"))
-                .size(size)
-                .color(theme::STATUS_ERROR)
-                .into(),
-        );
+        let label = format!("\u{2212}{removed}");
+        width += mono_text_width(label.chars().count(), size);
+        parts.push(text(label).size(size).color(theme::STATUS_ERROR).into());
     }
-    Row::with_children(parts)
-        .spacing(0)
-        .align_y(Alignment::Center)
+    (
+        Row::with_children(parts)
+            .spacing(0)
+            .align_y(Alignment::Center),
+        width,
+    )
 }
 
 /// Build the git footer diff-stats content: `+X/−Y` (non-zero sides), an optional "N files"
 /// indicator for oversized/binary untracked files, and an optional "N left out" warning for files
-/// the worktree read cap skipped.
+/// the worktree read cap skipped — with the width it takes, because the footer's width plan needs
+/// both from the one place that decides what the row holds.
 ///
 /// `None` when there is nothing to show (all stats zero). The file-count and omission warning are
 /// shown even when both line counts are zero, so those files are never silently dropped.
@@ -819,47 +824,46 @@ pub fn git_footer_stats<'a, Message: 'a>(
     huge_binary_file_count: usize,
     omitted_file_count: usize,
     size: f32,
-) -> Option<Row<'a, Message>> {
+) -> Option<(Row<'a, Message>, f32)> {
     if added == 0 && removed == 0 && huge_binary_file_count == 0 && omitted_file_count == 0 {
         return None;
     }
     let mut parts: Vec<Element<'a, Message>> = Vec::new();
+    let mut widths: Vec<f32> = Vec::new();
     if added != 0 || removed != 0 {
-        parts.push(diff_stats_row::<Message>(added, removed, size).into());
+        let (row, width) = diff_stats_row_with_width(added, removed, size);
+        parts.push(row.into());
+        widths.push(width);
     }
     if huge_binary_file_count > 0 {
+        let label = format!("{huge_binary_file_count} files");
+        widths.extend([size, mono_text_width(label.chars().count(), size)]);
         parts.push(
             lucide::files::<iced::Theme, iced::Renderer>()
                 .size(size)
                 .color(theme::TEXT_MUTED)
                 .into(),
         );
-        parts.push(
-            text(format!("{huge_binary_file_count} files"))
-                .size(size)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-        );
+        parts.push(text(label).size(size).color(theme::TEXT_SECONDARY).into());
     }
     if omitted_file_count > 0 {
+        let label = format!("{omitted_file_count} left out");
+        widths.extend([size, mono_text_width(label.chars().count(), size)]);
         parts.push(
             lucide::triangle_alert::<iced::Theme, iced::Renderer>()
                 .size(size)
                 .color(theme::STATUS_WARNING)
                 .into(),
         );
-        parts.push(
-            text(format!("{omitted_file_count} left out"))
-                .size(size)
-                .color(theme::STATUS_WARNING)
-                .into(),
-        );
+        parts.push(text(label).size(size).color(theme::STATUS_WARNING).into());
     }
-    Some(
+    let width = row_width(widths.iter().copied(), theme::SPACE_3);
+    Some((
         Row::with_children(parts)
             .spacing(theme::SPACE_3)
             .align_y(Alignment::Center),
-    )
+        width,
+    ))
 }
 
 pub async fn debounce_sleep(ms: u64, generation: u64) -> u64 {
@@ -1159,6 +1163,22 @@ pub(crate) fn mono_text_width(chars: usize, size: f32) -> f32 {
     chars as f32 * size * JETBRAINS_MONO_ADVANCE
 }
 
+/// Width in px of `widths` laid out with `spacing` between neighbours — the sum the footer's width
+/// plan and the rows it measures both use, so the two cannot drift.
+#[must_use]
+pub(crate) fn row_width(widths: impl IntoIterator<Item = f32>, spacing: f32) -> f32 {
+    let mut total = 0.0;
+    let mut first = true;
+    for width in widths {
+        if !first {
+            total += spacing;
+        }
+        first = false;
+        total += width;
+    }
+    total
+}
+
 /// Natural content width of a rendered tree row, excluding the scrollable wrapper's horizontal
 /// inset (added by [`tree_panel_width`]).
 #[must_use]
@@ -1192,29 +1212,29 @@ pub fn tree_row_natural_width(
 
 /// The natural content width of every rendered tree row, in render order (one entry per row — the
 /// same DFS order as the recursive node renderers, which may nest multiple rows per root element):
-/// a directory row is followed by its children's rows when expanded. `row_width` computes one row's
+/// a directory row is followed by its children's rows when expanded. `measure` computes one row's
 /// width from the node and its nesting `depth` (0 = root).
 pub fn collect_tree_row_widths(
     nodes: &[TreeNode],
     expanded: &HashSet<String>,
-    row_width: impl Fn(&TreeNode, usize) -> f32,
+    measure: impl Fn(&TreeNode, usize) -> f32,
 ) -> Vec<f32> {
     fn walk(
         nodes: &[TreeNode],
         expanded: &HashSet<String>,
-        row_width: &impl Fn(&TreeNode, usize) -> f32,
+        measure: &impl Fn(&TreeNode, usize) -> f32,
         depth: usize,
         out: &mut Vec<f32>,
     ) {
         for node in nodes {
-            out.push(row_width(node, depth));
+            out.push(measure(node, depth));
             if node.is_dir && expanded.contains(&node.full_path) {
-                walk(&node.children, expanded, row_width, depth + 1, out);
+                walk(&node.children, expanded, measure, depth + 1, out);
             }
         }
     }
     let mut out = Vec::new();
-    walk(nodes, expanded, &row_width, 0, &mut out);
+    walk(nodes, expanded, &measure, 0, &mut out);
     out
 }
 

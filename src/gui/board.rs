@@ -80,8 +80,6 @@ pub(crate) enum BoardMessage {
 
     CloseModal,
 
-    Escape,
-
     LinkClicked(String),
 
     Toast(super::ToastMessage),
@@ -213,7 +211,7 @@ impl BoardState {
     }
 
     /// Dismiss an open mid-pipeline cancel confirmation without touching
-    /// the ticket. Shared by `Escape` and the modal's own dismiss actions
+    /// the ticket. Shared by the Escape key and the modal's own dismiss actions
     /// (`DismissCancel`), so both paths stay in sync.
     fn dismiss_pending_cancel(&mut self) {
         self.pending_cancel = None;
@@ -309,6 +307,24 @@ impl BoardState {
     /// the column instead of hiding it.
     pub(crate) fn has_nothing_to_show(&self) -> bool {
         self.load_state.has_loaded() && self.load_state.error().is_none() && self.tickets.is_empty()
+    }
+
+    /// Escape: dismiss the pending cancel confirmation, then the focused comment input, then the
+    /// ticket modal. `true` when one of them was dismissed — nothing else counts as handled.
+    pub(crate) fn escape(&mut self) -> (bool, Task<BoardMessage>) {
+        if self.pending_cancel.is_some() {
+            self.dismiss_pending_cancel();
+            (true, Task::none())
+        } else if self.comment_focused {
+            // The first Escape only blurs the comment input, so a second one closes the modal.
+            self.comment_focused = false;
+            (true, Task::none())
+        } else if self.is_modal_open() {
+            self.reset_modal();
+            (true, Task::none())
+        } else {
+            (false, Task::none())
+        }
     }
 
     fn queued_workspaces(&self) -> Vec<String> {
@@ -822,20 +838,6 @@ impl BoardState {
             BoardMessage::CloseModal => {
                 self.reset_modal();
                 Task::none()
-            }
-            BoardMessage::Escape => {
-                if self.pending_cancel.is_some() {
-                    self.dismiss_pending_cancel();
-                    Task::none()
-                } else if self.comment_focused {
-                    // On first Escape, blur the comment input (clear focus flag)
-                    // so a second Escape closes the modal.
-                    self.comment_focused = false;
-                    Task::none()
-                } else {
-                    self.reset_modal();
-                    Task::none()
-                }
             }
             BoardMessage::TicketDetails(ticket) => {
                 let ticket = *ticket;
@@ -1434,8 +1436,15 @@ impl BoardState {
             .into()
     }
 
-    const fn is_modal_open(&self) -> bool {
+    /// Whether the ticket modal is open over the board.
+    pub(crate) const fn is_modal_open(&self) -> bool {
         self.selected_ticket.is_some() || self.selected_loading || self.detail_error.is_some()
+    }
+
+    /// Whether the mid-pipeline cancel confirmation is up: it is raised from a board card, so it
+    /// can be open with no ticket modal behind it.
+    pub(crate) const fn cancel_confirm_open(&self) -> bool {
+        self.pending_cancel.is_some()
     }
 
     fn modal_dialog<'a>(
@@ -2634,11 +2643,16 @@ mod tests {
                 case.opens_confirm.then_some("T-1"),
                 "case {name}: asked"
             );
+            let mut escape_handled = None;
             let _task = match case.follow_up {
                 Follow::None => Task::none(),
                 Follow::Dismiss => state.update(BoardMessage::DismissCancel),
                 Follow::Confirm => state.update(BoardMessage::ConfirmCancel("T-1".into())),
-                Follow::Escape => state.update(BoardMessage::Escape),
+                Follow::Escape => {
+                    let (handled, task) = state.escape();
+                    escape_handled = Some(handled);
+                    task
+                }
             };
             let pending_now = state.pending_cancel.as_deref();
             assert_eq!(
@@ -2647,6 +2661,7 @@ mod tests {
                 "case {name}: pending"
             );
             if case.follow_up == Follow::Escape {
+                assert_eq!(escape_handled, Some(true), "case {name}: Escape is handled");
                 assert!(state.comment_focused, "case {name}: Escape must not blur");
                 assert!(state.selected_ticket.is_some(), "case {name}: modal stays");
             }

@@ -100,9 +100,10 @@ pub(super) const SHELL_PLATFORM: ShellPlatform = if cfg!(windows) {
 /// `readonly::CheckContext`, like [`SHELL_PLATFORM`].
 pub(super) const BSD_MKTEMP: bool = cfg!(target_os = "macos");
 
-/// Named once so the spawn side ([`build_shell_command`]) and the GUI Shell page's terminal cannot
-/// start different programs.
-pub(crate) const WINDOWS_COMMAND_INTERPRETER: &str = "cmd.exe";
+/// The command interpreter a Windows shell run starts: named once so the spawn side
+/// ([`build_shell_command`]) names the program in one place.
+#[cfg(windows)]
+const WINDOWS_COMMAND_INTERPRETER: &str = "cmd.exe";
 
 /// The switches the Windows interpreter always starts with, ahead of `/C`: `/D` disables AutoRun
 /// scripts, `/E:ON` fixes command extensions on and `/V:OFF` fixes delayed expansion off — all

@@ -1,5 +1,5 @@
-//! Sessions dashboard page — view and manage conversation sessions. No rail entry: the
-//! dashboard's Cmd+K shortcut is the only way in.
+//! Sessions dashboard page — view and manage conversation sessions. The dashboard's Cmd+K
+//! shortcut is the only way in.
 //!
 //! The list is a live projection of the registry, not a snapshot: a session whose agent is running
 //! is pinned to the top for as long as it runs — including one that has not stored its first
@@ -82,8 +82,6 @@ pub(crate) enum SessionsMessage {
     ToggleCommit(usize, usize),
 
     ScrollChanged(scrollable::Viewport),
-
-    Escape,
 
     LinkClicked(String),
 
@@ -394,6 +392,13 @@ impl SessionsState {
         )
     }
 
+    /// Escape: drop the open session. `true` when one was open.
+    pub(crate) fn escape(&mut self) -> (bool, Task<SessionsMessage>) {
+        let open = self.selected_session.is_some();
+        self.clear_selection();
+        (open, Task::none())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one arm per transcript interaction; the per-session selection bookkeeping is only readable inline"
@@ -608,10 +613,6 @@ impl SessionsState {
                 Ok(()) => Task::none(),
                 Err(error) => Task::done(SessionsMessage::Toast(ToastMessage::Error(error))),
             },
-            SessionsMessage::Escape => {
-                self.clear_selection();
-                Task::none()
-            }
         }
     }
 

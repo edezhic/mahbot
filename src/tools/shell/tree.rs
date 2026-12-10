@@ -85,9 +85,8 @@
 //! file (`<`), a pipe (`… | cmd`), or a redirection the runner applies itself ([`super::plan`]);
 //! the background form gives it null stdin.
 //!
-//! Not covered, on purpose: the terminal the owner opens inside the app (`gui::shell`, spawned
-//! through a pseudoconsole) and the owner's own browser (`gui::open_url` hands the address to
-//! `ShellExecuteExW` in process) — their windows are the owner's business.
+//! Not covered, on purpose: the owner's own browser (`gui::open_url` hands the address to
+//! `ShellExecuteExW` in process) — its window is the owner's business.
 //!
 //! # When containment cannot be established (windows)
 //!

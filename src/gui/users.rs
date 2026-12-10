@@ -81,6 +81,17 @@ impl UsersState {
         }
     }
 
+    /// Whether the delete confirmation is open. The bind row is an edit inside the table, not a
+    /// dialog, so it does not hold the window.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.delete_target.is_some()
+    }
+    /// Whether the inline bind row is being edited. Escape clears it like a dialog, so the page
+    /// reports it as closed even though it gates nothing.
+    pub(crate) fn editing_binding(&self) -> bool {
+        self.bind_target.is_some()
+    }
+
     #[allow(clippy::unused_self)]
     pub fn refresh(&self) -> Task<UsersMessage> {
         Task::perform(

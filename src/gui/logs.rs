@@ -1,8 +1,8 @@
 //! Logs dashboard page — live log viewing with per-view pagination and search over the log store.
 //!
-//! The page has no rail entry: the dashboard's Cmd+L (Ctrl+L elsewhere) shortcut is its only
-//! way in. Each view (All Logs / Only Issues) keeps its own entries, pagination state and search
-//! query, so switching views never reuses another view's page index or search.
+//! The dashboard's Cmd+L (Ctrl+L elsewhere) shortcut is the page's only way in. Each view (All
+//! Logs / Only Issues) keeps its own entries, pagination state and search query, so switching
+//! views never reuses another view's page index or search.
 
 use crate::logs::{LogEntry, LogQuery, LogStore};
 
@@ -112,8 +112,6 @@ pub enum LogMessage {
 
     AnimTick(Instant),
 
-    Escape,
-
     FocusSearch,
 
     /// Copy a log entry's full formatted content to the clipboard (context-menu action). Carries
@@ -196,6 +194,21 @@ impl LogsState {
 
     pub fn refresh(&mut self, log_store: &LogStore) -> Task<LogMessage> {
         self.refresh_active_view(log_store)
+    }
+
+    /// Escape: dismiss the clear confirmation, then drop the search focus. `true` when one of
+    /// them was dismissed.
+    pub(crate) fn escape(&mut self) -> (bool, Task<LogMessage>) {
+        if self.pending_clear.take().is_some() {
+            return (true, Task::none());
+        }
+        let focused = std::mem::take(&mut self.focus_search);
+        (focused, Task::none())
+    }
+
+    /// Whether the page's own dialog (the clear confirmation) is open.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.pending_clear.is_some()
     }
 
     /// Issue a refresh for one view, tagging the async response with its origin view and a
@@ -368,14 +381,6 @@ impl LogsState {
                 if self.view_data_mut(self.active_view).pagination.next_page() {
                     return self.refresh_active_view(log_store);
                 }
-                Task::none()
-            }
-            LogMessage::Escape => {
-                // Escape never confirms: while the modal is open it only dismisses it.
-                if self.pending_clear.take().is_some() {
-                    return Task::none();
-                }
-                self.focus_search = false;
                 Task::none()
             }
             LogMessage::FocusSearch => {

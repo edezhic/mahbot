@@ -36,7 +36,7 @@ async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 # Async runtime
-tokio = { version = "1.50", default-features = false, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.50", default-features = false, features = ["fs", "io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false }
 
 # Native GUI dashboard
@@ -56,7 +56,6 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # regions that view draws as code, where a media marker is source text.
 pulldown-cmark = "0.12"
 iced_anim = "0.3"
-iced_term = "0.8.0"
 
 # The speech engines — recognition and spoken replies — and their models: the
 # inference crate from crates.io, pinned to one exact release so the build is a

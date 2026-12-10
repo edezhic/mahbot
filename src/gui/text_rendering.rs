@@ -164,7 +164,7 @@ pub(crate) fn byte_line_and_start(text: &str, offset: usize) -> (usize, usize) {
 /// text-area origin (`h_padding + gutter_width + 4 px`) to obtain
 /// buffer-relative coordinates.  **Do not subtract `bounds.x` / `bounds.y`
 /// again** — that would double-subtract the layout position, breaking hit
-/// detection wherever the widget is not at x = 0 (e.g. beside a sidebar).
+/// detection wherever the widget is not at x = 0.
 pub(crate) fn cursor_to_buffer_coords(
     layout: Layout<'_>,
     cursor: mouse::Cursor,

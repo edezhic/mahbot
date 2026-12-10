@@ -40,8 +40,6 @@ pub(crate) mod selectable;
 pub(crate) mod session_view;
 pub(crate) mod sessions;
 pub(crate) mod settings;
-pub(crate) mod shell;
-pub(crate) mod shortcut_keys;
 pub(crate) mod text_rendering;
 pub(crate) mod theme;
 pub(crate) mod users;
@@ -50,17 +48,16 @@ pub(crate) mod workspaces;
 
 pub(crate) use self::pulse::activity_dot;
 
-use crate::git::commands::{DestinationProbe, GitPushDestination};
+use crate::git::commands::{DestinationProbe, GitPushDestination, GitRemoteState};
 use crate::git::failure::GitFailure;
 use crate::logs::LogStore;
 use crate::pipeline::board::Ticket;
 
 use iced::keyboard;
 use iced::widget::{
-    Column, Row, Space, button, column, container, image, pick_list, row, rule, scrollable, text,
-    tooltip,
+    Column, Row, Space, column, container, image, pick_list, row, rule, text, tooltip,
 };
-// The window-dragging area: the rail drags the window where the platform's title bar is hidden.
+// The window-dragging area: the footer drags the window where the platform's title bar is hidden.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use iced::widget::mouse_area;
 use iced::window;
@@ -90,26 +87,30 @@ use futures_util::StreamExt;
 /// per-tool-call bursts while keeping the Running Agents cards responsive.
 const RUNTIME_REFRESH_COALESCE: Duration = Duration::from_millis(250);
 
-const SIDEBAR_RAIL_WIDTH: f32 = 56.0;
-
-/// The rail's icon size, in px; the running-agent indicators are smaller.
-const RAIL_ICON_SIZE: f32 = 28.0;
-
-/// The window control's vertical padding in its own chrome (start-up splash, a
-/// failed boot): room for the system's rounded corner — 12px on macOS, 8px on Windows.
+/// The floating hide control's box, in px — its glyph plus its padding: the corner every page
+/// leaves clear for it, so the window's one in-app way to hide itself never covers a control of
+/// the page's own.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-const WINDOW_CONTROL_PADDING: f32 = if cfg!(target_os = "macos") {
-    theme::PAD_12
-} else {
-    theme::PAD_8
-};
+const WINDOW_CONTROL_SIZE: f32 = theme::TEXT_24 + theme::PAD_12 * 2.0;
 
+/// The window control's vertical padding in its own chrome (start-up splash, a failed boot):
+/// clear of the platform's rounded corner by one step of the pad scale.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-const RAIL_WINDOW_CONTROL_GAP: f32 = WINDOW_CONTROL_PADDING;
+const WINDOW_CONTROL_PADDING: f32 = theme::WINDOW_CORNER_RADIUS + theme::PAD_2;
 
 /// The bottom footer bar's fixed height, in px: the toast stack clears it (see
-/// [`Dashboard::view`]) unless [`Dashboard::footer_hidden`].
+/// [`Dashboard::view`]).
 const FOOTER_HEIGHT: f32 = 42.0;
+
+/// The footer's own spacings: the gap between its left-hand entries, the gap between its
+/// running-agent badges, and the bar's side padding. [`FooterParts::width`] measures with them and
+/// [`Dashboard::footer_view`] lays the same rows out with them, so drawn and measured cannot drift.
+const FOOTER_ENTRY_GAP: f32 = theme::SPACE_6;
+const FOOTER_AGENT_GAP: f32 = theme::SPACE_12;
+const FOOTER_SIDE_PADDING: f32 = theme::PAD_18;
+
+/// The git block's diff-stats text size, pinned because the footer's width plan measures at it.
+const GIT_STATS_TEXT_SIZE: f32 = 15.0;
 
 /// The portions the Home page's chat and ticket column split the content area
 /// by; the column's share also sizes a fresh window's opening width.
@@ -173,38 +174,31 @@ pub fn init_recording_tx() {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    /// The chat and the board's ticket column: where the window opens, and where Escape leads back
+    /// to from every other page.
     Home,
-    /// The session list's viewer. It has no rail entry:
-    /// [`DashboardShortcut::Sessions`] is its only way in.
+    /// The session list's viewer: [`DashboardShortcut::Sessions`] is its only way in.
     Sessions,
     /// The log store's viewer: [`DashboardShortcut::Logs`] is its only way in.
     Logs,
-    Shell,
+    /// The file editor: [`DashboardShortcut::Editor`] is its only way in.
     Editor,
+    /// Reached from the footer's own entry.
     Settings,
+    /// The automations list: [`DashboardShortcut::Automations`] is its only way in.
     Automations,
     /// Live view of running agents and in-flight non-agent LLM work, reached only from the
-    /// running-role indicators (the footer's, or the rail's while [`Dashboard::footer_hidden`]).
+    /// running-role indicators in the footer.
     RunningAgents,
 }
 
 impl Page {
-    /// The sidebar top nav, minus the pages [`Dashboard::page_available`] excludes.
-    const fn sidebar_pages() -> &'static [Page] {
-        &[Page::Home, Page::Editor, Page::Shell, Page::Automations]
-    }
-
-    /// Pages in the sidebar bottom nav — Sessions and Logs are absent by design.
-    const fn sidebar_bottom_pages() -> &'static [Page] {
-        &[Page::Settings]
-    }
-
+    /// The page's name, for the window's title.
     const fn label(self) -> &'static str {
         match self {
             Page::Home => "Home",
             Page::Sessions => "Sessions",
             Page::Logs => "Logs",
-            Page::Shell => "Shell",
             Page::Editor => "Editor",
             Page::Settings => "Settings",
             Page::Automations => "Automations",
@@ -357,7 +351,7 @@ pub enum Message {
     /// The window's own platform handle — the `HWND` — answering [`Message::WindowOpened`].
     #[cfg(target_os = "windows")]
     WindowHandle(u64),
-    /// A window action the rail asks for ([`WindowAction`]).
+    /// A window action the window's own chrome asks for ([`WindowAction`]).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     WindowAction(WindowAction),
     /// A way into the window from outside it ([`crate::window_requests`]): the window
@@ -368,11 +362,15 @@ pub enum Message {
     Raised(Result<(), String>),
     /// Keyboard shortcut: Cmd+F — focus the primary search input on the current page.
     FocusSearch,
-    /// Keyboard shortcut: Cmd+L — open the Logs page, which has no rail item.
+    /// Keyboard shortcut: Cmd+L — open the Logs page.
     OpenLogs,
-    /// Keyboard shortcut: Cmd+K — open the Sessions page, which has no rail item.
+    /// Keyboard shortcut: Cmd+K — open the Sessions page.
     OpenSessions,
-    /// Keyboard shortcut: Escape — dismiss modal/panel/confirmation on the current page.
+    /// Keyboard shortcut: Cmd+O — open the Editor, when a managed workspace resolves.
+    OpenEditor,
+    /// Keyboard shortcut: Cmd+I — open the Automations page.
+    OpenAutomations,
+    /// Keyboard shortcut: Escape — close what the page has open, then lead back to the chat.
     EscapePressed,
     UpdateBot,
     ConfirmUpdate,
@@ -432,7 +430,6 @@ pub enum Message {
     /// on screen, so a task in flight from the picked view never lands in another project.
     ForeignDiff(diff::DiffMessage),
     Git(git::GitMessage),
-    Shell(shell::ShellMessage),
     Editor(editor::EditorMessage),
     Settings(settings::SettingsMessage),
 
@@ -482,12 +479,12 @@ impl Message {
         }
     }
 
-    /// Whether this message comes from a surface the provider picker covers — the rail, the footer,
-    /// a dashboard dialog, a global shortcut. Such a message is dropped while the picker is up.
+    /// Whether this message comes from a surface the provider picker covers — the footer, a
+    /// dashboard dialog, a global shortcut. Such a message is dropped while the picker is up.
     /// Everything else still runs: boot and task results fill the pages the picker hides, so the
     /// window is ready the moment a choice closes it.
     ///
-    /// Obligation: every new rail, footer, dialog or global-shortcut message belongs in this list.
+    /// Obligation: every new footer, dialog or global-shortcut message belongs in this list.
     /// The picker already hides those surfaces and drops their subscriptions (see `subscription`),
     /// so this is the backstop for a task created before it opened. A blacklist rather than an
     /// allow-list: a page namespace (`Home`, `Git`) carries both the actions listed here and the
@@ -499,6 +496,8 @@ impl Message {
                 | Message::FocusSearch
                 | Message::OpenLogs
                 | Message::OpenSessions
+                | Message::OpenEditor
+                | Message::OpenAutomations
                 | Message::EscapePressed
                 | Message::Toggle(_)
                 | Message::WorkspacePick(_)
@@ -595,15 +594,19 @@ pub(crate) enum DashboardShortcut {
     /// Close the open overlay, or clear the page's own transient state.
     Escape,
     Search,
-    /// The shortcut that replaces the Logs page's rail item.
+    /// Open the Logs page.
     Logs,
-    /// The shortcut that replaces the Sessions page's rail item.
+    /// Open the Sessions page.
     Sessions,
+    /// Open the Editor — Cmd/Ctrl+O, its only way in.
+    Editor,
+    /// Open the Automations page — Cmd/Ctrl+I, its only way in.
+    Automations,
 }
 
-/// The dashboard shortcut a key press stands for — Escape, Cmd+F, Cmd+L or Cmd+K (Ctrl
-/// elsewhere), resolved through the physical key so a non-Latin layout still produces them. A
-/// focused input leaves exactly these uncaptured: [`keyboard::listen`] only delivers events no
+/// The dashboard shortcut a key press stands for — Escape, Cmd+F, Cmd+L, Cmd+K, Cmd+O or Cmd+I
+/// (Ctrl elsewhere), resolved through the physical key so a non-Latin layout still produces them.
+/// A focused input leaves exactly these uncaptured: [`keyboard::listen`] only delivers events no
 /// widget captured, and the composer holds the keyboard from Home's first frame.
 pub(crate) fn dashboard_shortcut(
     key: &keyboard::Key,
@@ -619,8 +622,10 @@ pub(crate) fn dashboard_shortcut(
     }
     match key.to_latin(physical_key)? {
         'f' if !modifiers.shift() => Some(DashboardShortcut::Search),
+        'i' if !modifiers.shift() => Some(DashboardShortcut::Automations),
         'k' if !modifiers.shift() => Some(DashboardShortcut::Sessions),
         'l' if !modifiers.shift() => Some(DashboardShortcut::Logs),
+        'o' if !modifiers.shift() => Some(DashboardShortcut::Editor),
         _ => None,
     }
 }
@@ -868,7 +873,6 @@ pub struct Dashboard {
     automations_state: automations::AutomationsState,
     diff_state: diff::DiffState,
     home_state: home::HomeState,
-    shell_state: shell::ShellState,
     editor_state: editor::EditorState,
     settings_state: settings::SettingsState,
 
@@ -914,7 +918,6 @@ impl Dashboard {
             automations_state: automations::AutomationsState::new(),
             diff_state: diff::DiffState::new(),
             home_state: home::HomeState::new(),
-            shell_state: shell::ShellState::new(),
             editor_state: editor::EditorState::new(),
             settings_state: settings::SettingsState::new(),
             show_diff_modal: false,
@@ -985,29 +988,10 @@ impl Dashboard {
         (!path.is_empty()).then_some((name, path))
     }
 
-    /// Whether the bottom footer bar is hidden: no managed workspace in the map and the personal
-    /// folder selected. Both halves are load-bearing — the selection stays unset until a read
-    /// settles one, and after the last project is deleted it keeps naming that project while the
-    /// map is empty. A failed read must not look like an empty map, so it leaves the bar and its
-    /// failure report where they are. Hidden, the bar's content moves into the rail: voice status
-    /// under the nav icons and the running-agent indicators above the bottom nav
-    /// ([`Self::render_sidebar_mid`]).
-    fn footer_hidden(&self) -> bool {
-        self.workspaces_error.is_none()
-            && self
-                .workspaces
-                .keys()
-                .all(|name| crate::users::is_personal_workspace(name))
-            && self
-                .selected_workspace_name
-                .as_deref()
-                .is_some_and(crate::users::is_personal_workspace)
-    }
-
-    /// Whether `page` is offered in the navigation: the editor and the shell need a
-    /// resolved workspace ([`Self::resolved_workspace`]).
+    /// Whether `page` is offered: the editor needs a resolved workspace
+    /// ([`Self::resolved_workspace`]); every other page is always there.
     fn page_available(&self, page: Page) -> bool {
-        !matches!(page, Page::Editor | Page::Shell) || self.resolved_workspace().is_some()
+        !matches!(page, Page::Editor) || self.resolved_workspace().is_some()
     }
 
     /// Whether the selected workspace's pipeline is paused (a strict freeze: every round on a
@@ -1045,11 +1029,11 @@ impl Dashboard {
     }
 
     /// The window's close — the platform's own request (Alt+F4, the system menu, a shortcut) and
-    /// the rail's/splash's/failed boot's control: a hide where a hidden window stays reachable,
-    /// the exit path otherwise. A hide is wrong while nothing keeps working (before boot, a failed
-    /// boot), while the product is already leaving ([`crate::shutdown::aborting`], a
-    /// self-update's drain) and with no tray icon; a platform with no hidden window
-    /// ([`self::app_window`]) never hides.
+    /// the window's own control, floating over the page or drawn by the splash and the failed
+    /// boot: a hide where a hidden window stays reachable, the exit path otherwise. A hide is
+    /// wrong while nothing keeps working (before boot, a failed boot), while the product is
+    /// already leaving ([`crate::shutdown::aborting`], a self-update's drain) and with no tray
+    /// icon; a platform with no hidden window ([`self::app_window`]) never hides.
     fn close_window(&mut self) -> Task<Message> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if self.ready
@@ -1196,9 +1180,9 @@ impl Dashboard {
             editor::EditorMessage::PageVisibilityChanged(self.page == Page::Editor),
         ));
         let refresh = match page {
-            // These four need no refresh: Logs and Shell keep their own state, Editor receives
+            // These three need no refresh: Logs keeps its own state, Editor receives
             // WorkspaceSelected, Running Agents reads the live registries at render time.
-            Page::Logs | Page::Shell | Page::Editor | Page::RunningAgents => Task::none(),
+            Page::Logs | Page::Editor | Page::RunningAgents => Task::none(),
             Page::Home => {
                 let snap = iced::widget::operation::snap_to_end::<Message>(home::CHAT_SCROLL_ID);
                 // The composer takes the keyboard once this page is on screen, so a
@@ -1226,13 +1210,37 @@ impl Dashboard {
         Task::batch([visibility, refresh])
     }
 
-    /// Enter `page` from the shortcut that replaces its rail item. A dashboard
-    /// overlay covers the rail, so nothing navigates out from under one.
-    fn open_from_shortcut(&mut self, page: Page) -> Task<Message> {
-        if self.overlay_modal_open() {
+    /// Enter `page` from a keyboard shortcut, unless `blocked` — an overlay or dialog of the
+    /// window owns it — or the page is already the current one, whose entry read would re-run.
+    fn open_from_shortcut(&mut self, page: Page, blocked: bool) -> Task<Message> {
+        if blocked || self.page == page {
             return Task::none();
         }
         self.navigate_to(page)
+    }
+
+    /// Whether a dialog of the window is open: the dashboard's own overlays
+    /// ([`Self::overlay_modal_open`]) or one of the current page's own.
+    fn dialog_open(&self) -> bool {
+        self.overlay_modal_open() || self.page_dialog_open()
+    }
+
+    /// Whether the current page has a dialog or overlay of its own open over it.
+    fn page_dialog_open(&self) -> bool {
+        match self.page {
+            // The cancel confirmation can be raised from a board card, with no ticket modal behind
+            // it, so it is a page dialog of its own.
+            Page::Home => {
+                self.board_state.is_modal_open() || self.board_state.cancel_confirm_open()
+            }
+            Page::Logs => self.logs_state.dialog_open(),
+            Page::Editor => self.editor_state.dialog_open(),
+            Page::Settings => self.settings_state.dialog_open(),
+            // The stop confirmation lives in the Running Agents page body, so it holds the
+            // window only while that page is the one drawn.
+            Page::RunningAgents => self.pending_stop.is_some(),
+            Page::Sessions | Page::Automations => false,
+        }
     }
 
     fn refresh_settings_users(&self) -> Task<Message> {
@@ -1328,56 +1336,59 @@ impl Dashboard {
         )
     }
 
-    /// Escape: dismiss modals in priority order (self-update confirmation → foreign
-    /// commit view → diff modal → git branch modal → page-level escape).
+    /// Escape: dismiss the window's dialogs in priority order (self-update confirmation → foreign
+    /// commit view → diff modal → git branch modal), then let the page close what it has open, and
+    /// finally — with nothing left to close — lead back to the chat.
     fn process_escape(&mut self) -> Task<Message> {
         if self.show_update_confirm {
             self.show_update_confirm = false;
-            Task::none()
-        } else if self.foreign_workspace.is_some() {
-            self.foreign_workspace = None;
-            Task::none()
-        } else if self.show_diff_modal {
-            self.show_diff_modal = false;
-            Task::done(Message::DiffModal(diff::DiffMessage::ClearCommitState))
-        } else if self.git_state.is_modal_open() {
-            self.git_state
-                .update(git::GitMessage::CloseModal)
-                .map(Message::Git)
-        } else {
-            match self.page {
-                Page::Home => self
-                    .board_state
-                    .update(board::BoardMessage::Escape)
-                    .map(Message::Board),
-                // Shell and Automations have no escape handling; on Running Agents,
-                // Escape dismisses the pending stop confirmation (Keep), never confirms.
-                Page::RunningAgents => {
-                    self.pending_stop = None;
-                    Task::none()
-                }
-                Page::Shell | Page::Automations => Task::none(),
-                Page::Logs => self
-                    .logs_state
-                    .update(
-                        logs::LogMessage::Escape,
-                        self.log_store.as_ref().expect("ready"),
-                    )
-                    .map(Message::Logs),
-                Page::Sessions => self
-                    .sessions_state
-                    .update(sessions::SessionsMessage::Escape, &self.workspaces)
-                    .map(Message::Sessions),
-                Page::Editor => self
-                    .editor_state
-                    .update(editor::EditorMessage::Escape)
-                    .map(Message::Editor),
-                Page::Settings => self
-                    .settings_state
-                    .update(settings::SettingsMessage::Escape)
-                    .map(Message::Settings),
-            }
+            return Task::none();
         }
+        if self.foreign_workspace.is_some() {
+            self.foreign_workspace = None;
+            return Task::none();
+        }
+        if self.show_diff_modal {
+            self.show_diff_modal = false;
+            return Task::done(Message::DiffModal(diff::DiffMessage::ClearCommitState));
+        }
+        if self.git_state.is_modal_open() {
+            return self
+                .git_state
+                .update(git::GitMessage::CloseModal)
+                .map(Message::Git);
+        }
+        // The page reports whether it closed something; only a press that closed nothing leaves
+        // for the chat. Automations keeps nothing open, so Escape leaves it at once.
+        let (closed, task) = match self.page {
+            Page::Home => {
+                let (closed, task) = self.board_state.escape();
+                (closed, task.map(Message::Board))
+            }
+            // Escape dismisses the pending stop confirmation (Keep), never confirms.
+            Page::RunningAgents => (self.pending_stop.take().is_some(), Task::none()),
+            Page::Automations => (false, Task::none()),
+            Page::Logs => {
+                let (closed, task) = self.logs_state.escape();
+                (closed, task.map(Message::Logs))
+            }
+            Page::Sessions => {
+                let (closed, task) = self.sessions_state.escape();
+                (closed, task.map(Message::Sessions))
+            }
+            Page::Editor => {
+                let (closed, task) = self.editor_state.escape();
+                (closed, task.map(Message::Editor))
+            }
+            Page::Settings => {
+                let (closed, task) = self.settings_state.escape();
+                (closed, task.map(Message::Settings))
+            }
+        };
+        if closed || self.page == Page::Home {
+            return task;
+        }
+        Task::batch([task, self.navigate_to(Page::Home)])
     }
 
     /// Process a Settings message, reloading the workspace map when workspaces are
@@ -1735,7 +1746,6 @@ impl Dashboard {
                 }
             }
             Message::Home(msg) => self.home_state.update(msg).map(Message::Home),
-            Message::Shell(msg) => self.shell_state.update(msg).map(Message::Shell),
             Message::Logs(msg) => self
                 .logs_state
                 .update(msg, self.log_store.as_ref().expect("ready"))
@@ -1875,14 +1885,15 @@ impl Dashboard {
                     .map(Message::Logs),
                 _ => Task::none(),
             },
-            Message::OpenLogs => self.open_from_shortcut(Page::Logs),
+            // Cmd/Ctrl+K and Cmd/Ctrl+L are blocked by a dashboard overlay only; Cmd/Ctrl+O
+            // and Cmd/Ctrl+I, the Editor's and Automations' only way in, by any dialog.
+            Message::OpenLogs => self.open_from_shortcut(Page::Logs, self.overlay_modal_open()),
             Message::OpenSessions => {
-                // Re-entering the page it opens would re-run the read `navigate_to`
-                // starts on entry.
-                if self.page == Page::Sessions {
-                    return Task::none();
-                }
-                self.open_from_shortcut(Page::Sessions)
+                self.open_from_shortcut(Page::Sessions, self.overlay_modal_open())
+            }
+            Message::OpenEditor => self.open_from_shortcut(Page::Editor, self.dialog_open()),
+            Message::OpenAutomations => {
+                self.open_from_shortcut(Page::Automations, self.dialog_open())
             }
             Message::EscapePressed => self.process_escape(),
             Message::UpdateBot => {
@@ -2237,15 +2248,15 @@ impl Dashboard {
         Task::batch([home_task, surfaces])
     }
 
-    /// Push the resolved workspace to the four workspace-scoped surfaces — editor, shell, footer
-    /// git status and the change/diff view — and leave a page that stops resolving
+    /// Push the resolved workspace to the three workspace-scoped surfaces — editor, footer git
+    /// status and the change/diff view — and leave a page that stops resolving
     /// ([`Self::leave_unavailable_page`]). Nothing is substituted: an unresolved selection is
     /// never shown the personal workspace.
     ///
-    /// The editor and the shell own per-workspace tabs, so they are only pushed a real
-    /// resolution and never torn down; the git status and diff view hold derived state, so they
-    /// are cleared, dropping the watcher, the refresh loop and the diff tick. An unchanged
-    /// resolution is a no-op — the map-reload path calls this on every CDC event.
+    /// The editor owns per-workspace tabs, so it is only pushed a real resolution and never torn
+    /// down; the git status and diff view hold derived state, so they are cleared, dropping the
+    /// watcher, the refresh loop and the diff tick. An unchanged resolution is a no-op — the
+    /// map-reload path calls this on every CDC event.
     fn sync_workspace_surfaces(&mut self) -> Task<Message> {
         let resolved = self
             .resolved_workspace()
@@ -2267,11 +2278,6 @@ impl Dashboard {
                     path.clone(),
                 ))
                 .map(Message::Editor),
-                Task::done(shell::ShellMessage::WorkspaceSelected(
-                    name.clone(),
-                    path.clone(),
-                ))
-                .map(Message::Shell),
                 self.git_state
                     .set_workspace_path(Some(name.clone()), Some(path.clone()))
                     .map(Message::Git),
@@ -2342,8 +2348,8 @@ impl Dashboard {
     }
 
     /// Whether a dashboard-level overlay modal is open over the current page. Gates the
-    /// editor's keyboard ownership and the rail-replacing shortcuts: the overlay covers
-    /// the rail, so those keys do nothing from under one. The provider picker is one of them —
+    /// editor's keyboard ownership and the dashboard's own shortcuts: the overlay covers the
+    /// window, so those keys do nothing from under one. The provider picker is one of them —
     /// it covers the whole window. The board ticket modal is not included (it renders inside the
     /// Home page content, never the global overlay stack), and neither is `pending_stop`
     /// (rendered inside the Running Agents body).
@@ -2355,7 +2361,7 @@ impl Dashboard {
             || self.git_state.is_modal_open()
     }
 
-    /// Whether the provider picker covers the window: no rail, no footer, no page and no shortcut
+    /// Whether the provider picker covers the window: no footer, no page and no shortcut
     /// behind it is reachable until a choice is stored.
     fn provider_picker_open(&self) -> bool {
         self.provider_picker.is_some()
@@ -2473,14 +2479,12 @@ impl Dashboard {
             );
         }
 
-        // A fresh install opens on the provider picker: it covers the whole window — no rail, no
-        // footer, no chat — and only the window's own close control stays reachable.
+        // A fresh install opens on the provider picker: it covers the whole window — no footer,
+        // no chat — and only the window's own close control stays reachable.
         if let Some(picker) = &self.provider_picker {
             return Self::window_chrome(picker.view().map(Message::ProviderPicker), false);
         }
 
-        let footer_hidden = self.footer_hidden();
-        let sidebar = self.sidebar_view(footer_hidden);
         let content = match self.page {
             Page::Home => {
                 let modal = self.board_state.render_modal_overlay().map(Message::Board);
@@ -2492,7 +2496,6 @@ impl Dashboard {
                 .view(&self.workspaces)
                 .map(Message::Sessions),
             Page::Automations => self.automations_state.view().map(Message::Automations),
-            Page::Shell => self.shell_state.view().map(Message::Shell),
             Page::Editor => self
                 .editor_state
                 .view(self.overlay_modal_open())
@@ -2508,16 +2511,30 @@ impl Dashboard {
             ),
         };
 
-        let mut body = column![
-            row![sidebar, content]
-                .width(Length::Fill)
-                .height(Length::Fill)
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill);
-        if !footer_hidden {
-            body = body.push(self.footer_view());
-        }
+        let page = Self::page_content(content);
+        // A dialog of the page dims the page behind it, but its backdrop stops where the page's
+        // content starts, so the band above it — the corner the hide control clears — would stay
+        // bright. The band dims with the page, on every page.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let page: Element<'_, Message> = iced::widget::stack([
+            page,
+            if self.page_dialog_open() {
+                Self::band_dim()
+            } else {
+                widgets::empty_stack_placeholder()
+            },
+        ])
+        .into();
+        let body = column![page, self.footer_bar()]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        // The window's hide control floats over the page's top-left corner, which
+        // [`Self::page_content`] leaves clear for it.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let body: Element<'_, Message> =
+            iced::widget::stack([body.into(), Self::floating_window_control()]).into();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let body: Element<'_, Message> = body.into();
 
         // Keep the Stack widget type stable across toast transitions: a type tag change
         // (Column ↔ Stack) makes Iced destroy the whole widget tree, losing scroll
@@ -2551,13 +2568,8 @@ impl Dashboard {
                 .width(Length::Fill)
                 .align_x(Alignment::Center)
                 .padding(iced::Padding {
-                    // Clears the footer bar; with the bar hidden the stack keeps only
-                    // the window's own inset.
-                    bottom: if footer_hidden {
-                        theme::PAD_16
-                    } else {
-                        FOOTER_HEIGHT + theme::SPACE_2
-                    },
+                    // Clears the footer bar, which is always there.
+                    bottom: FOOTER_HEIGHT + theme::SPACE_2,
                     ..Default::default()
                 })
                 .align_bottom(Length::Fill)
@@ -2872,9 +2884,10 @@ impl Dashboard {
                     DashboardShortcut::Search => Some(Message::FocusSearch),
                     DashboardShortcut::Logs => Some(Message::OpenLogs),
                     DashboardShortcut::Sessions => Some(Message::OpenSessions),
+                    DashboardShortcut::Editor => Some(Message::OpenEditor),
+                    DashboardShortcut::Automations => Some(Message::OpenAutomations),
                 }
             }),
-            self.shell_state.subscription().map(Message::Shell),
             self.logs_state.subscription().map(Message::Logs),
             // The editor's page is workspace-scoped: while nothing is resolved it gets no
             // subscription at all — no tick and no tree ping may act on the workspace it
@@ -2977,7 +2990,7 @@ fn provider_gate_tick() -> iced::Subscription<Message> {
     iced::time::every(PROVIDER_GATE_INTERVAL).map(|_| Message::ProviderCheck)
 }
 
-/// The window follows the pointer for the rest of the gesture: the shared action behind the rail,
+/// The window follows the pointer for the rest of the gesture: the shared action behind the footer,
 /// the splash's chrome and the provider picker's heading.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn drag_window() -> Task<Message> {
@@ -3133,7 +3146,7 @@ fn workspaces_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
             |output: &mut mpsc::Sender<Message>, _event: Option<crate::db::cdc::ChangeEvent>| {
                 Box::pin(async move {
                     // Awaited send (backpressure): a dropped reload trigger would leave
-                    // the sidebar stale until the next event.
+                    // the workspace picker stale until the next event.
                     let _ =
                         futures_util::SinkExt::send(output, Message::WorkspacesCdcChanged).await;
                 })
@@ -3182,212 +3195,171 @@ fn user_channels_cdc_subscription() -> impl futures_util::Stream<Item = Message>
     )
 }
 
-/// A running role's indicator — its icon and agent count — ready for either place it is drawn,
-/// with the wording its tooltip carries.
-struct RunningIndicator {
-    content: Element<'static, Message>,
-    label: String,
-}
-
-impl RunningIndicator {
-    /// In the footer's right-hand indicator row, tooltip above.
-    fn footer(self) -> Element<'static, Message> {
-        widgets::icon_tooltip_button(
-            container(self.content).padding([0.0, theme::PAD_3]),
-            self.label,
-            Some(Message::Navigation(Page::RunningAgents)),
-            0,
-            theme::button_text,
-            tooltip::Position::Top,
-        )
-    }
-
-    /// A full-bleed rail entry, tooltip to the side like every other rail item.
-    fn rail(self) -> Element<'static, Message> {
-        Dashboard::sidebar_rail_item(
-            self.content,
-            self.label,
-            Some(Message::Navigation(Page::RunningAgents)),
-            RailEntry::Item,
-        )
-    }
-}
-
-/// A [`Page`]'s Lucide icon, unstyled so each call site sizes and colours it. An exhaustive
-/// match, so a new `Page` variant fails to compile until it has an icon.
-fn page_icon(page: Page) -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
-    match page {
-        Page::Home => lucide::layout_dashboard::<iced::Theme, iced::Renderer>(),
-        Page::Editor => lucide::pencil_line::<iced::Theme, iced::Renderer>(),
-        Page::Shell => lucide::terminal::<iced::Theme, iced::Renderer>(),
-        Page::Sessions => lucide::scroll_text::<iced::Theme, iced::Renderer>(),
-        Page::Automations => lucide::workflow::<iced::Theme, iced::Renderer>(),
-        Page::Logs => lucide::activity::<iced::Theme, iced::Renderer>(),
-        Page::Settings => lucide::settings::<iced::Theme, iced::Renderer>(),
-        Page::RunningAgents => lucide::radar::<iced::Theme, iced::Renderer>(),
-    }
-}
-
-/// Which vertical padding a rail entry takes. Every entry spans the rail's whole width, its
-/// highlight and hit area reaching both sides and, at the rail's ends, the layout's edges; the
-/// window control is the one entry that keeps [`theme::PAD_2`] beside its glyph.
-#[derive(Clone, Copy)]
-enum RailEntry {
-    Item,
-    AtBottom,
-    /// The window's own control: half-height, so it stays a narrow strip at the rail's top.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    WindowControl,
-}
-
-impl RailEntry {
-    /// [`theme::PAD_14`] on the rail's outer side at its end instead of [`theme::PAD_10`];
-    /// [`theme::PAD_6`] for a window control.
-    fn content_padding(self) -> iced::Padding {
-        let (top, bottom) = match self {
-            Self::AtBottom => (theme::PAD_10, theme::PAD_14),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            Self::WindowControl => (theme::PAD_6, theme::PAD_6),
-            Self::Item => (theme::PAD_10, theme::PAD_10),
-        };
-        iced::Padding {
-            top,
-            bottom,
-            ..iced::Padding::default()
-        }
-    }
-}
-
-/// Which end of the rail a nav column sits at: only the bottom one reaches the layout's edge,
-/// so only there does the last entry take [`RailEntry::AtBottom`].
-#[derive(Clone, Copy)]
-enum NavColumn {
-    Top,
-    Bottom,
-}
-
 /// A window action the app performs for itself, the platform's title bar being hidden on macOS
-/// and Windows ([`Dashboard::sidebar_view`]).
+/// and Windows ([`Dashboard::footer_bar`], [`Dashboard::window_chrome`],
+/// [`Dashboard::floating_window_control`]).
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum WindowAction {
-    /// The window follows the pointer: a press no rail button claimed starts this.
+    /// The window follows the pointer: a press none of the surface's own entries claimed starts
+    /// this.
     Drag,
     /// The platform's own close, which on these platforms hides the window
     /// ([`Dashboard::close_window`]).
     Close,
 }
 
-impl Dashboard {
-    /// The rail: the window's own chrome where the title bar is hidden, the top nav icons, the
-    /// voice status while the footer is hidden, the stretch in between
-    /// ([`Self::render_sidebar_mid`]) and the bottom nav icons. Its empty space drags the window.
-    fn sidebar_view(&self, footer_hidden: bool) -> Element<'_, Message> {
-        let mut col = Column::new().spacing(theme::SPACE_2);
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            col = col.push(Self::rail_window_control());
-        }
-        col = col.push(self.render_sidebar_nav());
-        if footer_hidden {
-            col = col.push(Self::render_sidebar_voice());
-        }
-        let rail = container(
-            col.push(Self::render_sidebar_mid(footer_hidden))
-                .push(self.render_sidebar_bottom_nav()),
-        )
-        .width(Length::Fixed(SIDEBAR_RAIL_WIDTH))
-        .height(Length::Fill)
-        .style(theme::surface_container_style);
-        // The rail drags the window: the mouse area passes a press to the entry under it
-        // first, so buttons keep their clicks, and holds no state, so a drag whose release
-        // the platform keeps leaves nothing stuck.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        return mouse_area(rail)
-            .on_press(Message::WindowAction(WindowAction::Drag))
-            .into();
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        rail.into()
-    }
+/// One footer entry: the element it draws and the width it takes. iced measures nothing for us,
+/// so each entry reports its own width and [`footer_plan`] drops whole entries until what is left
+/// fits the window.
+struct FooterEntry<'a> {
+    width: f32,
+    element: Element<'a, Message>,
+}
 
-    /// The rail's stretch between the nav icons and the bottom nav. With the footer hidden it
-    /// carries the running-agent indicators, bottom-aligned above the bottom nav, filling the
-    /// free height and scrolling in its own area so the nav entries keep their size however
-    /// many roles run. Otherwise it is the plain spacer keeping the two nav groups apart.
-    fn render_sidebar_mid(footer_hidden: bool) -> Element<'static, Message> {
-        if footer_hidden && let Some(agents) = Self::render_sidebar_agents() {
-            return container(agents)
-                .width(Length::Fill)
-                .align_bottom(Length::Fill)
-                .into();
+/// The footer's entries at one render, grouped by the order [`footer_plan`] gives them up.
+struct FooterParts<'a> {
+    /// The entries that are never dropped: Settings, the update entry when one is offered, and
+    /// the "Workspaces unavailable" pill when the picker's read failed.
+    head: Vec<FooterEntry<'a>>,
+    /// The workspace picker's own width, or `None` when there is no picker to draw. The control is
+    /// built from the plan, because the plan may shorten its label.
+    picker: Option<f32>,
+    /// The pipeline's two switches: kept while space allows.
+    toggles: Vec<FooterEntry<'a>>,
+    /// The git block: the first to give way.
+    git: Option<FooterEntry<'a>>,
+    /// The voice status: gives way with the git block.
+    voice: Option<FooterEntry<'a>>,
+    /// The running-role badges: never dropped.
+    agents: Vec<FooterEntry<'a>>,
+}
+
+/// What the footer draws at a given window width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FooterPlan {
+    /// The workspace picker's control width, shortened only when nothing else is left to give.
+    picker: Option<f32>,
+    toggles: bool,
+    git: bool,
+    voice: bool,
+}
+
+impl FooterParts<'_> {
+    /// The footer's width under `plan`: its side padding, the entries it keeps and their spacings.
+    fn width(&self, plan: &FooterPlan) -> f32 {
+        let mut left: Vec<f32> = self.head.iter().map(|entry| entry.width).collect();
+        if let Some(picker) = plan.picker {
+            left.push(picker);
         }
-        Space::new().height(Length::Fill).into()
-    }
-
-    /// A rail entry: content centred in the entry's full width, tooltip to the side — iced
-    /// snaps Top tooltips into the viewport, overlapping the topmost rail entry. `on_press:
-    /// None` makes a static entry (the voice status, which only reports).
-    fn sidebar_rail_item(
-        content: Element<'static, Message>,
-        label: impl Into<Cow<'static, str>>,
-        on_press: Option<Message>,
-        entry: RailEntry,
-    ) -> Element<'static, Message> {
-        tooltip(
-            button(
-                // The container's padding gives the button a large hit area and keeps the
-                // icon's place.
-                container(content)
-                    .width(Length::Fill)
-                    .center_x(Length::Fill)
-                    .padding(entry.content_padding()),
-            )
-            .width(Length::Fill)
-            .padding(0)
-            .style(theme::button_text)
-            .on_press_maybe(on_press),
-            text(label.into()).size(theme::TEXT_11),
-            tooltip::Position::Right,
-        )
-        .style(theme::tooltip_style)
-        .into()
-    }
-
-    /// The nav-icon column shared by the top and bottom navs: a full-width icon button per page,
-    /// accent-coloured when active, absent when [`Self::page_available`] refuses it.
-    fn sidebar_nav_column(&self, pages: &[Page], column: NavColumn) -> Column<'_, Message> {
-        // Only the column at the rail's bottom end reaches the layout's edge, so only there
-        // is an entry marked.
-        let edge = match column {
-            NavColumn::Bottom => pages.iter().rposition(|page| self.page_available(*page)),
-            NavColumn::Top => None,
+        if plan.toggles {
+            left.extend(self.toggles.iter().map(|entry| entry.width));
+        }
+        if plan.git {
+            left.extend(self.git.iter().map(|entry| entry.width));
+        }
+        let voice: f32 = if plan.voice {
+            self.voice.iter().map(|entry| entry.width).sum()
+        } else {
+            0.0
         };
-        let mut col = Column::new().spacing(theme::SPACE_2);
-        for (index, page) in pages.iter().enumerate() {
-            if !self.page_available(*page) {
-                continue;
-            }
-            let entry = if Some(index) == edge {
-                RailEntry::AtBottom
-            } else {
-                RailEntry::Item
-            };
-            let color = if self.page == *page {
-                theme::ACCENT
-            } else {
-                theme::TEXT_MUTED
-            };
-            col = col.push(Self::sidebar_rail_item(
-                page_icon(*page).size(RAIL_ICON_SIZE).color(color).into(),
-                page.label(),
-                Some(Message::Navigation(*page)),
-                entry,
-            ));
-        }
-        col
+        FOOTER_SIDE_PADDING * 2.0
+            + widgets::row_width(left, FOOTER_ENTRY_GAP)
+            + voice
+            + widgets::row_width(
+                self.agents.iter().map(|entry| entry.width),
+                FOOTER_AGENT_GAP,
+            )
+    }
+}
+
+/// What the footer draws at `width` px, giving way in the order of sacrifice: the git block and
+/// the voice status first, then the two pipeline switches, and only then the picker's own label.
+/// The protected entries — Settings, the update entry, the "Workspaces unavailable" pill and the
+/// running-agent badges — are never dropped, so a window too narrow for even those shortens the
+/// picker down to its own minimum footprint instead of losing one of them.
+fn footer_plan(parts: &FooterParts<'_>, width: f32) -> FooterPlan {
+    let mut plan = FooterPlan {
+        picker: parts.picker,
+        toggles: !parts.toggles.is_empty(),
+        git: parts.git.is_some(),
+        voice: parts.voice.is_some(),
+    };
+    if parts.width(&plan) <= width {
+        return plan;
+    }
+    plan.git = false;
+    if parts.width(&plan) <= width {
+        return plan;
+    }
+    plan.voice = false;
+    if parts.width(&plan) <= width {
+        return plan;
+    }
+    plan.toggles = false;
+    if parts.width(&plan) <= width {
+        return plan;
+    }
+    // Nothing else is left to give: the picker takes whatever the protected entries leave, the
+    // gap that separates it from them included — a plan that ignores that gap overflows by it.
+    // Narrowed this way the menu's background narrows with the control, but its entries are drawn
+    // at their own width, so no workspace name is cut.
+    let rest = parts.width(&FooterPlan {
+        picker: Some(0.0),
+        ..plan
+    });
+    let available = (width - rest).max(0.0);
+    // The picker is how the owner switches project, so it never disappears: below its own
+    // minimum footprint it keeps that footprint and the shortened label.
+    plan.picker = plan
+        .picker
+        .map(|natural| natural.min(available.max(WORKSPACE_PICKER_WIDTH)));
+    plan
+}
+
+impl Dashboard {
+    /// The dim over the band above the page while one of the page's own dialogs is open: the
+    /// page's backdrop stops where its content starts, so the band would otherwise stay bright.
+    ///
+    /// Its opacity is the `0.5` of [`widgets::modal_backdrop`]'s standard backdrop, which every page
+    /// passes at its own call site — the two must agree or the seam returns. A dialog that dims
+    /// lighter (the editor's quick-open and global search use `0.4`) leaves the band a shade darker
+    /// than the page behind it. The band itself takes no press: it is the window's chrome above the
+    /// page, not the page's backdrop, so a click there dismisses nothing.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn band_dim() -> Element<'static, Message> {
+        container(Space::new())
+            .width(Length::Fill)
+            .height(Length::Fixed(WINDOW_CONTROL_SIZE))
+            .style(|_theme: &iced::Theme| container::Style {
+                background: Some(iced::Background::Color(iced::Color::from_rgba(
+                    0.0, 0.0, 0.0, 0.5,
+                ))),
+                ..container::Style::default()
+            })
+            .into()
     }
 
-    /// A view with no rail — the start-up splash, a failed boot, the provider picker — with the
+    /// The page's own content, under a band the height of the floating hide control
+    /// ([`WINDOW_CONTROL_SIZE`]) so the corner it occupies holds no control the owner needs. The
+    /// band is the page's own background, and the page keeps its full width. Platforms with a
+    /// title bar have no control to clear it for, so their content starts at the window's edge.
+    fn page_content(content: Element<'_, Message>) -> Element<'_, Message> {
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        return content;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                top: WINDOW_CONTROL_SIZE,
+                ..iced::Padding::ZERO
+            })
+            .style(theme::base_container_style)
+            .into()
+    }
+
+    /// A view with no footer — the start-up splash, a failed boot, the provider picker — with the
     /// window's own chrome above it: its control at the top. `draggable` adds the whole-surface
     /// drag area the splash wants; the picker, full of fields, keeps presses for carets and drags
     /// by its heading instead.
@@ -3410,167 +3382,91 @@ impl Dashboard {
         }
     }
 
-    /// The window's one control, built like the rail's entries. `glyph` is what the press does
-    /// where the control is drawn: the eye-off that hides the window on the rail
-    /// ([`Self::close_window`]), the cross that quits from the surfaces drawn before the app
-    /// runs. Minimizing is the platform's own (the taskbar's menu on Windows), and the tray
-    /// brings a minimized window back like a hidden one.
+    /// The window's hide control, floating over the page's top-left corner where the title bar is
+    /// hidden: the only in-app way to hide the window, so it is on every page. Its box is
+    /// [`WINDOW_CONTROL_SIZE`] square — the corner [`Self::page_content`] leaves clear — so its
+    /// pressable area never reaches the page's own controls. The platform rounds the window's own
+    /// corner over it, and the control rounds its opposite corner with the same radius
+    /// ([`theme::window_control_button`]).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn window_control(
-        glyph: iced::widget::Text<'static, iced::Theme, iced::Renderer>,
-    ) -> Element<'static, Message> {
-        Self::sidebar_rail_item(
-            glyph
-                .size(theme::TEXT_14)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
+    fn floating_window_control() -> Element<'static, Message> {
+        widgets::icon_tooltip_button(
+            container(
+                lucide::eye_off()
+                    .size(theme::TEXT_24)
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .width(Length::Fixed(WINDOW_CONTROL_SIZE))
+            .height(Length::Fixed(WINDOW_CONTROL_SIZE))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
             "close window",
             Some(Message::WindowAction(WindowAction::Close)),
-            RailEntry::WindowControl,
+            iced::Padding::ZERO,
+            theme::window_control_button,
+            iced::widget::tooltip::Position::Right,
         )
     }
 
-    /// The rail's placement, with the hide glyph: padding at its sides and below and none above,
-    /// so the control meets the window's top edge and the system's rounded corner cuts its top
-    /// border. That edge is the platform's: the rows below it are the resize band, where a press
-    /// resizes the window instead of reaching the control.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn rail_window_control() -> Element<'static, Message> {
-        container(Self::window_control(lucide::eye_off()))
-            .width(Length::Fixed(SIDEBAR_RAIL_WIDTH))
-            .padding(iced::Padding {
-                top: 0.0,
-                bottom: RAIL_WINDOW_CONTROL_GAP,
-                left: theme::PAD_2,
-                right: theme::PAD_2,
-            })
-            .into()
-    }
-
-    /// The rail-less placement — the start-up splash, a failed boot — with the cross: the app
-    /// does not run there, so the press quits. Padding on every side, room for the rounded corner.
+    /// The window's chrome — the start-up splash, a failed boot — with the cross: the app does
+    /// not run there, so the press quits. Inset from the corner far enough to sit clear of the
+    /// window's rounded edge.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn chrome_window_control() -> Element<'static, Message> {
-        container(Self::window_control(lucide::x()))
-            .width(Length::Fixed(SIDEBAR_RAIL_WIDTH))
-            .padding([WINDOW_CONTROL_PADDING, theme::PAD_2])
-            .into()
+        container(widgets::icon_tooltip_button(
+            lucide::x()
+                .size(theme::TEXT_14)
+                .color(theme::TEXT_SECONDARY),
+            "close window",
+            Some(Message::WindowAction(WindowAction::Close)),
+            theme::PAD_5,
+            theme::button_text,
+            tooltip::Position::Right,
+        ))
+        .padding([WINDOW_CONTROL_PADDING, theme::PAD_2])
+        .into()
     }
 
-    /// The top nav icons ([`Page::sidebar_pages`]). Running Agents is not here — only the
-    /// running-agent indicators reach it, in the footer bar or, with the footer hidden, in the
-    /// rail ([`Self::render_sidebar_agents`]).
-    fn render_sidebar_nav(&self) -> Element<'_, Message> {
-        self.sidebar_nav_column(Page::sidebar_pages(), NavColumn::Top)
-            .into()
-    }
-
-    /// The bottom nav icons ([`Page::sidebar_bottom_pages`]), with the self-update entry
-    /// directly above them — its only home.
-    fn render_sidebar_bottom_nav(&self) -> Element<'_, Message> {
-        let mut col = Column::new().spacing(theme::SPACE_2);
-        if let Some(entry) = Self::render_sidebar_update() {
-            col = col.push(entry);
+    /// The pipeline's two switches — the only in-window ones — while a workspace resolves.
+    fn footer_toggle_entries(&self) -> Vec<FooterEntry<'static>> {
+        if self.resolved_workspace().is_none() {
+            return Vec::new();
         }
-        col = col.push(self.sidebar_nav_column(Page::sidebar_bottom_pages(), NavColumn::Bottom));
-        col.into()
-    }
-
-    /// The rail's voice status, standing in for the footer's label while the footer is hidden: the
-    /// status glyph ([`Self::voice_status_icon`]) with the bar's wording as its tooltip. The bar's
-    /// resting label is left out — an idle listener is the normal condition — and an empty slot
-    /// keeps its place, so no status change rebuilds the column below it.
-    fn render_sidebar_voice() -> Element<'static, Message> {
-        let status = crate::audio::voice::get_status();
-        if matches!(status, VoiceStatus::Listening) {
-            return Space::new().height(0).into();
-        }
-        let Some(label) = Self::voice_status_label(&status) else {
-            return Space::new().height(0).into();
-        };
-        Self::sidebar_rail_item(
-            Self::voice_status_icon(&status)
-                .size(RAIL_ICON_SIZE)
-                .color(theme::TEXT_MUTED)
-                .into(),
-            label,
-            None,
-            RailEntry::Item,
-        )
-    }
-
-    /// The rail's running-agent indicators — one per role in the footer's order — as a column
-    /// that scrolls once the rail cannot show them all. `None` when no agent runs, exactly as
-    /// in the footer.
-    fn render_sidebar_agents() -> Option<Element<'static, Message>> {
-        let items: Vec<Element<'static, Message>> = Self::running_roles()
-            .into_iter()
-            .map(|(role, count)| Self::running_role_indicator(role, count, theme::TEXT_11).rail())
-            .collect();
-        if items.is_empty() {
-            return None;
-        }
-        // A scrollbar would be painted beside these entries; a half-visible row
-        // already shows there is more.
-        Some(
-            scrollable(Column::with_children(items).spacing(theme::SPACE_2))
-                .direction(theme::hidden_vertical_scrollbar())
-                .height(Length::Shrink)
-                .width(Length::Fill)
-                .into(),
-        )
-    }
-
-    fn render_maintainer_toggle(&self) -> Element<'_, Message> {
-        let enabled = self.maintenance_enabled();
-        let icon: Element<'_, Message> = theme::role_icon(&Role::Maintainer)
-            .size(theme::TEXT_24)
-            .color(if enabled {
+        let maintainer_enabled = self.maintenance_enabled();
+        let maintainer = Self::footer_entry(
+            theme::role_icon(&Role::Maintainer),
+            if maintainer_enabled {
                 theme::ACCENT
             } else {
                 theme::TEXT_MUTED
-            })
-            .into();
-        widgets::icon_tooltip_button(
-            icon,
-            if enabled {
+            },
+            if maintainer_enabled {
                 "stop maintenance"
             } else {
                 "start maintenance"
             },
             Some(Message::Toggle(ToggleKind::Maintenance)),
-            theme::PAD_3,
-            theme::button_text,
-            tooltip::Position::Top,
-        )
-    }
-
-    fn render_pause_toggle(&self) -> Element<'_, Message> {
+        );
         let paused = self.paused();
-        let icon: Element<'_, Message> = if paused {
-            lucide::play::<iced::Theme, iced::Renderer>()
-                .size(24)
-                .color(theme::ACCENT)
-                .into()
-        } else {
-            lucide::pause::<iced::Theme, iced::Renderer>()
-                .size(24)
-                .color(theme::TEXT_MUTED)
-                .into()
-        };
-        let tooltip_text = if paused {
-            "Resume pipeline"
-        } else {
-            "Pause pipeline"
-        };
-        widgets::icon_tooltip_button(
-            icon,
-            tooltip_text,
+        let pause = Self::footer_entry(
+            if paused {
+                lucide::play::<iced::Theme, iced::Renderer>()
+            } else {
+                lucide::pause::<iced::Theme, iced::Renderer>()
+            },
+            if paused {
+                theme::ACCENT
+            } else {
+                theme::TEXT_MUTED
+            },
+            if paused {
+                "Resume pipeline"
+            } else {
+                "Pause pipeline"
+            },
             Some(Message::Toggle(ToggleKind::Pause)),
-            theme::PAD_3,
-            theme::button_text,
-            tooltip::Position::Top,
-        )
+        );
+        vec![maintainer, pause]
     }
 
     /// The failure the footer picker must show in place of its dropdown: a failed map read
@@ -3586,46 +3482,32 @@ impl Dashboard {
 
     /// Footer workspace picker: managed workspaces only, persisted by
     /// [`Self::select_workspace`]. It is offered even for a single workspace, since this is the
-    /// only place a workspace is chosen, and it is as wide as the longest name it lists
-    /// ([`workspace_picker_width`]). A failed read with nothing to pick leaves a static,
-    /// non-selectable "Workspaces unavailable" pill. `None` when no managed workspace exists.
-    fn render_workspace_picker(&self) -> Option<Element<'_, Message>> {
-        // The error text lives only in the tooltip — never as an option of the dropdown.
-        let options = managed_workspace_options(&self.workspaces);
-        if let Some(err) = self.picker_failure(&options) {
-            return Some(widgets::tooltip_hint(
-                container(
-                    text("Workspaces unavailable")
-                        .size(theme::TEXT_14)
-                        .color(theme::STATUS_ERROR),
-                )
-                .width(Length::Fixed(WORKSPACE_PICKER_WIDTH))
-                .padding(WORKSPACE_PICKER_PADDING)
-                .style(theme::pill_style(theme::STATUS_ERROR.scale_alpha(0.08))),
-                err,
-            ));
-        }
-        if options.is_empty() {
-            // An inert placeholder would suggest a choice that isn't there.
-            return None;
-        }
+    /// only place a workspace is chosen, and `width` is its own unless the footer's plan had to
+    /// shorten it. A failed read with nothing to pick leaves the static, non-selectable
+    /// "Workspaces unavailable" pill [`Self::footer_parts`] draws in its place.
+    fn render_workspace_picker(
+        &self,
+        options: &[widgets::PickOption],
+        width: f32,
+    ) -> Element<'_, Message> {
         // A dangling persisted value renders no highlight; a personal selection renders the
         // placeholder.
         let selected = self
             .selected_workspace_name
             .as_deref()
             .and_then(|name| options.iter().find(|o| o.value == name).cloned());
-        let width = workspace_picker_width(&options);
-        Some(widgets::tooltip_hint(
-            pick_list(options, selected, |opt| Message::WorkspacePick(opt.value))
-                .placeholder("Select workspace")
-                .style(theme::pick_list_style)
-                .menu_style(theme::pick_list_menu_style)
-                .padding(WORKSPACE_PICKER_PADDING)
-                .text_size(WORKSPACE_PICKER_TEXT_SIZE)
-                .width(Length::Fixed(width)),
+        widgets::tooltip_hint(
+            pick_list(options.to_vec(), selected, |opt| {
+                Message::WorkspacePick(opt.value)
+            })
+            .placeholder("Select workspace")
+            .style(theme::pick_list_style)
+            .menu_style(theme::pick_list_menu_style)
+            .padding(WORKSPACE_PICKER_PADDING)
+            .text_size(WORKSPACE_PICKER_TEXT_SIZE)
+            .width(Length::Fixed(width)),
             "Active workspace",
-        ))
+        )
     }
 
     /// The self-update confirmation modal (opened by [`Message::UpdateBot`], confirmed by
@@ -3676,14 +3558,48 @@ impl Dashboard {
         )
     }
 
-    /// The rail's self-update entry, directly above the bottom nav (where Settings lives): the
-    /// refresh glyph at the rail's own glyph size, its tooltip and its press (none while an
-    /// update is in flight), or `None` when no update is offered.
+    /// One footer entry: `glyph` in `theme::TEXT_24` and `color`, its tooltip above, its press.
+    fn footer_entry(
+        glyph: iced::widget::Text<'static, iced::Theme, iced::Renderer>,
+        color: iced::Color,
+        label: impl Into<Cow<'static, str>>,
+        on_press: Option<Message>,
+    ) -> FooterEntry<'static> {
+        FooterEntry {
+            width: theme::TEXT_24 + theme::PAD_3 * 2.0,
+            element: widgets::icon_tooltip_button(
+                glyph.size(theme::TEXT_24).color(color),
+                label,
+                on_press,
+                theme::PAD_3,
+                theme::button_text,
+                tooltip::Position::Top,
+            ),
+        }
+    }
+
+    /// The Settings entry — the page's only way in — accent-coloured while it shows.
+    fn footer_settings_entry(&self) -> FooterEntry<'static> {
+        let color = if self.page == Page::Settings {
+            theme::ACCENT
+        } else {
+            theme::TEXT_MUTED
+        };
+        Self::footer_entry(
+            lucide::settings::<iced::Theme, iced::Renderer>(),
+            color,
+            "Settings",
+            Some(Message::Navigation(Page::Settings)),
+        )
+    }
+
+    /// The self-update entry: the refresh glyph, its tooltip and its press (none while an update
+    /// is in flight), or `None` when no update is offered.
     ///
     /// Visibility comes entirely from the shared availability cache, with no platform gate: a
     /// downloaded copy puts this system's ready-made file at the standard location everywhere,
     /// and replacing a file in use is the platform's own rename-aside.
-    fn render_sidebar_update() -> Option<Element<'static, Message>> {
+    fn footer_update_entry() -> Option<FooterEntry<'static>> {
         let availability = crate::self_update::update_availability();
         // Shown while an update is in flight even if `available` was transiently clobbered,
         // so "Updating…" is never hidden mid-update.
@@ -3699,32 +3615,32 @@ impl Dashboard {
             };
             (theme::ACCENT, tooltip, Some(Message::UpdateBot))
         };
-        let glyph = lucide::refresh_cw::<iced::Theme, iced::Renderer>()
-            .size(RAIL_ICON_SIZE)
-            .color(color)
-            .into();
-        Some(Self::sidebar_rail_item(
-            glyph,
+        Some(Self::footer_entry(
+            lucide::refresh_cw::<iced::Theme, iced::Renderer>(),
+            color,
             tooltip,
             on_press,
-            RailEntry::Item,
         ))
     }
 
-    fn render_git_divider() -> Element<'static, Message> {
-        rule::vertical(1)
-            .style(|_: &iced::Theme| rule::Style {
-                color: theme::TEXT_MUTED,
-                radius: 0.0.into(),
-                fill_mode: rule::FillMode::Padded(8),
-                snap: true,
-            })
-            .into()
+    fn git_divider_entry() -> FooterEntry<'static> {
+        FooterEntry {
+            width: 1.0,
+            element: rule::vertical(1)
+                .style(|_: &iced::Theme| rule::Style {
+                    color: theme::TEXT_MUTED,
+                    radius: 0.0.into(),
+                    fill_mode: rule::FillMode::Padded(8),
+                    snap: true,
+                })
+                .into(),
+        }
     }
 
-    fn render_git_branch(&self) -> Option<Element<'_, Message>> {
+    fn git_branch_entry(&self) -> Option<FooterEntry<'_>> {
         let b = self.git_state.current_branch()?;
         let truncated = crate::util::truncate(b, 20);
+        let label_width = widgets::mono_text_width(truncated.chars().count(), theme::TEXT_16);
         let branch_content = row![
             lucide::git_branch::<iced::Theme, iced::Renderer>()
                 .size(theme::TEXT_24)
@@ -3733,32 +3649,42 @@ impl Dashboard {
         ]
         .spacing(theme::SPACE_6)
         .align_y(Alignment::Center);
-        Some(widgets::icon_tooltip_button(
-            branch_content,
-            "active branch",
-            Some(Message::Git(git::GitMessage::OpenModal)),
-            theme::PAD_3,
-            theme::button_text,
-            tooltip::Position::Top,
-        ))
+        Some(FooterEntry {
+            width: theme::TEXT_24 + theme::SPACE_6 + label_width + theme::PAD_3 * 2.0,
+            element: widgets::icon_tooltip_button(
+                branch_content,
+                "active branch",
+                Some(Message::Git(git::GitMessage::OpenModal)),
+                theme::PAD_3,
+                theme::button_text,
+                tooltip::Position::Top,
+            ),
+        })
     }
 
-    fn sync_metric(
+    /// One sync metric: its glyph and its count.
+    fn sync_metric_entry(
         icon: iced::widget::text::Text<'_, iced::Theme, iced::Renderer>,
         count: usize,
-    ) -> Element<'_, Message> {
-        Row::with_children(vec![
-            icon.size(theme::TEXT_16)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-            text(count.to_string())
-                .size(theme::TEXT_16)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-        ])
-        .spacing(theme::SPACE_2)
-        .align_y(Alignment::Center)
-        .into()
+    ) -> FooterEntry<'_> {
+        let digits = count.to_string();
+        FooterEntry {
+            width: theme::TEXT_16
+                + theme::SPACE_2
+                + widgets::mono_text_width(digits.chars().count(), theme::TEXT_16),
+            element: Row::with_children(vec![
+                icon.size(theme::TEXT_16)
+                    .color(theme::TEXT_SECONDARY)
+                    .into(),
+                text(digits)
+                    .size(theme::TEXT_16)
+                    .color(theme::TEXT_SECONDARY)
+                    .into(),
+            ])
+            .spacing(theme::SPACE_2)
+            .align_y(Alignment::Center)
+            .into(),
+        }
     }
 
     /// The git sync control: the commits a push would carry (destination in the tooltip) and the
@@ -3770,7 +3696,7 @@ impl Dashboard {
     /// say why; a branch with somewhere to push and nothing to move hides it. The pull metric
     /// appears only when pressing would pull, since a publish skips the update step. Icons are
     /// lucide at 16px, the number text's size, so all elements share a baseline.
-    fn render_git_sync(&self) -> Option<Element<'_, Message>> {
+    fn git_sync_entry(&self) -> Option<FooterEntry<'_>> {
         let state = self.git_state.remote_state()?;
         if !state.has_sync_work() {
             return None;
@@ -3779,17 +3705,85 @@ impl Dashboard {
             &state.push,
             GitPushDestination::Target(target) if target.publishes()
         );
-        let mut parts: Vec<Element<'_, Message>> = Vec::new();
-        let tooltip_text = match &state.push {
-            GitPushDestination::Target(target) => {
+        let parts = Self::git_sync_parts(state, publish);
+        Some(FooterEntry {
+            width: widgets::row_width(parts.iter().map(|entry| entry.width), theme::SPACE_2)
+                + theme::PAD_3 * 2.0,
+            element: widgets::icon_tooltip_button(
+                Row::with_children(
+                    parts
+                        .into_iter()
+                        .map(|entry| entry.element)
+                        .collect::<Vec<_>>(),
+                )
+                .spacing(theme::SPACE_2)
+                .align_y(Alignment::Center),
+                Self::git_sync_tooltip(state, publish),
+                if self.git_state.is_syncing() {
+                    None
+                } else {
+                    Some(Message::Git(git::GitMessage::Sync))
+                },
+                theme::PAD_3,
+                theme::button_text,
+                tooltip::Position::Top,
+            ),
+        })
+    }
+
+    /// The sync control's metrics: the commits a push would carry and, when pressing would pull,
+    /// the commits a pull would take; a branch with nowhere to push says so instead.
+    fn git_sync_parts(state: &GitRemoteState, publish: bool) -> Vec<FooterEntry<'_>> {
+        let mut parts: Vec<FooterEntry<'_>> = Vec::new();
+        match &state.push {
+            GitPushDestination::Target(target) if target.commits > 0 => {
                 let icon = if publish {
                     lucide::git_branch_plus::<iced::Theme, iced::Renderer>()
                 } else {
                     lucide::arrow_up::<iced::Theme, iced::Renderer>()
                 };
-                if target.commits > 0 {
-                    parts.push(Self::sync_metric(icon, target.commits));
-                }
+                parts.push(Self::sync_metric_entry(icon, target.commits));
+            }
+            GitPushDestination::Nowhere { .. } => {
+                parts.push(FooterEntry {
+                    width: theme::TEXT_16,
+                    element: lucide::triangle_alert::<iced::Theme, iced::Renderer>()
+                        .size(theme::TEXT_16)
+                        .color(theme::STATUS_WARNING)
+                        .into(),
+                });
+                parts.push(FooterEntry {
+                    width: widgets::mono_text_width("nowhere to push".len(), theme::TEXT_16),
+                    element: text("nowhere to push")
+                        .size(theme::TEXT_16)
+                        .color(theme::TEXT_SECONDARY)
+                        .into(),
+                });
+            }
+            GitPushDestination::Target(_) => {}
+        }
+        // The spacer separates the push count from the pull count; with nothing to push the
+        // row starts at the pull metric, so it must not lead.
+        if state.behind > 0 && !publish {
+            if !parts.is_empty() {
+                parts.push(FooterEntry {
+                    width: theme::SPACE_8,
+                    element: Space::new().width(theme::SPACE_8).into(),
+                });
+            }
+            parts.push(Self::sync_metric_entry(
+                lucide::arrow_down::<iced::Theme, iced::Renderer>(),
+                state.behind,
+            ));
+        }
+        parts
+    }
+
+    /// The sync control's tooltip: what pressing would move, and why nothing can move when the
+    /// branch has nowhere to push.
+    fn git_sync_tooltip(state: &GitRemoteState, publish: bool) -> String {
+        match &state.push {
+            GitPushDestination::Target(target) => {
                 if publish {
                     format!(
                         "Publish a new branch to {} ({} commits): it has no such branch yet, \
@@ -3824,18 +3818,6 @@ impl Dashboard {
                 }
             }
             GitPushDestination::Nowhere { reason } => {
-                parts.push(
-                    lucide::triangle_alert::<iced::Theme, iced::Renderer>()
-                        .size(theme::TEXT_16)
-                        .color(theme::STATUS_WARNING)
-                        .into(),
-                );
-                parts.push(
-                    text("nowhere to push")
-                        .size(theme::TEXT_16)
-                        .color(theme::TEXT_SECONDARY)
-                        .into(),
-                );
                 let why = git::nowhere_message(reason);
                 if state.behind > 0 {
                     format!("{why}. Pull {} from its upstream", state.behind)
@@ -3843,81 +3825,59 @@ impl Dashboard {
                     why
                 }
             }
-        };
-        // The spacer separates the push count from the pull count; with nothing to push the
-        // row starts at the pull metric, so it must not lead.
-        if state.behind > 0 && !publish {
-            if !parts.is_empty() {
-                parts.push(Space::new().width(theme::SPACE_8).into());
-            }
-            parts.push(Self::sync_metric(
-                lucide::arrow_down::<iced::Theme, iced::Renderer>(),
-                state.behind,
-            ));
         }
-        Some(widgets::icon_tooltip_button(
-            Row::with_children(parts)
-                .spacing(theme::SPACE_2)
-                .align_y(Alignment::Center),
-            tooltip_text,
-            if self.git_state.is_syncing() {
-                None
-            } else {
-                Some(Message::Git(git::GitMessage::Sync))
-            },
-            theme::PAD_3,
-            theme::button_text,
-            tooltip::Position::Top,
-        ))
     }
 
     /// The git diff stats button (+X/−Y, clickable -> diff modal), `None` when there are no
     /// changes to report (nor any oversized/binary untracked file or cap omission).
-    fn render_git_diff_stats(&self) -> Option<Element<'_, Message>> {
+    fn git_diff_stats_entry(&self) -> Option<FooterEntry<'_>> {
         let stats = self.git_state.diff_stats()?;
         let tooltip_text: Cow<'static, str> = stats.omitted_note().map_or_else(
             || Cow::Borrowed("uncommitted changes"),
             |note| Cow::Owned(format!("uncommitted changes \u{2014} {note}")),
         );
-        Some(widgets::icon_tooltip_button(
-            widgets::git_footer_stats::<Message>(
-                stats.added,
-                stats.removed,
-                stats.huge_binary_file_count,
-                stats.omitted_file_count,
-                15.0,
-            )?,
-            tooltip_text,
-            Some(Message::OpenDiffModal(None)),
-            theme::PAD_3,
-            theme::button_text,
-            tooltip::Position::Top,
-        ))
+        let (content, content_width) = widgets::git_footer_stats::<Message>(
+            stats.added,
+            stats.removed,
+            stats.huge_binary_file_count,
+            stats.omitted_file_count,
+            GIT_STATS_TEXT_SIZE,
+        )?;
+        Some(FooterEntry {
+            width: content_width + theme::PAD_3 * 2.0,
+            element: widgets::icon_tooltip_button(
+                content,
+                tooltip_text,
+                Some(Message::OpenDiffModal(None)),
+                theme::PAD_3,
+                theme::button_text,
+                tooltip::Position::Top,
+            ),
+        })
     }
 
     /// The git block: divider, branch, sync, diff stats. `None` while nothing is resolved —
     /// the path [`Self::sync_workspace_surfaces`] owns *is* the resolution.
-    fn render_git_block(&self) -> Option<Element<'_, Message>> {
+    fn footer_git_entry(&self) -> Option<FooterEntry<'_>> {
         if !self.git_state.has_filesystem_path() {
             return None;
         }
-        let mut elements: Vec<Element<'_, Message>> = Vec::with_capacity(4);
-        elements.push(Self::render_git_divider());
-        if let Some(el) = self.render_git_branch() {
-            elements.push(el);
-        }
-        if let Some(el) = self.render_git_sync() {
-            elements.push(el);
-        }
-        if let Some(el) = self.render_git_diff_stats() {
-            elements.push(el);
-        }
-        Some(
-            Row::with_children(elements)
-                .spacing(theme::SPACE_6)
-                .align_y(Alignment::Center)
-                .into(),
-        )
+        let mut entries: Vec<FooterEntry<'_>> = vec![Self::git_divider_entry()];
+        entries.extend(self.git_branch_entry());
+        entries.extend(self.git_sync_entry());
+        entries.extend(self.git_diff_stats_entry());
+        Some(FooterEntry {
+            width: widgets::row_width(entries.iter().map(|entry| entry.width), theme::SPACE_6),
+            element: Row::with_children(
+                entries
+                    .into_iter()
+                    .map(|entry| entry.element)
+                    .collect::<Vec<_>>(),
+            )
+            .spacing(theme::SPACE_6)
+            .align_y(Alignment::Center)
+            .into(),
+        })
     }
 
     /// Roles with agents running and how many of each, ordered by role name — the one grouping
@@ -3934,49 +3894,51 @@ impl Dashboard {
             .collect()
     }
 
-    /// One role's indicator: its icon in its badge colour, plus `×N` once more than one agent
-    /// of the role runs. `count_size` sizes that count — the rail has less width than the footer.
-    fn running_role_indicator(role: Role, count: usize, count_size: f32) -> RunningIndicator {
+    /// One role's badge: its icon in its badge colour, `×N` once more than one agent of the role
+    /// runs, and the width it takes in the footer's indicator row, which the width plan needs.
+    fn running_role_indicator(role: Role, count: usize) -> FooterEntry<'static> {
         let (color, _bg) = theme::role_badge_color_for(&role);
         let icon = theme::role_icon(&role).size(theme::TEXT_24).color(color);
-        let content: Element<'static, Message> = if count > 1 {
-            row![
-                icon,
-                text(format!("×{count}")).size(count_size).color(color)
-            ]
-            .spacing(theme::SPACE_3)
-            .align_y(Alignment::Center)
-            .into()
+        let (content, width): (Element<'static, Message>, f32) = if count > 1 {
+            let count_label = format!("×{count}");
+            let width = theme::TEXT_24
+                + theme::SPACE_3
+                + widgets::mono_text_width(count_label.chars().count(), theme::TEXT_14);
+            (
+                row![icon, text(count_label).size(theme::TEXT_14).color(color)]
+                    .spacing(theme::SPACE_3)
+                    .align_y(Alignment::Center)
+                    .into(),
+                width,
+            )
         } else {
-            icon.into()
+            (icon.into(), theme::TEXT_24)
         };
-        RunningIndicator {
-            content,
-            label: role.display_label().into(),
+        FooterEntry {
+            width: width + theme::PAD_3 * 2.0,
+            element: widgets::icon_tooltip_button(
+                container(content).padding([0.0, theme::PAD_3]),
+                role.display_label(),
+                Some(Message::Navigation(Page::RunningAgents)),
+                0,
+                theme::button_text,
+                tooltip::Position::Top,
+            ),
         }
     }
 
-    /// The footer's running-agent indicators; `None` when no agent runs.
-    fn render_active_agents() -> Option<Element<'static, Message>> {
-        let icons: Vec<Element<'static, Message>> = Self::running_roles()
+    /// The footer's running-agent indicators, one per running role; empty when no agent runs.
+    fn footer_agent_entries() -> Vec<FooterEntry<'static>> {
+        Self::running_roles()
             .into_iter()
-            .map(|(role, count)| Self::running_role_indicator(role, count, theme::TEXT_14).footer())
-            .collect();
-        if icons.is_empty() {
-            return None;
-        }
-        Some(
-            Row::with_children(icons)
-                .spacing(theme::SPACE_12)
-                .align_y(Alignment::Center)
-                .into(),
-        )
+            .map(|(role, count)| Self::running_role_indicator(role, count))
+            .collect()
     }
 
-    /// The wording for a [`VoiceStatus`], shared by the footer's label and the rail's tooltip,
-    /// without the glyph [`Self::voice_status_icon`] draws. `None` for a plain voice-off, which
-    /// both surfaces hide; [`VoiceStatus::ReenrollRequired`] keeps its label even though the toggle
-    /// is off, because it names the action the owner has to take.
+    /// The wording for a [`VoiceStatus`], drawn by the footer's own label without the glyph
+    /// [`Self::voice_status_icon`] draws. `None` for a plain voice-off, which the footer hides;
+    /// [`VoiceStatus::ReenrollRequired`] keeps its label even though the toggle is off, because it
+    /// names the action the owner has to take.
     fn voice_status_label(status: &VoiceStatus) -> Option<String> {
         Some(match status {
             VoiceStatus::Disabled => return None,
@@ -4005,14 +3967,20 @@ impl Dashboard {
         })
     }
 
-    /// The footer's compact voice status: the glyph in front of its wording. A
-    /// [`VoiceStatus::Error`] shows the actual error string.
-    fn render_voice_status() -> Element<'static, Message> {
+    /// The footer's compact voice status: the glyph in front of its wording, `None` while there
+    /// is nothing to report (an idle listener is the normal condition). A [`VoiceStatus::Error`]
+    /// shows the actual error string.
+    fn footer_voice_entry() -> Option<FooterEntry<'static>> {
         let status = crate::audio::voice::get_status();
-        let Some(label) = Self::voice_status_label(&status) else {
-            return Space::new().width(0).into();
-        };
-        footer_status_label(label, Some(Self::voice_status_icon(&status)))
+        let label = Self::voice_status_label(&status)?;
+        // A label can carry a glyph the mono advance does not predict (the ✅ of an enrolled
+        // listener), so the measurement carries one text size of slack.
+        let label_width =
+            widgets::mono_text_width(label.chars().count(), theme::TEXT_12) + theme::TEXT_12;
+        Some(FooterEntry {
+            width: theme::PAD_12 * 2.0 + theme::TEXT_12 + theme::SPACE_3 + label_width,
+            element: footer_status_label(label, Some(Self::voice_status_icon(&status))),
+        })
     }
 
     /// The glyph in front of a [`VoiceStatus`]: `ear`, or `pen-line` while transcribing.
@@ -4026,35 +3994,111 @@ impl Dashboard {
         }
     }
 
-    /// The 42px footer bar: picker/toggle chrome and git on the left, active agents on the
-    /// right.
-    fn footer_view(&self) -> Element<'_, Message> {
-        let mut left_elements: Vec<Element<'_, Message>> = Vec::with_capacity(4);
-
-        if let Some(el) = self.render_workspace_picker() {
-            left_elements.push(el);
+    /// The footer's entries at this render, with the widths [`footer_plan`] decides on.
+    fn footer_parts(&self, options: &[widgets::PickOption]) -> FooterParts<'_> {
+        let mut head = vec![self.footer_settings_entry()];
+        if let Some(update) = Self::footer_update_entry() {
+            head.push(update);
         }
-        if self.resolved_workspace().is_some() {
-            left_elements.push(self.render_maintainer_toggle());
-            left_elements.push(self.render_pause_toggle());
+        let picker = match self.picker_failure(options) {
+            Some(err) => {
+                head.push(Self::footer_failure_pill(err));
+                None
+            }
+            None => (!options.is_empty()).then(|| workspace_picker_width(options)),
+        };
+        FooterParts {
+            head,
+            picker,
+            toggles: self.footer_toggle_entries(),
+            git: self.footer_git_entry(),
+            voice: Self::footer_voice_entry(),
+            agents: Self::footer_agent_entries(),
         }
-        if let Some(el) = self.render_git_block() {
-            left_elements.push(el);
+    }
+
+    /// The footer's stand-in for the workspace picker when the workspace read failed: a static
+    /// status pill. It is not a label that can shorten, so it keeps its width with the protected
+    /// entries rather than being clamped by [`footer_plan`].
+    fn footer_failure_pill(err: &str) -> FooterEntry<'_> {
+        FooterEntry {
+            width: WORKSPACE_PICKER_WIDTH,
+            element: widgets::tooltip_hint(
+                container(
+                    text("Workspaces unavailable")
+                        .size(theme::TEXT_14)
+                        .color(theme::STATUS_ERROR),
+                )
+                .width(Length::Fixed(WORKSPACE_PICKER_WIDTH))
+                .padding(WORKSPACE_PICKER_PADDING)
+                .style(theme::pill_style(theme::STATUS_ERROR.scale_alpha(0.08))),
+                err,
+            ),
         }
+    }
 
-        let left = Row::with_children(left_elements)
-            .spacing(theme::SPACE_6)
-            .align_y(Alignment::Center);
+    /// The footer bar: shown with the chat and with every page, and — where the title bar is
+    /// hidden — the window's drag surface.
+    fn footer_bar(&self) -> Element<'_, Message> {
+        let footer = iced::widget::responsive(move |size| self.footer_view(size.width))
+            .height(Length::Fixed(FOOTER_HEIGHT));
+        // The bar's own empty space — its side padding and the gaps between entries — drags the
+        // window: a press one of its entries claims never reaches the area, so the picker, the
+        // switches and every other control keep their clicks.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        return mouse_area(footer)
+            .on_press(Message::WindowAction(WindowAction::Drag))
+            .into();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        footer.into()
+    }
 
-        // What the microphone is doing: the pipeline's state.
-        let center = Self::render_voice_status();
+    /// The footer at `width` px: Settings and the update entry, the workspace picker, the two
+    /// pipeline switches, the git block and the voice status from the left, the running-agent
+    /// indicators at the right. [`footer_plan`] decides which of them this width can hold.
+    fn footer_view(&self, width: f32) -> Element<'_, Message> {
+        let options = managed_workspace_options(&self.workspaces);
+        let parts = self.footer_parts(&options);
+        let plan = footer_plan(&parts, width);
 
-        let right: Element<'_, Message> =
-            Self::render_active_agents().unwrap_or_else(|| Space::new().width(0).into());
+        let mut left: Vec<Element<'_, Message>> =
+            parts.head.into_iter().map(|entry| entry.element).collect();
+        if let Some(picker) = plan.picker {
+            left.push(self.render_workspace_picker(&options, picker));
+        }
+        if plan.toggles {
+            left.extend(parts.toggles.into_iter().map(|entry| entry.element));
+        }
+        if plan.git {
+            left.extend(parts.git.into_iter().map(|entry| entry.element));
+        }
+        // The voice status sits beside the left row rather than in it: it carries its own side
+        // padding, so it takes no gap of the row's.
+        let voice: Element<'_, Message> = match parts.voice {
+            Some(entry) if plan.voice => entry.element,
+            _ => Space::new().width(0).into(),
+        };
+        let agents: Element<'_, Message> = Row::with_children(
+            parts
+                .agents
+                .into_iter()
+                .map(|entry| entry.element)
+                .collect::<Vec<_>>(),
+        )
+        .spacing(FOOTER_AGENT_GAP)
+        .align_y(Alignment::Center)
+        .into();
 
-        let footer_row = row![left, center, Space::new().width(Length::Fill), right]
-            .align_y(Alignment::Center)
-            .padding([theme::PAD_3, theme::PAD_18]);
+        let footer_row = row![
+            Row::with_children(left)
+                .spacing(FOOTER_ENTRY_GAP)
+                .align_y(Alignment::Center),
+            voice,
+            Space::new().width(Length::Fill),
+            agents
+        ]
+        .align_y(Alignment::Center)
+        .padding([theme::PAD_3, FOOTER_SIDE_PADDING]);
 
         container(footer_row)
             .align_y(Alignment::Center)
@@ -4183,10 +4227,10 @@ fn fresh_size(work_area: Option<iced::Size>) -> iced::Size {
 }
 
 /// The width the ticket column takes of a window `width` px wide: its portion of the content
-/// area beside the nav rail, which is what the chat gains back when the column is absent.
+/// area, which is what the chat gains back when the column is absent.
 #[must_use]
 fn ticket_column_share(width: f32) -> f32 {
-    (width - SIDEBAR_RAIL_WIDTH) * f32::from(TICKET_COLUMN_PORTION)
+    width * f32::from(TICKET_COLUMN_PORTION)
         / f32::from(CHAT_COLUMN_PORTION + TICKET_COLUMN_PORTION)
 }
 
@@ -4355,12 +4399,12 @@ const WORKSPACE_PICKER_TEXT_SIZE: f32 = theme::TEXT_16;
 /// horizontal rung, so the two cannot drift apart.
 const WORKSPACE_PICKER_PADDING: [f32; 2] = [theme::PAD_4, theme::PAD_8];
 
-/// The width the footer picker takes for `options`: the widest name it lists decides it, so no
-/// entry is clipped in the open list and the selected name neither wraps in the closed control nor
-/// spills outside it. A pick_list draws its label beside one text-size of handle inside its
-/// horizontal padding, and its menu reuses the control's width, so the label plus that allowance
-/// is the whole control. Below [`WORKSPACE_PICKER_WIDTH`] it keeps today's footprint. The
-/// placeholder is not measured: it is not a workspace name.
+/// The width the footer picker takes for `options`: the widest name it lists decides it, so the
+/// selected name neither wraps in the closed control nor spills outside it, and the open menu's
+/// own width follows the control's. A pick_list draws its label beside one text-size of handle
+/// inside its horizontal padding, so the label plus that allowance is the whole control. Below
+/// [`WORKSPACE_PICKER_WIDTH`] it keeps today's footprint. The placeholder is not measured: it is
+/// not a workspace name.
 #[must_use]
 fn workspace_picker_width(options: &[widgets::PickOption]) -> f32 {
     let widest = options
@@ -4667,21 +4711,19 @@ mod tests {
     fn assert_surfaces(dash: &mut Dashboard, shown: bool, name: &str) {
         if shown {
             assert!(dash.resolved_workspace().is_some(), "case {name}");
-            assert!(dash.render_git_block().is_some(), "case {name}");
+            assert!(dash.footer_git_entry().is_some(), "case {name}");
             assert!(dash.page_available(Page::Editor), "case {name}");
-            assert!(dash.page_available(Page::Shell), "case {name}");
             let _ = dash.open_diff_modal(None);
             assert!(dash.show_diff_modal, "case {name}");
             return;
         }
         assert_eq!(dash.resolved_workspace(), None, "case {name}");
         assert!(!dash.page_available(Page::Editor), "case {name}");
-        assert!(!dash.page_available(Page::Shell), "case {name}");
         assert!(dash.page_available(Page::Home), "case {name}");
         assert_eq!(dash.page, Page::Home, "case {name}: left for Home");
         let _ = dash.navigate_to(Page::Editor);
         assert_eq!(dash.page, Page::Home, "case {name}: and stays");
-        assert!(dash.render_git_block().is_none(), "case {name}");
+        assert!(dash.footer_git_entry().is_none(), "case {name}");
         assert_eq!(dash.pushed_workspace, None, "case {name}");
         let _ = dash.open_diff_modal(None);
         assert!(!dash.show_diff_modal, "case {name}: no change view");
@@ -4802,10 +4844,11 @@ mod tests {
         };
         let mut dash = Dashboard::loading(&WindowState::default(), &desktop);
         dash.ready = true;
-        // The narrow opening: 1120 - (1120 - 56) * 3/10.
+        // The narrow opening: 1120 - 1120 * 3/10, under the minimum width's floor.
         let opening = dash.geometry.size;
         assert!(
-            (opening.width - 800.8).abs() < 0.01 && (opening.height - 720.0).abs() < 0.01,
+            (opening.width - MIN_WINDOW_WIDTH).abs() < 0.01
+                && (opening.height - 720.0).abs() < 0.01,
             "{opening:?}"
         );
         drop(dash.board_state.update(board_with_a_ticket()));
@@ -5152,7 +5195,7 @@ mod tests {
         );
     }
 
-    /// The provider picker covers the window: the rail, the shortcuts and the dashboard's own
+    /// The provider picker covers the window: the footer, the shortcuts and the dashboard's own
     /// dialogs behind it do nothing while it is up, and its own messages still reach it.
     #[test]
     fn the_provider_picker_covers_the_pages_behind_it() {
@@ -5163,6 +5206,8 @@ mod tests {
             Message::Navigation(Page::Logs),
             Message::OpenLogs,
             Message::OpenSessions,
+            Message::OpenEditor,
+            Message::OpenAutomations,
             Message::FocusSearch,
             Message::EscapePressed,
         ] {
@@ -5180,6 +5225,246 @@ mod tests {
             dash.provider_picker_open(),
             "the picker's own messages are handled"
         );
+    }
+
+    /// A footer entry of a given width, for the plan's arithmetic: the element it draws is
+    /// irrelevant to what the plan decides.
+    fn footer_entry_of(width: f32) -> FooterEntry<'static> {
+        FooterEntry {
+            width,
+            element: Space::new().width(width).into(),
+        }
+    }
+
+    /// The footer gives way in order: the git block and the voice status first, then the two
+    /// pipeline switches, and only then the picker's own label. The protected entries — Settings,
+    /// the update entry, the failure pill and the running-agent badges — are not in the plan at
+    /// all: they are always drawn.
+    #[test]
+    fn the_footer_gives_way_in_order() {
+        let parts = FooterParts {
+            head: vec![footer_entry_of(30.0), footer_entry_of(30.0)],
+            picker: Some(200.0),
+            toggles: vec![footer_entry_of(30.0), footer_entry_of(30.0)],
+            git: Some(footer_entry_of(300.0)),
+            voice: Some(footer_entry_of(150.0)),
+            agents: vec![footer_entry_of(30.0)],
+        };
+        let all = FooterPlan {
+            picker: Some(200.0),
+            toggles: true,
+            git: true,
+            voice: true,
+        };
+        // Exactly the room it needs: nothing gives way.
+        let full = parts.width(&all);
+        assert_eq!(footer_plan(&parts, full), all);
+
+        // A pixel short, and the git block goes first.
+        let without_git = FooterPlan { git: false, ..all };
+        assert_eq!(footer_plan(&parts, full - 1.0), without_git);
+        assert_eq!(footer_plan(&parts, parts.width(&without_git)), without_git);
+
+        // Then the voice status.
+        let without_voice = FooterPlan {
+            voice: false,
+            ..without_git
+        };
+        assert_eq!(
+            footer_plan(&parts, parts.width(&without_git) - 1.0),
+            without_voice
+        );
+
+        // Then the two switches, the pipeline's only in-window ones.
+        let protected = FooterPlan {
+            picker: None,
+            toggles: false,
+            git: false,
+            voice: false,
+        };
+        let without_toggles = FooterPlan {
+            toggles: false,
+            ..without_voice
+        };
+        assert_eq!(
+            footer_plan(&parts, parts.width(&without_voice) - 1.0),
+            without_toggles
+        );
+        assert_eq!(
+            footer_plan(&parts, parts.width(&without_toggles)),
+            without_toggles
+        );
+
+        // Nothing else is left to give, so the picker's own label takes what the protected
+        // entries leave — the gap before it included — and it never turns negative.
+        let rest = parts.width(&FooterPlan {
+            picker: Some(0.0),
+            ..protected
+        });
+        let shortened = footer_plan(&parts, rest + 150.0);
+        assert_eq!(shortened.picker, Some(150.0));
+        assert!(parts.width(&shortened) <= rest + 150.0, "the plan fits");
+        // It never goes below its own minimum footprint.
+        assert_eq!(
+            footer_plan(&parts, rest + 100.0).picker,
+            Some(WORKSPACE_PICKER_WIDTH)
+        );
+    }
+
+    /// At the minimum window width a long workspace name still gets its picker's own width and
+    /// the pipeline's two switches stay: the git block is what gives way.
+    #[test]
+    fn the_minimum_window_keeps_the_picker_and_the_switches() {
+        let picker = workspace_picker_width(&[widgets::PickOption {
+            value: "long".to_string(),
+            label: "a-longer-workspace-name".to_string(),
+        }]);
+        let parts = FooterParts {
+            head: vec![footer_entry_of(30.0), footer_entry_of(30.0)],
+            picker: Some(picker),
+            toggles: vec![footer_entry_of(30.0), footer_entry_of(30.0)],
+            git: Some(footer_entry_of(420.0)),
+            voice: Some(footer_entry_of(200.0)),
+            agents: vec![footer_entry_of(30.0)],
+        };
+        let plan = footer_plan(&parts, MIN_WINDOW_WIDTH);
+        assert_eq!(plan.picker, Some(picker), "the picker's own width");
+        assert!(plan.toggles, "the pipeline's switches are kept");
+        assert!(!plan.git, "the git block gave way");
+        assert!(plan.voice, "the voice status is still there");
+    }
+
+    /// The Editor's and Automations' chords resolve through the physical key, like the
+    /// dashboard's other shortcuts.
+    #[test]
+    fn the_editor_and_automations_chords_are_dashboard_shortcuts() {
+        let character = |c: &str| keyboard::Key::Character(c.into());
+        let physical = keyboard::key::Physical::Code(keyboard::key::Code::KeyO);
+        assert_eq!(
+            dashboard_shortcut(&character("o"), keyboard::Modifiers::COMMAND, physical),
+            Some(DashboardShortcut::Editor)
+        );
+        assert_eq!(
+            dashboard_shortcut(
+                &character("i"),
+                keyboard::Modifiers::COMMAND,
+                keyboard::key::Physical::Code(keyboard::key::Code::KeyI)
+            ),
+            Some(DashboardShortcut::Automations)
+        );
+        assert_eq!(
+            dashboard_shortcut(
+                &character("o"),
+                keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT,
+                physical
+            ),
+            None,
+            "shift is not part of the chord"
+        );
+    }
+
+    /// Cmd/Ctrl+O opens the Editor and Cmd/Ctrl+I the Automations page — and neither fires while a
+    /// dialog of the window is open.
+    #[test]
+    fn the_chords_open_their_pages_and_respect_dialogs() {
+        let mut dash = ready_dashboard();
+        dash.workspaces = ws_map("ws1");
+        drop(dash.apply_workspace_selection("ws1"));
+
+        drop(dash.update(Message::OpenAutomations));
+        assert_eq!(dash.page, Page::Automations);
+        drop(dash.update(Message::OpenEditor));
+        assert_eq!(dash.page, Page::Editor);
+
+        // A dialog of the window owns the keyboard: the chord does nothing.
+        dash.show_update_confirm = true;
+        drop(dash.update(Message::OpenAutomations));
+        assert_eq!(dash.page, Page::Editor, "the dialog holds the page");
+
+        // A dialog of the page itself counts too.
+        drop(dash.update(Message::EscapePressed));
+        assert!(!dash.show_update_confirm, "Escape closed the dialog");
+        assert_eq!(dash.page, Page::Editor, "and the page stayed");
+        drop(dash.update(Message::EscapePressed));
+        assert_eq!(dash.page, Page::Home, "nothing left to close: the chat");
+        drop(dash.update(Message::Board(board::BoardMessage::OpenModal(
+            "T-1".to_string(),
+        ))));
+        assert!(dash.board_state.is_modal_open(), "the ticket modal is open");
+        drop(dash.update(Message::OpenEditor));
+        assert_eq!(dash.page, Page::Home, "the ticket modal holds it too");
+        drop(dash.update(Message::EscapePressed));
+        assert!(!dash.board_state.is_modal_open(), "Escape closed it");
+
+        // The mid-pipeline cancel confirmation is raised from a board card, with no ticket modal
+        // behind it: it is a page dialog too, and Escape dismisses it without leaving the chat.
+        drop(
+            dash.update(Message::Board(board::BoardMessage::TicketUpserted(
+                TicketFixture::new("T-1", TicketPhase::InDevelopment).build(),
+            ))),
+        );
+        drop(
+            dash.update(Message::Board(board::BoardMessage::RequestCancel(
+                "T-1".to_string(),
+            ))),
+        );
+        assert!(
+            !dash.board_state.is_modal_open() && dash.board_state.cancel_confirm_open(),
+            "the confirmation stands alone"
+        );
+        drop(dash.update(Message::OpenAutomations));
+        assert_eq!(dash.page, Page::Home, "the confirmation holds it");
+        drop(dash.update(Message::EscapePressed));
+        drop(dash.update(Message::OpenAutomations));
+        assert_eq!(dash.page, Page::Automations, "Escape dismissed it");
+
+        // The stop confirmation is drawn by the Running Agents page alone: it holds the chords
+        // there, and nowhere else.
+        dash.pending_stop = Some(running::StopTarget::Launch("run-1".to_string()));
+        dash.page = Page::RunningAgents;
+        drop(dash.update(Message::OpenAutomations));
+        assert_eq!(dash.page, Page::RunningAgents, "the confirmation holds it");
+        dash.page = Page::Settings;
+        drop(dash.update(Message::OpenAutomations));
+        assert_eq!(
+            dash.page,
+            Page::Automations,
+            "off its page it holds nothing"
+        );
+    }
+
+    /// The Editor's chord stays silent while no managed workspace resolves; Automations needs no
+    /// workspace and opens either way.
+    #[test]
+    fn the_editor_chord_needs_a_workspace_and_automations_does_not() {
+        let mut dash = ready_dashboard();
+        drop(dash.update(Message::OpenEditor));
+        assert_eq!(dash.page, Page::Home, "nothing to edit: nothing happens");
+        drop(dash.update(Message::OpenAutomations));
+        assert_eq!(dash.page, Page::Automations);
+    }
+
+    /// Escape leads back to the chat from every page that is not it, and never from it.
+    #[test]
+    fn escape_leads_back_to_the_chat() {
+        let mut dash = ready_dashboard();
+        dash.workspaces = ws_map("ws1");
+        drop(dash.apply_workspace_selection("ws1"));
+
+        for page in [
+            Page::Editor,
+            Page::Automations,
+            Page::Settings,
+            Page::Sessions,
+            Page::Logs,
+            Page::RunningAgents,
+        ] {
+            dash.page = page;
+            drop(dash.update(Message::EscapePressed));
+            assert_eq!(dash.page, Page::Home, "{page:?} leaves for the chat");
+        }
+        drop(dash.update(Message::EscapePressed));
+        assert_eq!(dash.page, Page::Home, "the chat stays the chat");
     }
 
     /// The gate follows the configuration: no provider opens the picker, a configured one closes

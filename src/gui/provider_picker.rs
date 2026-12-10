@@ -2,7 +2,7 @@
 //!
 //! The dashboard opens on it whenever no provider is configured (see
 //! [`crate::config::provider_configured`]) and shows nothing else until a choice is stored — no
-//! rail, no footer, no page, no shortcut. Three options in one fixed order: OpenRouter (the
+//! footer, no page, no shortcut. Three options in one fixed order: OpenRouter (the
 //! recommended one), OpenCode, and a custom endpoint; selecting one reveals only its own fields.
 //! A confirmed choice is stored by [`crate::onboarding::apply_provider_choice`] and the picker
 //! closes, which is where the onboarding's second step — the Assistant's greeting — starts.

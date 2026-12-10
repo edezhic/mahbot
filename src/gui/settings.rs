@@ -401,7 +401,6 @@ pub enum SettingsMessage {
     /// An MCP action finished: its error, if any, goes to the page's banner. The snapshot itself is
     /// rebuilt by the store-revision subscriber, which repaints the page.
     McpDone(Option<String>),
-    Escape,
     OpenModelsPopup,
     /// Close the Models popup — not a cancel: text inside its settle window keeps saving.
     CloseModelsPopup,
@@ -1670,35 +1669,65 @@ impl SettingsState {
                 self.models_popup_open = false;
                 Task::none()
             }
-
-            SettingsMessage::Escape => {
-                if self.show_add_workspace_modal {
-                    self.close_add_workspace_modal();
-                } else if self.show_add_user_modal {
-                    self.close_add_user_modal();
-                } else if self.telegram_credentials_open {
-                    self.telegram_credentials_open = false;
-                } else if self.confirm_switch_to_cloud {
-                    self.confirm_switch_to_cloud = false;
-                } else if self.models_popup_open {
-                    self.models_popup_open = false;
-                } else {
-                    // The last tier, matching render_modal_overlay: the custom-tools details
-                    // window, the custom-roles editor and its delete dialog, and the modals.
-                    self.custom_tools_state.close_details();
-                    self.custom_roles_state.close_dialogs();
-                    return Task::batch([
-                        self.workspaces_state
-                            .update(workspaces::WorkspacesMessage::Escape)
-                            .map(SettingsMessage::WorkspaceMsg),
-                        self.users_state
-                            .update(users::UsersMessage::Escape)
-                            .map(SettingsMessage::UserMsg),
-                    ]);
-                }
-                Task::none()
-            }
         }
+    }
+
+    /// The page's own dialogs, in the order Escape closes them. One list, so [`Self::escape`] and
+    /// [`Self::dialog_open`] cannot disagree about which flags count.
+    fn dialogs(&self) -> [bool; 5] {
+        [
+            self.show_add_workspace_modal,
+            self.show_add_user_modal,
+            self.telegram_credentials_open,
+            self.confirm_switch_to_cloud,
+            self.models_popup_open,
+        ]
+    }
+
+    /// Escape: close the topmost dialog, in the page's own precedence order. `true` when one was
+    /// open — a dialog that refuses to close (unsaved edits) is still one.
+    pub(crate) fn escape(&mut self) -> (bool, Task<SettingsMessage>) {
+        // The users table's inline bind row is cleared the same way but is not a dialog, so it
+        // counts as closed here without holding the window's chords.
+        let open = self.dialog_open() || self.users_state.editing_binding();
+        let [add_workspace, add_user, telegram, cloud, models] = self.dialogs();
+        if add_workspace {
+            self.close_add_workspace_modal();
+        } else if add_user {
+            self.close_add_user_modal();
+        } else if telegram {
+            self.telegram_credentials_open = false;
+        } else if cloud {
+            self.confirm_switch_to_cloud = false;
+        } else if models {
+            self.models_popup_open = false;
+        } else {
+            // The last tier, matching render_modal_overlay: the custom-tools details
+            // window, the custom-roles editor and its delete dialog, and the modals.
+            self.custom_tools_state.close_details();
+            self.custom_roles_state.close_dialogs();
+            return (
+                open,
+                Task::batch([
+                    self.workspaces_state
+                        .update(workspaces::WorkspacesMessage::Escape)
+                        .map(SettingsMessage::WorkspaceMsg),
+                    self.users_state
+                        .update(users::UsersMessage::Escape)
+                        .map(SettingsMessage::UserMsg),
+                ]),
+            );
+        }
+        (open, Task::none())
+    }
+
+    /// Whether any Settings dialog or window is open — the set that holds the window's chords.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.dialogs().into_iter().any(|open| open)
+            || self.custom_tools_state.dialog_open()
+            || self.custom_roles_state.dialog_open()
+            || self.workspaces_state.dialog_open()
+            || self.users_state.dialog_open()
     }
 
     pub fn view<'a>(
