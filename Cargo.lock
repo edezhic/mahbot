@@ -204,15 +204,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
-name = "ar_archive_writer"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "523e5e187fff36fcb8d1d19ccf0ca4ca43ec3d158316057f66dc6f72716bc5ec"
-dependencies = [
- "object",
-]
-
-[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2529,8 +2520,6 @@ dependencies = [
  "allocator-api2 0.2.21",
  "equivalent",
  "foldhash 0.2.0",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -3987,11 +3976,12 @@ dependencies = [
 
 [[package]]
 name = "mahbot-inference"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ca485cd40ed0c2b595ae1c881a2f954295d5c4cd67eb90ffc44b5e0b05234af"
+checksum = "9a8619e94f34338ada4e84e3a664242f58a0ced38a9e6c3f8c24d1e50be1e269"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "earshot",
  "half",
  "libc",
@@ -4008,43 +3998,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "mahbot-rlx-autodiff"
-version = "0.2.18-mahbot.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3846aebd195d292ac619788aa784c48af72198639c87776f230a467238df4d4"
-dependencies = [
- "half",
- "mahbot-rlx-fusion",
- "mahbot-rlx-ir",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "mahbot-rlx-compile"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d27177224b7ae9ad2ba324417c229d1b2e5c3be9fbe19f8f817574e6cbadc0c6"
+checksum = "ae33c6a1ccebb44b13561af872fe38a6ca6428199183696b81467e215da76ab7"
 dependencies = [
- "mahbot-rlx-autodiff",
  "mahbot-rlx-fusion",
  "mahbot-rlx-ir",
 ]
 
 [[package]]
 name = "mahbot-rlx-cpu"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52888b901e9c4be3632b666081d4db9d2eb8731f2b10a785841317c6eec8a56b"
+checksum = "e0d9d03552c320121aea80ced2148b7af5697189eb774bbcd308b7100b71af2e"
 dependencies = [
  "half",
  "libc",
+ "mahbot-rlx-compile",
  "mahbot-rlx-fastmath",
+ "mahbot-rlx-fusion",
  "mahbot-rlx-gguf",
  "mahbot-rlx-ir",
  "mahbot-rlx-libm",
- "mahbot-rlx-linux-ref",
  "mahbot-rlx-mlx-io",
- "mahbot-rlx-opt",
  "mahbot-rlx-pocketfft",
  "mahbot-rlx-unfuse",
  "mahbot-rlxsl",
@@ -4053,23 +4030,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "mahbot-rlx-dduf"
-version = "0.2.18-mahbot.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dea4d57541f290b4288ccca2ac5a20615fa5025863aaeae2c26c4822a568ba99"
-dependencies = [
- "anyhow",
- "half",
- "safetensors",
- "serde_json",
- "zip",
-]
-
-[[package]]
 name = "mahbot-rlx-driver"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da0704bd224debcd5f35d223e6c5c06abcf3ce4048fa290587e7b0931ffead2d"
+checksum = "9cabe8e76783b0d9844c8a7df04ef433aaabe646f4d9013a75683a536df372fc"
 dependencies = [
  "half",
  "mahbot-rlx-ir",
@@ -4077,28 +4041,26 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-fastmath"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d078fe1ee6a6786b5ca2d96af01c075a66105f62f54ba612700c0567762ab9f"
+checksum = "fb81eb5dbc37bb5f5c9546daee8d50e8bd31a5197916a6a967e7941e9debe580"
 
 [[package]]
 name = "mahbot-rlx-flow"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aed49ff0a593af9db0293556a9257419e40582845e0bc1f41ff78814affbf5f1"
+checksum = "779987a35cd3c18e57b10d48ed5350caddf3dbc3caff0660b375f9f7f1ebe992"
 dependencies = [
  "anyhow",
  "half",
  "mahbot-rlx-ir",
- "serde",
- "toml",
 ]
 
 [[package]]
 name = "mahbot-rlx-fusion"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f0b30eae8018ce01f06b0680daca1d1ea86d3969d4436bccb8d08fae5b0babe"
+checksum = "712f82c2a6a05aec04b48fb05749e9a45fc13fe921a3d3ae59b905e453027ff1"
 dependencies = [
  "mahbot-rlx-ir",
  "mahbot-rlx-pocketfft",
@@ -4106,9 +4068,9 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-gguf"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7377475b2cb24fe34a47effa0cf3c45ad5cb53c88f0f73eed75b48da95c65615"
+checksum = "fd95940d4014f033b26d0cb3e4b90b94fa98d22c9647e06430996bd4de80948a"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4121,19 +4083,18 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-gpu-dispatch"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63ffd1df1a1620a9e350c56274641faf93dd140ec1c7696eaed29641fefb5924"
+checksum = "a7afaaab36b833ce8d38b3c69290ba8acc8d46ecef32a70a289fac8d9598d9cd"
 
 [[package]]
 name = "mahbot-rlx-gpu-host"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5de7d4b05f7d89417ea3b9a29437e0822a6dcd6f8ce9cfb89525789f92394eac"
+checksum = "6f32f8695fcac419b33e99869d0f9f59296ba37595912f087c923407f71500a2"
 dependencies = [
  "bytemuck",
  "half",
- "mahbot-rlx-compile",
  "mahbot-rlx-cpu",
  "mahbot-rlx-gpu-dispatch",
  "mahbot-rlx-ir",
@@ -4142,13 +4103,12 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-ir"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "895a93dc67ef13cc464804673dec23b0b4b790d5205045a23515fa75480e3dc0"
+checksum = "d744d5eec247ce7ca883a444b8f596c6a6f7fd19be457a28618179a0ab8b9218"
 dependencies = [
  "aes 0.9.4",
  "bincode",
- "mahbot-rlx-libm",
  "serde",
  "serde_json",
  "smallvec",
@@ -4156,84 +4116,33 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-libm"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c192e40add9453b3e00c99ad605c67f7bb9a9fa5455d03ce0ac4c2f688d2ec8"
+checksum = "88b71d809c487990ce333191cb2b28c814122f83b4f2e23bfcb1b80104ad6274"
 
 [[package]]
 name = "mahbot-rlx-linux-ref"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca459e0d892d4ac7bdbac19180825a98e2436820862499d1294fe61086434d7b"
-dependencies = [
- "mahbot-rlx-libm",
-]
-
-[[package]]
-name = "mahbot-rlx-macros"
-version = "0.2.18-mahbot.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6855ee431803691d78a3d7b1a9b004c0fea4f4a731c5e2e3320d792342e9fa4a"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
+checksum = "4581acbde1bd15756dc845a74c520cd322c3c7bf4f9b15950d660e392e50e05f"
 
 [[package]]
 name = "mahbot-rlx-mlx-io"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9d6833b4e58fe1b8596737715f777951ddfed1c17afa2787b9c18395b7d9ac6"
+checksum = "0c47cfcffd80f1c611fe14dbfedfc07682fe38ceb2a67253605d272787a21202"
 dependencies = [
  "anyhow",
  "half",
- "libc",
  "mahbot-rlx-ir",
- "memmap2",
- "npyz",
  "rayon",
- "safetensors",
- "serde",
- "serde_json",
- "zip",
-]
-
-[[package]]
-name = "mahbot-rlx-opt"
-version = "0.2.18-mahbot.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56323ff343fe98d965678f863b7434059eacad4ad005fd0b4be898f22caef303"
-dependencies = [
- "mahbot-rlx-autodiff",
- "mahbot-rlx-compile",
- "mahbot-rlx-fusion",
- "mahbot-rlx-ir",
-]
-
-[[package]]
-name = "mahbot-rlx-pkg"
-version = "0.2.18-mahbot.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1940e4dbe3efdf15dcff736a54676ba36f647a00e2c2bb835e3b10929994b60"
-dependencies = [
- "anyhow",
- "bincode",
- "mahbot-rlx-ir",
- "memmap2",
- "rayon",
- "serde",
- "serde_json",
- "xxhash-rust",
- "zip",
- "zstd-rs",
 ]
 
 [[package]]
 name = "mahbot-rlx-pocketfft"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c89780f990e604e9c43ff4c6c27cbaebff2050c1629506f1c3cd28f2fa8eee0f"
+checksum = "0b701acac2762b01005723bf6505724795fed39d879897224436ac0180866efd"
 dependencies = [
  "mahbot-rlx-libm",
  "mahbot-rlx-linux-ref",
@@ -4241,62 +4150,44 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-runtime"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "402a9fb37be85e66bdbad47973ab4cfc3ed0e4582b675992cd9469f5527d87fd"
+checksum = "ac77b4c51aa88a438530b7d2d1ed8cedbc5940782aff35216b9ba898599ff41c"
 dependencies = [
- "anyhow",
  "half",
- "inventory",
  "mahbot-rlx-compile",
  "mahbot-rlx-cpu",
- "mahbot-rlx-dduf",
  "mahbot-rlx-driver",
- "mahbot-rlx-gguf",
- "mahbot-rlx-gpu-dispatch",
+ "mahbot-rlx-fusion",
  "mahbot-rlx-ir",
- "mahbot-rlx-macros",
- "mahbot-rlx-mlx-io",
- "mahbot-rlx-opt",
- "mahbot-rlx-pkg",
- "mahbot-rlx-search",
  "mahbot-rlx-wgpu",
  "rayon",
- "serde",
- "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]
-name = "mahbot-rlx-search"
-version = "0.2.18-mahbot.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be63db4904cd738b02bc1d91ebd8253ab863309a60abbb5dfdcad79e422cb1a6"
-
-[[package]]
 name = "mahbot-rlx-unfuse"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dbb45d3c19f06e49927d731948e07995c357b82caeeb25cb9a0c4695f5f9765"
+checksum = "856910c1ef81c9b53d4159a5e10a2b8b33cfa685d5734aec63fc0045e886e1bf"
 dependencies = [
  "mahbot-rlx-ir",
 ]
 
 [[package]]
 name = "mahbot-rlx-wgpu"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6d4efaa36b3060d169cf018d65802f5dcba13b9e0312445dafe2ecec9b03ae7"
+checksum = "29a1145eb164bdf0a83ef0892298ff8cdffeb47233519175593e5daaf8654ba7"
 dependencies = [
  "bytemuck",
  "half",
  "mahbot-rlx-compile",
  "mahbot-rlx-cpu",
+ "mahbot-rlx-fusion",
  "mahbot-rlx-gguf",
  "mahbot-rlx-gpu-dispatch",
  "mahbot-rlx-gpu-host",
  "mahbot-rlx-ir",
- "mahbot-rlx-opt",
  "mahbot-rlx-unfuse",
  "mahbot-rlxsl",
  "pollster 0.3.0",
@@ -4307,9 +4198,9 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlxsl"
-version = "0.2.18-mahbot.5"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e7032b3b4f1a341791498fa7d21515a2e84b1bbbafa0c06a1442b60bfbe983e"
+checksum = "dddf53291d2306197da285eb9368eeadd9e015c469707bb895aba5622f168b69"
 dependencies = [
  "mahbot-rlx-ir",
 ]
@@ -4696,18 +4587,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "npyz"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f0e759e014e630f90af745101b614f761306ddc541681e546649068e25ec1b9"
-dependencies = [
- "byteorder",
- "half",
- "num-bigint",
- "py_literal",
-]
-
-[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4723,15 +4602,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
 dependencies = [
  "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "num-complex"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
-dependencies = [
  "num-traits",
 ]
 
@@ -5339,15 +5209,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "object"
-version = "0.39.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "office_oxide"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5559,59 +5420,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "pest"
-version = "2.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ec53fd1d256900a9a771bf2720d42cef6f8bc91b4e25065fbd291e3e7222576"
-dependencies = [
- "memchr",
- "pest_stack_guard",
- "ucd-trie",
-]
-
-[[package]]
-name = "pest_derive"
-version = "2.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adcf794fd301ddc20818a6b4de85ed507f4b45300245cec948982e69e12e3bd7"
-dependencies = [
- "pest",
- "pest_generator",
-]
-
-[[package]]
-name = "pest_generator"
-version = "2.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3073afae5db334c25dea9fc3e230a4f191e920c1df080cb9c0b37c9ce1dbb41"
-dependencies = [
- "pest",
- "pest_meta",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "pest_meta"
-version = "2.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bc7f614b3742541642af1685faaa910bf6333e3cd3729c2cccd118146a57327"
-dependencies = [
- "pest",
-]
-
-[[package]]
-name = "pest_stack_guard"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ac6154fd4418b8f0b82532c59c26f303f9ca59a64c883e8ce3971fd82733439"
-dependencies = [
- "psm",
- "stacker",
-]
 
 [[package]]
 name = "phf"
@@ -5907,7 +5715,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit 0.25.19+spec-1.1.0",
+ "toml_edit",
 ]
 
 [[package]]
@@ -5949,16 +5757,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "psm"
-version = "0.1.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
-dependencies = [
- "ar_archive_writer",
- "cc",
-]
-
-[[package]]
 name = "pulldown-cmark"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5982,19 +5780,6 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
-
-[[package]]
-name = "py_literal"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "102df7a3d46db9d3891f178dcc826dc270a6746277a9ae6436f8d29fd490a8e1"
-dependencies = [
- "num-bigint",
- "num-complex",
- "num-traits",
- "pest",
- "pest_derive",
-]
 
 [[package]]
 name = "quick-error"
@@ -6673,17 +6458,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "safetensors"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "675656c1eabb620b921efea4f9199f97fc86e36dd6ffd1fbbe48d0f59a4987f5"
-dependencies = [
- "hashbrown 0.16.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6813,15 +6587,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "serde_spanned"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -7146,19 +6911,6 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
-
-[[package]]
-name = "stacker"
-version = "0.1.25"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "707f49d46706bacf8a2b00d51dace3f9de527c13eec3778f570c411f89e69967"
-dependencies = [
- "cc",
- "cfg-if",
- "libc",
- "psm",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "static_assertions"
@@ -7738,27 +7490,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "toml"
-version = "0.8.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
-dependencies = [
- "serde",
- "serde_spanned",
- "toml_datetime 0.6.11",
- "toml_edit 0.22.27",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7769,28 +7500,14 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.22.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
-dependencies = [
- "indexmap",
- "serde",
- "serde_spanned",
- "toml_datetime 0.6.11",
- "toml_write",
- "winnow 0.7.15",
-]
-
-[[package]]
-name = "toml_edit"
 version = "0.25.19+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd43688c4858d7264ae1cf9a9f874a67c3feb74a883b1cd7bebd6a4ea8307218"
 dependencies = [
  "indexmap",
- "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_datetime",
  "toml_parser",
- "winnow 1.0.5",
+ "winnow",
 ]
 
 [[package]]
@@ -7799,14 +7516,8 @@ version = "1.1.5+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
 dependencies = [
- "winnow 1.0.5",
+ "winnow",
 ]
-
-[[package]]
-name = "toml_write"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "tower"
@@ -8389,12 +8100,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
-
-[[package]]
-name = "ucd-trie"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2896d95c02a80c6d6a5d6e953d479f5ddf2dfdb6a244441010e373ac0fb88971"
 
 [[package]]
 name = "uds_windows"
@@ -9753,15 +9458,6 @@ dependencies = [
 
 [[package]]
 name = "winnow"
-version = "0.7.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
@@ -9939,7 +9635,7 @@ dependencies = [
  "uds_windows",
  "uuid",
  "windows-sys 0.61.2",
- "winnow 1.0.5",
+ "winnow",
  "zbus_macros",
  "zbus_names",
  "zvariant",
@@ -9991,7 +9687,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "812a12be4ead7a59e18ea8f047d08add0066b73bc62fc1467066a2472ae088dd"
 dependencies = [
  "serde",
- "winnow 1.0.5",
+ "winnow",
  "zvariant",
 ]
 
@@ -10002,7 +9698,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1586c021a01ca0a9216dcd874e546382e156a5cbab5fab6cb5f10087e22682a"
 dependencies = [
  "serde",
- "winnow 1.0.5",
+ "winnow",
  "zbus_names",
  "zvariant",
 ]
@@ -10172,12 +9868,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zstd-rs"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41514ccc30389f95bb9e6ab6d5634f17121c7b4fead6722a5fceec1c7891d78f"
-
-[[package]]
 name = "zstd-safe"
 version = "7.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10220,7 +9910,7 @@ dependencies = [
  "endi",
  "enumflags2",
  "serde",
- "winnow 1.0.5",
+ "winnow",
  "zcheapstr",
  "zvariant_derive",
  "zvariant_utils",
@@ -10249,5 +9939,5 @@ dependencies = [
  "quote",
  "serde",
  "syn 3.0.10",
- "winnow 1.0.5",
+ "winnow",
 ]

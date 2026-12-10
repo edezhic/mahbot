@@ -4,10 +4,13 @@
 #
 #   linux-loader-check.sh <binary> <target-triple>
 #
-# The product must start on a server that has no audio stack and no compression
-# library: the audio library is loaded on first use (`vendor/alsa-sys-dlopen`) and
-# zlib is built from its own source into the file. Both are asserted here, so a
-# release that names either as a loader dependency is refused instead of shipped.
+# The product must start on a server that has no audio stack, no compression
+# library and no BLAS: the audio library is loaded on first use
+# (`vendor/alsa-sys-dlopen`), zlib is built from its own source into the file, and
+# the maths backend is probed at build time, falling back to the portable gemm. A
+# build host that happens to carry OpenBLAS must therefore not put a load-time
+# dependency on it into the shipped file. All three are asserted here, so a release
+# that names any of them is refused instead of shipped.
 #
 # Nothing is built here. The artefact is the one the leg already built, and the
 # graph is the one its lockfile resolves — `cargo tree --locked` reports the same
@@ -68,9 +71,9 @@ needed=$(printf '%s\n' "$dynamic" | awk '/NEEDED/ { sub(/.*\[/, ""); sub(/\].*/,
 [ -n "$needed" ] || fail "readelf found no NEEDED entries in $binary"
 echo "loader dependencies of $binary:"
 printf '%s\n' "$needed" | sed 's/^/  /'
-for library in libasound libz.so; do
+for library in libasound libz.so libopenblas; do
     if printf '%s\n' "$needed" | grep -q "^$library"; then
-        fail "$binary loads $library at start; it must be loaded when it is used, or built in from its own source"
+        fail "$binary loads $library at start; the product must not require a library it does not ship"
     fi
 done
-echo "no load-time dependency on the audio library or on zlib"
+echo "no load-time dependency on the audio library, on zlib or on a BLAS"

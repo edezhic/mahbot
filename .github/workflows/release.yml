@@ -24,9 +24,9 @@
 # moving `stable` channel; that file carries the reason the version is this one.
 #
 # The Linux legs are additionally checked on the built file: it must not name the
-# audio library or zlib as a loader dependency, and the `alsa-sys` replacement must
-# be in its graph (`scripts/linux-loader-check.sh`). A release that would need
-# either library present is refused there rather than shipped.
+# audio library, zlib or a BLAS as a loader dependency, and the `alsa-sys`
+# replacement must be in its graph (`scripts/linux-loader-check.sh`). A release that
+# would need any of them present is refused there rather than shipped.
 #
 # What this publishes is the release contract, mirrored by the product's own
 # updater (`src/self_update.rs`) and by `install.sh` / `install.ps1` — this file is

@@ -216,7 +216,7 @@ impl WakeDetector {
         let mut detection = Detection::default();
         let thresholds = self.enrollment.thresholds;
         for embedding in &embeddings {
-            let total = self.enrollment.soft_score(embedding);
+            let total = self.enrollment.score(embedding).soft;
             // Feed only background scores to the adaptive threshold, so it learns the noise floor
             // instead of being contaminated by the scores it is meant to detect.
             let adaptive_value = if total < self.geometry.reset {
@@ -374,7 +374,7 @@ pub(crate) fn self_test(
     let geometry = enrollment.geometry();
     let mut passed = 0usize;
     for embedding in utterance_embeddings {
-        let score = enrollment.soft_score(embedding);
+        let score = enrollment.score(embedding).soft;
         let mut window = Vec::new();
         let mut detected = false;
         for _ in 0..wake::ROLLING_WINDOW_N {

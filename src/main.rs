@@ -912,6 +912,8 @@ fn launch_provenance(
 // process can be launched as is dispatched here.
 #[expect(clippy::too_many_lines)]
 fn main() -> Result<()> {
+    // The process's first write: the inference switches are pinned before any thread exists.
+    mahbot::pin_speech_environment();
     // The one TLS crypto provider (aws-lc-rs), installed once before anything can build a client.
     // Every client factory still calls this as an idempotent safety net, but the process no longer
     // depends on one of them running first.

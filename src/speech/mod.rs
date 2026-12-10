@@ -47,6 +47,30 @@ pub(crate) use engine::{
 /// Hash every model file that is present, once per process start, off the request path.
 pub use models::check_once as verify_models_once;
 
+/// The transcription switches the inference crate reads from the environment, and the value the
+/// product ships each with: decode batched across lanes, half-precision host weights, and one
+/// language held over a recording. The names are the crate's own — a release that renames one is
+/// a review item, not a silent change of how the product transcribes.
+const SHIPPED_SWITCHES: [(&str, &str); 3] = [
+    ("MAHBOT_LANES", "1"),
+    ("MAHBOT_HOST_F16", "1"),
+    ("MAHBOT_LANGUAGE", "1"),
+];
+
+/// Pin [`SHIPPED_SWITCHES`] into the process environment, so how the product transcribes is its
+/// own choice rather than whatever the service happened to inherit — the crate refuses a switch
+/// it cannot read rather than defaulting it.
+///
+/// Called from `main` before any thread exists. The values stay in the process environment, so a
+/// child the product spawns sees them; they are the product's own namespace.
+pub fn pin_environment() {
+    for (key, value) in SHIPPED_SWITCHES {
+        // SAFETY: `main` calls this before any other thread exists, so nothing reads the
+        // environment concurrently.
+        unsafe { std::env::set_var(key, value) };
+    }
+}
+
 /// Fetch the recognition set in the background when it is not on disk, so a fresh install can
 /// transcribe its first voice note without waiting for a download. Runs at every start, and only
 /// ever fetches: the engine still opens on first use. One attempt — a failure is logged and left to
@@ -171,4 +195,26 @@ async fn clear_process_memory(demand: fn() -> ListeningTier) -> bool {
         engine::spawn_listening_init();
     }
     cleared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every switch in the table is pinned over a hostile inherited value. What the crate resolves
+    /// from a name cannot be asked here — its resolvers are crate-private — so the names in
+    /// [`SHIPPED_SWITCHES`] are the crate's own, kept in review when the dependency moves.
+    #[test]
+    fn the_shipped_switches_replace_whatever_the_environment_held() {
+        // One key at a time: the guard holds the shared environment lock for its whole life.
+        for (key, shipped) in SHIPPED_SWITCHES {
+            let _hostile = crate::util::test::set_env_var(key, Some("0"));
+            pin_environment();
+            assert_eq!(
+                std::env::var(key).as_deref(),
+                Ok(shipped),
+                "{key} was not pinned"
+            );
+        }
+    }
 }

@@ -11,6 +11,14 @@
 //! no pooled copy of the weights outlives an engine. The two consumers sit behind separate
 //! mutexes: one transcription runs at a time, and a wake-word pass never waits out a transcription
 //! (or the other way round).
+//!
+//! How a recording is read is the engine's, and the product accepts what it brings: pieces are cut
+//! at a five-second pause, so a long recording becomes more, shorter pieces; a recording is held to
+//! the one language most of its pieces named, and a piece that dissented is read again under it;
+//! music the detector calls speech reaches the recogniser instead of being withheld from it; and the
+//! decode is batched across lanes by default, which costs [`LANE_BATCH_MIB`] held for the process's
+//! life. [`crate::speech::pin_environment`] fixes the three switches the engine reads from the
+//! environment, so none of this depends on what the service inherited.
 
 use crate::util::UnwrapPoison;
 use crate::util::model_state::ModelState;
@@ -18,7 +26,7 @@ use anyhow::{Context as _, Result};
 use mahbot_inference::ced::{CED_MODEL, Tagger};
 use mahbot_inference::listen::{Listener, PAIR};
 use mahbot_inference::loader::{Pair, Role};
-use mahbot_inference::transcribe::{Region, SPEECH_LABELS, Transcriber};
+use mahbot_inference::transcribe::{Region, Transcriber};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -35,9 +43,8 @@ use crate::speech::models::{self, Purpose};
 /// bound and takes this one as the grace for the piece still in flight.
 pub(crate) const INFERENCE_TIMEOUT: Duration = Duration::from_mins(10);
 
-/// What a transcript carries where the engine heard speech and read nothing. A run of
-/// unread speech is one marker, and silence or non-speech audio carries none: a
-/// recording that holds no speech still yields nothing at all.
+/// What a transcript carries where the engine heard speech and read nothing: one marker per run of
+/// regions that have no words and a label [`is_speech_label`] calls speech.
 pub(crate) const UNTRANSCRIBED: &str = "[untranscribed speech]";
 
 /// The recogniser's own bound on one inference ([`INFERENCE_TIMEOUT`]) was reached.
@@ -86,9 +93,17 @@ impl std::fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
-/// The resident-set ceiling an input is refused against — the figure the engine's
-/// own guard documents as the default for a run holding a recognition pair.
-const CEILING_MIB: u64 = mahbot_inference::guard::DEFAULT_MAX_RSS_MIB;
+/// The resident-set ceiling an input is refused against: the engine's own default for a process
+/// holding a recognition pair, less the lane batch such a process keeps resident for its life.
+/// The ceiling is compared against what the input itself holds, which never counts the batch, so
+/// subtracting the batch's share is what makes the figure bound the process and not the input
+/// alone.
+const CEILING_MIB: u64 = mahbot_inference::guard::DEFAULT_MAX_RSS_MIB - LANE_BATCH_MIB;
+
+/// The lane batch's share of [`CEILING_MIB`]: six key/value planes at the shipped capacity and the
+/// lane graph's own arena. Nothing but the process-wide clear gives it back, so with the recognition
+/// pair resident it stays for the process's life.
+const LANE_BATCH_MIB: u64 = 225;
 
 /// The listening tier: the recognition pair and the window listener over it. This is all the
 /// wake word needs, and the only recognition state kept resident while the wake word is enabled.
@@ -470,10 +485,8 @@ pub(crate) fn embed_clips(clips: &[Vec<f32>]) -> Vec<Vec<f32>> {
         .collect()
 }
 
-/// The words a batch holds, in order, with [`UNTRANSCRIBED`] wherever the engine
-/// heard speech and read nothing. Silence and non-speech audio contribute nothing, so a
-/// recording that holds no speech yields an empty text; a stretch of unread speech is one
-/// marker however many regions it was cut into.
+/// The words a batch holds, in order — each read region's text, with [`UNTRANSCRIBED`] standing
+/// once for each run of unread speech.
 fn compose(segments: &[Segment]) -> String {
     let mut text = String::new();
     let mut marked = false;
@@ -504,8 +517,42 @@ fn push_words(into: &mut String, words: &str) {
     into.push_str(words);
 }
 
-/// Whether a tagger label says the audio there is speech or singing — the engine's own
-/// list, so the marker follows the same rule its readings do.
+/// The sound labeller's class names that say the audio there is speech or singing.
+///
+/// The product's own list. The engine labels every region it read nothing from, but it no
+/// longer exports which of those classes it counts as speech, so that call is the product's:
+/// a class this list misses renders as background sound, never as unread speech.
+const SPEECH_LABELS: &[&str] = &[
+    "Speech",
+    "Male speech, man speaking",
+    "Female speech, woman speaking",
+    "Child speech, kid speaking",
+    "Conversation",
+    "Narration, monologue",
+    "Babbling",
+    "Children shouting",
+    "Whispering",
+    "Speech synthesizer",
+    "Hubbub, speech noise, speech babble",
+    "Singing",
+    "Choir",
+    "Yodeling",
+    "Chant",
+    "Mantra",
+    "Male singing",
+    "Female singing",
+    "Child singing",
+    "Synthetic singing",
+    "Rapping",
+    "Humming",
+    "Vocal music",
+    "A capella",
+    "Song",
+    "Lullaby",
+];
+
+/// Whether a tagger label says the audio there is speech or singing — [`SPEECH_LABELS`], the
+/// rule a transcript's unread-speech marker and a media timeline both follow.
 pub(crate) fn is_speech_label(label: &str) -> bool {
     let label = label.trim();
     SPEECH_LABELS
@@ -517,8 +564,8 @@ pub(crate) fn is_speech_label(label: &str) -> bool {
 const SILENCE_LABEL: &str = "Silence";
 
 /// Whether a tagger label says the audio there is silence — the counterpart of
-/// [`is_speech_label`], kept beside it so both class rules live with the engine's own vocabulary
-/// and a renamed class cannot slip past one of them.
+/// [`is_speech_label`], kept beside it so both class rules live together and a renamed class
+/// cannot slip past one of them.
 pub(crate) fn is_silence_label(label: &str) -> bool {
     label.trim().eq_ignore_ascii_case(SILENCE_LABEL)
 }
