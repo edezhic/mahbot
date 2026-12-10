@@ -260,8 +260,7 @@ pub const PAD_18: f32 = 18.0;
 pub const PAD_24: f32 = 24.0;
 /// The radius the platform rounds a window's own corners with: macOS at 10 pt, Windows 11 at
 /// 8 px (Windows 10 keeps square corners and ignores the request). The window's own chrome insets
-/// itself clear of it, and the floating hide control rounds its opposite corner with it.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// itself clear of it, and the floating corner control rounds its opposite corner with it.
 pub const WINDOW_CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 10.0 } else { 8.0 };
 /// Page-level base-container padding (the de-facto 24px inset shared by every page).
 pub const PAGE_PADDING: f32 = PAD_24;
@@ -763,12 +762,12 @@ pub fn button_text(
     button_text_style(status, TEXT_PRIMARY)
 }
 
-/// The floating hide control's button: the platform rounds the window's own corner over its
-/// top-left, so the control carries a surface of its own that rounds the opposite corner with the
-/// same radius — the two read as one shape. The surface is opaque in every state, at rest included:
-/// a translucent one would take the page's colour under the pointer and stop reading as the
-/// window's corner.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// The floating corner control's button — the hide control on the chat, the back button on every
+/// other page, so the corner looks the same whichever page is shown. The platform rounds the
+/// window's own corner over its top-left, so the control carries a surface of its own that rounds
+/// the opposite corner with the same radius — the two read as one shape. The surface is opaque in
+/// every state, at rest included: a translucent one would take the page's colour under the pointer
+/// and stop reading as the window's corner.
 #[must_use]
 pub fn window_control_button(
     theme: &iced::Theme,

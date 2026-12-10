@@ -87,11 +87,14 @@ use futures_util::StreamExt;
 /// per-tool-call bursts while keeping the Running Agents cards responsive.
 const RUNTIME_REFRESH_COALESCE: Duration = Duration::from_millis(250);
 
-/// The floating hide control's box, in px — its glyph plus its padding: the corner every page
-/// leaves clear for it, so the window's one in-app way to hide itself never covers a control of
-/// the page's own.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-const WINDOW_CONTROL_SIZE: f32 = theme::TEXT_24 + theme::PAD_12 * 2.0;
+/// The floating corner control's height, in px — its glyph plus its padding: the band every page
+/// with a control leaves clear at its top, so the control never covers one of the page's own.
+const WINDOW_CONTROL_HEIGHT: f32 = theme::TEXT_24 + theme::PAD_12 * 2.0;
+
+/// The floating corner control's width, in px: the hide control's box grew fourfold to hold the
+/// back button's two glyphs, and the two keep it so the corner looks the same whichever page is
+/// shown.
+const WINDOW_CONTROL_WIDTH: f32 = WINDOW_CONTROL_HEIGHT * 4.0;
 
 /// The window control's vertical padding in its own chrome (start-up splash, a failed boot):
 /// clear of the platform's rounded corner by one step of the pad scale.
@@ -2511,14 +2514,14 @@ impl Dashboard {
             ),
         };
 
-        let page = Self::page_content(content);
-        // A dialog of the page dims the page behind it, but its backdrop stops where the page's
-        // content starts, so the band above it — the corner the hide control clears — would stay
-        // bright. The band dims with the page, on every page.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        // The corner control floats over the band [`Self::page_content`] leaves clear for it — the
+        // band exists exactly where a control floats, and it dims with a dialog of the page's own.
+        let corner = Self::floating_corner_control(self.page);
+        let cleared = corner.is_some();
+        let page = Self::page_content(content, cleared);
         let page: Element<'_, Message> = iced::widget::stack([
             page,
-            if self.page_dialog_open() {
+            if cleared && self.page_dialog_open() {
                 Self::band_dim()
             } else {
                 widgets::empty_stack_placeholder()
@@ -2528,13 +2531,11 @@ impl Dashboard {
         let body = column![page, self.footer_bar()]
             .width(Length::Fill)
             .height(Length::Fill);
-        // The window's hide control floats over the page's top-left corner, which
-        // [`Self::page_content`] leaves clear for it.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let body: Element<'_, Message> =
-            iced::widget::stack([body.into(), Self::floating_window_control()]).into();
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let body: Element<'_, Message> = body.into();
+        let body: Element<'_, Message> = iced::widget::stack([
+            body.into(),
+            corner.unwrap_or_else(widgets::empty_stack_placeholder),
+        ])
+        .into();
 
         // Keep the Stack widget type stable across toast transitions: a type tag change
         // (Column ↔ Stack) makes Iced destroy the whole widget tree, losing scroll
@@ -3326,11 +3327,10 @@ impl Dashboard {
     /// lighter (the editor's quick-open and global search use `0.4`) leaves the band a shade darker
     /// than the page behind it. The band itself takes no press: it is the window's chrome above the
     /// page, not the page's backdrop, so a click there dismisses nothing.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn band_dim() -> Element<'static, Message> {
         container(Space::new())
             .width(Length::Fill)
-            .height(Length::Fixed(WINDOW_CONTROL_SIZE))
+            .height(Length::Fixed(WINDOW_CONTROL_HEIGHT))
             .style(|_theme: &iced::Theme| container::Style {
                 background: Some(iced::Background::Color(iced::Color::from_rgba(
                     0.0, 0.0, 0.0, 0.5,
@@ -3340,19 +3340,19 @@ impl Dashboard {
             .into()
     }
 
-    /// The page's own content, under a band the height of the floating hide control
-    /// ([`WINDOW_CONTROL_SIZE`]) so the corner it occupies holds no control the owner needs. The
-    /// band is the page's own background, and the page keeps its full width. Platforms with a
-    /// title bar have no control to clear it for, so their content starts at the window's edge.
-    fn page_content(content: Element<'_, Message>) -> Element<'_, Message> {
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        return content;
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+    /// The page's own content, under a band the height of the floating corner control
+    /// ([`WINDOW_CONTROL_HEIGHT`]) when `cleared` — the pages a control floats over — so the corner
+    /// it occupies holds no control the owner needs. The band is the page's own background, and the
+    /// page keeps its full width.
+    fn page_content(content: Element<'_, Message>, cleared: bool) -> Element<'_, Message> {
+        if !cleared {
+            return content;
+        }
         container(content)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(iced::Padding {
-                top: WINDOW_CONTROL_SIZE,
+                top: WINDOW_CONTROL_HEIGHT,
                 ..iced::Padding::ZERO
             })
             .style(theme::base_container_style)
@@ -3382,12 +3382,32 @@ impl Dashboard {
         }
     }
 
-    /// The window's hide control, floating over the page's top-left corner where the title bar is
-    /// hidden: the only in-app way to hide the window, so it is on every page. Its box is
-    /// [`WINDOW_CONTROL_SIZE`] square — the corner [`Self::page_content`] leaves clear — so its
-    /// pressable area never reaches the page's own controls. The platform rounds the window's own
-    /// corner over it, and the control rounds its opposite corner with the same radius
-    /// ([`theme::window_control_button`]).
+    /// The control floating in the window's top-left corner: the back button on every page but the
+    /// chat, and on the chat the hide control where the platform has one. The two never share a
+    /// page.
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "windows"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "the chat has a hide control wherever the platform has one"
+        )
+    )]
+    fn floating_corner_control(page: Page) -> Option<Element<'static, Message>> {
+        if page != Page::Home {
+            return Some(Self::floating_back_control());
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        return None;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        Some(Self::floating_window_control())
+    }
+
+    /// The window's hide control, floating over the chat's top-left corner where the title bar is
+    /// hidden: the only in-app way to hide the window, so the chat is where it lives. Its box is
+    /// [`WINDOW_CONTROL_WIDTH`] by [`WINDOW_CONTROL_HEIGHT`] — the corner [`Self::page_content`]
+    /// leaves clear — so its pressable area never reaches the page's own controls. The platform
+    /// rounds the window's own corner over it, and the control rounds its opposite corner with the
+    /// same radius ([`theme::window_control_button`]).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn floating_window_control() -> Element<'static, Message> {
         widgets::icon_tooltip_button(
@@ -3396,12 +3416,42 @@ impl Dashboard {
                     .size(theme::TEXT_24)
                     .color(theme::TEXT_SECONDARY),
             )
-            .width(Length::Fixed(WINDOW_CONTROL_SIZE))
-            .height(Length::Fixed(WINDOW_CONTROL_SIZE))
+            .width(Length::Fixed(WINDOW_CONTROL_WIDTH))
+            .height(Length::Fixed(WINDOW_CONTROL_HEIGHT))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
             "close window",
             Some(Message::WindowAction(WindowAction::Close)),
+            iced::Padding::ZERO,
+            theme::window_control_button,
+            iced::widget::tooltip::Position::Right,
+        )
+    }
+
+    /// The back button: the chat's corner on every other page, shaped exactly like the hide control
+    /// it replaces there — the same box, the same corner treatment
+    /// ([`theme::window_control_button`]). It presses what Escape presses
+    /// ([`Self::process_escape`]), so a page's own dialog closes before the chat is reached.
+    fn floating_back_control() -> Element<'static, Message> {
+        widgets::icon_tooltip_button(
+            container(
+                row![
+                    lucide::arrow_left()
+                        .size(theme::TEXT_24)
+                        .color(theme::TEXT_SECONDARY),
+                    lucide::message_circle()
+                        .size(theme::TEXT_24)
+                        .color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(theme::SPACE_6)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(WINDOW_CONTROL_WIDTH))
+            .height(Length::Fixed(WINDOW_CONTROL_HEIGHT))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+            "back to chat",
+            Some(Message::EscapePressed),
             iced::Padding::ZERO,
             theme::window_control_button,
             iced::widget::tooltip::Position::Right,
@@ -5465,6 +5515,31 @@ mod tests {
         }
         drop(dash.update(Message::EscapePressed));
         assert_eq!(dash.page, Page::Home, "the chat stays the chat");
+    }
+
+    /// The window's top-left corner holds one control, never two: the back button on every page but
+    /// the chat, and on the chat the hide control where the platform has one — so the page leaves
+    /// the corner clear exactly when a control floats there.
+    #[test]
+    fn the_corner_control_follows_the_page() {
+        for page in [
+            Page::Editor,
+            Page::Automations,
+            Page::Settings,
+            Page::Sessions,
+            Page::Logs,
+            Page::RunningAgents,
+        ] {
+            assert!(
+                Dashboard::floating_corner_control(page).is_some(),
+                "{page:?} carries the back button"
+            );
+        }
+        assert_eq!(
+            Dashboard::floating_corner_control(Page::Home).is_some(),
+            cfg!(any(target_os = "macos", target_os = "windows")),
+            "the chat carries the hide control only where the platform has one"
+        );
     }
 
     /// The gate follows the configuration: no provider opens the picker, a configured one closes
