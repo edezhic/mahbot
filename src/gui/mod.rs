@@ -87,14 +87,14 @@ use futures_util::StreamExt;
 /// per-tool-call bursts while keeping the Running Agents cards responsive.
 const RUNTIME_REFRESH_COALESCE: Duration = Duration::from_millis(250);
 
-/// The floating corner control's height, in px — its glyph plus its padding: the band every page
-/// with a control leaves clear at its top, so the control never covers one of the page's own.
+/// The floating corner control's height, in px — its glyph plus its padding. The box is fixed so
+/// the corner looks the same whichever page is shown.
 const WINDOW_CONTROL_HEIGHT: f32 = theme::TEXT_24 + theme::PAD_12 * 2.0;
 
-/// The floating corner control's width, in px: the hide control's box grew fourfold to hold the
-/// back button's two glyphs, and the two keep it so the corner looks the same whichever page is
-/// shown.
-const WINDOW_CONTROL_WIDTH: f32 = WINDOW_CONTROL_HEIGHT * 4.0;
+/// The floating corner control's width, in px: one and a third of its height, which holds the back
+/// button's two glyphs and the gap between them and little more — the control covers as little of
+/// the page's own corner as its content allows.
+const WINDOW_CONTROL_WIDTH: f32 = WINDOW_CONTROL_HEIGHT * 4.0 / 3.0;
 
 /// The window control's vertical padding in its own chrome (start-up splash, a failed boot):
 /// clear of the platform's rounded corner by one step of the pad scale.
@@ -2488,7 +2488,7 @@ impl Dashboard {
             return Self::window_chrome(picker.view().map(Message::ProviderPicker), false);
         }
 
-        let content = match self.page {
+        let content: Element<'_, Message> = match self.page {
             Page::Home => {
                 let modal = self.board_state.render_modal_overlay().map(Message::Board);
                 iced::widget::stack([self.home_page(), modal]).into()
@@ -2514,28 +2514,12 @@ impl Dashboard {
             ),
         };
 
-        // The corner control floats over the band [`Self::page_content`] leaves clear for it — the
-        // band exists exactly where a control floats, and it dims with a dialog of the page's own.
-        let corner = Self::floating_corner_control(self.page);
-        let cleared = corner.is_some();
-        let page = Self::page_content(content, cleared);
-        let page: Element<'_, Message> = iced::widget::stack([
-            page,
-            if cleared && self.page_dialog_open() {
-                Self::band_dim()
-            } else {
-                widgets::empty_stack_placeholder()
-            },
-        ])
-        .into();
-        let body = column![page, self.footer_bar()]
+        // The page takes the whole window from its top edge: the corner control is a layer over it,
+        // not a band it leaves clear.
+        let body: Element<'_, Message> = column![content, self.footer_bar()]
             .width(Length::Fill)
-            .height(Length::Fill);
-        let body: Element<'_, Message> = iced::widget::stack([
-            body.into(),
-            corner.unwrap_or_else(widgets::empty_stack_placeholder),
-        ])
-        .into();
+            .height(Length::Fill)
+            .into();
 
         // Keep the Stack widget type stable across toast transitions: a type tag change
         // (Column ↔ Stack) makes Iced destroy the whole widget tree, losing scroll
@@ -2603,7 +2587,14 @@ impl Dashboard {
 
         let update_overlay: Element<'_, Message> = self.render_update_confirm();
 
-        iced::widget::stack![body, diff_overlay, branch_overlay, update_overlay, overlay].into()
+        let mut window =
+            iced::widget::stack![body, diff_overlay, branch_overlay, update_overlay, overlay];
+        // The corner control is the window's last layer, so it floats over whatever the page and
+        // the window's own dialogs draw — always visible, always pressable.
+        if let Some(corner) = Self::floating_corner_control(self.page) {
+            window = window.push(corner);
+        }
+        window.into()
     }
 }
 
@@ -3319,46 +3310,6 @@ fn footer_plan(parts: &FooterParts<'_>, width: f32) -> FooterPlan {
 }
 
 impl Dashboard {
-    /// The dim over the band above the page while one of the page's own dialogs is open: the
-    /// page's backdrop stops where its content starts, so the band would otherwise stay bright.
-    ///
-    /// Its opacity is the `0.5` of [`widgets::modal_backdrop`]'s standard backdrop, which every page
-    /// passes at its own call site — the two must agree or the seam returns. A dialog that dims
-    /// lighter (the editor's quick-open and global search use `0.4`) leaves the band a shade darker
-    /// than the page behind it. The band itself takes no press: it is the window's chrome above the
-    /// page, not the page's backdrop, so a click there dismisses nothing.
-    fn band_dim() -> Element<'static, Message> {
-        container(Space::new())
-            .width(Length::Fill)
-            .height(Length::Fixed(WINDOW_CONTROL_HEIGHT))
-            .style(|_theme: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(iced::Color::from_rgba(
-                    0.0, 0.0, 0.0, 0.5,
-                ))),
-                ..container::Style::default()
-            })
-            .into()
-    }
-
-    /// The page's own content, under a band the height of the floating corner control
-    /// ([`WINDOW_CONTROL_HEIGHT`]) when `cleared` — the pages a control floats over — so the corner
-    /// it occupies holds no control the owner needs. The band is the page's own background, and the
-    /// page keeps its full width.
-    fn page_content(content: Element<'_, Message>, cleared: bool) -> Element<'_, Message> {
-        if !cleared {
-            return content;
-        }
-        container(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(iced::Padding {
-                top: WINDOW_CONTROL_HEIGHT,
-                ..iced::Padding::ZERO
-            })
-            .style(theme::base_container_style)
-            .into()
-    }
-
     /// A view with no footer — the start-up splash, a failed boot, the provider picker — with the
     /// window's own chrome above it: its control at the top. `draggable` adds the whole-surface
     /// drag area the splash wants; the picker, full of fields, keeps presses for carets and drags
@@ -3384,7 +3335,7 @@ impl Dashboard {
 
     /// The control floating in the window's top-left corner: the back button on every page but the
     /// chat, and on the chat the hide control where the platform has one. The two never share a
-    /// page.
+    /// page. It is drawn over the page, never beside it: no page leaves a band clear for it.
     #[cfg_attr(
         any(target_os = "macos", target_os = "windows"),
         expect(
@@ -3404,10 +3355,9 @@ impl Dashboard {
 
     /// The window's hide control, floating over the chat's top-left corner where the title bar is
     /// hidden: the only in-app way to hide the window, so the chat is where it lives. Its box is
-    /// [`WINDOW_CONTROL_WIDTH`] by [`WINDOW_CONTROL_HEIGHT`] — the corner [`Self::page_content`]
-    /// leaves clear — so its pressable area never reaches the page's own controls. The platform
-    /// rounds the window's own corner over it, and the control rounds its opposite corner with the
-    /// same radius ([`theme::window_control_button`]).
+    /// [`WINDOW_CONTROL_WIDTH`] by [`WINDOW_CONTROL_HEIGHT`]. The platform rounds the window's own
+    /// corner over it, and the control rounds its opposite corner with the same radius
+    /// ([`theme::window_control_button`]).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn floating_window_control() -> Element<'static, Message> {
         widgets::icon_tooltip_button(
@@ -5518,8 +5468,7 @@ mod tests {
     }
 
     /// The window's top-left corner holds one control, never two: the back button on every page but
-    /// the chat, and on the chat the hide control where the platform has one — so the page leaves
-    /// the corner clear exactly when a control floats there.
+    /// the chat, and on the chat the hide control where the platform has one.
     #[test]
     fn the_corner_control_follows_the_page() {
         for page in [
@@ -5539,6 +5488,17 @@ mod tests {
             Dashboard::floating_corner_control(Page::Home).is_some(),
             cfg!(any(target_os = "macos", target_os = "windows")),
             "the chat carries the hide control only where the platform has one"
+        );
+    }
+
+    /// The narrowed corner box still holds the back button's two glyphs and the gap between them,
+    /// so the row is never squeezed or cut inside its own surface.
+    #[test]
+    fn the_corner_box_holds_the_back_buttons_two_glyphs() {
+        let glyphs = theme::TEXT_24 * 2.0 + theme::SPACE_6;
+        assert!(
+            glyphs <= WINDOW_CONTROL_WIDTH,
+            "{glyphs} px of glyphs do not fit the {WINDOW_CONTROL_WIDTH} px corner box"
         );
     }
 
