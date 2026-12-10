@@ -18,9 +18,9 @@
 //! magic `store` value — the generation its family declares ([`CALL_STORE`] /
 //! [`CALL_STORE_BASE`] / [`CALL_STORE_VIDEO`] / [`CALL_STORE_PHOTO`] / [`CALL_STORE_SETTINGS`] /
 //! [`CALL_STORE_SEND_FOLDER`] / [`CALL_STORE_PROFILE_STAGES`] / [`CALL_STORE_READ`] /
-//! [`CALL_STORE_ASK`] / [`CALL_MCP`], and the served-but-superseded
-//! [`CALL_STORE_PROFILE_STAFFING`], plus the retired [`CALL_STORE_SEND_CHAIN`] /
-//! [`CALL_STORE_SEND`] / [`CALL_STORE_WORKSPACE_PROFILE`]) —
+//! [`CALL_STORE_ASK`] / [`CALL_MCP_INVOKE`], the older [`CALL_MCP`] that value supersedes, and
+//! the served-but-superseded [`CALL_STORE_PROFILE_STAFFING`], plus the retired
+//! [`CALL_STORE_SEND_CHAIN`] / [`CALL_STORE_SEND`] / [`CALL_STORE_WORKSPACE_PROFILE`]) —
 //! never a store name, so a product that does not know it parses the frame as a diagnostic query
 //! and refuses it as an unknown store: an honest "this product does not serve that here" rather
 //! than a protocol complaint. A new frame type could be parsed as something else and answered
@@ -274,9 +274,8 @@ pub(crate) const CALL_STORE_READ: &str = "cli14";
 /// environment's class.
 pub(crate) const CALL_STORE_ASK: &str = "cli15";
 
-/// The value the `mcp` family carries: the MCP connection surface. A family this build added, so a
-/// product built before it refuses the frame as an unknown store — nothing ran, the environment's
-/// class.
+/// The value the `mcp` family carried when it was added: the MCP connection surface, with the
+/// management operations alone. Served for a frontend one build behind, which sends no `call`.
 pub(crate) const CALL_MCP: &str = "cli16";
 
 /// The value `send` carries since its surface gained the delivery switch: a product built before it
@@ -287,6 +286,14 @@ pub(crate) const CALL_MCP: &str = "cli16";
 /// the accepted price of never silently delivering what was suppressed (and a transient one, since
 /// the two builds meet only across a self-update).
 pub(crate) const CALL_STORE_SEND_DELIVER: &str = "cli17";
+
+/// The value the `mcp` family carries since its surface gained `call` and `describe`: a product
+/// built before it knows neither operation, and would answer a tool that reports an error as a
+/// success, spill a large answer into a pointer file and refuse a tool's schema on a connection that
+/// has not started. The frame is refused as an unknown store instead — nothing ran, the
+/// environment's class — and the caller is told rather than quietly getting a script's answer in
+/// the shape a conversation's takes.
+pub(crate) const CALL_MCP_INVOKE: &str = "cli18";
 
 /// Every protocol value this build serves — one per generation of the command line's surface,
 /// including the ones only a frontend one build behind still sends.
@@ -306,6 +313,7 @@ pub(crate) const CALL_STORES: &[&str] = &[
     CALL_STORE_ASK,
     CALL_MCP,
     CALL_STORE_SEND_DELIVER,
+    CALL_MCP_INVOKE,
 ];
 
 /// The store value a second launch's frame names: not a store, and nothing is queried — the frame

@@ -78,6 +78,17 @@ impl Credentials {
         self.token.is_some() || self.access_token.is_some() || self.refresh_token.is_some()
     }
 
+    /// Whether a sign-in can be renewed with no browser: a refresh token, the endpoint that issued
+    /// it and the client it was issued to. A static token is not one — the server refused a
+    /// credential only its owner can replace.
+    #[must_use]
+    pub(crate) fn renewable(&self) -> bool {
+        self.token.is_none()
+            && self.refresh_token.is_some()
+            && self.token_endpoint.is_some()
+            && self.client_id.is_some()
+    }
+
     /// The shape a status line may show: which credentials are set, never their values.
     #[must_use]
     pub(crate) fn describe(&self) -> String {

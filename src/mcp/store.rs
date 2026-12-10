@@ -863,7 +863,7 @@ mod tests {
             .set_state(
                 &owner(remote),
                 ServerState::AwaitingSignIn,
-                Some("the server requires a sign-in — run `mahbot mcp login --server mcp-store-round-trip-remote`"),
+                Some("'mcp-store-round-trip-remote' must be signed in — run `mahbot mcp login --server mcp-store-round-trip-remote`"),
             )
             .await
             .expect("awaiting");

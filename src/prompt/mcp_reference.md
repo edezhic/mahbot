@@ -1,10 +1,26 @@
 # `mahbot mcp` — MCP connections
 
-Every command runs inside the running product and takes effect at once. A connection is a named server: a remote URL, or a local command run on this machine. Its state is `connected`, `awaiting sign-in`, `not started`, `failed` (with the reason) or `disabled`. A local server starts on first use, not at boot, and one that has died is started again by the next call that needs it. A command that cannot use a connection — it is disabled, it awaits a sign-in, or its start failed — exits non-zero with the reason, never as a healthy empty answer.
+Every command runs inside the running product and takes effect at once. A connection is a named server: a remote URL, or a local command run on this machine. Its state is `connected`, `awaiting sign-in`, `not started`, `failed` (with the reason) or `disabled`. A local server starts on first use, not at boot, and one that has died is started again by the next call that needs it. A command that cannot use a connection — it is disabled, its start failed, or it awaits a sign-in no stored refresh token can renew — exits non-zero with the reason, never as a healthy empty answer.
 
-The model-visible `mcp` tool is a dispatcher (`describe`, `call`, `read_resource`, `get_prompt`). The actions below are the command line's own and are not part of that tool's schema.
+The model-visible `mcp` tool is a dispatcher (`describe`, `call`, `read_resource`, `get_prompt`). The actions below are the command line's own, except `call` and `describe`, which both surfaces share: a script calls a connection's tool and reads its arguments from here, while reading a server's resources and prompt templates stays the assistant's alone — a script has no conversation to feed them into.
 
 ## Actions
+
+### `call`
+
+`--server <name>` and `--tool <name>` run one tool of one connection; `--arguments` carries the tool's arguments as a single JSON object, or `@file` naming a file that holds it. The answer is printed on standard output as the tool gave it — the whole of it, with no budget and no pointer file. A part that is not text is not printed as bytes: the answer says what came back and the absolute path it was written to.
+
+| flag | meaning |
+| --- | --- |
+| `--server <name>` | The connection, as `list` names it. |
+| `--tool <name>` | The tool, as `tools` lists it. |
+| `--arguments <json>` | The tool's arguments as one JSON object, `{}` for a tool that takes none, or `@file`. |
+
+A tool that answers with a failure is a refusal: the exit code is non-zero and the tool's own words are the answer. An inline `--arguments` value that is not a JSON object is refused before the server is called (`arguments` must be an object) — the operation's failure, not this command's misuse — while a file that cannot be read or holds no JSON is this command's misuse.
+
+### `describe`
+
+`--server <name>` and `--tool <name>` print that tool's description and the arguments it takes: one entry per argument with its name, the type the server declared and whether it is required, then the server's own words for it. An argument that carries no description of its own is printed as the server declared it, so a nested shape is never guessed — and so is one that declares no `type` at all, as a `$ref` does. The connection is started on first use, so a server that has never run answers here — the first thing a script author asks. Without `--tool` the whole catalogue is printed, every description as the server wrote it.
 
 ### `list`
 
@@ -70,7 +86,17 @@ Print this text.
 
 OAuth with PKCE over a loopback listener, the server's authorization metadata, and the registration order the protocol prescribes: a pre-registered client if one was supplied, then the client metadata document, then dynamic registration. When none is accepted the command reports what the server requires and stops. A server that works without authorization can still be signed in to — for quota, private data or write tools — and it keeps working either way.
 
-A server that refuses a request for want of authorization puts the connection in `awaiting sign-in` — whether the refusal carries a `WWW-Authenticate` challenge or not — and the record then carries the command that starts the sign-in. A connection holding a static token is the exception: a refused token is reported as refused, with the command that replaces it, because a sign-in is not what it needs.
+A server that refuses a request for want of authorization — after the renewal below has had its one chance — puts the connection in `awaiting sign-in`, whether or not the refusal carries a `WWW-Authenticate` challenge, and the record then carries the command that starts the sign-in. A connection holding a static token is the exception: a refused token is reported as refused, with the command that replaces it, because a sign-in is not what it needs.
+
+An access token that has run out is renewed by the product itself, from the refresh token the connection stores: no request meets the refusal because an hour passed — a call, or the tools list behind a start — and the connection is reopened with the fresh token. A sign-in is demanded only when the store holds no refresh token at all, or when the refresh itself was refused. So a check that runs on an interval keeps working overnight.
+
+Every answer that demands a sign-in — the refusal of a call, an expired sign-in — opens with the same sentence, and `mahbot mcp status` carries it in the connection's `note` line:
+
+```
+'gmail' must be signed in — run `mahbot mcp login --server gmail`
+```
+
+That sentence is the contract a script matches on: the exit code is the refusal's, the same as any other, and the sentence is what tells the two apart.
 
 ## Local servers
 

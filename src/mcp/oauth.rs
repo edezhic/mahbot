@@ -221,21 +221,41 @@ pub(crate) async fn access_token(
     let Some(access) = &credentials.access_token else {
         return Ok(None);
     };
-    let now = unix_now();
-    let expired = credentials
-        .expires_at
-        .is_some_and(|expires_at| now + 60 >= expires_at);
-    if !expired {
+    if !expired(credentials) {
         return Ok(Some(access.clone()));
     }
-    if credentials.refresh_token.is_some() && credentials.token_endpoint.is_some() {
+    if credentials.renewable() {
         refresh(owner, credentials).await?;
         return Ok(credentials::load(owner.name()).await?.access_token);
     }
-    anyhow::bail!(
-        "the sign-in expired — run {}",
-        super::sign_in_command(owner.name())
-    )
+    anyhow::bail!("{}", super::sign_in_required(owner.name()))
+}
+
+/// Whether the access token this connection stores has run out — or is close enough that a request
+/// would reach the server after it has. The one rule both the start that refreshes and the live
+/// connection that must be reopened read.
+pub(crate) fn expired(credentials: &credentials::Credentials) -> bool {
+    expired_at(credentials.access_token.as_deref(), credentials.expires_at)
+}
+
+/// [`expired`] for a credential held in memory, as a live connection holds the one it carries.
+pub(crate) fn expired_at(access_token: Option<&str>, expires_at: Option<i64>) -> bool {
+    access_token.is_some() && expires_at.is_some_and(|expires_at| unix_now() + 60 >= expires_at)
+}
+
+/// Renew the access token the connection holds, whatever the record's expiry says: a server that
+/// refuses a token before it is due has revoked it. `false` when there is nothing to renew with —
+/// the caller then reports the refusal as the sign-in it is. The credential set is the caller's,
+/// already read for its own decision.
+pub(crate) async fn renew(
+    owner: &store::WriteClaim,
+    credentials: &credentials::Credentials,
+) -> Result<bool> {
+    if !credentials.renewable() {
+        return Ok(false);
+    }
+    refresh(owner, credentials).await?;
+    Ok(true)
 }
 
 /// Exchange a refresh token for a new access token, writing both back — if the connection is still
@@ -280,13 +300,12 @@ async fn refresh(owner: &store::WriteClaim, credentials: &credentials::Credentia
             anyhow::bail!("the connection's credentials changed before the refresh finished");
         }
         credentials::clear_tokens(owner).await?;
-        // An expired sign-in is a failure whose reason says so, never a permanent "awaiting".
-        let reason = format!(
-            "the sign-in expired — run {} again",
-            super::sign_in_command(name)
-        );
+        // The tokens are gone, so only a login fixes this connection: the awaiting-sign-in state a
+        // call cannot change, with the reason opening on the sentence every surface gives a script
+        // to match on.
+        let reason = format!("{} again", super::sign_in_required(name));
         store::store()
-            .set_state(owner, ServerState::Failed, Some(&reason))
+            .set_state(owner, ServerState::AwaitingSignIn, Some(&reason))
             .await?;
         anyhow::bail!(reason);
     }
@@ -832,6 +851,34 @@ mod tests {
                 "{status} is transient and must not clear the credential"
             );
         }
+    }
+
+    /// A token is renewed a minute before it runs out — a request made after the expiry would be
+    /// refused — and a sign-in can be renewed only while the store holds a refresh token, the
+    /// endpoint that issued it and the client it was issued to.
+    #[test]
+    fn only_a_token_about_to_run_out_is_renewed() {
+        let mut credentials = credentials::Credentials {
+            access_token: Some("access".to_string()),
+            refresh_token: Some("refresh".to_string()),
+            client_id: Some("client".to_string()),
+            token_endpoint: Some("https://example.test/token".to_string()),
+            ..credentials::Credentials::default()
+        };
+        assert!(credentials.renewable());
+        credentials.expires_at = Some(unix_now() + 600);
+        assert!(!expired(&credentials));
+        credentials.expires_at = Some(unix_now() + 30);
+        assert!(expired(&credentials), "a minute of margin");
+        // A server that declares no expiry cannot be second-guessed.
+        credentials.expires_at = None;
+        assert!(!expired(&credentials));
+        // A static token is replaced by its owner, never renewed by the product.
+        credentials.token = Some("static".to_string());
+        assert!(!credentials.renewable());
+        // A connection carrying no token — a local server — is never due for renewal, however its
+        // expiry reads.
+        assert!(!expired_at(None, Some(0)));
     }
 
     /// A sign-out drops every credential and moves the connection's credential generation, so a

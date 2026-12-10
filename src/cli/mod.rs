@@ -74,8 +74,9 @@ Usage:
                          one-way address
   mahbot mcp <operation> [flags]
                          Add, connect and grant MCP servers — remote over HTTP or
-                         local through bun or uvx — and inspect what they offer;
-                         'mahbot mcp reference' lists every action and field
+                         local through bun or uvx — inspect what they offer, and
+                         call one of their tools; 'mahbot mcp reference' lists
+                         every action and field
   mahbot document <operation> [flags]
                          Produce a document with the RUNNING product's document
                          tool — write, fill a template, edit an Office file,
@@ -1488,13 +1489,28 @@ pub(crate) const FAMILIES: &[Family] = &[
         // The one departure from family-equals-tool: the model sees a four-action dispatcher, and
         // the management operations stay on the command line.
         reference: Some("mcp_reference.md"),
-        // A family this build added: a product built before it does not know this value, so the
-        // frame is refused as an unknown store — nothing ran — rather than answered as a failed
-        // operation by a build that serves no such tool.
-        protocol: crate::db::ipc::CALL_MCP,
+        // The surface gained `call` and `describe`: a product built before them would answer a
+        // failed tool as a success, spill a large answer into a pointer file and refuse a tool's
+        // schema on a connection that has not started, so the frame is refused as an unknown store
+        // — nothing ran — rather than answered in a shape a script cannot use.
+        protocol: crate::db::ipc::CALL_MCP_INVOKE,
         purpose: "Add, connect and grant MCP servers — remote over HTTP or local through bun or \
-                  uvx — and inspect what they offer",
+                  uvx — inspect what they offer, and call one of their tools",
         surface: Surface::Operations(&[
+            Operation {
+                action: Some("call"),
+                purpose: "Call one tool of a connection and print its answer as it is — a tool that \
+                          answers with a failure is a refusal, and a non-text part says where it \
+                          was put",
+                flags: &[MCP_SERVER_FLAG, MCP_TOOL_FLAG, MCP_ARGUMENTS_FLAG],
+            },
+            Operation {
+                action: Some("describe"),
+                purpose: "Show one tool's description and the arguments it takes — their names, \
+                          their types and which are required — starting the connection on first \
+                          use; without `--tool` the whole catalogue is printed",
+                flags: &[MCP_SERVER_FLAG, MCP_TOOL_FLAG],
+            },
             Operation {
                 action: Some("list"),
                 purpose: "List every connection with its state and tool count",
@@ -1545,7 +1561,7 @@ pub(crate) const FAMILIES: &[Family] = &[
             Operation {
                 action: Some("tools"),
                 purpose: "List a connection's tools — starting it on first use — or switch one off \
-                          or on",
+                          or on; omit `--tool` to list every tool",
                 flags: &[MCP_SERVER_FLAG, MCP_TOOL_FLAG, MCP_ON_FLAG, MCP_OFF_FLAG],
             },
             Operation {
@@ -1639,7 +1655,14 @@ const MCP_CLIENT_SECRET_FLAG: Flag = Flag {
 const MCP_TOOL_FLAG: Flag = Flag {
     arg: "tool",
     kind: FlagKind::Value,
-    purpose: "The server tool to switch; omit it to list every tool",
+    purpose: "The tool to call, describe or switch, as `mahbot mcp tools` lists it",
+};
+
+const MCP_ARGUMENTS_FLAG: Flag = Flag {
+    arg: "arguments",
+    kind: FlagKind::Structured(&[]),
+    purpose: "The tool's arguments as one JSON object, or `@file` naming a file that holds it; \
+              `{}` for a tool that takes none",
 };
 
 const MCP_ON_FLAG: Flag = Flag {
@@ -4054,11 +4077,30 @@ mod tests {
             .filter(|action| *action != REFERENCE)
             .collect();
         ours.sort_unstable();
-        let mut expected = crate::tools::mcp::CLI_ACTIONS;
+        // The management actions are the command line's own, and two of the dispatcher's four are
+        // exposed beside them: a script describes a tool and calls it. Reading a resource and
+        // getting a prompt template stay the assistant's — a script has no conversation to feed
+        // them into.
+        let mut script: Vec<&str> = operations
+            .iter()
+            .filter_map(|operation| operation.action)
+            .filter(|action| crate::tools::mcp::MODEL_ACTIONS.contains(action))
+            .collect();
+        script.sort_unstable();
+        assert_eq!(
+            script,
+            ["call", "describe"],
+            "the dispatcher actions a script may run"
+        );
+        let mut expected: Vec<&str> = crate::tools::mcp::CLI_ACTIONS
+            .iter()
+            .copied()
+            .chain(script)
+            .collect();
         expected.sort_unstable();
         assert_eq!(
             ours, expected,
-            "'mahbot mcp' exposes the command-line actions"
+            "'mahbot mcp' exposes the command-line actions and the dispatcher's script-facing ones"
         );
         let schema = tool_schema(family.tool);
         let mut theirs = tool_actions(&schema);
@@ -4116,6 +4158,88 @@ mod tests {
             printed_line(&crate::prompt::load_prompt(asset)),
             printed_line(&shipped),
             "'mahbot send reference' prints the shipped text, whole"
+        );
+    }
+
+    /// The mcp reference is its family's operation list — the top-level usage promises that
+    /// `mahbot mcp reference` lists every action and field — so an operation it does not name is one
+    /// a script author cannot find. It is also the only reference with a section per operation, so
+    /// the check can be made against it and nowhere else.
+    #[test]
+    fn the_mcp_reference_describes_every_operation() {
+        let family = family_of("mcp");
+        let Surface::Operations(operations) = family.surface else {
+            panic!("'mahbot mcp' is an operations family");
+        };
+        let text = crate::prompt::load_prompt("mcp_reference.md");
+        for operation in operations {
+            let word = operation_word(family, operation);
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with("### ") && line.contains(&format!("`{word}`"))),
+                "'mahbot mcp {word}' has no section in the reference"
+            );
+        }
+    }
+
+    /// A tool's arguments reach the tool as one JSON object, and the family's classes hold: an
+    /// inline value that is not a JSON object is refused before the server is called — the
+    /// operation's failure — while a file that cannot be read or holds no JSON is this command's own
+    /// misuse. `{}` is the object a tool that takes none is called with.
+    #[test]
+    fn a_tools_arguments_reach_it_as_one_json_object() {
+        use serde_json::json;
+        let args = parsed(
+            "mcp",
+            "call",
+            &[
+                "--server",
+                "gmail",
+                "--tool",
+                "list_messages",
+                "--arguments",
+                r#"{"q":"is:unread","maxResults":5}"#,
+            ],
+        )
+        .args;
+        assert_eq!(args["action"], json!("call"));
+        assert_eq!(args["arguments"]["q"], json!("is:unread"));
+        assert_eq!(args["arguments"]["maxResults"], json!(5));
+
+        assert_eq!(
+            parsed(
+                "mcp",
+                "call",
+                &["--server", "g", "--tool", "t", "--arguments", "{}"]
+            )
+            .args["arguments"],
+            json!({})
+        );
+        // Not JSON: forwarded as the string it is — the tool refuses it before the server is called.
+        assert_eq!(
+            parsed(
+                "mcp",
+                "call",
+                &["--server", "g", "--tool", "t", "--arguments", "not json"]
+            )
+            .args["arguments"],
+            json!("not json")
+        );
+        // A file this command cannot read is its own misuse, before the product is asked.
+        assert!(
+            parse(
+                "mcp",
+                "call",
+                &[
+                    "--server",
+                    "g",
+                    "--tool",
+                    "t",
+                    "--arguments",
+                    "@/nonexistent/xyz.json"
+                ]
+            )
+            .is_err()
         );
     }
 
@@ -4658,6 +4782,17 @@ mod tests {
             vec!["read"],
             "the family this build added whose surface is a reading rather than a production"
         );
+        let invoking: Vec<&str> = FAMILIES
+            .iter()
+            .filter(|cli| cli.protocol == crate::db::ipc::CALL_MCP_INVOKE)
+            .map(|cli| cli.word)
+            .collect();
+        assert_eq!(
+            invoking,
+            vec!["mcp"],
+            "the family whose surface gained `call` and `describe` — a product built before them \
+             would answer a failed tool as a success and a large answer with a pointer file"
+        );
         // The generations this build has outgrown are served but carried by no family any more: a
         // frontend one build behind still sends them, so the listener must keep answering them.
         for retired in [
@@ -4667,6 +4802,7 @@ mod tests {
             crate::db::ipc::CALL_STORE_SEND,
             crate::db::ipc::CALL_STORE_WORKSPACE_PROFILE,
             crate::db::ipc::CALL_STORE_PROFILE_STAFFING,
+            crate::db::ipc::CALL_MCP,
         ] {
             assert!(
                 crate::db::ipc::CALL_STORES.contains(&retired),

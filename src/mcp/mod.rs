@@ -10,8 +10,10 @@
 //! with four actions — describe, call, read a resource, get a prompt — and a session-start
 //! catalogue block ([`catalogue`]). Adding, removing, enabling, signing in and granting are the
 //! command line's work (`mahbot mcp …`), never the model's, so the native tool array never changes
-//! shape when a connection does. The official registry's search is [`registry`], and what a result
-//! looks like — spilled files, media markers — is [`render`].
+//! shape when a connection does; describing a tool and calling it are both surfaces', so a script
+//! acts on an answer of its own. The official registry's search is [`registry`], and what a result
+//! looks like — spilled files, media markers, or the whole answer and the path a non-text part went
+//! to — is [`render`].
 //!
 //! A local server starts on first use, not at boot, and one that has died is started again by the
 //! next call that needs it; its error output is a file under the storage root whose tail is quoted
@@ -74,6 +76,17 @@ pub(crate) fn client_metadata() -> serde_json::Value {
 #[must_use]
 pub(crate) fn sign_in_command(server: &str) -> String {
     format!("`mahbot mcp login --server {server}`")
+}
+
+/// The sentence every surface opens with when a connection waits for a sign-in — the contract a
+/// script matches on, and the state `mahbot mcp status` reports. One wording, because a scheduled
+/// check reads the answer and not the exit code.
+#[must_use]
+pub(crate) fn sign_in_required(server: &str) -> String {
+    format!(
+        "'{server}' must be signed in — run {}",
+        sign_in_command(server)
+    )
 }
 
 /// The command that replaces a refused static token, with a placeholder for the value only its

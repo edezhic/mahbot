@@ -2,12 +2,16 @@
 //! surface.
 //!
 //! The model-visible schema carries four actions — `describe`, `call`, `read_resource`,
-//! `get_prompt`. The management actions (`list`, `add`, `remove`, `enable`, `disable`, `tools`,
-//! `status`, `login`, `logout`, `search`, `grant`, `revoke`, `update`) are command line only: they
-//! are accepted here because the command line's one transport is a tool call, but they are never
-//! advertised, so the native tool array never changes shape when a connection does. (`reference` is
-//! the command line's own static text and never reaches this tool.) A management action is refused
-//! when the call did not come from the command line.
+//! `get_prompt`. Two of them are the command line's too (`mahbot mcp describe`, `mahbot mcp call`):
+//! a script asks what a tool takes and runs it, getting the whole answer as it is, with a tool that
+//! reports a failure as its refusal. Reading a resource and getting a prompt template stay the
+//! assistant's alone — a script has no conversation to feed them into. The management actions
+//! (`list`, `add`, `remove`, `enable`, `disable`, `tools`, `status`, `login`, `logout`, `search`,
+//! `grant`, `revoke`, `update`) are command line only: they are accepted here because the command
+//! line's one transport is a tool call, but they are never advertised, so the native tool array
+//! never changes shape when a connection does. (`reference` is the command line's own static text
+//! and never reaches this tool.) A management action is refused when the call did not come from the
+//! command line.
 
 use std::fmt::Write as _;
 
@@ -37,7 +41,7 @@ pub(crate) const CLI_ACTIONS: [&str; 13] = [
 /// Every argument name a command-line operation may fill. The model schema declares only the
 /// dispatcher's, so the flag-tie test reads this list instead.
 #[cfg(test)]
-pub(crate) const CLI_ARGUMENTS: [&str; 13] = [
+pub(crate) const CLI_ARGUMENTS: [&str; 14] = [
     "server",
     "target",
     "arg",
@@ -46,6 +50,7 @@ pub(crate) const CLI_ARGUMENTS: [&str; 13] = [
     "client_id",
     "client_secret",
     "tool",
+    "arguments",
     "on",
     "off",
     "query",
@@ -145,22 +150,37 @@ impl McpTool {
             return self.manage(action, args).await;
         }
         refuse_unused_fields(args, action)?;
+        // Who reads the answer: a command line prints what the tool answered, whole and as it is,
+        // while the model's answer is bounded and marker-shaped.
+        let reader = if crate::agent::tool_command_line() {
+            mcp::render::Reader::CommandLine
+        } else {
+            mcp::render::Reader::Model
+        };
         let media = media_dir();
         let spill = spill_dir(ws);
         let output = mcp::render::Output {
             media: &media,
             spill: &spill,
+            reader,
         };
         match action {
             "describe" => {
                 let server = self.server(args)?;
                 if let Some(tool) = optional(args, "tool").filter(|tool| !tool.is_empty()) {
-                    mcp::client::describe_tool(server, &tool).await
+                    match reader {
+                        mcp::render::Reader::CommandLine => {
+                            mcp::client::describe_tool_from_command_line(server, &tool).await
+                        }
+                        mcp::render::Reader::Model => {
+                            mcp::client::describe_tool(server, &tool).await
+                        }
+                    }
                 } else {
-                    // The whole catalogue can be large: it is spilled like any other answer over
-                    // the budget, so nothing the model receives is unbounded.
-                    let text = mcp::client::describe_server(server).await?;
-                    Ok(mcp::render::spill(output.spill, server, "describe", &text).await)
+                    // The whole catalogue can be large: the model's answer is spilled like any
+                    // other over the budget, so nothing it receives is unbounded.
+                    let text = mcp::client::describe_server(server, reader).await?;
+                    Ok(output.answer(server, "describe", &text).await)
                 }
             }
             "call" => {
@@ -1006,6 +1026,7 @@ mod tests {
         mcp::render::Output {
             media: dir,
             spill: dir,
+            reader: mcp::render::Reader::Model,
         }
     }
 
@@ -1421,7 +1442,12 @@ mod tests {
             .manage("tools", &json!({ "server": name }))
             .await
             .expect_err("a connection awaiting a sign-in cannot be used");
-        assert!(error.to_string().contains("awaiting sign-in"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("'{name}' must be signed in —")),
+            "the sentence a script matches on: {error}"
+        );
         assert!(
             error.to_string().contains("mahbot mcp login"),
             "the command that fixes it is named: {error}"
