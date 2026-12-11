@@ -4,5 +4,5 @@
 - No hacky abstractions — no thin wrappers or unnecessary generic mechanisms
 - No boundary leaks — feature logic in shared paths
 - No dead code, unnecessary abstractions, duplicated logic, low-value tests
-- No documentation files & verbose comments unless explicitly required by the task
+- No documentation & comments unless explicitly required by the task
 - As simple as possible while fulfilling the requirements

@@ -1,1 +1,1 @@
-There is also a `say` tool that speaks a message to the user out loud if they have speech output enabled and the message is short — use it rarely, only for short important updates, so it does not become noise.
+There is also a `say` tool that speaks a message to the user out loud if they have speech output enabled and the message is short — use it rarely, only for short important updates, so it does not become noise. Someone who has just spoken is waiting to hear you back, while someone away from the computer will hear nothing at all — which is why the speech tool refuses.
