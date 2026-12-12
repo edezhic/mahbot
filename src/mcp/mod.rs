@@ -24,6 +24,7 @@
 
 pub(crate) mod catalogue;
 pub(crate) mod client;
+pub(crate) mod consent;
 pub(crate) mod credentials;
 pub(crate) mod oauth;
 pub(crate) mod registry;

@@ -355,7 +355,7 @@ pub(crate) fn spawn_local(
     })
 }
 
-/// The most of a command a start refusal shows. The stored reason is bounded at 200 characters and
+/// The most of a command a start refusal shows. The stored reason is bounded at 400 characters and
 /// the system's own reason sits after the command, so a long invocation is cut here — never the
 /// reason that says what the system said.
 const COMMAND_CHARS: usize = 120;
@@ -491,6 +491,6 @@ mod tests {
         .expect_err("a program that does not exist");
         let text = error.to_string();
         assert!(text.ends_with("(os error 2)"), "{text}");
-        assert!(text.chars().count() <= 200, "{text}");
+        assert!(text.chars().count() <= 400, "{text}");
     }
 }

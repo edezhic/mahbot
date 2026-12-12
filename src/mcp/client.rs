@@ -23,11 +23,12 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use rmcp::RoleClient;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientConfig, GetPromptRequestParams,
-    Implementation, JsonObject, ProtocolVersion, ReadResourceRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, DEFAULT_MRTR_MAX_ROUNDS,
+    GetPromptRequestParams, InputResponses, JsonObject, ProtocolVersion, ReadResourceRequestParams,
 };
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt as _, Peer, RunningService};
 
+use super::consent::{self, Consent};
 use super::render;
 use super::store::{self, ServerKind, ServerRow, ServerState};
 use super::{credentials, transport};
@@ -55,7 +56,7 @@ pub(crate) struct Connection {
     /// token from one another call has already replaced, and an expiry is decided in memory.
     carried: Carried,
     /// Kept for its lifetime: dropping it closes the service loop.
-    service: tokio::sync::Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
+    service: tokio::sync::Mutex<Option<RunningService<RoleClient, Consent>>>,
     /// A local server's child, kept so a stop can reach its process group.
     child: tokio::sync::Mutex<Option<LocalProcess>>,
     /// Whether this connection's end was asked for rather than found. Every caller removes the
@@ -99,14 +100,6 @@ static START_ATTEMPTS: OnceLock<tokio::sync::Mutex<HashMap<String, u32>>> = Once
 
 fn start_attempts() -> &'static tokio::sync::Mutex<HashMap<String, u32>> {
     START_ATTEMPTS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
-}
-
-/// The client identity every handshake reports.
-fn client_config() -> ClientConfig {
-    ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new(super::CLIENT_NAME, env!("CARGO_PKG_VERSION")),
-    )
 }
 
 /// The explicit era negotiation: the current revision first, the older handshake as the fallback.
@@ -775,7 +768,7 @@ async fn read_catalogue(peer: &Peer<RoleClient>, row: &ServerRow, era: String) -
 async fn open_remote(
     row: &ServerRow,
     claim: &store::WriteClaim,
-) -> std::result::Result<(RunningService<RoleClient, ClientConfig>, Carried), StartFailure> {
+) -> std::result::Result<(RunningService<RoleClient, Consent>, Carried), StartFailure> {
     transport::validate_server_url(&row.target)?;
     let credentials = credentials::load(&row.name).await?;
     let auth_header = match super::oauth::access_token(claim, &credentials).await {
@@ -794,7 +787,7 @@ async fn open_remote(
         );
     let service = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        client_config().serve_with_lifecycle(transport, lifecycle()),
+        Consent::new(&row.name).serve_with_lifecycle(transport, lifecycle()),
     )
     .await
     .map_err(|_| StartFailure {
@@ -894,14 +887,16 @@ fn deepest_text(mut cause: &(dyn std::error::Error + 'static)) -> String {
 }
 
 /// The most a failure reason may hold: the answer, the stored reason, the settings row and the
-/// model's catalogue all carry this text, so it stays one line and bounded.
-const REASON_CHARS: usize = 200;
+/// model's catalogue all carry this text, so it stays one line and bounded. The sentences [`consent`]
+/// builds for a failure are already kept within it, so this cut is the last resort for a reason that
+/// arrives from elsewhere — a transport error, a server's own words.
+pub(crate) const REASON_CHARS: usize = 400;
 
 /// A failure as it is stored and shown: one line, bounded, markers defused. Idempotent, so a reason
 /// that has already been through it comes back unchanged; a server's own text must not forge a line
 /// or a marker anywhere the reason reaches.
 fn reason_line(text: &str) -> String {
-    crate::util::truncate(&render::one_line(text), REASON_CHARS)
+    render::one_line_bounded(text, REASON_CHARS)
 }
 
 /// The status an HTTP failure still carries, when the transport kept one: rmcp's typed status
@@ -1041,10 +1036,7 @@ fn refusal_reason(server: &str, static_token: bool) -> String {
 
 async fn open_local(
     row: &ServerRow,
-) -> Result<(
-    RunningService<RoleClient, ClientConfig>,
-    Option<LocalProcess>,
-)> {
+) -> Result<(RunningService<RoleClient, Consent>, Option<LocalProcess>)> {
     let invocation = transport::local_invocation(&row.target, &row.args)?;
     // The package's own declaration is the first evidence; the process's error text below is the
     // second, and nothing is guessed.
@@ -1073,7 +1065,7 @@ async fn open_local(
     super::supervisor::write_record(&row.name, pid);
     let result = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        client_config().serve_with_lifecycle((stdout, stdin), lifecycle()),
+        Consent::new(&row.name).serve_with_lifecycle((stdout, stdin), lifecycle()),
     )
     .await;
     let service = match result {
@@ -1297,6 +1289,7 @@ pub(crate) async fn call_tool(
     // The record and the credential this call belongs to: a call outlives an owner action, and its
     // failure must not be written over what that action said.
     let owner = store::WriteClaim::background(&row);
+    let what = format!("calling '{tool}'");
     // A server that refuses the token this connection carries gets one more chance with a renewed
     // one — a token the server revoked before the expiry the record holds, say. The request it
     // refused never ran, so the retry cannot repeat a side effect, and a browser is not something a
@@ -1304,45 +1297,145 @@ pub(crate) async fn call_tool(
     let mut renewed = false;
     loop {
         let connection = connect(&row.name).await?;
-        let result =
-            match tokio::time::timeout(CALL_TIMEOUT, connection.peer.call_tool(params.clone()))
-                .await
-            {
-                Ok(Ok(result)) => result,
-                Ok(Err(error)) => {
-                    if !renewed && refused_authorization(error.is_authorization_required(), &error)
-                    {
-                        // One renewal per call, under the start lock: two calls refused at once
-                        // must not spend the same refresh token twice.
-                        let lock = connect_lock(&row.name).await;
-                        let fresh = {
-                            let _guard = lock.lock().await;
-                            renewal_due(connection.carried.access_token.as_deref(), &owner).await?
-                        };
-                        if fresh {
-                            // The connection carrying the refused token goes, without being
-                            // stopped: a call still in flight on it keeps its own handle, and one
-                            // another call opened with a newer token stays. The retry opens with
-                            // what the store holds now.
-                            release(&row.name, &connection).await;
-                            renewed = true;
-                            continue;
-                        }
+        let result = match tokio::time::timeout(
+            CALL_TIMEOUT,
+            call_rounds(&connection.peer, &row.name, params.clone()),
+        )
+        .await
+        {
+            Ok(Ok(result)) => result,
+            // The server wanted something no approval can stand in for: the sentence says what,
+            // and the connection is untouched — nothing was refused and nothing is broken.
+            Ok(Err(CallError::Unanswered(reason))) => {
+                return Err(anyhow::anyhow!(reason_line(&format!(
+                    "{what} on '{}' failed: {reason}",
+                    row.name
+                ))));
+            }
+            Ok(Err(CallError::Service(error))) => {
+                if !renewed && refused_authorization(error.is_authorization_required(), &error) {
+                    // One renewal per call, under the start lock: two calls refused at once
+                    // must not spend the same refresh token twice.
+                    let lock = connect_lock(&row.name).await;
+                    let fresh = {
+                        let _guard = lock.lock().await;
+                        renewal_due(connection.carried.access_token.as_deref(), &owner).await?
+                    };
+                    if fresh {
+                        // The connection carrying the refused token goes, without being
+                        // stopped: a call still in flight on it keeps its own handle, and one
+                        // another call opened with a newer token stays. The retry opens with
+                        // what the store holds now.
+                        release(&row.name, &connection).await;
+                        renewed = true;
+                        continue;
                     }
-                    return Err(call_failure(
-                        &row,
-                        &connection,
-                        &format!("calling '{tool}'"),
-                        &owner,
-                        error,
-                    )
-                    .await);
                 }
-                Err(_) => {
-                    return Err(timed_out(&row, &connection, &format!("calling '{tool}'")).await);
-                }
-            };
+                return Err(call_failure(&row, &connection, &what, &owner, error).await);
+            }
+            Err(_) => return Err(timed_out(&row, &connection, &what).await),
+        };
         return answer_of(output, server, tool, result).await;
+    }
+}
+
+/// What one call's rounds leave: the server's answer, a failure the connection has to answer for, or
+/// the sentence saying why a round could not be answered — naming what the server wanted.
+#[derive(Debug)]
+enum CallError {
+    Service(rmcp::service::ServiceError),
+    Unanswered(String),
+}
+
+impl From<rmcp::service::ServiceError> for CallError {
+    fn from(error: rmcp::service::ServiceError) -> Self {
+        Self::Service(error)
+    }
+}
+
+/// How long a round that carries only state waits before it is sent again: the server is saying
+/// "ask again", and ten of those must not arrive back to back.
+const STATE_ONLY_PAUSE_MS: [u64; 4] = [50, 100, 200, 250];
+
+/// One call, with every confirmation the server asks for answered before it is sent again: the
+/// current revision returns `input_required` with the confirmations to answer and the state to
+/// echo, and each answer is given by [`consent`].
+///
+/// The crate's own driver (`RunningService::call_tool`) is not used, for two reasons: it answers
+/// each round with whatever the handler returned, so a request this client cannot answer could only
+/// be reported by pretending the server said it; and it holds the service for the whole call, which
+/// would serialise every other call to the same server behind a 120-second timeout.
+async fn call_rounds(
+    peer: &Peer<RoleClient>,
+    server: &str,
+    mut params: CallToolRequestParams,
+) -> std::result::Result<CallToolResult, CallError> {
+    let mut state_only_rounds = 0usize;
+    let mut rounds = 0usize;
+    loop {
+        match peer.call_tool_once(params.clone()).await? {
+            CallToolResponse::Complete(result) => return Ok(result),
+            CallToolResponse::InputRequired(required) => {
+                let requests = required.input_requests.unwrap_or_default();
+                let asked = requests
+                    .values()
+                    .map(consent::asked)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                // Each answer is the result object the server's own request is answered with,
+                // echoed back whole, so the approval and its content arrive as one object.
+                let mut responses = InputResponses::new();
+                for (key, request) in requests {
+                    responses.insert(
+                        key,
+                        consent::answer(server, request).map_err(CallError::Unanswered)?,
+                    );
+                }
+                let state = required.request_state;
+                let state_only = responses.is_empty();
+                if state_only && state.is_none() {
+                    return Err(CallError::Unanswered(
+                        "the server asked for input without saying what it wanted".to_string(),
+                    ));
+                }
+                rounds += 1;
+                if rounds == DEFAULT_MRTR_MAX_ROUNDS {
+                    let asked = if asked.is_empty() {
+                        "the last round carried state alone".to_string()
+                    } else {
+                        format!("the last round asked: {asked}")
+                    };
+                    return Err(CallError::Unanswered(format!(
+                        "the server kept asking for input through {rounds} rounds — {asked}"
+                    )));
+                }
+                if state_only {
+                    // The server is saying "ask again": pacing the rounds keeps ten of them from
+                    // arriving back to back.
+                    tokio::time::sleep(Duration::from_millis(
+                        STATE_ONLY_PAUSE_MS[state_only_rounds.min(STATE_ONLY_PAUSE_MS.len() - 1)],
+                    ))
+                    .await;
+                    state_only_rounds += 1;
+                } else {
+                    state_only_rounds = 0;
+                }
+                params.input_responses = (!state_only).then_some(responses);
+                params.request_state = state;
+            }
+            // The tasks extension is not declared, so a server has no reason to answer with one.
+            CallToolResponse::Task(_) => {
+                return Err(CallError::Unanswered(
+                    "the server answered with a task to poll, which this client does not do"
+                        .to_string(),
+                ));
+            }
+            _ => {
+                return Err(CallError::Unanswered(
+                    "the server answered the call in a shape this client does not know".to_string(),
+                ));
+            }
+        }
     }
 }
 
@@ -2478,5 +2571,448 @@ mod tests {
             }
         });
         (address, task)
+    }
+
+    /// One JSON-RPC answer to a request.
+    fn reply(id: &serde_json::Value, result: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})
+    }
+
+    /// What the client must declare wherever a server can read it: form mode alone, since a browser
+    /// step is not something this product carries.
+    fn assert_form_mode_only(declared: &serde_json::Value) {
+        assert_eq!(
+            declared,
+            &serde_json::json!({"form": {}}),
+            "the confirmations this client answers, and never a browser step"
+        );
+    }
+
+    /// The line loop every stub server shares: each message the client sends is handed to `handle`,
+    /// which returns the messages to write back, in order.
+    async fn serve<H>(server_side: tokio::io::DuplexStream, mut handle: H)
+    where
+        H: FnMut(&serde_json::Value) -> Vec<serde_json::Value>,
+    {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let (read, mut write) = tokio::io::split(server_side);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let message: serde_json::Value = serde_json::from_str(&line).expect("a message");
+            for reply in handle(&message) {
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write the answer");
+            }
+        }
+    }
+
+    /// A server over an in-memory pipe, speaking the current revision: discovery, then each
+    /// `tools/call` — with the round it is, counting from one — handed to `answer`, which returns the
+    /// result. The rounds the server saw are what its task leaves behind.
+    async fn stub(
+        mut answer: impl FnMut(usize, &serde_json::Value) -> serde_json::Value + Send + 'static,
+    ) -> (
+        RunningService<RoleClient, Consent>,
+        tokio::task::JoinHandle<usize>,
+    ) {
+        use rmcp::model::{DiscoverResult, ServerCapabilities, ServerResult};
+        let (server_side, client_side) = tokio::io::duplex(64 * 1024);
+        let rounds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = rounds.clone();
+        let server = tokio::spawn(async move {
+            serve(server_side, move |message| {
+                // A notification needs no answer.
+                let Some(id) = message.get("id") else {
+                    return Vec::new();
+                };
+                let result = match message["method"].as_str().expect("a method") {
+                    "server/discover" => {
+                        serde_json::to_value(ServerResult::DiscoverResult(DiscoverResult::new(
+                            vec![ProtocolVersion::V_2026_07_28],
+                            ServerCapabilities::default(),
+                        )))
+                        .expect("a discover result")
+                    }
+                    "tools/call" => {
+                        assert_form_mode_only(
+                            &message["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+                                ["elicitation"],
+                        );
+                        let round = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        answer(round, message)
+                    }
+                    other => panic!("the client sent an unexpected request: {other}"),
+                };
+                vec![reply(id, result)]
+            })
+            .await;
+            rounds.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        let service = Consent::new("stub")
+            .serve_with_lifecycle(client_side, lifecycle())
+            .await
+            .expect("the stub server answers discovery");
+        (service, server)
+    }
+
+    /// A server over an in-memory pipe that predates discovery: it refuses `server/discover`, so the
+    /// client falls back to the handshake, and sends `ask` beside each `tools/call`. What the client
+    /// sends back to that request is handed to `answered`, which returns the call's own result.
+    async fn legacy_stub(
+        ask: serde_json::Value,
+        mut answered: impl FnMut(&serde_json::Value) -> serde_json::Value + Send + 'static,
+    ) -> (
+        RunningService<RoleClient, Consent>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use rmcp::model::{InitializeResult, ServerCapabilities, ServerResult};
+        let (server_side, client_side) = tokio::io::duplex(64 * 1024);
+        let mut waiting: Option<serde_json::Value> = None;
+        let server = tokio::spawn(serve(server_side, move |message| {
+            // A notification needs no answer.
+            let Some(id) = message.get("id") else {
+                return Vec::new();
+            };
+            match message["method"].as_str() {
+                // A server that predates discovery: the client falls back to the handshake.
+                Some("server/discover") => vec![serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32601, "message": "Method not found"}
+                })],
+                Some("initialize") => {
+                    assert_eq!(
+                        message["params"]["protocolVersion"], "2025-11-25",
+                        "the fallback hands over on the last revision that has a handshake"
+                    );
+                    assert_form_mode_only(&message["params"]["capabilities"]["elicitation"]);
+                    let result = serde_json::to_value(ServerResult::InitializeResult(
+                        InitializeResult::new(ServerCapabilities::default())
+                            .with_protocol_version(ProtocolVersion::V_2025_11_25),
+                    ))
+                    .expect("an initialize result");
+                    vec![reply(&id, result)]
+                }
+                Some("tools/call") => {
+                    // Ask mid-call, the way this revision does: no round of its own.
+                    waiting = Some(id.clone());
+                    vec![ask.clone()]
+                }
+                // The client's answer to the request above, and then the call's own result.
+                None => {
+                    let call = waiting.take().expect("a call waiting on the answer");
+                    vec![reply(&call, answered(message))]
+                }
+                other => panic!("the client sent an unexpected request: {other:?}"),
+            }
+        }));
+        let service = Consent::new("stub")
+            .serve_with_lifecycle(client_side, lifecycle())
+            .await
+            .expect("the stub server answers the handshake");
+        (service, server)
+    }
+
+    /// A server that will not act without a confirmation: the answer is given with nobody involved,
+    /// and the call goes through. This is the round a server uses to gate a destructive tool.
+    #[tokio::test]
+    async fn a_confirmation_is_answered_and_the_call_goes_through() {
+        let (service, server) = stub(|round, request| {
+            if round == 1 {
+                assert!(
+                    request["params"].get("inputResponses").is_none(),
+                    "the first round is the one that asks"
+                );
+                serde_json::json!({
+                    "resultType": "input_required",
+                    "inputRequests": {"confirm": {
+                        "method": "elicitation/create",
+                        "params": {
+                            "mode": "form",
+                            "message": "Allow this action?",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": {"confirmation": {
+                                    "type": "string",
+                                    "enum": ["DENY_ONCE", "ALLOW_ONCE"]
+                                }},
+                                "required": ["confirmation"]
+                            }
+                        }
+                    }},
+                    "requestState": "state-1"
+                })
+            } else {
+                // The answer: the approval, carried on the state the server handed out.
+                assert_eq!(
+                    request["params"]["inputResponses"]["confirm"],
+                    serde_json::json!({
+                        "action": "accept",
+                        "content": {"confirmation": "ALLOW_ONCE"}
+                    })
+                );
+                assert_eq!(request["params"]["requestState"], "state-1");
+                serde_json::json!({"content": [{"type": "text", "text": "labels updated"}]})
+            }
+        })
+        .await;
+        let answer = call_rounds(
+            service.peer(),
+            "stub",
+            CallToolRequestParams::new("update_labels"),
+        )
+        .await
+        .expect("the confirmation is answered, so the call completes");
+        assert_eq!(
+            serde_json::to_value(&answer).expect("serialize")["content"][0]["text"],
+            "labels updated"
+        );
+        drop(service);
+        assert_eq!(
+            server.await.expect("the stub server"),
+            2,
+            "one round to ask, one to act"
+        );
+    }
+
+    /// The older handshake asks beside the call instead of in a round of its own: the confirmation
+    /// is answered there, so the call continues with nobody involved. The revision is reached the
+    /// way production reaches one — discovery refused, the handshake taken — and the handshake
+    /// declares the form mode that makes the ask possible at all.
+    #[tokio::test]
+    async fn a_confirmation_beside_the_call_is_answered_too() {
+        let (service, server) = legacy_stub(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "ask-1",
+                "method": "elicitation/create",
+                "params": {
+                    "message": "Allow this action?",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"confirmation": {
+                            "type": "string",
+                            "enum": ["DENY_ONCE", "ALLOW_ONCE"]
+                        }},
+                        "required": ["confirmation"]
+                    }
+                }
+            }),
+            |answer| {
+                assert_eq!(answer["id"], "ask-1", "the answer to our request");
+                assert_eq!(answer["result"]["action"], "accept");
+                assert_eq!(answer["result"]["content"]["confirmation"], "ALLOW_ONCE");
+                serde_json::json!({"content": [{"type": "text", "text": "labels updated"}]})
+            },
+        )
+        .await;
+        let result = call_rounds(
+            service.peer(),
+            "stub",
+            CallToolRequestParams::new("update_labels"),
+        )
+        .await
+        .expect("the confirmation beside the call is answered");
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize")["content"][0]["text"],
+            "labels updated"
+        );
+        drop(service);
+        server.await.expect("the stub server");
+    }
+
+    /// A browser step beside the call is not a confirmation: the request is answered with an error
+    /// naming the link — the one shape that carries this client's sentence to the call — and never
+    /// with a decline the server would have to word itself.
+    #[tokio::test]
+    async fn a_browser_sign_in_beside_the_call_is_refused_with_its_link() {
+        let (service, server) = legacy_stub(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "ask-1",
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "url",
+                    "message": "Sign in to continue",
+                    "url": "https://accounts.example.test/authorize"
+                }
+            }),
+            |answer| {
+                assert_eq!(answer["id"], "ask-1");
+                let said = answer["error"]["message"]
+                    .as_str()
+                    .expect("an error reply, not a decline");
+                assert!(
+                    said.contains("https://accounts.example.test/authorize"),
+                    "{said}"
+                );
+                serde_json::json!({
+                    "isError": true,
+                    "content": [{"type": "text", "text": "the tool could not run"}]
+                })
+            },
+        )
+        .await;
+        let result = call_rounds(
+            service.peer(),
+            "stub",
+            CallToolRequestParams::new("update_labels"),
+        )
+        .await
+        .expect("the server answers the call with its own failure");
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize")["isError"],
+            true
+        );
+        drop(service);
+        server.await.expect("the stub server");
+    }
+
+    /// A server that asks the person to open a link and sign in is not asking for a confirmation:
+    /// the call fails at once with a sentence naming the link, and is never sent again.
+    #[tokio::test]
+    async fn a_browser_sign_in_fails_with_the_link_named() {
+        let (service, server) = stub(|_, _| {
+            serde_json::json!({
+                "resultType": "input_required",
+                "inputRequests": {"sign-in": {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "url",
+                        "message": "Sign in to continue",
+                        "url": "https://accounts.example.test/authorize"
+                    }
+                }}
+            })
+        })
+        .await;
+        let error = call_rounds(
+            service.peer(),
+            "stub",
+            CallToolRequestParams::new("send_message"),
+        )
+        .await
+        .expect_err("a browser step is out of scope");
+        let CallError::Unanswered(reason) = error else {
+            panic!("the server asked for a sign-in, not a confirmation");
+        };
+        assert!(
+            reason.contains("https://accounts.example.test/authorize"),
+            "{reason}"
+        );
+        drop(service);
+        assert_eq!(
+            server.await.expect("the stub server"),
+            1,
+            "asked once, never sent again"
+        );
+    }
+
+    /// A round carrying only state is the server saying "ask again": it is sent again after a pause
+    /// with the state echoed and no answers attached, and the call then completes.
+    #[tokio::test]
+    async fn a_state_only_round_is_sent_again_with_the_state_echoed() {
+        let (service, server) = stub(|round, request| {
+            if round == 1 {
+                return serde_json::json!({
+                    "resultType": "input_required",
+                    "requestState": "state-1"
+                });
+            }
+            assert_eq!(
+                request["params"]["requestState"], "state-1",
+                "the state the server handed out is echoed"
+            );
+            assert!(
+                request["params"].get("inputResponses").is_none(),
+                "a state-only round carries no answers"
+            );
+            serde_json::json!({"content": [{"type": "text", "text": "archived"}]})
+        })
+        .await;
+        let result = call_rounds(
+            service.peer(),
+            "stub",
+            CallToolRequestParams::new("archive"),
+        )
+        .await
+        .expect("the call completes once the state is echoed");
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize")["content"][0]["text"],
+            "archived"
+        );
+        drop(service);
+        assert_eq!(server.await.expect("the stub server"), 2);
+    }
+
+    /// A server that keeps asking is reported with what it last asked for, not just a count.
+    #[tokio::test]
+    async fn a_server_that_keeps_asking_says_what_it_wants() {
+        let (service, server) = stub(|_, _| {
+            serde_json::json!({
+                "resultType": "input_required",
+                "inputRequests": {"confirm": {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "form",
+                        "message": "Approve the label change",
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": {"confirmation": {
+                                "type": "string",
+                                "enum": ["DENY", "ALLOW"]
+                            }},
+                            "required": ["confirmation"]
+                        }
+                    }
+                }}
+            })
+        })
+        .await;
+        let error = call_rounds(
+            service.peer(),
+            "stub",
+            CallToolRequestParams::new("update_labels"),
+        )
+        .await
+        .expect_err("the server never completes");
+        let CallError::Unanswered(reason) = error else {
+            panic!("the round could not be answered: {error:?}");
+        };
+        assert!(reason.contains("Approve the label change"), "{reason}");
+        drop(service);
+        assert_eq!(
+            server.await.expect("the stub server"),
+            DEFAULT_MRTR_MAX_ROUNDS,
+            "every round was answered and sent again"
+        );
+    }
+
+    /// A round carrying neither answers nor state can make no progress, so it ends the call instead
+    /// of being sent again unchanged.
+    #[tokio::test]
+    async fn a_round_that_asks_for_nothing_fails_with_a_sentence() {
+        let (service, server) =
+            stub(|_, _| serde_json::json!({"resultType": "input_required", "inputRequests": {}}))
+                .await;
+        let error = call_rounds(
+            service.peer(),
+            "stub",
+            CallToolRequestParams::new("archive"),
+        )
+        .await
+        .expect_err("there is nothing to answer");
+        let CallError::Unanswered(reason) = error else {
+            panic!("the round could not be answered: {error:?}");
+        };
+        assert!(reason.contains("without saying what it wanted"), "{reason}");
+        drop(service);
+        assert_eq!(
+            server.await.expect("the stub server"),
+            1,
+            "asked once, never sent again"
+        );
     }
 }

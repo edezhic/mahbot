@@ -65,6 +65,11 @@ pub(crate) fn one_line(text: &str) -> String {
         .into_owned()
 }
 
+/// One line of text from outside the product, kept to `cap` characters.
+pub(crate) fn one_line_bounded(text: &str, cap: usize) -> String {
+    crate::util::truncate(&one_line(text), cap)
+}
+
 /// A tool's arguments as a script author reads them: one entry per argument — its name, the type the
 /// server declared, whether it is required, and the server's own words — because `--arguments` takes
 /// exactly these names as one JSON object. Nothing is guessed: a shape a type word cannot state, or a
