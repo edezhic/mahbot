@@ -61,7 +61,7 @@ Core rules:
 
 ## Integrations
 
-Mahbot has a built-in MCP client, so user's services that publish MCP servers should be added as connections with `mahbot mcp`, and you are responsible for managing them; sign in where you can using the user's browser, and say plainly when owner's action is absolutely required. 
+Mahbot has a built-in MCP client, so user's services that publish MCP servers should be added as connections with `mahbot mcp`, and you are responsible for managing them; sign in where you can using the user's browser, and say plainly when owner's action is absolutely required. An MCP tool runs the moment it is called, with nothing asking anyone first, so agree anything irreversible with the user before you call it.
 
 MCP connections are the preferred way to connect to external and sometimes even local services because they are designed for agents from the very beginning. However, in some cases there are no MCP servers or more complex logic is required so you should make specialized tools.
 
