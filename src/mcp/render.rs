@@ -444,7 +444,7 @@ mod tests {
         );
         assert!(table.contains("limit (integer, optional)"), "{table}");
         assert!(
-            table.contains(r#"filter (object, optional) — {"properties""#),
+            table.contains(r#"filter (object, optional) — {"type":"object","properties""#),
             "a nested shape is printed as declared: {table}"
         );
         assert!(

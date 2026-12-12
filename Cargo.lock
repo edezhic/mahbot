@@ -1487,6 +1487,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2db04e74f0a9a93103b50e90b96024c9b2bdca8bce6a632ec71b88736d3d359"
 
 [[package]]
+name = "document-engine"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b6a937dcc6d2c7f941186b9db1ebeae7aaf072136697159cd07c4a49f4b7816"
+dependencies = [
+ "flate2",
+ "hayro",
+ "icu_normalizer",
+ "icu_properties",
+ "image",
+ "lopdf",
+ "office_oxide",
+ "pdf-extract",
+ "quick-xml",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "strum 0.28.0",
+ "tracing",
+ "unicode-bidi",
+ "unicode-segmentation",
+ "url",
+ "zip",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3883,6 +3910,7 @@ dependencies = [
  "cpal",
  "directories",
  "dispatch2",
+ "document-engine",
  "earshot",
  "enigo",
  "fff-search",
@@ -3891,7 +3919,6 @@ dependencies = [
  "grep-matcher",
  "grep-regex",
  "grep-searcher",
- "hayro",
  "http",
  "iced",
  "iced_anim",
@@ -3913,14 +3940,11 @@ dependencies = [
  "objc2-core-services",
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
- "office_oxide",
  "ogg",
  "opus-decoder",
  "paste",
- "pdf-extract",
  "percent-encoding",
  "pulldown-cmark",
- "quick-xml",
  "rand 0.10.4",
  "regex",
  "reqwest",

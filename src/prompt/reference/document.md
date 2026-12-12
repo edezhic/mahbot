@@ -17,7 +17,7 @@ Every PDF action but `pdf_merge` and `pdf_form_fill` takes `pages`: an array who
 `create` writes a new file; `format` is `docx`, `xlsx`, `pptx` or `pdf`.
 
 - `content` — the docx/pptx/pdf blocks, in order. Each block has a `type`: `heading` (`text`, `level` 1, 2 or 3), `paragraph` (`text`, `footnote`), `notes` (pptx speaker notes; `text`), `list` (`items`, `ordered`), `table` (`headers`, `rows`), `image` (`image`, `width`, `height`), `link` (`text`, `url`), `page_break`, `contents` (a table of contents over the headings, with page numbers already written in; one per document). A table needs a `headers` row or `rows`; a .docx table holds at most 63 columns. `link`, `page_break`, `footnote` and `contents` are a .docx's own. A block's `width` and `height` are points (greater than 0 and at most 20000); one side alone keeps the proportions, and with neither the picture keeps its own size, fitted whole into the page's or slide's text column. An `image` is PNG, JPEG or WebP; a PDF takes PNG or JPEG only. A `url` is an http, https, mailto or tel address.
-- `sheets` — the xlsx sheets, in order. Each has `name` (at most 31 characters, none of `[]:*?/\`, unique ignoring case; unnamed becomes `Sheet<n>`), `rows` (top to bottom, each a row of `value`s) and `merges` (ranges like `A1:C1`, corners in either order, each covering at least two cells). A `value` is text, a number, a boolean, or a `formula` object (`{"formula": "SUM(A1:A2)"}`); a string starting with `=` stays text, and a number is written as the cell stores it, not as a reading displayed it.
+- `sheets` — the xlsx sheets, in order. Each has `name` (at most 31 characters, none of `[]:*?/\`, unique ignoring case; unnamed becomes `Sheet<n>`), `rows` (top to bottom, each a row of `value`s) and `merges` (ranges like `A1:C1`, corners in either order, each covering at least two cells). A `value` is text, a number, a boolean, or a `formula` object (`{"formula": "SUM(A1:A2)"}`); a string starting with `=` stays text, and a number is written as the cell stores it, not as a reading displayed it. A formula is written with the value this tool computes for it beside it, so a program that does not calculate still shows the number.
 - `size` — a pptx deck: `widescreen` (13.333 × 7.5 in), `standard` (10 × 7.5 in) or `portrait` (7.5 × 10 in). Unnamed is the 10 × 5.625 in deck this tool has always written.
 - `header`, `footer` — a running header or footer, one paragraph per line; `{page}` is the page number and `{pages}` the document's page count.
 
@@ -58,7 +58,7 @@ Edits an `.xlsx`/`.xlsm`; the input must be an `.xlsx` package. `edits` is an ar
 - `add_sheet` — `name`; `rename_sheet` — `sheet`, `name`; `delete_sheet` — `sheet`; `move_sheet` — `sheet`, `to` (the 1-based position it takes). A `name` is at most 31 characters, none of `[]:*?/\`, unique ignoring case. The workbook always keeps at least one visible sheet.
 - `add_image` — `sheet`, `cell`, `image` (PNG, JPEG or WebP), `width`, `height` (points; proportions kept; with no side named, its own size). Anchors the picture's top-left corner in the named cell; it only places pictures in an existing workbook (`create` writes none), and a picture placed this way is not moved by a later row or column insert or delete.
 
-A rename or removal does not rewrite formulas, defined names, chart series or links — they keep their text, and the answer names what it left pointing at a name that is gone.
+A rename or removal does not rewrite formulas, defined names, chart series or links — they keep their text, and the answer names what it left pointing at a name that is gone. An edit addresses a formula cell's formula, never the computed value a reading shows beside it: replacing the number leaves the formula, and the next computation states its own value again.
 
 ## pptx_edit
 
@@ -144,10 +144,10 @@ A PDF's form fields are separate from its page content; a placeholder you give n
 
 ## render
 
-- `path` — an SVG (plain or gzip-compressed), one page of a PDF, an HTML file, or an http(s) address.
-- `page` — the 1-based page, for a PDF of several pages; a one-page PDF needs none, and naming a page for any other input is refused.
+- `path` — an SVG (plain or gzip-compressed), a PDF, a Word, Excel or PowerPoint document, an HTML file, or an http(s) address.
+- `page` — the 1-based page: for a PDF of several pages, or any Office document, which has none without one. A one-page PDF needs none, and naming a page for any other input is refused.
 
-The picture is a PNG in `generated/`, its long side at most 2048 px and never enlarged past its own size. An input is at most 10 MB, whatever the tool's other actions take. A drawing and a page reach only the files inside their own folder and below: a stylesheet or an image in a parent folder is not read, and simply does not render. The answer names the picture with `[IMAGE:…]`.
+The picture is a PNG in `generated/`, its long side at most 2048 px and never enlarged past its own size — except a drawn Office page, which keeps the size the renderer drew it at. A PDF page is drawn at its own layout; an Office page is the document laid out by the product's own renderer, an approximation of what the program that wrote it would show. It is drawn whole, because there is no per-page drawing for Office yet — the engine's own later work — so a page of a large document costs drawing the document. An input is at most 10 MB, whatever the tool's other actions take. A drawing and a page reach only the files inside their own folder and below: a stylesheet or an image in a parent folder is not read, and simply does not render. The answer names the picture with `[IMAGE:…]`.
 
 ## Refusals
 

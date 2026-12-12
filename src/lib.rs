@@ -63,18 +63,9 @@ pub mod workspace_index;
 // Every agent-callable tool.
 pub mod tools;
 
-// The embedded document kit, its `rules.json` vocabulary and the PDF font.
-pub(crate) mod docgen;
-// The one converter every document read passes through: OOXML, legacy and PDF.
+// The one converter every document read passes through: the engine's reading, in the shape the
+// product's tool answers with.
 pub(crate) mod document;
-// The CFB reader for pre-OOXML Word, Excel and PowerPoint files.
-pub(crate) mod legacy;
-// The ZIP-package reader for `.docx`, `.xlsx` and `.pptx` parts.
-pub(crate) mod ooxml;
-// What a PDF says outside its page text: metadata, annotations, AcroForm fields.
-pub(crate) mod pdf_marks;
-// The printed shape of a converted document: block headers, unit marks, stories.
-pub(crate) mod reader_output;
 
 // The staging root where a surface puts the files one inbound message owns, and the only place the
 // product may read, copy and delete on that message's behalf.

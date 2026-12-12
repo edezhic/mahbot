@@ -1,30 +1,31 @@
 //! The `document` tool: create `.docx`/`.xlsx`/`.pptx`/`.pdf` files, fill a
 //! user's own sample, edit an existing Office file, edit PDF pages, and render a
-//! drawing, one PDF page, an HTML page or an address into a PNG.
+//! drawing, one page of a document, an HTML page or an address into a PNG.
 //!
-//! All work is data — never code or an expression — handed to the embedded
-//! document kit ([`crate::docgen`]) on the managed bun runtime; the model picks
-//! an action and its data, never a path. `render` is the one action that runs no
-//! kit code: it draws through [`crate::tools::render`], which the `read` tool
-//! shares.
+//! All work is data — never code or an expression — handed to the document engine
+//! ([`document_engine::operation`]), which carries each operation out in this process: the model
+//! picks an action and its data, never a path. `render` is the one action that runs no operation:
+//! it draws through [`crate::tools::render`], which the `read` tool shares.
 //!
 //! Every model-supplied input path is resolved with
 //! [`crate::tools::path::resolve_read_target`] under the caller's [`PathAccess`]
 //! — workspace-only for a guest's Assistant, anywhere the shell could name for
 //! the admin's. The OUTPUT path is always the tool's: one unique name in the
 //! caller's `generated/` (or the destination a command-line call was given),
-//! reserved by a create-new write before the kit runs.
+//! reserved with a create-new probe before the engine runs, held against every
+//! other call in this process ([`Claim`]), and created by the engine's own
+//! create-new write.
 //!
-//! Every shape the kit's writers cannot render is refused here, before the
-//! runtime is spawned; the bounds and enumerations the tool, the kit and the
-//! reader share live once in `assets/docgen/rules.json`
-//! ([`crate::docgen::rules`]), so they cannot drift.
+//! Every shape the engine's writers cannot render is refused here, before the
+//! operation runs; the bounds and enumerations the tool, the engine and the
+//! reader share live once in the engine's vocabulary
+//! ([`document_engine::vocabulary::rules`]), so they cannot drift.
 //!
 //! `docx_edit`, `xlsx_edit` and `pptx_edit` never modify their input: the result
 //! is a new file that carries every part the edit does not name — a chart, a
 //! comment, a header, a media file — with the content it had. Bytes are not
 //! promised identical, only content; aggregate formatting, layouts, animations
-//! and complex objects are not rebuilt, and the kit's `notes` report what it
+//! and complex objects are not rebuilt, and the engine's `notes` report what it
 //! could not keep rather than passing a loss off as success.
 //!
 //! `file_name` is sanitized to one unique path component — a name can neither
@@ -32,17 +33,21 @@
 //! extension appended after a trailing `.docx`/`.docm`/`.xlsx`/`.xlsm`/`.pptx`/
 //! `.pptm`/`.pdf` is dropped, so a name is never doubled.
 
-use crate::docgen;
 use crate::tools::path::PathAccess;
+use crate::util::UnwrapPoison;
 use crate::{Tool, Workspace};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use chrono::{Datelike as _, Timelike as _};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+
+use document_engine::operation::{Destination, Outcome, Request, execute};
+use document_engine::reading::{Kind, detect};
+use document_engine::vocabulary::{Family, pdf_metadata_fields, rules};
 
 use super::GENERATED_DIR;
 
@@ -60,11 +65,11 @@ const MAX_SPLIT_PARTS: usize = 50;
 /// Upper bound on the files ONE `pdf_merge` call may take; more is refused.
 const MAX_MERGE_INPUTS: usize = 50;
 
-/// Most one `pdf_merge` may load in total — the kit reads every input at once,
+/// Most one `pdf_merge` may load in total — the engine reads every input at once,
 /// so without a total a large merge ends as a killed run blamed on the product.
 const MAX_MERGE_BYTES: u64 = 200 * 1024 * 1024;
 
-/// Most uncovered characters the "missing from the file" note names; the kit's
+/// Most uncovered characters the "missing from the file" note names; the engine's
 /// own `unsupported` array still carries every one.
 const UNSUPPORTED_NOTE_MAX: usize = 10;
 
@@ -91,11 +96,9 @@ const ACTIONS: [&str; 14] = [
 /// enum, the fields text and both field refusals read this one table, and the
 /// rules a field list cannot carry are stated in the family's `edits_arg`.
 #[expect(clippy::too_many_lines)] // the one table every family's vocabulary lives in
-fn edit_op_fields(
-    family: crate::ooxml::Family,
-) -> &'static [(&'static str, &'static [&'static str])] {
+fn edit_op_fields(family: Family) -> &'static [(&'static str, &'static [&'static str])] {
     match family {
-        crate::ooxml::Family::Docx => &[
+        Family::Docx => &[
             ("replace_text", &["find", "replace"]),
             ("insert_text", &["find", "insert", "position"]),
             ("remove_text", &["find"]),
@@ -132,7 +135,7 @@ fn edit_op_fields(
             ("add_image", &["after", "image", "width", "height"]),
             ("add_table", &["after", "headers", "rows"]),
         ],
-        crate::ooxml::Family::Xlsx => &[
+        Family::Xlsx => &[
             ("set_cell", &["sheet", "cell", "value", "number_format"]),
             ("clear_cell", &["sheet", "cell"]),
             (
@@ -171,7 +174,7 @@ fn edit_op_fields(
             ("move_sheet", &["sheet", "to"]),
             ("add_image", &["sheet", "cell", "image", "width", "height"]),
         ],
-        crate::ooxml::Family::Pptx => &[
+        Family::Pptx => &[
             ("replace_text", &["slide", "find", "replace"]),
             ("remove_text", &["slide", "find"]),
             (
@@ -221,10 +224,13 @@ fn edit_op_fields(
             ("remove_notes", &["slide", "find"]),
             ("add_notes", &["slide", "text"]),
         ],
+        // No action edits a PDF package: its own operations are the `pdf_*` actions, whose
+        // arguments the schema states rather than this table.
+        Family::Pdf => &[],
     }
 }
 
-fn op_fields(family: crate::ooxml::Family, op: &str) -> &'static [&'static str] {
+fn op_fields(family: Family, op: &str) -> &'static [&'static str] {
     edit_op_fields(family)
         .iter()
         .find(|(name, _)| *name == op)
@@ -232,22 +238,12 @@ fn op_fields(family: crate::ooxml::Family, op: &str) -> &'static [&'static str] 
         .expect("the op was checked against the family's vocabulary")
 }
 
-/// The pptx edits that look text up on the slide itself, and so are the only ones
-/// whose refusal can name a diagram's text; a notes op searches the notes part.
-const PPTX_SLIDE_TEXT_OPS: [&str; 5] = [
-    "replace_text",
-    "remove_text",
-    "format_text",
-    "add_paragraph",
-    "remove_paragraph",
-];
-
 /// The formats `create` understands; the value doubles as the extension.
 const SUPPORTED_FORMATS: [&str; 4] = [
-    crate::ooxml::Family::Docx.name(),
-    crate::ooxml::Family::Xlsx.name(),
-    crate::ooxml::Family::Pptx.name(),
-    "pdf",
+    Family::Docx.as_str(),
+    Family::Xlsx.as_str(),
+    Family::Pptx.as_str(),
+    Family::Pdf.as_str(),
 ];
 
 /// A closed numeric range from [`RULES`], `min_exclusive` marking a low end to
@@ -293,11 +289,11 @@ struct Rules {
     slide_position_fraction: Span,
     slide_size_fraction: Span,
     /// A docx `format_text` size in points; `<w:sz>` counts half-points and caps at
-    /// 1638 (819 points), so the kit writes the doubled number.
+    /// 1638 (819 points), so the engine writes the doubled number.
     text_size_points: Span,
     paragraph_alignments: Vec<(String, String)>,
     paragraph_lists: Vec<(String, String)>,
-    /// A docx `format_paragraph` indent in points, which the kit writes to Word's
+    /// A docx `format_paragraph` indent in points, which the engine writes to Word's
     /// twips; below zero it is a `<w:hanging>` first line.
     paragraph_indent_points: Span,
     paragraph_spacing_points: Span,
@@ -316,7 +312,7 @@ struct Rules {
     row_height_points: Span,
     /// The longest xlsx `format_cells` font name — Excel's own limit.
     font_name_max: usize,
-    /// The most cells one `format_cells` range may address: the kit writes it out cell
+    /// The most cells one `format_cells` range may address: the engine writes it out cell
     /// by cell, so a whole-column spelling would write a sheet-sized body.
     format_cells_max: usize,
     max_pages_per_request: usize,
@@ -347,8 +343,7 @@ struct Rules {
     /// The slide sizes a created presentation may name, in the prompt's order.
     pptx_sizes: Vec<PptxSize>,
     /// The deck this tool wrote before a size could be named — 10 × 5.625 in
-    /// (`LAYOUT_16x9`), every kit-placed measurement's reference, and what an unnamed
-    /// `create` still writes.
+    /// (`LAYOUT_16x9`) — which is what an unnamed `create` still writes.
     pptx_default_size: DeckSize,
 }
 
@@ -380,11 +375,12 @@ struct PptxSize {
     name: String,
 }
 
-/// [`crate::docgen::rules`] parsed into this tool's shape: a file this shape cannot
-/// be taken from is caught by the test below, not by a call.
+/// [`document_engine::vocabulary::rules`] parsed into this tool's shape: the engine's own statement
+/// of the bounds, read here as this tool enforces them; a shape it cannot supply is caught by the
+/// test below, not by a call.
 static RULES: LazyLock<Rules> = LazyLock::new(|| {
-    serde::Deserialize::deserialize(crate::docgen::rules())
-        .expect("assets/docgen/rules.json must state the rules the document tool enforces")
+    serde::Deserialize::deserialize(rules())
+        .expect("the engine's vocabulary must state the rules the document tool enforces")
 });
 
 /// Create and edit office documents and PDFs. See the module docs.
@@ -418,12 +414,6 @@ impl DocumentTool {
 impl Tool for DocumentTool {
     fn name(&self) -> &'static str {
         "document"
-    }
-
-    /// Hidden while the managed runtime is missing — the tool cannot work without it,
-    /// and `execute` still refuses honestly if the runtime vanishes mid-run.
-    fn is_advertised(&self) -> bool {
-        crate::tools::bun::bun_binary_path().is_some()
     }
 
     /// Advertises the `[FILE:…]` marker kind: the reply must name it to deliver the file, and
@@ -515,10 +505,13 @@ fn require_declared_arguments(action: &str, args: &Value) -> Result<()> {
     let declared = entry["properties"][action]["properties"]
         .as_object()
         .expect("every action's entry declares its arguments");
-    let accepted = std::iter::once("action")
+    // Sorted, so the hint names the arguments in one order whatever order the schema's own map
+    // holds them in.
+    let mut accepted = std::iter::once("action")
         .chain(std::iter::once("file_name"))
         .chain(declared.keys().map(String::as_str))
         .collect::<Vec<_>>();
+    accepted.sort_unstable();
     let Some(object) = args.as_object() else {
         return Ok(());
     };
@@ -585,7 +578,7 @@ fn file_name_arg() -> Value {
 /// `metadata`: the PDF's own description, which every PDF-writing action takes; a
 /// field left out is left as the file has it (an edit advances `modified`).
 fn metadata_arg() -> Value {
-    let properties = crate::docgen::pdf_metadata_fields()
+    let properties = pdf_metadata_fields()
         .iter()
         .map(|field| (field.key.clone(), text_arg(&field.description)))
         .collect::<serde_json::Map<_, _>>();
@@ -929,7 +922,7 @@ fn sheet_row_arg() -> Value {
 
 /// `edits`: one edit object per family, declaring that family's `op` enum and the union
 /// of its fields; the per-op field list lives in the reference.
-fn edits_arg(family: crate::ooxml::Family, fields: &Value) -> Value {
+fn edits_arg(family: Family, fields: &Value) -> Value {
     let op_fields = edit_op_fields(family);
     let ops: Vec<&str> = op_fields.iter().map(|(op, _)| *op).collect();
     let mut properties = fields.clone();
@@ -983,7 +976,7 @@ fn action_schema(action: &str) -> Value {
             &json!({
                 "path": path_arg(),
                 "edits": edits_arg(
-                    crate::ooxml::Family::Docx,
+                    Family::Docx,
                     &json!({
                         "find": text_arg("Text to find."),
                         "replace": text_arg("Text to write."),
@@ -1059,7 +1052,7 @@ fn action_schema(action: &str) -> Value {
             &json!({
                 "path": path_arg(),
                 "edits": edits_arg(
-                    crate::ooxml::Family::Xlsx,
+                    Family::Xlsx,
                     &json!({
                         "sheet": text_arg("Sheet name."),
                         "name": text_arg(&format!(
@@ -1125,7 +1118,7 @@ fn action_schema(action: &str) -> Value {
             &json!({
                 "path": path_arg(),
                 "edits": edits_arg(
-                    crate::ooxml::Family::Pptx,
+                    Family::Pptx,
                     &json!({
                         "slide": integer_arg("Slide number, as a reading prints it, 1-based."),
                         "find": text_arg("Text to find on the slide."),
@@ -1280,18 +1273,21 @@ fn action_schema(action: &str) -> Value {
         ),
         "render" => super::action_entry_schema(
             "render",
-            "Turn an SVG, one page of a PDF, an HTML file or an http(s) address into a PNG.",
+            "Turn an SVG, one page of a PDF or Office document, an HTML file or an http(s) address \
+             into a PNG.",
             &["path"],
             &json!({
                 "path": text_arg(
-                    "The file or address to render: an SVG, one page of a PDF, an HTML file, or \
-                     an http(s) address"
+                    "The file or address to render: an SVG, a PDF, a Word document, a workbook, a \
+                     deck, an HTML file, or an http(s) address"
                 ),
                 "page": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "The 1-based page to render, for a PDF of several pages; \
-                                    naming a page for any other input is refused"
+                    "description": "The 1-based page to render: required for a Word document, a \
+                                    workbook or a deck (a deck's slides are its pages), and for a \
+                                    PDF of more than one page — naming a page for any other input \
+                                    is refused"
                 },
             }),
         ),
@@ -1345,18 +1341,9 @@ impl DocumentTool {
         match action {
             "create" => self.create(ws, &args, &output).await,
             "fill_template" => self.fill_template(ws, &args, &output).await,
-            "docx_edit" => {
-                self.edit(ws, &args, &output, crate::ooxml::Family::Docx)
-                    .await
-            }
-            "xlsx_edit" => {
-                self.edit(ws, &args, &output, crate::ooxml::Family::Xlsx)
-                    .await
-            }
-            "pptx_edit" => {
-                self.edit(ws, &args, &output, crate::ooxml::Family::Pptx)
-                    .await
-            }
+            "docx_edit" => self.edit(ws, &args, &output, Family::Docx).await,
+            "xlsx_edit" => self.edit(ws, &args, &output, Family::Xlsx).await,
+            "pptx_edit" => self.edit(ws, &args, &output, Family::Pptx).await,
             "pdf_merge" => self.pdf_merge(ws, &args, &output).await,
             "pdf_split" => self.pdf_split(ws, &args, &output).await,
             "pdf_rotate" => self.pdf_rotate(ws, &args, &output).await,
@@ -1394,8 +1381,8 @@ impl DocumentTool {
                  for format \"pdf\""
             );
         }
-        let mut request = json!({ "op": "create", "format": format });
-        set_metadata(&mut request, metadata);
+        let mut values = json!({ "format": format });
+        set_metadata(&mut values, metadata);
         // A running header or footer is a document's own — a presentation, a workbook and
         // this tool's PDF have none, so one named for them is refused rather than dropped.
         for (key, what) in [
@@ -1418,7 +1405,7 @@ impl DocumentTool {
                 text,
                 &format!("give its text, or leave \"{key}\" out"),
             )?;
-            request[key] = json!(text);
+            values[key] = json!(text);
         }
         // A slide size is a presentation's own; the page of a document or a PDF is not
         // choosable, so a `size` named for one is refused rather than dropped.
@@ -1437,7 +1424,7 @@ impl DocumentTool {
                     listed(&sizes)
                 );
             }
-            request["size"] = json!(size);
+            values["size"] = json!(size);
         }
         if format == "xlsx" {
             // Content blocks passed beside a workbook's `sheets` would be dropped in silence,
@@ -1448,7 +1435,7 @@ impl DocumentTool {
                      write a spreadsheet"
                 );
             }
-            request["sheets"] = resolve_sheets(args)?;
+            values["sheets"] = resolve_sheets(args)?;
         } else {
             if args.get("sheets").is_some_and(|value| !value.is_null()) {
                 anyhow::bail!(
@@ -1456,15 +1443,16 @@ impl DocumentTool {
                      to write a {format} document"
                 );
             }
-            request["content"] = resolve_content(ws, args, format, self.access).await?;
+            values["content"] = resolve_content(ws, args, format, self.access).await?;
         }
         let base = sanitize_base(
             super::get_opt_str_strict(args, "file_name")?,
             &format!("{}_{}", default_base(format), crate::util::unix_millis()),
         );
-        let outputs = reserve(output, std::slice::from_ref(&base), format).await?;
-        request["output"] = json!(outputs[0].to_string_lossy());
-        self.deliver(request, &outputs, "created").await
+        let (base, path) = reserve(output, &base, format).await?;
+        let request = operation_request("create", &values, output, &base);
+        self.deliver(request, std::slice::from_ref(&path), "created")
+            .await
     }
 
     /// `fill_template` — a copy of the user's own sample with `{name}` placeholders replaced.
@@ -1477,27 +1465,29 @@ impl DocumentTool {
         let (sample, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
         let values = require_values(args, "placeholder")?;
         require_scalar_values(&values)?;
-        // The kit's `format` is the sample's FAMILY — a workbook has its own cell-wise
+        // The engine's `format` is the sample's FAMILY — a workbook has its own cell-wise
         // filler, a document and a presentation go through the template library — and the
         // sample's own bytes must hold it: another family, an old binary or an encrypted
-        // package is refused here, before a runtime is spawned.
+        // package is refused here, before the engine runs.
         let family = require_sample_family(&sample).await?;
         let extension = copy_extension(&sample, family);
         let base = sanitize_base(
             super::get_opt_str_strict(args, "file_name")?,
             &input_base(&sample, "filled"),
         );
-        let outputs = reserve(output, std::slice::from_ref(&base), &extension).await?;
-        let request = json!({
-            "op": "fill_template",
-            // The kit's own field name for the sample it fills.
+        let (base, path) = reserve(output, &base, &extension).await?;
+        let values = json!({
             "template": sample.to_string_lossy(),
-            "format": family.name(),
+            "format": family.as_str(),
             "values": values,
-            "output": outputs[0].to_string_lossy(),
         });
-        self.deliver(request, &outputs, "filled the sample into")
-            .await
+        let request = operation_request("fill_template", &values, output, &base);
+        self.deliver(
+            request,
+            std::slice::from_ref(&path),
+            "filled the sample into",
+        )
+        .await
     }
 
     /// `docx_edit`/`xlsx_edit`/`pptx_edit` — a surgical edit of one family's package
@@ -1507,7 +1497,7 @@ impl DocumentTool {
         ws: &Workspace,
         args: &Value,
         output: &Path,
-        family: crate::ooxml::Family,
+        family: Family,
     ) -> Result<super::ToolAnswer> {
         let (input, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
         // The bytes decide what the file is, never its name: another family, a PDF, a
@@ -1515,31 +1505,22 @@ impl DocumentTool {
         // refused naming what they are, and a genuinely encrypted package is the password verdict.
         require_edit_family(&input, family).await?;
         let mut edits = validate_edits(family, args)?;
-        // Every family's `add_image` resolves its picture path before the kit sees it; only
-        // a presentation also needs the diagram text a refusal may name, read under the
-        // conversion bound — a notes edit or a slide reshape reads none.
-        let mut diagram_text = HashMap::new();
+        // Every family's `add_image` resolves its picture path before the engine sees it.
         resolve_edit_images(ws, &mut edits, self.access).await?;
-        if family == crate::ooxml::Family::Pptx && edits_search_slide_text(&edits) {
-            diagram_text = crate::document::read_pptx_diagram_text(&input).await;
-        }
         let extension = copy_extension(&input, family);
         let base = sanitize_base(
             super::get_opt_str_strict(args, "file_name")?,
             &input_base(&input, "edited"),
         );
-        let outputs = reserve(output, std::slice::from_ref(&base), &extension).await?;
-        let mut request = json!({
-            "op": format!("{}_edit", family.name()),
+        let (base, path) = reserve(output, &base, &extension).await?;
+        let values = json!({
             "input": input.to_string_lossy(),
             "edits": edits,
-            "output": outputs[0].to_string_lossy(),
         });
-        // A deck showing no diagram text sends no field: there is nothing a refusal could name.
-        if !diagram_text.is_empty() {
-            request["diagram_text"] = json!(diagram_text);
-        }
-        self.deliver(request, &outputs, "edited").await
+        let request =
+            operation_request(&format!("{}_edit", family.as_str()), &values, output, &base);
+        self.deliver(request, std::slice::from_ref(&path), "edited")
+            .await
     }
 
     /// `pdf_merge` — every input's pages, in order, in one file.
@@ -1566,7 +1547,7 @@ impl DocumentTool {
             );
         }
         let mut inputs = Vec::with_capacity(paths.len());
-        // The kit decodes every input at once, so the size of the whole call is bounded.
+        // The engine decodes every input at once, so the size of the whole call is bounded.
         let mut total = 0u64;
         for path in &paths {
             let (resolved, size) = resolve_input(ws, path, self.access).await?;
@@ -1591,15 +1572,16 @@ impl DocumentTool {
             super::get_opt_str_strict(args, "file_name")?,
             &input_base(&inputs[0], "merged"),
         );
-        let outputs = reserve(output, std::slice::from_ref(&base), "pdf").await?;
-        let mut request = json!({
-            "op": "pdf_merge",
-            "inputs": path_strings(&inputs),
-            "output": outputs[0].to_string_lossy(),
-        });
-        set_metadata(&mut request, metadata);
-        self.deliver(request, &outputs, "merged the files into")
-            .await
+        let (base, path) = reserve(output, &base, "pdf").await?;
+        let mut values = json!({ "inputs": path_strings(&inputs) });
+        set_metadata(&mut values, metadata);
+        let request = operation_request("pdf_merge", &values, output, &base);
+        self.deliver(
+            request,
+            std::slice::from_ref(&path),
+            "merged the files into",
+        )
+        .await
     }
 
     /// `pdf_split` — one file per page selection.
@@ -1617,17 +1599,15 @@ impl DocumentTool {
             super::get_opt_str_strict(args, "file_name")?,
             crate::util::name_stem(&file_name_of(&input)),
         );
-        let bases: Vec<String> = (0..groups.len())
-            .map(|index| format!("{base}_part{}", index + 1))
-            .collect();
-        let outputs = reserve(output, &bases, "pdf").await?;
-        let mut request = json!({
-            "op": "pdf_split",
+        // The engine derives one name per part from the base, so the whole set is proved free
+        // under one base before the call.
+        let (base, outputs) = reserve_parts(output, &base, groups.len(), "pdf").await?;
+        let mut values = json!({
             "input": input.to_string_lossy(),
             "groups": groups,
-            "outputs": path_strings(&outputs),
         });
-        set_metadata(&mut request, metadata);
+        set_metadata(&mut values, metadata);
+        let request = operation_request("pdf_split", &values, output, &base);
         self.deliver(request, &outputs, "split the file into").await
     }
 
@@ -1661,21 +1641,21 @@ impl DocumentTool {
         };
         // Every argument is checked before anything is reserved: a call the tool
         // refuses must not leave an empty output file behind.
-        let mut request = json!({
-            "op": "pdf_rotate",
+        let mut values = json!({
             "input": input.to_string_lossy(),
             "degrees": degrees,
         });
-        request["pages"] = opt_pages(args)?.kit_value();
-        set_metadata(&mut request, opt_metadata(args)?);
+        values["pages"] = opt_pages(args)?.engine_value();
+        set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
         let base = sanitize_base(
             super::get_opt_str_strict(args, "file_name")?,
             &input_base(&input, "rotated"),
         );
-        let outputs = reserve(output, std::slice::from_ref(&base), "pdf").await?;
-        request["output"] = json!(outputs[0].to_string_lossy());
-        self.deliver(request, &outputs, "rotated").await
+        let (base, path) = reserve(output, &base, "pdf").await?;
+        let request = operation_request("pdf_rotate", &values, output, &base);
+        self.deliver(request, std::slice::from_ref(&path), "rotated")
+            .await
     }
 
     async fn pdf_crop(
@@ -1686,21 +1666,21 @@ impl DocumentTool {
     ) -> Result<super::ToolAnswer> {
         let (input, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
         let area = require_page_area(args)?;
-        let mut request = json!({
-            "op": "pdf_crop",
+        let mut values = json!({
             "input": input.to_string_lossy(),
             "area": area,
         });
-        request["pages"] = opt_pages(args)?.kit_value();
-        set_metadata(&mut request, opt_metadata(args)?);
+        values["pages"] = opt_pages(args)?.engine_value();
+        set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
         let base = sanitize_base(
             super::get_opt_str_strict(args, "file_name")?,
             &input_base(&input, "cropped"),
         );
-        let outputs = reserve(output, std::slice::from_ref(&base), "pdf").await?;
-        request["output"] = json!(outputs[0].to_string_lossy());
-        self.deliver(request, &outputs, "cropped").await
+        let (base, path) = reserve(output, &base, "pdf").await?;
+        let request = operation_request("pdf_crop", &values, output, &base);
+        self.deliver(request, std::slice::from_ref(&path), "cropped")
+            .await
     }
 
     async fn pdf_resize(
@@ -1710,32 +1690,32 @@ impl DocumentTool {
         output: &Path,
     ) -> Result<super::ToolAnswer> {
         let (input, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
-        let mut request = json!({
-            "op": "pdf_resize",
+        let mut values = json!({
             "input": input.to_string_lossy(),
         });
-        set_positive_number(&mut request, args, "width", &RULES.dimension_points)?;
-        set_positive_number(&mut request, args, "height", &RULES.dimension_points)?;
+        set_positive_number(&mut values, args, "width", &RULES.dimension_points)?;
+        set_positive_number(&mut values, args, "height", &RULES.dimension_points)?;
         // A side left out is not "keep the page's own": a resize always names the page it makes.
         if let Some(missing) = ["width", "height"]
             .into_iter()
-            .find(|side| request.get(*side).is_none())
+            .find(|side| values.get(*side).is_none())
         {
             anyhow::bail!(
                 "usage: missing required argument \"{missing}\" — a resize names both sides — \
                  hint: give both \"width\" and \"height\" in points"
             );
         }
-        request["pages"] = opt_pages(args)?.kit_value();
-        set_metadata(&mut request, opt_metadata(args)?);
+        values["pages"] = opt_pages(args)?.engine_value();
+        set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
         let base = sanitize_base(
             super::get_opt_str_strict(args, "file_name")?,
             &input_base(&input, "resized"),
         );
-        let outputs = reserve(output, std::slice::from_ref(&base), "pdf").await?;
-        request["output"] = json!(outputs[0].to_string_lossy());
-        self.deliver(request, &outputs, "resized").await
+        let (base, path) = reserve(output, &base, "pdf").await?;
+        let request = operation_request("pdf_resize", &values, output, &base);
+        self.deliver(request, std::slice::from_ref(&path), "resized")
+            .await
     }
 
     /// `pdf_text` — draw text (optionally stamped and rotated) on the pages.
@@ -1747,40 +1727,40 @@ impl DocumentTool {
     ) -> Result<super::ToolAnswer> {
         let (input, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
         let text = super::get_str(args, "text")?;
-        let mut request = json!({
-            "op": "pdf_text",
+        let mut values = json!({
             "input": input.to_string_lossy(),
             "text": text,
         });
-        request["pages"] = opt_pages(args)?.kit_value();
-        set_number(&mut request, args, "x")?;
-        set_number(&mut request, args, "y")?;
-        set_positive_number(&mut request, args, "size", &RULES.dimension_points)?;
+        values["pages"] = opt_pages(args)?.engine_value();
+        set_number(&mut values, args, "x")?;
+        set_number(&mut values, args, "y")?;
+        set_positive_number(&mut values, args, "size", &RULES.dimension_points)?;
         set_bounded_number(
-            &mut request,
+            &mut values,
             args,
             "opacity",
             &RULES.pdf_opacity,
             "give a fraction just above zero",
         )?;
-        set_number(&mut request, args, "rotate")?;
+        set_number(&mut values, args, "rotate")?;
         if let Some(color) = super::get_opt_str_strict(args, "color")? {
             // A pdf argument is named quoted, as the neighbouring refusals do.
             require_hex_color("\"color\"", color)?;
-            request["color"] = json!(color);
+            values["color"] = json!(color);
         }
         if let Some(stamp) = super::get_opt_bool(args, "stamp")? {
-            request["stamp"] = json!(stamp);
+            values["stamp"] = json!(stamp);
         }
-        set_metadata(&mut request, opt_metadata(args)?);
+        set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
         let base = sanitize_base(
             super::get_opt_str_strict(args, "file_name")?,
             &input_base(&input, "text"),
         );
-        let outputs = reserve(output, std::slice::from_ref(&base), "pdf").await?;
-        request["output"] = json!(outputs[0].to_string_lossy());
-        self.deliver(request, &outputs, "stamped text into").await
+        let (base, path) = reserve(output, &base, "pdf").await?;
+        let request = operation_request("pdf_text", &values, output, &base);
+        self.deliver(request, std::slice::from_ref(&path), "stamped text into")
+            .await
     }
 
     /// `pdf_image` — place a PNG/JPEG on the pages.
@@ -1793,26 +1773,29 @@ impl DocumentTool {
         let (input, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
         let (image, _) = resolve_input(ws, super::get_str(args, "image")?, self.access).await?;
         ensure_picture(&image, &pdf_pictures())?;
-        let mut request = json!({
-            "op": "pdf_image",
+        let mut values = json!({
             "input": input.to_string_lossy(),
             "image": image.to_string_lossy(),
         });
-        request["pages"] = opt_pages(args)?.kit_value();
-        set_number(&mut request, args, "x")?;
-        set_number(&mut request, args, "y")?;
-        set_positive_number(&mut request, args, "width", &RULES.dimension_points)?;
-        set_positive_number(&mut request, args, "height", &RULES.dimension_points)?;
-        set_metadata(&mut request, opt_metadata(args)?);
+        values["pages"] = opt_pages(args)?.engine_value();
+        set_number(&mut values, args, "x")?;
+        set_number(&mut values, args, "y")?;
+        set_positive_number(&mut values, args, "width", &RULES.dimension_points)?;
+        set_positive_number(&mut values, args, "height", &RULES.dimension_points)?;
+        set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
         let base = sanitize_base(
             super::get_opt_str_strict(args, "file_name")?,
             &input_base(&input, "image"),
         );
-        let outputs = reserve(output, std::slice::from_ref(&base), "pdf").await?;
-        request["output"] = json!(outputs[0].to_string_lossy());
-        self.deliver(request, &outputs, "inserted the image into")
-            .await
+        let (base, path) = reserve(output, &base, "pdf").await?;
+        let request = operation_request("pdf_image", &values, output, &base);
+        self.deliver(
+            request,
+            std::slice::from_ref(&path),
+            "inserted the image into",
+        )
+        .await
     }
 
     /// `pdf_form_fill` — fill a PDF's AcroForm fields.
@@ -1834,20 +1817,20 @@ impl DocumentTool {
             super::get_opt_str_strict(args, "file_name")?,
             &input_base(&input, "filled"),
         );
-        let outputs = reserve(output, std::slice::from_ref(&base), "pdf").await?;
-        let mut request = json!({
-            "op": "pdf_form_fill",
+        let (base, path) = reserve(output, &base, "pdf").await?;
+        let mut values = json!({
             "input": input.to_string_lossy(),
             "values": values,
             "flatten": flatten,
-            "output": outputs[0].to_string_lossy(),
         });
-        set_metadata(&mut request, metadata);
-        self.deliver(request, &outputs, "filled the form into")
+        set_metadata(&mut values, metadata);
+        let request = operation_request("pdf_form_fill", &values, output, &base);
+        self.deliver(request, std::slice::from_ref(&path), "filled the form into")
             .await
     }
 
-    /// `render` — an SVG, one PDF page, an HTML page or an address as a PNG picture.
+    /// `render` — an SVG, a page of a PDF, of a Word document, of a workbook or of a deck, an HTML
+    /// page or an address as a PNG picture.
     ///
     /// `_output` is the tool's generated directory, which `save_generated_file` picks for itself.
     async fn render(
@@ -1856,74 +1839,56 @@ impl DocumentTool {
         args: &Value,
         _output: &Path,
     ) -> Result<super::ToolAnswer> {
-        // The tool is offered only while its managed runtime is present, so a call arriving
-        // without one is the whole tool's absence rather than this action's — and drawing needs
-        // nothing of the kind.
-        if crate::tools::bun::bun_binary_path().is_none() {
-            anyhow::bail!(
-                "the document tool is unavailable on this installation: its managed runtime is \
-                 not installed — hint: SVG and PDF rendering need nothing of the kind, but the \
-                 tool is offered only with that runtime"
-            );
-        }
         let path = super::get_str(args, "path")?;
         let page = super::get_opt_u64(args, "page")?;
         // The renderer holds its own input gate — the 10 MB one — rather than this tool's 50 MB
-        // conversion ceiling: nothing here is loaded by the kit.
+        // conversion ceiling: nothing here is loaded by this tool.
         let picture = super::render::picture(ws, self.access, path, page, None).await?;
         let output = super::save_generated_file(ws, &picture, "rendered", "png").await?;
         Ok(super::ToolAnswer::done(self.format_media_result(&output)))
     }
 
-    /// Run one prepared operation and turn its result into the reply: verify every
-    /// reserved output exists, describe it and list its `[FILE:…]` markers; a failed run
-    /// removes the reservations.
+    /// Run one prepared operation and turn its result into the reply: verify every output exists,
+    /// describe it and list its `[FILE:…]` markers.
+    ///
+    /// The outputs are held for the whole call ([`Claim`]), so no other call in this process writes
+    /// them, and a failure removes only files this call made. A refusal the caller can fix is the
+    /// tool's own `usage:` sentence and leaves them alone: the engine writes create-new and removes
+    /// what it wrote when it fails, so a name it found taken is an earlier call's file.
     async fn deliver(
         &self,
-        request: Value,
+        request: Request,
         outputs: &[PathBuf],
         prefix: &str,
     ) -> Result<super::ToolAnswer> {
-        // The runtime's absence and a failing probe are mahbot-side faults `probe` reports
-        // with that token, so a broken runtime never looks like a broken request. It runs
-        // once the call's arguments are checked and its outputs reserved.
-        if let Err(e) = docgen::probe().await {
-            remove_files(outputs).await;
-            return Err(e);
-        }
-        let outcome = match docgen::run(request).await {
+        // The engine is synchronous and contains its own panics; it runs on a blocking thread so a
+        // long write never holds the caller's turn, and under the document bound the reading half
+        // already holds, so a burst of writes cannot multiply peak memory.
+        let _permit = crate::document::DOCUMENT_CONVERSIONS.acquire().await;
+        let _claim = Claim::take(outputs)?;
+        let outcome = match tokio::task::spawn_blocking(move || execute(&request)).await {
             Ok(outcome) => outcome,
-            Err(e) => {
+            Err(_died) => {
                 remove_files(outputs).await;
-                return Err(e);
+                return Err(super::internal_fault(
+                    "the document engine failed on this call",
+                ));
             }
         };
-        let mut sizes = Vec::with_capacity(outputs.len());
-        for path in outputs {
-            // The kit echoes the paths it wrote; a reservation it did not report back is a
-            // kit that wrote somewhere else.
-            if !outcome
-                .outputs
-                .iter()
-                .any(|reported| reported.as_path() == path.as_path())
-            {
+        if let Some(failure) = outcome.failure {
+            return Err(if failure.is_usage() {
+                anyhow::anyhow!("usage: {}", failure.reason)
+            } else {
                 remove_files(outputs).await;
-                return Err(super::internal_fault(&format!(
-                    "the document kit did not report writing {}",
-                    path.display()
-                )));
-            }
-            match tokio::fs::metadata(path).await {
-                Ok(meta) if meta.len() > 0 => sizes.push(meta.len()),
-                _ => {
-                    remove_files(outputs).await;
-                    return Err(super::internal_fault(&format!(
-                        "the document kit reported success but wrote nothing to {}",
-                        path.display()
-                    )));
-                }
-            }
+                super::internal_fault(&failure.reason)
+            });
         }
+        let Ok(sizes) = reported_sizes(&outcome, outputs).await else {
+            remove_files(outputs).await;
+            return Err(super::internal_fault(
+                "the document engine did not write every file it was asked for",
+            ));
+        };
 
         let names: Vec<String> = outputs.iter().map(|path| file_name_of(path)).collect();
         let mut text = describe(prefix, &names, &sizes);
@@ -1937,7 +1902,7 @@ impl DocumentTool {
             );
         }
         // The embedded font draws an unknown character as a blank box, so the answer says
-        // what the kit could not draw is missing from the file.
+        // what the engine could not draw is missing from the file.
         if !outcome.unsupported.is_empty() {
             let listed = outcome
                 .unsupported
@@ -1960,8 +1925,8 @@ impl DocumentTool {
                 &format!("[missing from the file, the embedded font cannot draw: {characters}]"),
             );
         }
-        // Only a template fill can say this, and the kit's own count is what makes it a
-        // fact: a copy cannot be compared with its sample, the kit re-serialising parts. The
+        // Only a template fill can say this, and the engine's own count is what makes it a
+        // fact: a copy cannot be compared with its sample, the engine re-serialising parts. The
         // count covers only the parts the filler rewrites — a chart label, a comment or a
         // footnote is outside it.
         if outcome.placeholders == Some(0) {
@@ -1971,9 +1936,9 @@ impl DocumentTool {
                  substituted; the copy is unchanged]",
             );
         }
-        // Each note is the kit's own already-bracketed caveat about the input or about how
-        // a part was carried over, appended verbatim; whether work is MISSING is the kit's
-        // `lossy` flag, never this text.
+        // Each note is the engine's own already-bracketed caveat about the input or about how
+        // a part was carried over, appended verbatim; whether work is MISSING is the engine's
+        // own loss list, never this text.
         for note in &outcome.notes {
             text = super::with_note(&text, note);
         }
@@ -1981,9 +1946,9 @@ impl DocumentTool {
             text.push('\n');
             text.push_str(&self.format_media_result(path));
         }
-        // `missing`, `unsupported`, `placeholders == Some(0)` and `outcome.lossy` are what
+        // `missing`, `unsupported`, `placeholders == Some(0)` and a reported loss are what
         // make part of the answer a shortfall.
-        let partial = outcome.lossy
+        let partial = !outcome.losses.is_empty()
             || !outcome.missing.is_empty()
             || !outcome.unsupported.is_empty()
             || outcome.placeholders == Some(0);
@@ -1995,7 +1960,7 @@ impl DocumentTool {
     }
 }
 
-/// Resolve a model-supplied input path under `access`, requiring a regular file the kit
+/// Resolve a model-supplied input path under `access`, requiring a regular file the engine
 /// can load whole; its length comes back too, so no caller stats it twice.
 async fn resolve_input(ws: &Workspace, path: &str, access: PathAccess) -> Result<(PathBuf, u64)> {
     let resolved = super::path::resolve_read_target(ws.as_path(), path, access).await?;
@@ -2008,7 +1973,7 @@ async fn resolve_input(ws: &Workspace, path: &str, access: PathAccess) -> Result
             resolved.display()
         );
     }
-    // The product's own conversion limit, not a transfer limit: the kit loads an input
+    // The product's own conversion limit, not a transfer limit: the engine loads an input
     // whole, and an oversized one would end as a killed run blamed on the product.
     if meta.len() > crate::util::FILE_MAX_BYTES {
         anyhow::bail!(
@@ -2022,61 +1987,24 @@ async fn resolve_input(ws: &Workspace, path: &str, access: PathAccess) -> Result
     Ok((resolved, meta.len()))
 }
 
-/// The leading bytes of `path`: the five-byte PDF magic [`real_family_of`] settles a PDF
-/// with, without reading a whole file.
-async fn head_of(path: &Path) -> Result<[u8; 8]> {
-    use tokio::io::AsyncReadExt as _;
-    let mut magic = [0u8; 8];
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("cannot read {}", path.display()))?;
-    // A file shorter than the magic reads what it has; the bytes it could not read stay zero.
-    let _ = file.read(&mut magic).await;
-    Ok(magic)
-}
-
-/// What the file really is, from its own bytes — the head settles a PDF or bytes that are
-/// no container, so a PDF is never read whole; a container goes to [`container_family`].
-async fn real_family_of(path: &Path) -> Result<crate::document::RealFamily> {
-    let head = head_of(path).await?;
-    if !crate::document::is_zip_container(&head) && !head.starts_with(crate::document::CFB_MAGIC) {
-        return Ok(crate::document::real_family(&head));
-    }
+/// What the engine makes of the file at `path`, from its own bytes: the content decides first and
+/// the name only what the content cannot. The whole-file read and the container parse run on a
+/// blocking thread under the document bound, so a third-party reader's panic costs the call rather
+/// than the caller's turn.
+async fn kind_of(path: &Path) -> Result<Kind> {
     let owned = path.to_owned();
-    // The whole-file read and the legacy parse run on a blocking thread under the document
-    // bound: a third-party reader's panic must cost the call, not the caller's turn.
-    match crate::document::run_document_parse(move || container_family(&owned)).await {
-        Some(checked) => checked,
+    let name = file_name_of(path);
+    match crate::document::run_document_parse(move || detect(&owned, &name)).await {
+        Some(Ok(kind)) => Ok(kind),
+        Some(Err(error)) => anyhow::bail!(
+            "usage: {} could not be read ({error}) — hint: retry it, or check the file is intact",
+            file_name_of(path)
+        ),
         None => anyhow::bail!(
             "usage: {} could not be read — hint: retry it, or check the file is intact",
             file_name_of(path)
         ),
     }
-}
-
-/// What a container really holds: the whole-file read already checked by
-/// [`resolve_input`], then the family parse that has to see past the head.
-fn container_family(path: &Path) -> Result<crate::document::RealFamily> {
-    use crate::document::RealFamily;
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let real = crate::document::real_family(&bytes);
-    // A CFB container whose directory names no Office document leaves the name as the only
-    // evidence, answered as the reading path answers it (`crate::document::classify`).
-    let real = match real {
-        RealFamily::Other if bytes.starts_with(crate::document::CFB_MAGIC) => {
-            crate::legacy::named_family(path).map_or(real, crate::legacy::Family::real)
-        }
-        other => other,
-    };
-    // A legacy `.doc`/`.xls`/`.ppt` can be genuinely encrypted, which its container alone
-    // does not say: only the family's own reader can tell a password from corruption, so an
-    // encrypted legacy family gets the password verdict here.
-    if let Some(RealFormat::Legacy(family)) = RealFormat::of(real)
-        && crate::legacy::is_encrypted(&bytes, family)
-    {
-        return Ok(RealFamily::Encrypted);
-    }
-    Ok(real)
 }
 
 /// The verdict a genuinely encrypted input gets whatever its name says; `wanted` lets the
@@ -2096,35 +2024,42 @@ fn real_clause(real: Option<RealFormat>, path: &Path) -> String {
     if let Some(format) = real {
         return format!("which is really {}", format.phrase());
     }
-    crate::ooxml::family_of(path).map_or_else(
+    family_of(path).map_or_else(
         || "which is not a Word, Excel, PowerPoint or PDF document".to_owned(),
-        |family| format!("which is {}", crate::ooxml::corrupt_reason(family)),
+        |family| {
+            format!(
+                "which is {}",
+                document_engine::vocabulary::vocabulary().marks.format(
+                    "reason_corrupt_or_unsupported",
+                    &[("extension", family.as_str())]
+                )
+            )
+        },
     )
 }
 
-/// What a refusal names a file as: the one mapping from
-/// [`crate::document::RealFamily`]'s variants to the three kinds every refusal sentence is
-/// written against.
+/// What a refusal names a file as: the one mapping from the engine's [`Kind`] to the three kinds
+/// every refusal sentence is written against.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RealFormat {
     Pdf,
-    Package(crate::ooxml::Family),
-    Legacy(crate::legacy::Family),
+    Package(Family),
+    /// An old binary `.doc`/`.xls`/`.ppt`, as a refusal names it.
+    Legacy(&'static str),
 }
 
 impl RealFormat {
-    /// The format `real` is, or `None` for a file that names none.
-    fn of(real: crate::document::RealFamily) -> Option<Self> {
-        use crate::document::RealFamily;
-        match real {
-            RealFamily::Pdf => Some(Self::Pdf),
-            RealFamily::Docx => Some(Self::Package(crate::ooxml::Family::Docx)),
-            RealFamily::Xlsx => Some(Self::Package(crate::ooxml::Family::Xlsx)),
-            RealFamily::Pptx => Some(Self::Package(crate::ooxml::Family::Pptx)),
-            RealFamily::LegacyDoc => Some(Self::Legacy(crate::legacy::Family::Doc)),
-            RealFamily::LegacyXls => Some(Self::Legacy(crate::legacy::Family::Xls)),
-            RealFamily::LegacyPpt => Some(Self::Legacy(crate::legacy::Family::Ppt)),
-            RealFamily::Encrypted | RealFamily::Other => None,
+    /// The format `kind` is, or `None` for a file that names none.
+    fn of(kind: Kind) -> Option<Self> {
+        match kind {
+            Kind::Pdf => Some(Self::Pdf),
+            Kind::Docx => Some(Self::Package(Family::Docx)),
+            Kind::Xlsx => Some(Self::Package(Family::Xlsx)),
+            Kind::Pptx => Some(Self::Package(Family::Pptx)),
+            Kind::LegacyDoc => Some(Self::Legacy("an old .doc file")),
+            Kind::LegacyXls => Some(Self::Legacy("an old .xls file")),
+            Kind::LegacyPpt => Some(Self::Legacy("an old .ppt file")),
+            Kind::Encrypted | Kind::PlainText | Kind::Unsupported | Kind::Unreadable => None,
         }
     }
 
@@ -2132,12 +2067,12 @@ impl RealFormat {
     fn phrase(self) -> &'static str {
         match self {
             Self::Pdf => "a PDF",
-            Self::Package(crate::ooxml::Family::Docx) => "a .docx package",
-            Self::Package(crate::ooxml::Family::Xlsx) => "an .xlsx package",
-            Self::Package(crate::ooxml::Family::Pptx) => "a .pptx package",
-            Self::Legacy(crate::legacy::Family::Doc) => "an old .doc file",
-            Self::Legacy(crate::legacy::Family::Xls) => "an old .xls file",
-            Self::Legacy(crate::legacy::Family::Ppt) => "an old .ppt file",
+            Self::Package(Family::Docx) => "a .docx package",
+            Self::Package(Family::Xlsx) => "an .xlsx package",
+            // A PDF is never a package, so its spelling here is a refusal's own, unreachable
+            // through the engine's verdicts — and a .pptx package is the one left.
+            Self::Package(Family::Pptx | Family::Pdf) => "a .pptx package",
+            Self::Legacy(phrase) => phrase,
         }
     }
 }
@@ -2199,7 +2134,7 @@ impl Wanted {
 fn wrong_family_advice(real: Option<RealFormat>, takes: &str, wanted: Wanted) -> String {
     match real {
         Some(RealFormat::Package(family)) => match wanted {
-            Wanted::Package => format!("use {}_edit to edit it", family.name()),
+            Wanted::Package => format!("use {}_edit to edit it", family.as_str()),
             // A package a fill can fill is filled, so the package it is refused is one whose
             // name disagrees with its bytes.
             Wanted::Sample => "rename it to match its content".to_owned(),
@@ -2222,23 +2157,16 @@ fn old_format_advice(wanted: Wanted) -> String {
 }
 
 /// The refusal an input of the wrong family is owed: `what` the action takes, `takes` the
-/// short form a hint carries, `real` what the bytes hold and `wanted` what the action would
+/// short form a hint carries, `kind` what the bytes hold and `wanted` what the action would
 /// have done. The verdict follows the bytes; the name is consulted only for bytes that are
 /// no document.
-fn wrong_family(
-    what: &str,
-    takes: &str,
-    path: &Path,
-    real: crate::document::RealFamily,
-    wanted: Wanted,
-) -> anyhow::Error {
-    use crate::document::RealFamily;
+fn wrong_family(what: &str, takes: &str, path: &Path, kind: Kind, wanted: Wanted) -> anyhow::Error {
     // The password verdict is owed whatever the action asked: every sentence below names a
     // format, and an encrypted file's own is not one the caller can act on.
-    if real == RealFamily::Encrypted {
+    if kind == Kind::Encrypted {
         return password_refusal(path, wanted);
     }
-    let format = RealFormat::of(real);
+    let format = RealFormat::of(kind);
     anyhow::anyhow!(
         "usage: {what}, got {}, {} — hint: {}",
         file_name_of(path),
@@ -2250,21 +2178,22 @@ fn wrong_family(
 /// Require an edit input to be the package family its action edits, from its bytes: another
 /// family, a PDF, no document and an old binary `.doc`/`.xls`/`.ppt` are each named for what
 /// they are, and an encrypted package gets the password verdict.
-async fn require_edit_family(path: &Path, family: crate::ooxml::Family) -> Result<()> {
-    let real = real_family_of(path).await?;
-    if RealFormat::of(real) == Some(RealFormat::Package(family)) {
+async fn require_edit_family(path: &Path, family: Family) -> Result<()> {
+    let kind = kind_of(path).await?;
+    if RealFormat::of(kind) == Some(RealFormat::Package(family)) {
         return Ok(());
     }
     let accepted = match family {
-        crate::ooxml::Family::Docx => "a .docx/.docm file",
-        crate::ooxml::Family::Xlsx => "a .xlsx/.xlsm file",
-        crate::ooxml::Family::Pptx => "a .pptx/.pptm file",
+        Family::Docx => "a .docx/.docm file",
+        Family::Xlsx => "a .xlsx/.xlsm file",
+        Family::Pptx => "a .pptx/.pptm file",
+        Family::Pdf => "a PDF",
     };
     Err(wrong_family(
-        &format!("{}_edit edits only {accepted}", family.name()),
+        &format!("{}_edit edits only {accepted}", family.as_str()),
         accepted,
         path,
-        real,
+        kind,
         Wanted::Package,
     ))
 }
@@ -2272,11 +2201,11 @@ async fn require_edit_family(path: &Path, family: crate::ooxml::Family) -> Resul
 /// The family a fill treats `sample` as: the family its NAME claims — that picks the filler,
 /// the copy's extension and the file the copy is compared against — which the bytes must be.
 /// A package one rename away is refused with the name it needs.
-async fn require_sample_family(sample: &Path) -> Result<crate::ooxml::Family> {
-    let real = real_family_of(sample).await?;
-    let format = RealFormat::of(real);
+async fn require_sample_family(sample: &Path) -> Result<Family> {
+    let kind = kind_of(sample).await?;
+    let format = RealFormat::of(kind);
     if let Some(RealFormat::Package(family)) = format
-        && crate::ooxml::family_of(sample) == Some(family)
+        && family_of(sample) == Some(family)
     {
         return Ok(family);
     }
@@ -2286,28 +2215,28 @@ async fn require_sample_family(sample: &Path) -> Result<crate::ooxml::Family> {
     } else {
         format!("a sample must be {accepted}")
     };
-    Err(wrong_family(&what, accepted, sample, real, Wanted::Sample))
+    Err(wrong_family(&what, accepted, sample, kind, Wanted::Sample))
 }
 
 /// Require a `pdf_*` input to really be a PDF, from its own bytes: a valid PDF under a
 /// non-PDF name keeps working, and anything else is refused naming what it holds.
 async fn require_pdf(path: &Path) -> Result<()> {
-    let real = real_family_of(path).await?;
-    if real == crate::document::RealFamily::Pdf {
+    let kind = kind_of(path).await?;
+    if kind == Kind::Pdf {
         return Ok(());
     }
     Err(wrong_family(
         "the input must be a PDF",
         "a PDF",
         path,
-        real,
+        kind,
         Wanted::Pdf,
     ))
 }
 
-/// Validate and normalize one family's `edits`, refusing every shape the kit would fail on
-/// before a runtime is spawned; returns the array the request carries.
-fn validate_edits(family: crate::ooxml::Family, args: &Value) -> Result<Value> {
+/// Validate and normalize one family's `edits`, refusing every shape the engine would fail on
+/// before the engine runs; returns the array the request carries.
+fn validate_edits(family: Family, args: &Value) -> Result<Value> {
     let names = edit_op_fields(family)
         .iter()
         .map(|(op, _)| *op)
@@ -2343,7 +2272,7 @@ fn validate_edits(family: crate::ooxml::Family, args: &Value) -> Result<Value> {
         if !names.contains(&op) {
             anyhow::bail!(
                 "usage: unknown {} edit \"{op}\" — hint: use {}",
-                family.name(),
+                family.as_str(),
                 names.join(", ")
             );
         }
@@ -2355,7 +2284,7 @@ fn validate_edits(family: crate::ooxml::Family, args: &Value) -> Result<Value> {
 /// Validate one edit: an xlsx `set_cell`'s formula is normalized to its text, every other
 /// family's edit passes through, and a `null` field is dropped from all three.
 fn validate_edit(
-    family: crate::ooxml::Family,
+    family: Family,
     edit: &Value,
     object: &serde_json::Map<String, Value>,
     op: &str,
@@ -2364,27 +2293,29 @@ fn validate_edit(
     require_taken_keys(
         object,
         at,
-        &format!("{} \"{op}\"", family.name()),
+        &format!("{} \"{op}\"", family.as_str()),
         op_fields(family, op),
         &["op"],
     )?;
     let validated = match family {
-        crate::ooxml::Family::Docx => {
+        Family::Docx => {
             validate_docx_edit(object, op, at)?;
             edit.clone()
         }
-        crate::ooxml::Family::Xlsx => validate_xlsx_edit(edit, object, op, at)?,
-        crate::ooxml::Family::Pptx => {
+        Family::Xlsx => validate_xlsx_edit(edit, object, op, at)?,
+        Family::Pptx => {
             validate_pptx_edit(object, op, at)?;
             edit.clone()
         }
+        // No action edits a PDF package, so no edit list reaches here for one.
+        Family::Pdf => edit.clone(),
     };
     Ok(without_nulls(validated))
 }
 
-/// `edit` with its null-valued keys dropped: the boundary reads a `null` as absent, but the
-/// kit tests only `!== undefined`, so a `format_text`'s `bold: null` would strip the run's own
-/// bold. The drop reaches into object-valued fields' own keys; an array is left as it is.
+/// `edit` with its null-valued keys dropped: the boundary reads a `null` as absent, and a
+/// `format_text`'s `bold: null` would otherwise strip the run's own bold rather than leave it
+/// alone. The drop reaches into object-valued fields' own keys; an array is left as it is.
 /// Validation runs before the drop, so a `null` where a value is required is still refused.
 fn without_nulls(edit: Value) -> Value {
     match edit {
@@ -2603,7 +2534,7 @@ fn require_stated_number(
     Ok(stated(object, key))
 }
 
-/// Require a `format_text` to name at least one property, each the shape the kit writes: a
+/// Require a `format_text` to name at least one property, each the shape the engine writes: a
 /// toggle, a point size inside the shared bound, or a colour.
 fn require_format(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let mut any = require_toggles(object, &["bold", "italic", "underline", "strike"], at)?;
@@ -2637,7 +2568,7 @@ fn require_paragraph_format(object: &serde_json::Map<String, Value>, at: &str) -
         &pair_words(&RULES.paragraph_alignments),
         at,
     )?;
-    // Nothing here can check that a named style exists; the kit resolves it and refuses an
+    // Nothing here can check that a named style exists; the engine resolves it and refuses an
     // unknown one.
     any |= require_name(object, "style", RULES.paragraph_style_max, at)?;
     for (key, span, what) in [
@@ -2832,7 +2763,7 @@ fn range_corners(range: &str, what: &str) -> Result<((u32, u32), (u32, u32))> {
 }
 
 /// Require a `format_cells` `range` to be a cell or a rectangle inside the sheet's grid, at
-/// most `format_cells_max` cells: the kit writes it out cell by cell.
+/// most `format_cells_max` cells: the engine writes it out cell by cell.
 fn require_format_cells_range(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let field = format!("{at}.range");
     let range = edit_string_non_empty(object, "range", at)?;
@@ -2851,7 +2782,7 @@ fn require_format_cells_range(object: &serde_json::Map<String, Value>, at: &str)
 }
 
 /// Require `range` to name one merge: two corners in either order inside the grid, covering
-/// at least two cells. Overlap is the kit's to refuse.
+/// at least two cells. Overlap is the engine's to refuse.
 fn require_merge_text(range: &str, what: &str) -> Result<()> {
     let ((first_row, first_column), (last_row, last_column)) = range_corners(range, what)?;
     let cells = (u64::from(last_row.abs_diff(first_row)) + 1)
@@ -2870,7 +2801,7 @@ fn require_merge_range(object: &serde_json::Map<String, Value>, at: &str) -> Res
     require_merge_text(range, &format!("{at}.range"))
 }
 
-/// Require an optional colour to be the shape the kit parses (see [`require_hex_color`]);
+/// Require an optional colour to be the shape the engine parses (see [`require_hex_color`]);
 /// reports whether it was stated.
 fn require_color(object: &serde_json::Map<String, Value>, at: &str) -> Result<bool> {
     match optional_string(object.get("color"), at, "color")? {
@@ -2967,7 +2898,7 @@ fn require_alignment<W: AsRef<str> + std::fmt::Display>(
     }
 }
 
-/// Refuse a key the shape `subject` does not take, naming the ones it does: the kit reads only
+/// Refuse a key the shape `subject` does not take, naming the ones it does: the engine reads only
 /// those, so an extra key would be dropped in silence. `fields` is the vocabulary and `always`
 /// the keys every shape takes; a null value is not stated.
 fn require_taken_keys(
@@ -3134,7 +3065,7 @@ fn validate_xlsx_edit(
             require_merge_range(object, at)?;
         }
         "unmerge_cells" => {
-            // The corners alone: a one-cell range is refused by the kit, which names the merges
+            // The corners alone: a one-cell range is refused by the engine, which names the merges
             // the sheet really has.
             let field = format!("{at}.range");
             range_corners(edit_string_non_empty(object, "range", at)?, &field)?;
@@ -3142,7 +3073,7 @@ fn validate_xlsx_edit(
         "add_sheet" | "rename_sheet" => {
             require_sheet_name_field(object, at)?;
         }
-        // Nothing beyond `sheet`: the last-sheet and last-visible refusals are the kit's, which
+        // Nothing beyond `sheet`: the last-sheet and last-visible refusals are the engine's, which
         // sees the list.
         "delete_sheet" => {}
         "move_sheet" => {
@@ -3178,10 +3109,46 @@ fn require_sheet_field(object: &serde_json::Map<String, Value>, at: &str) -> Res
 }
 
 /// Require an xlsx edit's `name` to be a sheet name of the shared shape; a duplicate is the
-/// kit's refusal.
+/// engine's refusal.
 fn require_sheet_name_field(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let name = edit_string_non_empty(object, "name", at)?;
     require_sheet_name_text(name, &format!("{at}.name"))
+}
+
+/// The spreadsheet column letters for a zero-based column index (`0` is `A`). The writing half names
+/// a cell with them, so one address is never spelled two ways.
+fn column_letters(mut index: u32) -> String {
+    let mut letters: Vec<char> = Vec::new();
+    loop {
+        let digit = u32::from(b'A') + index % 26;
+        letters.push(char::from_u32(digit).unwrap_or('A'));
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    letters.reverse();
+    letters.into_iter().collect()
+}
+
+/// The zero-based column index of a cell reference (`"B12"` -> `1`), or `None` when it does
+/// not start with a column letter — the inverse of [`column_letters`].
+fn column_index(reference: &str) -> Option<u32> {
+    let mut index = 0u32;
+    let mut seen = false;
+    for byte in reference.bytes() {
+        if !byte.is_ascii_alphabetic() {
+            break;
+        }
+        // An address past `u32` is clamped rather than worth a panic.
+        index = index
+            .saturating_mul(26)
+            .saturating_add(u32::from(byte.to_ascii_uppercase() - b'A') + 1);
+        seen = true;
+    }
+    // `then_some` would evaluate the subtraction even when no letter was seen,
+    // which is a panic on a reference that starts with anything else (`1`, `$A1`).
+    seen.then(|| index - 1)
 }
 
 /// The 1-based column number A1-style letters name (`"A"` -> 1, `"XFD"` -> 16384), or `None`;
@@ -3191,7 +3158,7 @@ fn column_number(letters: &str) -> Option<u32> {
     {
         return None;
     }
-    crate::reader_output::column_index(letters).map(|index| index + 1)
+    column_index(letters).map(|index| index + 1)
 }
 
 /// The row and column an A1 address names, or `None`; at most seven digits, so the row cannot
@@ -3227,7 +3194,7 @@ fn check_cell_address(cell: &str, what: &str) -> Result<(u32, u32)> {
     if column > RULES.sheet_column_max {
         anyhow::bail!(
             "usage: {what} \"{cell}\": the column must be between A and {}",
-            crate::reader_output::column_letters(RULES.sheet_column_max - 1)
+            column_letters(RULES.sheet_column_max - 1)
         );
     }
     Ok((row, column))
@@ -3280,7 +3247,7 @@ fn require_column(object: &serde_json::Map<String, Value>, at: &str) -> Result<(
         Some(number) if number <= RULES.sheet_column_max => Ok(()),
         _ => anyhow::bail!(
             "usage: {at}.column must be column letters between A and {}, got \"{column}\"",
-            crate::reader_output::column_letters(RULES.sheet_column_max - 1)
+            column_letters(RULES.sheet_column_max - 1)
         ),
     }
 }
@@ -3358,7 +3325,7 @@ fn require_pptx_lookup(text: &str, key: &str, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// Require an edit's `slide` to be a 1-based slide number; a deck's length is the kit's to know.
+/// Require an edit's `slide` to be a 1-based slide number; a deck's length is the engine's to know.
 fn require_slide(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     require_one_based_number(object, "slide", at)
 }
@@ -3438,7 +3405,7 @@ fn pptx_size_words() -> Vec<&'static str> {
         .collect()
 }
 
-/// Require a pptx `format_text` to name at least one property, each the shape the kit writes:
+/// Require a pptx `format_text` to name at least one property, each the shape the engine writes:
 /// a toggle, a point size inside the presentation's bound, a hex colour, or an alignment.
 fn require_pptx_format(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
     let mut any = require_toggles(object, &["bold", "italic", "underline", "strike"], at)?;
@@ -3665,22 +3632,7 @@ async fn resolve_edit_images(ws: &Workspace, edits: &mut Value, access: PathAcce
     Ok(())
 }
 
-/// Whether one of `edits` looks text up on the slide itself (see [`PPTX_SLIDE_TEXT_OPS`]):
-/// only such an edit needs the slides' diagram text read.
-fn edits_search_slide_text(edits: &Value) -> bool {
-    edits.as_array().is_some_and(|edits| {
-        edits.iter().any(|edit| {
-            let names_a_lookup = edit.get("find").is_some() || edit.get("after").is_some();
-            names_a_lookup
-                && edit
-                    .get("op")
-                    .and_then(Value::as_str)
-                    .is_some_and(|op| PPTX_SLIDE_TEXT_OPS.contains(&op))
-        })
-    })
-}
-
-/// Resolve and validate the `sheets` argument, every cell a shape the kit's writer knows.
+/// Resolve and validate the `sheets` argument, every cell a shape the engine's writer knows.
 fn resolve_sheets(args: &Value) -> Result<Value> {
     let sheets = match args.get("sheets") {
         Some(Value::Array(sheets)) if !sheets.is_empty() => sheets,
@@ -3727,7 +3679,7 @@ fn resolve_sheets(args: &Value) -> Result<Value> {
         let mut normalized_sheet = object.clone();
         normalized_sheet.insert("name".to_owned(), json!(name));
         normalized_sheet.insert("rows".to_owned(), rows);
-        // The clone carries the sheet's own `merges` in place; a null reads as absent, as the kit
+        // The clone carries the sheet's own `merges` in place; a null reads as absent, as the engine
         // tests only `!== undefined`.
         match object.get("merges") {
             None => {}
@@ -3749,7 +3701,7 @@ fn resolve_sheets(args: &Value) -> Result<Value> {
 }
 
 /// Require a `create` sheet's `merges`: each an A1 range inside the grid covering at least two
-/// cells. Overlap is the kit's to refuse.
+/// cells. Overlap is the engine's to refuse.
 fn require_sheet_merges(merges: &[Value], index: usize) -> Result<()> {
     for (position, merge) in merges.iter().enumerate() {
         let at = format!("sheets[{index}].merges[{position}]");
@@ -3789,7 +3741,7 @@ fn require_sheet_name(name: &str, index: usize, seen: &mut HashSet<String>) -> R
 }
 
 /// Require a sheet name to have the shared shape: the cap and no forbidden character.
-/// Uniqueness is `create`'s and the kit's.
+/// Uniqueness is `create`'s and the engine's.
 fn require_sheet_name_text(name: &str, at: &str) -> Result<()> {
     require_sheet_name_length(name, at)?;
     if let Some(forbidden) = RULES
@@ -3810,7 +3762,7 @@ fn require_sheet_name_text(name: &str, at: &str) -> Result<()> {
 
 /// A sheet cell holding a formula: an object with nothing but a `formula` whose text, trimmed
 /// with one leading `=` removed, is not empty and no longer starts with `=` — returned as
-/// `{"formula": …}` so the cell holds a formula. The kit repeats the rule.
+/// `{"formula": …}` so the cell holds a formula. The engine repeats the rule.
 fn normalized_formula(at: &str, object: &serde_json::Map<String, Value>) -> Result<Value> {
     let normalized = object
         .get("formula")
@@ -3932,7 +3884,7 @@ fn require_scalar_array(value: &Value, at: &str) -> Result<()> {
     }
 }
 
-/// What a bullet and a table cell can hold: the types the kit's writers stringify.
+/// What a bullet and a table cell can hold: the types the engine's writers stringify.
 const SCALAR_TYPE: &str = "text, a number or a boolean";
 
 /// The type name a scalar has in the shared rules' vocabulary, or `None` for a structure (and
@@ -4057,7 +4009,7 @@ fn optional_string<'a>(value: Option<&'a Value>, at: &str, key: &str) -> Result<
     }
 }
 
-/// The PDF description `metadata` names, in the kit's shape: a field it does not name is absent
+/// The PDF description `metadata` names, in the engine's shape: a field it does not name is absent
 /// rather than null, so the file's own entry stays — except the modification date an edit advances.
 fn opt_metadata(args: &Value) -> Result<Option<Value>> {
     let Some(value) = args.get("metadata") else {
@@ -4069,7 +4021,7 @@ fn opt_metadata(args: &Value) -> Result<Option<Value>> {
     let Some(object) = value.as_object() else {
         return Err(super::wrong_type("metadata", "an object", value));
     };
-    let fields = crate::docgen::pdf_metadata_fields();
+    let fields = pdf_metadata_fields();
     let keys = fields
         .iter()
         .map(|field| field.key.as_str())
@@ -4123,7 +4075,7 @@ fn pdf_date(text: &str) -> Result<String> {
     let refused = || {
         anyhow::anyhow!(
             "usage: \"{text}\" is not a date — hint: use {}",
-            crate::docgen::pdf_date_format()
+            crate::document::pdf_date_format()
         )
     };
     let date = text.get(..10).ok_or_else(refused)?;
@@ -4199,7 +4151,7 @@ fn require_values(args: &Value, kind: &str) -> Result<serde_json::Map<String, Va
     Ok(values)
 }
 
-/// Require every value of a name-keyed map to be a scalar the kit can write; a structure would
+/// Require every value of a name-keyed map to be a scalar the engine can write; a structure would
 /// reach the document as `[object Object]`.
 fn require_scalar_values(values: &serde_json::Map<String, Value>) -> Result<()> {
     for (name, value) in values {
@@ -4290,7 +4242,7 @@ fn pdf_pictures() -> PictureFormats {
 }
 
 /// Require a picture's path to carry an extension of `formats`; the bytes decide the kind, and
-/// the kit reads them there.
+/// the engine reads them there.
 fn ensure_picture(path: &Path, formats: &PictureFormats) -> Result<()> {
     if crate::util::has_extension(path, &formats.extensions) {
         Ok(())
@@ -4311,9 +4263,9 @@ enum Pages {
 }
 
 impl Pages {
-    /// The value the kit understands: `"all"`, or an array of 1-based numbers.
+    /// The value the engine understands: `"all"`, or an array of 1-based numbers.
     #[must_use]
-    fn kit_value(&self) -> Value {
+    fn engine_value(&self) -> Value {
         match self {
             Self::All => json!("all"),
             Self::Explicit(pages) => json!(pages),
@@ -4363,7 +4315,7 @@ fn opt_pages(args: &Value) -> Result<Pages> {
 
 /// Parse one `pdf_split` selection per output file, in order: the list is required and
 /// non-empty, so the element count is the attachment count. An `"all"` element stands alone,
-/// and the kit resolves it against the document's own page count.
+/// and the engine resolves it against the document's own page count.
 fn split_groups(args: &Value) -> Result<Vec<Value>> {
     let selections = page_selections(args)?;
     if selections.is_empty() {
@@ -4551,7 +4503,7 @@ fn require_page_area(args: &Value) -> Result<Value> {
         );
     }
     // A tolerance, so a computed area (1/3 wide and 2/3 across) is not refused for the last bit
-    // a double cannot hold — the kit applies the same slack.
+    // a double cannot hold — the engine applies the same slack.
     let slack = RULES.pdf_fraction_slack;
     if x + width > 1.0 + slack || y + height > 1.0 + slack {
         anyhow::bail!(
@@ -4577,39 +4529,176 @@ async fn refuse_symlinked_output(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Reserve one output file per base with a create-new write of an empty file: the create *is* the
-/// collision check (see [`crate::util::create_unique_file`]); a failure removes every reservation.
-async fn reserve(dir: &Path, bases: &[String], ext: &str) -> Result<Vec<PathBuf>> {
+/// The output directory, created and proved to be a real one, before any name is reserved.
+async fn prepare_output(dir: &Path) -> Result<()> {
     refuse_symlinked_output(dir).await?;
     tokio::fs::create_dir_all(dir)
         .await
-        .with_context(|| format!("failed to create the output directory at {}", dir.display()))?;
-    let mut reserved = Vec::with_capacity(bases.len());
-    for base in bases {
-        match reserve_one(dir, base, ext).await {
-            Ok(path) => reserved.push(path),
-            Err(e) => {
-                remove_files(&reserved).await;
-                return Err(e);
-            }
-        }
-    }
-    Ok(reserved)
+        .with_context(|| format!("failed to create the output directory at {}", dir.display()))
 }
 
-/// Reserve one unique `base.<ext>` inside `dir` with a create-new write, dropping the handle.
-async fn reserve_one(dir: &Path, base: &str, ext: &str) -> Result<PathBuf> {
+/// One operation's request: its own name, the values it states, and the destination the tool
+/// reserved. The values are the operation's own — a path travels inside them — and never carry an
+/// output: the destination is the only place the engine learns where to write.
+fn operation_request(operation: &str, values: &Value, output: &Path, base: &str) -> Request {
+    let mut values = values.as_object().cloned().unwrap_or_default();
+    // The one moment a produced workbook's formulas are evaluated with: the product's own, and the
+    // seed left to the engine's document-derived default, so one workbook always answers the same.
+    values.insert(
+        "formula".to_owned(),
+        serde_json::to_value(crate::document::formula_input())
+            .expect("the formula input serialises"),
+    );
+    Request {
+        operation: operation.to_string(),
+        values,
+        destination: Destination {
+            directory: output.to_path_buf(),
+            base_name: base.to_string(),
+        },
+    }
+}
+
+/// Reserve one unique `base.<ext>` inside `dir` and answer the unique base with the path the engine
+/// will write it at. The create-new write IS the collision check (see
+/// [`crate::util::create_unique_file`]), and the file is removed again at once: the engine refuses to
+/// write a name that already exists, so the reservation proves the name free and the engine's own
+/// create-new write is what creates the file.
+async fn reserve(dir: &Path, base: &str, ext: &str) -> Result<(String, PathBuf)> {
+    prepare_output(dir).await?;
     let name = format!("{base}.{ext}");
-    let (_file, path) = crate::util::create_unique_file(dir, &name)
+    let (file, path) = crate::util::create_unique_file(dir, &name)
         .await
         .with_context(|| format!("failed to reserve an output file in {}", dir.display()))?;
-    Ok(path)
+    // The handle is dropped before the file is removed: Windows refuses to remove an open one.
+    drop(file);
+    tokio::fs::remove_file(&path)
+        .await
+        .with_context(|| format!("failed to release the reservation at {}", path.display()))?;
+    Ok((
+        crate::util::name_stem(&file_name_of(&path)).to_string(),
+        path,
+    ))
 }
 
-/// Remove reserved files, best effort, so a call that produced nothing leaves nothing.
+/// Reserve the whole set of names a split's parts will carry. The engine derives `{base}_part{n}`
+/// itself, so every part name is proved free under one base before the call, and a base whose part
+/// is taken moves to the next suffix rather than leaving the engine to refuse the call.
+async fn reserve_parts(
+    dir: &Path,
+    base: &str,
+    count: usize,
+    ext: &str,
+) -> Result<(String, Vec<PathBuf>)> {
+    prepare_output(dir).await?;
+    for suffix in 1..=crate::util::MAX_NAME_SUFFIXES {
+        let candidate = if suffix == 1 {
+            base.to_string()
+        } else {
+            format!("{base}_{suffix}")
+        };
+        let paths: Vec<PathBuf> = (1..=count)
+            .map(|part| dir.join(format!("{candidate}_part{part}.{ext}")))
+            .collect();
+        let mut free = true;
+        // Only the names this probe created are released again: a part that was already there
+        // belongs to an earlier call and is never touched.
+        let mut created: Vec<PathBuf> = Vec::new();
+        for path in &paths {
+            match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .await
+            {
+                Ok(file) => {
+                    drop(file);
+                    created.push(path.clone());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    free = false;
+                    break;
+                }
+                Err(error) => {
+                    remove_files(&created).await;
+                    return Err(error).with_context(|| {
+                        format!("failed to reserve an output file in {}", dir.display())
+                    });
+                }
+            }
+        }
+        remove_files(&created).await;
+        if free {
+            return Ok((candidate, paths));
+        }
+    }
+    anyhow::bail!(
+        "usage: every name from {base} to {base}_{} is taken in {} — hint: name the file, or \
+         clean the folder",
+        crate::util::MAX_NAME_SUFFIXES,
+        dir.display()
+    )
+}
+
+/// Remove the files a call wrote, best effort, so a call that produced nothing leaves nothing.
 async fn remove_files(paths: &[PathBuf]) {
     for path in paths {
         let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+/// The size of every output the engine reported writing. An output the tool reserved and the engine
+/// did not name is an engine that wrote somewhere else, and one it named but left empty is an
+/// engine that reported success over nothing — either way the call has nothing it can deliver.
+async fn reported_sizes(outcome: &Outcome, outputs: &[PathBuf]) -> Result<Vec<u64>> {
+    let mut sizes = Vec::with_capacity(outputs.len());
+    for path in outputs {
+        let reported = outcome
+            .outputs
+            .iter()
+            .any(|written| written.as_path() == path.as_path());
+        match tokio::fs::metadata(path).await {
+            Ok(meta) if reported && meta.len() > 0 => sizes.push(meta.len()),
+            _ => {
+                tracing::warn!(path = %path.display(), reported, "document: the engine did not write its output");
+                anyhow::bail!("the engine did not write {}", path.display());
+            }
+        }
+    }
+    Ok(sizes)
+}
+
+/// The names calls in this process are writing right now: taken before the engine runs and released
+/// after, so two calls never write to one name and a failed call removes only its own files.
+static WRITING: LazyLock<std::sync::Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+/// One call's hold on the names it writes, released when it ends however it ends.
+struct Claim(Vec<PathBuf>);
+
+impl Claim {
+    /// Hold every output, or refuse when another call holds one: two calls that reserved the same
+    /// free name would otherwise write it one after the other, and the loser's cleanup would remove
+    /// the winner's file.
+    fn take(outputs: &[PathBuf]) -> Result<Self> {
+        let mut writing = WRITING.lock().unwrap_poison();
+        if let Some(held) = outputs.iter().find(|path| writing.contains(*path)) {
+            anyhow::bail!(
+                "usage: {} is being written by another call — hint: name the file, or try again",
+                held.display()
+            );
+        }
+        writing.extend(outputs.iter().cloned());
+        Ok(Self(outputs.to_vec()))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut writing = WRITING.lock().unwrap_poison();
+        for path in &self.0 {
+            writing.remove(path);
+        }
     }
 }
 
@@ -4668,17 +4757,19 @@ fn clean_component(raw: &str) -> String {
 /// `name` without a trailing extension the tool appends itself.
 #[must_use]
 fn strip_output_extension(name: &str) -> &str {
-    let Some((stem, ext)) = name.rsplit_once('.') else {
+    let Some((stem, _)) = name.rsplit_once('.') else {
         return name;
     };
     if stem.is_empty() {
         return name;
     }
-    // The tool appends the OOXML families' own extension and PDF; any other trailing
-    // extension is the model's name and is kept.
-    let appended =
-        crate::ooxml::family_of(Path::new(name)).is_some() || ext.eq_ignore_ascii_case("pdf");
-    if appended { stem } else { name }
+    // The tool appends the family's own extension — the OOXML families' and PDF's alike — so one
+    // already carried is dropped; any other trailing extension is the model's name and is kept.
+    if family_of(Path::new(name)).is_some() {
+        stem
+    } else {
+        name
+    }
 }
 
 /// Sanitize a `file_name` to one safe path component, falling back to the cleaned default when
@@ -4716,16 +4807,28 @@ fn file_name_of(path: &Path) -> String {
     crate::util::file_name_or_path(&path.to_string_lossy()).to_string()
 }
 
-/// The extension a copy of `input` is written with: the input's own when its name is the family
-/// its bytes are (a `.docm` copy stays one, macros and all), the family's name otherwise.
+/// The family a file NAME claims, from its extension alone — what a copy of it is written as, and
+/// the one verdict left to the name where the bytes decide nothing.
 #[must_use]
-fn copy_extension(input: &Path, family: crate::ooxml::Family) -> String {
-    if crate::ooxml::family_of(input) == Some(family)
-        && let Some(ext) = input.extension()
-    {
-        return ext.to_string_lossy().to_ascii_lowercase();
+fn family_of(path: &Path) -> Option<Family> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Family::ALL
+        .into_iter()
+        .find(|family| family.extensions().contains(&extension.as_str()))
+}
+
+/// The extension a copy of `input` is written with: the input's own when its name is the family
+/// its bytes are (a `.docm` copy stays one, macros and all), the family's name otherwise. It is the
+/// engine's own rule, restated here because the tool reserves the name before the engine writes it.
+#[must_use]
+fn copy_extension(input: &Path, family: Family) -> String {
+    match family_of(input) {
+        Some(named) if named == family => input.extension().map_or_else(
+            || family.as_str().to_string(),
+            |ext| ext.to_string_lossy().to_ascii_lowercase(),
+        ),
+        _ => family.as_str().to_string(),
     }
-    family.name().to_string()
 }
 
 #[must_use]
@@ -4749,9 +4852,6 @@ mod tests {
     }
 
     fn workspace() -> (tempfile::TempDir, crate::Workspace) {
-        // The kit is materialized under the storage root, so a test reaching it needs one
-        // resolved; the shared test root is set once per process, and this is a no-op if set.
-        let _ = crate::config::CONFIG.try_set_storage_root(crate::util::test::test_root().clone());
         let dir = tempfile::TempDir::new().expect("tempdir");
         // The workspace path must be canonical, as a stored one is: a raw `/tmp` spelling
         // diverges from macOS's `/private/tmp` and every read would be refused.
@@ -4775,7 +4875,7 @@ mod tests {
     /// A genuinely encrypted package: a CFB container declaring both streams genuine encryption
     /// writes.
     fn encrypted_package() -> Vec<u8> {
-        crate::legacy::test_fixtures::cfb(&[
+        crate::document::test_fixtures::cfb(&[
             ("EncryptionInfo", b"info".as_slice()),
             ("EncryptedPackage", b"data".as_slice()),
         ])
@@ -4783,28 +4883,10 @@ mod tests {
 
     /// A legacy `.doc`: a CFB container declaring the old Word stream.
     fn legacy_doc() -> Vec<u8> {
-        crate::legacy::test_fixtures::cfb(&[("WordDocument", b"legacy word".as_slice())])
+        crate::document::test_fixtures::cfb(&[("WordDocument", b"legacy word".as_slice())])
     }
 
-    /// A password-protected legacy `.doc`: [`legacy_doc`]'s container with the reader's own
-    /// encrypted fixture, whose FIB sets `fEncrypted` — a flag only the reader can see.
-    fn encrypted_legacy_doc() -> Vec<u8> {
-        crate::legacy::test_fixtures::doc_fixture("secret", &[], true)
-    }
-
-    /// A password-protected legacy `.xls`: the reader's own encrypted fixture, whose workbook
-    /// stream carries the `FILEPASS` record only the reader can see.
-    fn encrypted_legacy_xls() -> Vec<u8> {
-        crate::legacy::test_fixtures::xls_fixture("secret", true)
-    }
-
-    /// A password-protected legacy `.ppt`: the reader's own encrypted fixture, whose document
-    /// stream carries the flag only the reader can see.
-    fn encrypted_legacy_ppt() -> Vec<u8> {
-        crate::legacy::test_fixtures::ppt_fixture("secret", None, true)
-    }
-
-    /// A one-page PDF with a single fillable field named `name`; the kit authors no form, so the
+    /// A one-page PDF with a single fillable field named `name`; no writer authors a form, so the
     /// fixture is written here.
     fn fillable_pdf() -> Vec<u8> {
         crate::document::test_fixtures::assemble_pdf(&[
@@ -4977,7 +5059,7 @@ mod tests {
         let (dir, ws) = workspace();
         let outside = tempfile::TempDir::new().unwrap();
         let sample = outside.path().join("sample.docx");
-        std::fs::write(&sample, b"a sample the kit would take").unwrap();
+        std::fs::write(&sample, b"a sample the engine would take").unwrap();
         let path = sample.to_string_lossy().to_string();
 
         let err = resolve_input(&ws, &path, PathAccess::Workspace)
@@ -4994,20 +5076,15 @@ mod tests {
         drop((dir, outside));
     }
 
-    /// An encrypted legacy `.doc`, `.xls` or `.ppt` is the password verdict, not the old formats'
-    /// sentence: only the family's own reader can see the password, so the classifier asks it.
-    /// The verdict must win over every action's own family check — the write path refuses the
-    /// input on it, which is what keeps an encrypted workbook from being written as if it were
-    /// an ordinary one.
+    /// An encrypted package is the password verdict, not the old formats' sentence or a wrong-family
+    /// one: the engine's own classifier reads the container's two encryption streams. The verdict
+    /// must win over every action's own family check — the write path refuses the input on it, which
+    /// is what keeps an encrypted workbook from being written as if it were an ordinary one.
     #[tokio::test]
-    async fn a_legacy_encrypted_document_is_the_password_verdict() {
+    async fn an_encrypted_package_is_the_password_verdict() {
         let (_dir, ws) = workspace();
-        for (name, bytes) in [
-            ("secret.doc", encrypted_legacy_doc()),
-            ("secret.xls", encrypted_legacy_xls()),
-            ("secret.ppt", encrypted_legacy_ppt()),
-        ] {
-            let secret = write_fixture(&ws, name, &bytes);
+        for name in ["secret.docx", "secret.xlsx", "secret.pptx"] {
+            let secret = write_fixture(&ws, name, &encrypted_package());
 
             let err = confined_document()
                 .execute(
@@ -5018,7 +5095,7 @@ mod tests {
                     }),
                 )
                 .await
-                .expect_err("an encrypted old document cannot be edited");
+                .expect_err("an encrypted package cannot be edited");
             let message = err.to_string();
             assert!(
                 message.contains("password-protected"),
@@ -5038,7 +5115,7 @@ mod tests {
                     }),
                 )
                 .await
-                .expect_err("an encrypted old document cannot be filled");
+                .expect_err("an encrypted package cannot be filled");
             let message = err.to_string();
             assert!(
                 message.contains("password-protected"),
@@ -5051,6 +5128,33 @@ mod tests {
         }
     }
 
+    /// An old binary document is the old formats' sentence, not the password verdict: its container
+    /// names the family, and the engine reads it rather than treating it as encrypted.
+    #[tokio::test]
+    async fn an_old_binary_document_is_read_but_never_edited() {
+        let (_dir, ws) = workspace();
+        let legacy = write_fixture(&ws, "report.doc", &legacy_doc());
+        let err = confined_document()
+            .execute(
+                &ws,
+                json!({
+                    "action": "docx_edit", "path": legacy.to_string_lossy(),
+                    "edits": [{ "op": "replace_text", "find": "x", "replace": "y" }],
+                }),
+            )
+            .await
+            .expect_err("an old binary document cannot be edited");
+        let message = err.to_string();
+        assert!(
+            message.contains("which is really an old .doc file"),
+            "the refusal must name what the file holds: {message}"
+        );
+        assert!(
+            message.contains("is read but never edited"),
+            "the refusal must keep the old formats' sentence: {message}"
+        );
+    }
+
     /// A PDF action given an encrypted input is owed the password verdict in its own voice, with
     /// a PDF as the unprotected copy to save.
     #[tokio::test]
@@ -5058,7 +5162,7 @@ mod tests {
         let (_dir, ws) = workspace();
         for (name, bytes) in [
             ("package.docx", encrypted_package()),
-            ("secret.doc", encrypted_legacy_doc()),
+            ("secret.xlsx", encrypted_package()),
         ] {
             let path = write_fixture(&ws, name, &bytes);
             let err = confined_document()
@@ -5097,8 +5201,272 @@ mod tests {
         }
     }
 
+    /// The one file an answer names, whichever marker it carries.
+    fn produced_path(text: &str) -> PathBuf {
+        for marker in [FILE_MARKER, "[IMAGE:"] {
+            if let Some(path) = text
+                .split(marker)
+                .nth(1)
+                .and_then(|rest| rest.split(']').next())
+            {
+                return PathBuf::from(path);
+            }
+        }
+        panic!("the answer names the file it produced: {text}");
+    }
+
+    /// A call the tool carries out for real, answering the file it produced.
+    async fn produce(ws: &Workspace, call: Value) -> PathBuf {
+        let text = confined_document()
+            .execute(ws, call)
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        produced_path(&text)
+    }
+
+    /// The `create` call one family's edit action works on: a package this tool has just written,
+    /// so the family is the one the bytes hold rather than a fixture's.
+    fn source_call(format: &str, action: &str) -> Value {
+        match format {
+            "xlsx" => json!({
+                "action": "create", "format": "xlsx", "file_name": format!("{action}-source"),
+                "sheets": [{"name": "Data", "rows": [["Item", "Qty"], ["Bolts", 12]]}],
+            }),
+            _ => json!({
+                "action": "create", "format": format, "file_name": format!("{action}-source"),
+                "content": [{"type": "heading", "text": "Report", "level": 1},
+                            {"type": "paragraph", "text": "Body text."}],
+            }),
+        }
+    }
+
+    /// Every action carries its operation out for real, with no managed runtime anywhere in the
+    /// path: each of the fourteen actions produces the file it names, and every produced file is a
+    /// non-empty one inside the caller's `generated/`.
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)] // one produced file per action, in the schema's order
+    async fn every_action_produces_the_file_it_names() {
+        let (_dir, ws) = workspace();
+        let picture = write_fixture(&ws, "picture.png", &noisy_png(4, 4));
+        let two_pages = write_fixture(
+            &ws,
+            "two.pdf",
+            &crate::document::test_fixtures::multi_page_pdf(&[
+                (
+                    crate::document::test_fixtures::SMALL_PAGE,
+                    b"1 0 0 rg 0 0 122 158 re f",
+                ),
+                (
+                    crate::document::test_fixtures::SMALL_PAGE,
+                    b"0 1 0 rg 0 0 122 158 re f",
+                ),
+            ]),
+        );
+        let form = write_fixture(&ws, "form.pdf", &fillable_pdf());
+        let second = write_fixture(&ws, "second.pdf", &fillable_pdf());
+        // A single-brace placeholder is the form the engine's template filler substitutes.
+        let template = produce(
+            &ws,
+            json!({
+                "action": "create", "format": "docx", "file_name": "template",
+                "content": [{"type": "paragraph", "text": "Hello {name}."}],
+            }),
+        )
+        .await;
+
+        let mut cases: Vec<(&str, Value)> = vec![
+            (
+                "create",
+                json!({
+                    "format": "docx", "file_name": "report",
+                    "content": [{"type": "heading", "text": "Report", "level": 1},
+                                {"type": "paragraph", "text": "Body text."}],
+                }),
+            ),
+            (
+                "fill_template",
+                json!({ "path": template.to_string_lossy(), "file_name": "filled",
+                        "values": {"name": "Ada"} }),
+            ),
+            (
+                "pdf_merge",
+                json!({ "paths": [form.to_string_lossy(), second.to_string_lossy()],
+                        "file_name": "merged" }),
+            ),
+            (
+                "pdf_split",
+                json!({ "path": two_pages.to_string_lossy(), "pages": ["1", "2"],
+                        "file_name": "part" }),
+            ),
+            (
+                "pdf_rotate",
+                json!({ "path": two_pages.to_string_lossy(), "degrees": 90,
+                        "file_name": "rotated" }),
+            ),
+            (
+                "pdf_crop",
+                json!({ "path": two_pages.to_string_lossy(),
+                        "area": { "x": 0.1, "y": 0.1, "width": 0.8, "height": 0.8 },
+                        "file_name": "cropped" }),
+            ),
+            (
+                "pdf_resize",
+                json!({ "path": two_pages.to_string_lossy(), "width": 300, "height": 400,
+                        "file_name": "resized" }),
+            ),
+            (
+                "pdf_text",
+                json!({ "path": two_pages.to_string_lossy(), "text": "Approved",
+                        "x": 10, "y": 20, "size": 12, "file_name": "stamped" }),
+            ),
+            (
+                "pdf_image",
+                json!({ "path": two_pages.to_string_lossy(), "image": picture.to_string_lossy(),
+                        "width": 40, "height": 40, "x": 10, "y": 10,
+                        "file_name": "illustrated" }),
+            ),
+            (
+                "pdf_form_fill",
+                json!({ "path": form.to_string_lossy(), "values": {"name": "Ada"},
+                        "file_name": "form-filled" }),
+            ),
+            (
+                "render",
+                json!({ "path": two_pages.to_string_lossy(), "page": 2 }),
+            ),
+        ];
+        for (action, format, edits) in [
+            (
+                "docx_edit",
+                "docx",
+                json!([{ "op": "replace_text", "find": "Body text.", "replace": "Edited text." }]),
+            ),
+            (
+                "xlsx_edit",
+                "xlsx",
+                json!([{ "op": "set_cell", "sheet": "Data", "cell": "A2", "value": "Edited" }]),
+            ),
+            (
+                "pptx_edit",
+                "pptx",
+                json!([{ "op": "replace_text", "slide": 1, "find": "Report", "replace": "Plan" }]),
+            ),
+        ] {
+            let source = produce(&ws, source_call(format, action)).await;
+            cases.push((
+                action,
+                json!({ "path": source.to_string_lossy(), "edits": edits,
+                        "file_name": format!("{action}-out") }),
+            ));
+        }
+
+        for (action, args) in cases {
+            let mut call = args;
+            call["action"] = json!(action);
+            let text = confined_document()
+                .execute(&ws, call)
+                .await
+                .unwrap_or_else(|error| panic!("{action}: {error:#}"));
+            let mut produced: Vec<PathBuf> = [FILE_MARKER, "[IMAGE:"]
+                .into_iter()
+                .flat_map(|marker| text.split(marker).skip(1))
+                .filter_map(|rest| rest.split(']').next())
+                .map(PathBuf::from)
+                .collect();
+            produced.sort();
+            produced.dedup();
+            assert!(!produced.is_empty(), "{action}: the answer names no file");
+            for path in produced {
+                assert!(
+                    path.starts_with(ws.as_path().join(GENERATED_DIR)),
+                    "{action}: {} is outside the caller's generated directory",
+                    path.display()
+                );
+                let meta = std::fs::metadata(&path)
+                    .unwrap_or_else(|error| panic!("{action}: {} — {error}", path.display()));
+                assert!(meta.len() > 0, "{action}: {} is empty", path.display());
+            }
+        }
+        assert_eq!(ACTIONS.len(), 14, "every action was covered");
+    }
+
+    /// `render` draws one page of a Word document, a workbook or a deck as well as of a PDF, and a
+    /// deck's page is named by its slide's own number: with no page named the count is stated, and a
+    /// page past the end is refused.
+    #[tokio::test]
+    async fn render_draws_an_office_page() {
+        let (_dir, ws) = workspace();
+        let document = produce(
+            &ws,
+            json!({
+                "action": "create", "format": "docx", "file_name": "drawn",
+                "content": [{"type": "heading", "text": "Report", "level": 1},
+                            {"type": "paragraph", "text": "Body text."}],
+            }),
+        )
+        .await;
+        let deck = produce(
+            &ws,
+            json!({
+                "action": "create", "format": "pptx", "file_name": "drawn-deck",
+                "content": [{"type": "heading", "text": "One", "level": 1},
+                            {"type": "paragraph", "text": "First slide."},
+                            {"type": "heading", "text": "Two", "level": 1},
+                            {"type": "paragraph", "text": "Second slide."}],
+            }),
+        )
+        .await;
+        let workbook = produce(
+            &ws,
+            json!({
+                "action": "create", "format": "xlsx", "file_name": "drawn-sheet",
+                "sheets": [{"name": "Data", "rows": [["Item", "Qty"], ["Bolts", 12]]}],
+            }),
+        )
+        .await;
+
+        for (path, page) in [(&document, 1), (&deck, 1), (&deck, 2), (&workbook, 1)] {
+            let text = confined_document()
+                .execute(
+                    &ws,
+                    json!({ "action": "render", "path": path.to_string_lossy(), "page": page }),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{} page {page}: {error:#}", path.display()));
+            let drawn = produced_path(&text);
+            let bytes = std::fs::read(&drawn).expect("the picture is readable");
+            assert!(
+                bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+                "{} page {page}: a page becomes an ordinary PNG",
+                path.display()
+            );
+        }
+
+        // A page no document has is refused with the count, and a document of several pages must
+        // be asked for one.
+        let error = confined_document()
+            .execute(
+                &ws,
+                json!({ "action": "render", "path": deck.to_string_lossy(), "page": 9 }),
+            )
+            .await
+            .expect_err("a deck has no ninth slide");
+        assert!(error.to_string().contains("no page 9"), "got: {error}");
+        let error = confined_document()
+            .execute(
+                &ws,
+                json!({ "action": "render", "path": deck.to_string_lossy() }),
+            )
+            .await
+            .expect_err("a deck of several slides must be asked for one");
+        assert!(
+            error.to_string().contains("page(s) — name the page"),
+            "got: {error}"
+        );
+    }
+
     /// The whole schema is checked at the boundary: every shape the writers cannot render is
-    /// refused with its position, so nothing reaches the kit as `[object Object]` or a `NaN`.
+    /// refused with its position, so nothing reaches the engine as `[object Object]` or a `NaN`.
     #[tokio::test]
     #[expect(clippy::too_many_lines)] // reason: one boundary case per argument shape
     async fn the_content_and_sheet_shapes_are_checked_at_the_boundary() {
@@ -5273,7 +5641,7 @@ mod tests {
         let merged = ws.as_path().join("merged.pdf");
         std::fs::write(&merged, fillable_pdf()).expect("write pdf");
         let path = document.to_string_lossy();
-        // An input the kit loads whole is bounded: an oversized one must be refused on its own
+        // An input the engine loads whole is bounded: an oversized one must be refused on its own
         // merits rather than as a killed run. Sparse, so the test costs no disk.
         let huge = ws.as_path().join("huge.pdf");
         std::fs::File::create(&huge)
@@ -5484,7 +5852,7 @@ mod tests {
         let generated = ws.as_path().join("generated");
         std::os::unix::fs::symlink(&elsewhere, &generated).expect("symlink generated");
 
-        let err = reserve(&generated, &["report".to_string()], "docx")
+        let err = reserve(&generated, "report", "docx")
             .await
             .expect_err("a symlinked generated directory must be refused");
         assert!(err.to_string().starts_with("forbidden:"), "got: {err}");
@@ -5550,7 +5918,7 @@ mod tests {
             // A container that is no document is not called one.
             (
                 "notes.msg",
-                crate::legacy::test_fixtures::cfb(&[("__properties_version1.0", b"outlook")]),
+                crate::document::test_fixtures::cfb(&[("__properties_version1.0", b"outlook")]),
                 "docx_edit",
                 "which is not a Word, Excel, PowerPoint or PDF document",
             ),
@@ -5618,7 +5986,7 @@ mod tests {
             "got: {err}"
         );
 
-        // The renamed PDF meets the managed runtime, never a refusal about its format.
+        // The renamed PDF is taken as a PDF: no refusal names its format.
         if let Err(e) = confined_document()
             .execute(
                 &ws,
@@ -5632,7 +6000,7 @@ mod tests {
 
     /// `pages` is one argument with one grammar for every PDF action that takes it: an array of
     /// selections, whose elements are the files a split cuts and whose union the acting actions
-    /// use. A page named twice anywhere is refused before the kit is spawned.
+    /// use. A page named twice anywhere is refused before the engine runs.
     #[tokio::test]
     async fn the_pages_argument_is_an_array_of_selections() {
         let (_dir, ws) = workspace();
@@ -5641,7 +6009,7 @@ mod tests {
             vec![json!([1, 2, 3]), json!([5])],
             "one output file per element, in order"
         );
-        // `"all"` is the same element an acting action takes, and the kit resolves it against
+        // `"all"` is the same element an acting action takes, and the engine resolves it against
         // the document's own page count.
         assert_eq!(
             split_groups(&json!({ "pages": ["all"] })).expect("one file, every page"),
@@ -5651,7 +6019,7 @@ mod tests {
         assert_eq!(
             opt_pages(&json!({ "pages": ["1-3", "5"] }))
                 .expect("a selection list")
-                .kit_value(),
+                .engine_value(),
             json!([1, 2, 3, 5]),
             "the union of the elements is what the action acts on"
         );
@@ -5662,7 +6030,7 @@ mod tests {
             json!({ "pages": ["all"] }),
         ] {
             assert_eq!(
-                opt_pages(&pages).expect("every page").kit_value(),
+                opt_pages(&pages).expect("every page").engine_value(),
                 json!("all"),
                 "{pages} names no page to narrow the call to"
             );
@@ -5671,7 +6039,7 @@ mod tests {
         // the call.
         for pages in [json!({ "pages": [""] }), json!({ "pages": ["1-3", ""] })] {
             let err = opt_pages(&pages)
-                .map(|pages| pages.kit_value())
+                .map(|pages| pages.engine_value())
                 .expect_err("a blank page element must be refused");
             assert!(
                 err.to_string().contains("empty page range"),
@@ -5697,7 +6065,7 @@ mod tests {
                 "split {pages}: got {err}"
             );
             let err = opt_pages(&pages)
-                .map(|pages| pages.kit_value())
+                .map(|pages| pages.engine_value())
                 .expect_err("an \"all\" element stands alone");
             assert!(
                 err.to_string()
@@ -5781,7 +6149,7 @@ mod tests {
         assert!(err.to_string().contains("multiple of 90"), "got: {err}");
     }
 
-    /// Every edit shape the kit would fail on is refused at the boundary, naming the offending
+    /// Every edit shape the engine would fail on is refused at the boundary, naming the offending
     /// edit and field, before an output is reserved.
     #[tokio::test]
     #[expect(clippy::too_many_lines)] // reason: one refused edit shape per op and field
@@ -5854,7 +6222,7 @@ mod tests {
                 "at least one of bold",
             ),
             // A `format_text` size outside the shared bound, or one JSON cannot carry as a finite
-            // number: the kit writes half-points, so either would be a `<w:sz>` a reader cannot
+            // number: the engine writes half-points, so either would be a `<w:sz>` a reader cannot
             // hold. A non-finite float is JSON null, which is an absent property.
             (
                 json!({ "action": "docx_edit", "path": "doc.docx",
@@ -5866,7 +6234,7 @@ mod tests {
                         "edits": [{ "op": "format_text", "find": "x", "size": f64::INFINITY }] }),
                 "at least one of bold",
             ),
-            // A `format_text` naming an attribute the op does not take beside one it does: the kit
+            // A `format_text` naming an attribute the op does not take beside one it does: the engine
             // reads only the fields it knows, so the extra one would be dropped in silence.
             (
                 json!({ "action": "docx_edit", "path": "doc.docx",
@@ -6055,7 +6423,7 @@ mod tests {
                         "edits": [{ "op": "format_cells", "sheet": "Values", "range": "A1" }] }),
                 "names no formatting",
             ),
-            // A property of the wrong type, or one the target does not take: the kit reads only
+            // A property of the wrong type, or one the target does not take: the engine reads only
             // the keys it knows.
             (
                 json!({ "action": "xlsx_edit", "path": "book.xlsx",
@@ -6160,10 +6528,9 @@ mod tests {
     }
 
     /// A `null` for an optional edit field is absent, and the request spells it that way: the
-    /// kit reads a null as a value, which would strip a run's own bold or be read as text.
+    /// engine reads a null as a value, which would strip a run's own bold or be read as text.
     #[test]
     fn edit_nulls_are_dropped_before_the_request_is_forwarded() {
-        use crate::ooxml::Family;
         let docx = validate_edits(
             Family::Docx,
             &json!({ "edits": [
@@ -6225,8 +6592,6 @@ mod tests {
     /// `fill` of `false`, and a `set_cell` `value` that is a number or the formula object.
     #[test]
     fn the_schema_declares_the_shapes_the_boundary_accepts() {
-        use crate::ooxml::Family;
-
         let docx = validate_edits(
             Family::Docx,
             &json!({ "edits": [{ "op": "format_paragraph", "find": "x", "list": false }] }),
@@ -6291,7 +6656,6 @@ mod tests {
     /// family the bytes are, and with the family's own when the name says nothing.
     #[test]
     fn copy_extension_follows_the_content_when_the_name_does_not() {
-        use crate::ooxml::Family;
         assert_eq!(
             copy_extension(Path::new("report.docm"), Family::Docx),
             "docm"
@@ -6309,7 +6673,7 @@ mod tests {
         assert_eq!(copy_extension(Path::new("deck.ppt"), Family::Pptx), "pptx");
     }
 
-    /// A pptx edit naming a key its op does not take is refused at the boundary: the kit reads
+    /// A pptx edit naming a key its op does not take is refused at the boundary: the engine reads
     /// only the fields the op knows, so a mistyped parameter would be dropped in silence.
     #[test]
     fn pptx_edit_refuses_a_key_its_op_does_not_take() {
@@ -6324,7 +6688,7 @@ mod tests {
             ),
         ];
         for (edits, expected) in cases {
-            let err = validate_edits(crate::ooxml::Family::Pptx, &json!({ "edits": edits }))
+            let err = validate_edits(Family::Pptx, &json!({ "edits": edits }))
                 .expect_err("a key the op does not take must be refused");
             let message = err.to_string();
             assert!(
@@ -6346,7 +6710,7 @@ mod tests {
     }
 
     /// The page cap is on the total a request names, not on one selection's own size: two
-    /// selections that add up past the limit must be refused before the kit sees them.
+    /// selections that add up past the limit must be refused before the engine sees them.
     #[test]
     fn split_groups_refuses_a_request_over_the_page_cap() {
         let err = split_groups(&json!({ "pages": ["1-6000", "6001-12000"] }))
@@ -6357,7 +6721,7 @@ mod tests {
         );
     }
 
-    /// The rules both this tool and the kit enforce are one committed file: a malformed one must
+    /// The rules both this tool and the engine enforce are one committed file: a malformed one must
     /// fail loudly when read, and an emptied one must not silently widen every bound.
     #[test]
     fn the_shared_rules_parse_and_are_sane() {
@@ -6494,10 +6858,10 @@ mod tests {
         }
     }
 
-    /// The tool is offered exactly while the managed runtime is present: a tool whose runtime is
-    /// missing must not be in the role's list, and a host that has it must not lose it.
+    /// The tool needs no managed runtime: the engine is part of the product, so the tool is offered
+    /// on every installation and its own advertisement never depends on a binary being installed.
     #[test]
-    fn the_tool_is_offered_exactly_with_the_managed_runtime() {
+    fn the_tool_is_offered_without_a_managed_runtime() {
         let (_dir, ws) = workspace();
         let (tools, _) = crate::agent::role_tools_and_specs(
             crate::Role::Assistant,
@@ -6506,10 +6870,9 @@ mod tests {
             std::sync::Arc::default(),
             None,
         );
-        assert_eq!(
+        assert!(
             tools.iter().any(|tool| tool.name() == "document"),
-            crate::tools::bun::bun_binary_path().is_some(),
-            "the tool must be offered exactly while the managed bun runtime is present"
+            "the tool must be offered on every installation"
         );
     }
 

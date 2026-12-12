@@ -999,7 +999,8 @@ fn read_parameters_schema(path_desc: &str) -> serde_json::Value {
                 "type": "integer",
                 "description": "First line (text, source, markdown, an address's text), first \
                                 page (PDF), sheet (Excel), slide (PowerPoint), or start second \
-                                (audio, video). 0 or absent is the beginning.",
+                                (audio, video), counted from 1 (a second from 0). 0 or absent is \
+                                the beginning.",
                 "minimum": 0
             },
             "limit": {

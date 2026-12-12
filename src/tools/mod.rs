@@ -867,7 +867,7 @@ impl SyncDurableCore {
         match run {
             Ok(SyncCoreOutcome::Terminal(result)) => Ok(crate::jobs::SyncResumeOutcome::Terminal(
                 caller_role,
-                Box::new(caller),
+                caller,
                 result,
             )),
             Ok(SyncCoreOutcome::DrainCut) => {

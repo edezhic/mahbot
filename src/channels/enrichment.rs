@@ -581,7 +581,7 @@ async fn handle_file(
             }
             // The report of what the reading did not show leads the notes, as in the read tool's
             // answer: a kind and its count ahead of the detail of each loss.
-            for line in unshown.lines() {
+            for line in &unshown {
                 batch.annotate(format!("[File {name}: {line}]"));
             }
             for note in notes {
@@ -1880,7 +1880,7 @@ mod tests {
     /// agent knows what it is working without whichever way the file arrived.
     #[tokio::test]
     async fn enrich_file_names_what_the_reading_did_not_show() {
-        use crate::ooxml::test_fixtures::{DOCX_BODY, zip_fixture};
+        use crate::document::test_fixtures::{DOCX_BODY, zip_fixture};
         let package = zip_fixture(&[
             ("word/document.xml", DOCX_BODY),
             ("word/media/clip.mp4", b"not a picture at all"),
@@ -1909,7 +1909,7 @@ mod tests {
     /// images.
     #[tokio::test]
     async fn enrich_file_delivers_at_most_six_document_pictures() {
-        use crate::ooxml::test_fixtures::zip_fixture;
+        use crate::document::test_fixtures::zip_fixture;
         const EMPTY_BODY: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body></w:body></w:document>"#;
         let png = crate::util::test::noisy_png(16, 16);
@@ -1960,7 +1960,7 @@ mod tests {
     /// is on that page. Its crop box is what keeps the page's render small: the
     /// rasterizer intersects the two, and only the missing media box matters to
     /// the text reader.
-    fn pdf_marks_with_every_page_text_lost() -> Vec<u8> {
+    fn pdf_with_marks_and_every_page_text_lost() -> Vec<u8> {
         use crate::document::test_fixtures::{
             PdfFixture, SMALL_PAGE_WITHOUT_MEDIA_BOX, one_page_pdf, pdf_text_string,
         };
@@ -1995,7 +1995,7 @@ mod tests {
             "test_enrich_file_marks_only_pdf",
             7023,
             "marked.pdf",
-            &pdf_marks_with_every_page_text_lost(),
+            &pdf_with_marks_and_every_page_text_lost(),
         )
         .await;
         let marker = format!("Read [FILE:{}] please", attachment.display());

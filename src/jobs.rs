@@ -1973,8 +1973,9 @@ pub(crate) struct JobCaller {
 /// Discriminated resume preamble: a sync caller never mistakes a gone job for a
 /// drain-cut, or a transient DB read error for an abandon.
 pub(crate) enum ResumePreamble {
-    /// Caller identity + parsed role — the resume may proceed.
-    Proceed(JobCaller, Role),
+    /// Caller identity + parsed role — the resume may proceed. Boxed because the caller record
+    /// carries a [`serde_json::Value`], whose own size is a dependency's to decide.
+    Proceed(Box<JobCaller>, Role),
     /// Drain/shutdown active — quiet abort, the job row is untouched.
     DrainCut,
     /// The jobs row is absent — only via an explicit abandon (session /clear or workspace
@@ -2296,7 +2297,7 @@ pub(crate) async fn resume_job_preamble(
     missing_site: &str,
 ) -> Option<(JobCaller, Role)> {
     match resume_job_preamble_discrete(conn, job_id, abort_site, missing_site).await {
-        ResumePreamble::Proceed(caller, caller_role) => Some((caller, caller_role)),
+        ResumePreamble::Proceed(caller, caller_role) => Some((*caller, caller_role)),
         // Quiet abort for boot-resume paths: the row is untouched (drain),
         // already gone (abandon), or unreadable (transient DB error — retried
         // at the next boot).
@@ -2323,7 +2324,7 @@ pub(crate) async fn resume_job_preamble_discrete(
             // A row that carries a launch resumes as its custom branch: the persisted launch is the
             // address authority, never the tool's own construction role.
             caller_role = caller_role.for_launch(caller.custom_launch.as_deref());
-            ResumePreamble::Proceed(caller, caller_role)
+            ResumePreamble::Proceed(Box::new(caller), caller_role)
         }
         // The row is gone: an explicit abandon, or a cancel, raced this resume.
         Ok(None) => {

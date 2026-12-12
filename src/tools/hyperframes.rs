@@ -67,8 +67,8 @@ impl Tool for HyperframesTool {
         Self::NAME
     }
 
-    /// Hidden while the managed runtime is missing, exactly as the document tool is (see
-    /// [`Tool::is_advertised`]); `execute` still refuses honestly if it vanishes mid-run.
+    /// Hidden while the managed runtime is missing (see [`Tool::is_advertised`]); `execute` still
+    /// refuses honestly if it vanishes mid-run.
     fn is_advertised(&self) -> bool {
         crate::tools::bun::bun_binary_path().is_some()
     }

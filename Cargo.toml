@@ -113,6 +113,9 @@ rust-embed = "8"
 
 # Serialization
 serde = { version = "1.0", default-features = false, features = ["derive"] }
+# `preserve_order` is on, brought in by `document-engine`'s own `serde_json`: an object keeps the
+# order its keys were inserted in, so anything that needs one text form for equal values sorts the
+# keys itself (`extract::render` does, which is what the chain identity is hashed from).
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 
 # Config
@@ -241,14 +244,14 @@ tree-sitter-c = "0.24"
 tree-sitter-sequel = "0.3"
 tree-sitter-md = { version = "=0.5.4", features = ["parser"] }
 
-# Managed bun runtime release archive extraction (zip, DEFLATE-compressed), and
-# the container format for `.docx` ingestion.
+# Managed bun runtime release archive extraction (zip, DEFLATE-compressed) and the
+# archive reader the `read` tool serves from it.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
-# Rasterizing an SVG or a PDF page: a pure-Rust in-process engine for the tool's
-# SVG and PDF inputs — an HTML input renders through the product's connected
-# browser instead and does not touch it — so the single self-contained binary
-# holds.
+# Rasterizing an SVG drawing: a pure-Rust in-process engine for the tool's SVG
+# input — a page of a document is drawn by `document-engine`, and an HTML input
+# renders through the product's connected browser instead and touches neither — so
+# the single self-contained binary holds.
 #   text           — draw `<text>` instead of dropping it: the engine lays it out
 #                    with the faces the machine has (`system-fonts` finds them,
 #                    `memmap-fonts` maps rather than reads them) and the product's
@@ -266,42 +269,13 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # small, both self-contained, neither shared with the dashboard's own stack.
 resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 
-# Document ingestion (inbound [FILE:...] markers and documents opened with the
-# read tool): pure-Rust text extraction and page rasterization for .pdf, plus a
-# small XML read for .docx. No native/OS PDF stack is linked (single
-# self-contained binary, identical on macOS/Linux).
-#   pdf-extract — PDF text layer only (MIT); panics on malformed input, so its
-#                 page-level API is driven one page at a time and each page's
-#                 panic is contained to that page.
-#   hayro       — PDF structure walk, filter chain and page rasterizer
-#                 (Apache-2.0 OR MIT); supplies the page list, reports an
-#                 encrypted document, decodes both rasterized pages and the
-#                 embedded images of text pages, and carries the annotation and
-#                 AcroForm dictionaries a document's marks are read from. Each
-#                 generation renders different pixels: nothing here asserts them,
-#                 only page dimensions.
-#   quick-xml   — XML reader for every OOXML package part: the .docx body,
-#                 .xlsx sheets/shared strings and .pptx slides/notes (MIT). The
-#                 same release `office_oxide` below reads its package with, so the
-#                 graph holds one copy for the whole document path; the lock's
-#                 other copy is the Linux Wayland scanner's, on no document path.
-#   office_oxide — readers for the legacy binary Word/Excel/PowerPoint formats
-#                 (.doc/.xls/.ppt) this converter also accepts (MIT OR
-#                 Apache-2.0). Pinned exactly like turso and tree-sitter: its
-#                 parse result *is* the delivered text, so a new release's
-#                 behaviour change must be taken deliberately, not at the next
-#                 `cargo update`. Its own `zip` requirement is the reason the
-#                 archive crate is on the same major. The releases this pin has
-#                 taken change delivered text on purpose: a `.ppt` whose shape
-#                 keeps its text in a `metroBlob` package is now read (such a
-#                 deck used to come out nearly empty with `Ok`), and a `.doc` run
-#                 in Symbol/Wingdings/Webdings now reads as the characters those
-#                 fonts draw instead of private-use codes. The pin is what makes
-#                 each such change a deliberate step.
-pdf-extract = { version = "0.12", default-features = false }
-hayro = "0.9"
-quick-xml = { version = "0.42", default-features = false }
-office_oxide = { version = "=0.1.17" }
+# The document engine: every reading, every produced or edited file and every page picture goes
+# through it. The product's own readers and the JavaScript kit it used to write with are gone; what
+# stays here is the tool-facing vocabulary around them. Exact-pinned like turso, tree-sitter and the
+# speech engines: the engine's reading *is* the delivered text and its writer *is* the produced file,
+# so a new release's behaviour must be taken deliberately rather than at the next `cargo update`.
+# Its own dependencies are pinned exactly inside it for the same reason.
+document-engine = "=0.1.0"
 
 [build-dependencies]
 # The product's icon inside the Windows executable (build.rs). Requested without

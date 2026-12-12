@@ -4,7 +4,7 @@
 
 - `path` — a file, a folder or an http(s) address. Relative paths resolve from the workspace; `~`/`~/…` mean your home directory where the access level reaches it.
 - `as` — `words`, `pictures` or `both`. Absent is each kind's own answer, which is what the sections below describe; an unknown value is refused naming the three.
-- `offset` — the first unit to read: a line (text, source, markdown, an address's text), a page (PDF), a sheet (Excel), a slide (PowerPoint), a second (audio, video). 0 or absent is the beginning.
+- `offset` — the first unit to read, counted from 1 (a second is counted from 0): a line (text, source, markdown, an address's text), a page (PDF), a sheet (Excel), a slide (PowerPoint), a second (audio, video). `0` or absent is the beginning, and `1` is the first unit.
 - `limit` — how many of the same unit to read; absent reads to the end. `limit: 0` is refused everywhere: a range of no units is not a range.
 
 ## The range
@@ -13,14 +13,14 @@ The unit is the file's own, and the range selects in it:
 
 - Text, source and markdown: lines, counted from 1. A folder, a listing or a binary takes no range — it has one answer.
 - An address: the lines of the page's text, after the page is fetched.
-- A PDF: pages. `pictures` on a document of more than one page needs a range and is refused without one; one page is drawn without being asked. A range narrows a PDF's embedded pictures with its pages.
-- Excel: sheets; PowerPoint: slides. A range narrows an Office document's text only — the embedded pictures of a package cover the whole document, and the reading says so.
+- A PDF: pages. `pictures` on a document of more than one page needs a range and is refused without one; one page is drawn without being asked. A range narrows a PDF's embedded pictures with its pages. A page with no text layer is drawn whatever was asked, so any reading of a scanned PDF pays for drawing its pages — a ranged one for every text-less page in the document, not only the ones it delivers.
+- Excel: sheets; PowerPoint: slides. A range narrows the text and the page pictures to the units it selects; the embedded pictures of a package cover the whole document, and the reading says so.
 - Audio and video: seconds. Neither `offset` nor `limit` is the whole clip at overview density; either one is a span from that second. `offset: 0` is a span over the whole clip, not the overview.
 - Word and the old binary Office families have no unit a range could select: a stated range there is refused.
 
 Document-level blocks — a PDF's description, annotations and form fields — accompany any reading that returns text, whatever the range; a pictures-only reading returns none of them. A stated range that selected something says which of the document's units it covers — `pages 2-4 of 10`, `sheets 2-3 of 5: "Budget", "Forecast"`, `slides 1-4 of 12` — and one that selected nothing says so against the document's own count.
 
-Word, Excel and PowerPoint cannot be drawn as pages yet: `pictures` there answers that instead of drawing, and `both` returns the text and the embedded pictures with that same note.
+Word, Excel and PowerPoint pages are drawn like PDF pages. `pictures` returns the pages the range selects, `both` returns the text, the embedded pictures and the pages, and a read with no `as` returns the text and the embedded pictures and draws no page, because a document with text is not a document of pictures. The same picture limit applies as to PDF pages, and a page that could not be drawn is named. A drawn Office page is the document laid out by the product's own renderer, not the layout the program that wrote it would show: a very large deck can come back with its later pages unpictured, and one page of it cannot be obtained without drawing the deck: an Office page is drawn whole because there is no per-page drawing for Office yet — the engine's own later work — so a page of a large document costs drawing the document. The old binary formats are read but cannot be drawn.
 
 ## Text
 
@@ -56,7 +56,7 @@ A recording returns the same timeline without pictures: `pictures` and `both` ad
 
 PDF, Word `.doc`/`.docx`/`.docm`, Excel `.xls`/`.xlsx`/`.xlsm` and PowerPoint `.ppt`/`.pptx`/`.pptm` are converted, not returned as bytes. An encrypted file reads `password-protected`; an old binary is read as its family whatever its name; text is returned, or its path when long. Files over 10 MB are rejected, except containers, accepted up to 50 MB; a video or a recording is not subject to that gate.
 
-At most 6 pictures accompany one reading; page pictures come first, and the reading says how many the document holds and how many it left out. The command line writes every picture instead — it has no cap and no length limit.
+At most 6 pictures accompany one reading into a conversation, and the reading says how many the document holds and how many the limit left out; a PDF's page pictures come first, while a Word, Excel or PowerPoint document's own embedded pictures come first and its pages follow them. A command line that writes a folder has no such limit: every picture is written.
 
 ### Charts
 
@@ -64,7 +64,7 @@ A chart is described where it sits (a layout's or master's included): its kind, 
 
 ### What a reading does not show
 
-Every reading says what it did not show, by kind. A missing image keeps the note saying why; what a reading never looks at is not reported. Pages and images with no text are delivered as images, at most 6 per read; a page whose text was read is not drawn; a page with neither text nor images, or that will not convert, says so.
+Every reading says what it did not show, by kind. A missing image keeps the note saying why; what a reading never looks at is not reported. Pages and images with no text are delivered as images, at most 6 into one conversation read; a page whose text was read is not drawn; a page with neither text nor images, or that will not convert, says so.
 
 ### Old binary Office files
 
@@ -72,7 +72,7 @@ Every reading says what it did not show, by kind. A missing image keeps the note
 
 ### Excel workbooks
 
-`Sheet "<name>":` blocks in workbook order, one line per valued cell (`A1: 42`). A formula with no stored value is shown as its formula; with both, as `42 (=SUM(B1:B2))`. An empty sheet says so; a chart sheet says so. Write back the stored number, not its displayed text; an unreproducible format shows the stored number, marked as such. Hidden rows, columns and sheets are marked, merged ranges where they are; comments follow the sheet's cells, a hyperlink is marked on its cell, defined names follow the last sheet as `Defined names:`. A pivot table's values and a shape's or text box's text are never read.
+`Sheet "<name>":` blocks in workbook order, one line per valued cell (`A1: 42`). A formula is computed and its value shown beside it — `42 (=SUM(B1:B2))` — and where the file's own stored value disagrees with the computed one, the reading says so. An empty sheet says so; a chart sheet says so. Write back the stored number, not its displayed text; an unreproducible format shows the stored number, marked as such. Hidden rows, columns and sheets are marked, merged ranges where they are; comments follow the sheet's cells, a hyperlink is marked on its cell, defined names follow the last sheet as `Defined names:`. A pivot table's values and a shape's or text box's text are never read.
 
 ### Word documents
 
@@ -80,7 +80,7 @@ A table is a `Table N:` block, one line per row under `R1:`, one `C2:` token per
 
 ### PowerPoint presentations
 
-Each slide's text under a `Slide <n>:` block, then its comments and replies (each with the author the deck names) and its notes. A declared title, a hidden slide, diagram text and a slide with no text are marked. A slide's layout and theme are not read.
+Each slide's text under a `Slide <n>:` block, then its comments and replies (each with the author the deck names) and its notes. A declared title, a hidden slide, diagram text and a slide with no text are marked. The deck's layouts are listed with their names, and each slide names the layout it was built on; a layout's own shapes and the theme are not read.
 
 ### PDF
 

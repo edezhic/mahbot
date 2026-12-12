@@ -6,8 +6,9 @@
 //! tool's pictures and the `document` tool's `render` action — so it is a module rather than a tool
 //! of its own, and neither the way pictures are shown nor the document pipeline changes.
 //!
-//! SVG, one page of a PDF, a local HTML file and an http(s) address are the inputs accepted today;
-//! a further format is a further input rather than a new entry point.
+//! SVG, one page of a PDF, one page of a Word document, a workbook or a deck, a local HTML file and
+//! an http(s) address are the inputs accepted today; a further format is a further input rather
+//! than a new entry point.
 //!
 //! Four rules the implementation exists to hold:
 //!
@@ -19,20 +20,22 @@
 //!   its own folder and below, and a reference outside that is not a refusal: it is
 //!   simply not drawn. An HTML page is held to the same two rules — its folder is the
 //!   page server's root (see [`super::render_html`]).
-//! * **The machine's fonts, the product's font as the answer.** The engine
-//!   resolves the families a file names against the machine's own collection, and
-//!   would answer a family it cannot find with a hardcoded serif (or drop the span
-//!   entirely); the database it is handed answers an unresolved family — and text
-//!   that names none — with the font the product ships, so text is drawn rather
-//!   than lost (see [`fonts`]).
-//! * **A bounded, contained render.** The picture's long side is capped; an
-//!   in-process render runs on a blocking thread with a panic that becomes an
-//!   ordinary refusal, a compressed input is unwrapped here (bounded by the limit
-//!   any input obeys), and a browser capture is bounded by one budget.
-//! * **One page of a PDF.** A PDF of several pages is rendered one named page at a
-//!   time: the page's visible area (a crop honoured), a refusal that says how many
-//!   pages there are when `page` is missing or past the end, and nothing
-//!   interactive — form values, comments, links — in the picture.
+//! * **The machine's fonts, the product's font as the answer for a drawing.** A
+//!   drawing's families are resolved against the machine's own collection, and one
+//!   it cannot find — or text that names none — is answered with the font the product
+//!   ships, so text is drawn rather than lost (see [`fonts`]). A document page is
+//!   drawn by the engine with the machine's own faces instead, which is why the same
+//!   page can look different on two machines.
+//! * **A bounded, contained render.** A PDF page's, a drawing's or an HTML capture's long side is
+//!   capped (a drawn Office page keeps the size the engine gave it); an in-process render runs on a
+//!   blocking thread with a panic that becomes an ordinary refusal, a compressed input is unwrapped
+//!   here (bounded by the limit any input obeys), and a browser capture is bounded by one budget.
+//! * **One page at a time.** A PDF, a Word document, a workbook or a deck of several pages is
+//!   rendered one named page at a time: a PDF's visible area (a crop honoured), a refusal that says
+//!   how many pages there are when `page` is missing or past the end, and nothing interactive — form
+//!   values, comments, links — in the picture. A PDF's page is drawn by the reading half's raster; a
+//!   Word document, workbook or deck is drawn by the engine's renderer, which answers every page with
+//!   the picture it drew.
 //!
 //! A browser capture never shares the in-process renders' permit pool, so it cannot delay one; the
 //! capture's own rules live with it.
@@ -43,30 +46,39 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use image::ImageFormat;
 use resvg::tiny_skia;
 use resvg::usvg;
 use resvg::usvg::fontdb;
 use tokio::sync::Semaphore;
 
+use document_engine::reading::RenderError;
+use document_engine::render::{Faces, Rendered, RenderedPage, render_with};
+use document_engine::vocabulary::Family;
+
 use super::path::PathAccess;
 use crate::Workspace;
 
-/// The longest side of a produced picture, in pixels: a drawing or page larger than it is scaled
-/// down to it with its aspect ratio kept, and one already smaller is left at its own size; an HTML
-/// page is captured at the fixed viewport and then fitted down to it. 2048 is the same order as the
-/// page rasters the document readers produce, and bounds one render at 16 MB of pixels.
+/// The Cyrillic-covering general-text font the product ships (see
+/// `assets/render/NotoSans-LICENSE.txt`): a drawing that names no family — or one the machine cannot
+/// supply — is answered with it, so its text is drawn rather than lost.
+const TEXT_FONT: &[u8] = include_bytes!("../../assets/render/NotoSans-Regular.ttf");
+
+/// The longest side of a picture this action fits, in pixels: an SVG drawing, a PDF page or an
+/// HTML capture larger than it is scaled down to it with its aspect ratio kept, and one already
+/// smaller is left at its own size (an HTML page is captured at the fixed viewport and then fitted
+/// down to it). A drawn Office page is not fitted: the engine draws it at its own size, 1600 px on
+/// the long side with a small page enlarged up to three times. 2048 is the same order as the page
+/// rasters the document readers produce, and bounds one render at 16 MB of pixels.
 pub(super) const MAX_LONG_SIDE_PX: u32 = 2048;
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
-const PDF_MAGIC: &[u8; 5] = b"%PDF-";
-
-/// How many in-process renders may run at once, process-wide. The engine is synchronous and one
+/// How many in-process SVG renders may run at once, process-wide. The engine is synchronous and one
 /// render holds a whole picture's worth of pixels for as long as it runs, so this bounds the work
-/// the action can put on the machine at once. HTML renders take [`HTML_RENDERS`] instead: a browser
-/// capture must never delay an in-process one.
+/// the action can put on the machine at once. A page of a PDF or of an Office document is a
+/// whole-document draw and takes [`crate::document::DOCUMENT_CONVERSIONS`] instead, with the
+/// reading and producing halves; an HTML render takes [`HTML_RENDERS`].
 static RENDERS: Semaphore = Semaphore::const_new(2);
 
 /// How many browser captures may run at once, process-wide — one browser session each, so this
@@ -77,13 +89,18 @@ static HTML_RENDERS: Semaphore = Semaphore::const_new(2);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenderKind {
     Pdf,
+    /// A Word document, a workbook or a deck — the engine renders it — or an old binary document or
+    /// an encrypted package, which the engine refuses with its own reason.
+    Office,
     Svg,
     Html,
 }
 
-/// Draw what `requested` names — an SVG, one page of a PDF, an HTML file, or an http(s)
-/// address — into a PNG at this action's own quality (long side capped at
-/// [`MAX_LONG_SIDE_PX`], never upscaled). `page` names one page of a PDF, and nothing else.
+/// Draw what `requested` names — an SVG, one page of a PDF, one page of a Word document, a workbook
+/// or a deck, an HTML file, or an http(s) address — into a PNG at this action's own quality (long
+/// side capped at [`MAX_LONG_SIDE_PX`], never upscaled — except a drawn Office page, which keeps
+/// the size the engine drew it at). `page` names one page of a PDF or of an Office document, and
+/// nothing else.
 pub(crate) async fn picture(
     ws: &Workspace,
     access: PathAccess,
@@ -96,7 +113,7 @@ pub(crate) async fn picture(
     // one — `file://` included — rather than looked up as a file path it cannot be.
     if let Some(url) = as_render_url(requested) {
         if page.is_some() {
-            return Err(page_is_for_pdf(requested));
+            return Err(page_is_for_page_document(requested));
         }
         crate::util::http::validate_url(url)
             .map_err(|error| anyhow::anyhow!("cannot render {requested}: {error:#}"))?;
@@ -162,17 +179,25 @@ pub(crate) async fn picture(
     }
 
     let kind = classify(&data, &drawing);
-    // A page names one page of a PDF; any other file is a single picture with no pages to
-    // choose from, so naming one there is refused rather than silently ignored.
-    if page.is_some() && kind != RenderKind::Pdf {
-        return Err(page_is_for_pdf(requested));
+    // A page names one page of a document that has pages; anything else is a single picture with no
+    // pages to choose from, so naming one there is refused rather than silently ignored.
+    if page.is_some() && !matches!(kind, RenderKind::Pdf | RenderKind::Office) {
+        return Err(page_is_for_page_document(requested));
     }
     let name = requested.to_string();
     match kind {
         RenderKind::Pdf => {
             let render_name = name.clone();
-            in_process_render(&name, move || {
-                render_pdf_page_png(&data, &render_name, page)
+            let drawing = drawing.clone();
+            in_process_render(&crate::document::DOCUMENT_CONVERSIONS, &name, move || {
+                render_pdf_page_png(&drawing, &render_name, page)
+            })
+            .await
+        }
+        RenderKind::Office => {
+            let render_name = name.clone();
+            in_process_render(&crate::document::DOCUMENT_CONVERSIONS, &name, move || {
+                render_office_page_png(&drawing, &render_name, page)
             })
             .await
         }
@@ -180,7 +205,7 @@ pub(crate) async fn picture(
             let dir = drawing.parent().unwrap_or(&drawing).to_path_buf();
             let root = ws.as_path().to_path_buf();
             let render_name = name.clone();
-            in_process_render(&name, move || {
+            in_process_render(&RENDERS, &name, move || {
                 render_png(&data, &dir, &root, access, &render_name)
             })
             .await
@@ -227,10 +252,13 @@ async fn capture_permit() -> tokio::sync::SemaphorePermit<'static> {
         .expect("the browser-capture semaphore is never closed")
 }
 
-/// The one refusal for naming a page where there are none to choose from: only a PDF has pages, and
-/// neither an address nor a single picture has any.
-fn page_is_for_pdf(name: &str) -> anyhow::Error {
-    anyhow::anyhow!("cannot render {name}: naming a page is for a PDF — only a PDF has pages")
+/// The one refusal for naming a page where there are none to choose from: only a PDF or an Office
+/// document has pages, and neither an address nor a single picture has any.
+fn page_is_for_page_document(name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "cannot render {name}: naming a page is for a PDF or an Office document — only those have \
+         pages"
+    )
 }
 
 fn as_render_url(requested: &str) -> Option<&str> {
@@ -259,8 +287,14 @@ fn non_http_address(requested: &str) -> Option<String> {
 }
 
 fn classify(data: &[u8], path: &Path) -> RenderKind {
-    if data.starts_with(PDF_MAGIC) {
+    if data.starts_with(crate::document::PDF_MAGIC) {
         RenderKind::Pdf
+    } else if crate::document::is_zip_container(data)
+        || data.starts_with(crate::document::CFB_MAGIC)
+    {
+        // A container: an OOXML package, an old binary document or an encrypted package. What it
+        // holds is the engine's to say, and it refuses the two it cannot draw.
+        RenderKind::Office
     } else if data.starts_with(&GZIP_MAGIC) {
         RenderKind::Svg
     } else if is_html_document(data, path) {
@@ -329,13 +363,16 @@ fn opens_as_html(markup: &[u8]) -> bool {
             .is_some_and(|next| next.is_ascii_whitespace() || *next == b'>' || *next == b'/')
 }
 
-/// Run one in-process render under the shared permit, on a blocking thread, turning a panic in the
-/// engine into an ordinary refusal rather than the process's end.
+/// Run one in-process render under `pool`'s permit, on a blocking thread, turning a panic in the
+/// engine into an ordinary refusal rather than the process's end. An SVG drawing takes [`RENDERS`];
+/// a page of a PDF or an Office document takes the document bound it shares with every other
+/// whole-document parse and draw.
 async fn in_process_render(
+    pool: &'static Semaphore,
     name: &str,
     render: impl FnOnce() -> anyhow::Result<Vec<u8>> + Send + 'static,
 ) -> anyhow::Result<Vec<u8>> {
-    let _permit = RENDERS
+    let _permit = pool
         .acquire()
         .await
         .expect("the render semaphore is never closed");
@@ -347,42 +384,27 @@ async fn in_process_render(
     }
 }
 
-/// Render one page of a PDF into a PNG picture: parse it, choose the page, size the render,
-/// rasterize it, encode it. Synchronous, and run on a blocking thread (see
-/// [`picture`]). `name` is the caller's own spelling of the input, which every refusal quotes
-/// back, and `page_arg` is the page the call named, if any.
-#[expect(clippy::cast_precision_loss)] // the cap is 2048, exactly an f32
-fn render_pdf_page_png(data: &[u8], name: &str, page_arg: Option<u64>) -> anyhow::Result<Vec<u8>> {
-    // The structure parse also settles encryption: hayro decrypts with the empty user password, so
-    // an owner-password-only document opens, while one that needs a password is refused. A panic in
-    // the parse is an unreadable-input refusal rather than the process's end.
-    let pdf = match std::panic::catch_unwind(|| Pdf::new(data.to_vec())) {
-        Ok(Ok(pdf)) => pdf,
-        Ok(Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected))) => anyhow::bail!(
+/// Render one page of a PDF into a PNG picture: count its pages, choose the page, rasterize it,
+/// encode it. Synchronous, and run on a blocking thread (see [`picture`]). `name` is the caller's own
+/// spelling of the input, which every refusal quotes back, and `page_arg` is the page the call named,
+/// if any.
+fn render_pdf_page_png(path: &Path, name: &str, page_arg: Option<u64>) -> anyhow::Result<Vec<u8>> {
+    let count = match crate::document::page_count(path) {
+        Ok(count) => count,
+        Err(RenderError::PasswordProtected) => anyhow::bail!(
             "cannot render {name}: it is password-protected — the tool cannot open an encrypted PDF"
         ),
-        Ok(Err(_)) | Err(_) => {
-            anyhow::bail!(
-                "cannot render {name}: its bytes do not form a PDF this renderer can read"
-            )
-        }
+        Err(_) => anyhow::bail!(
+            "cannot render {name}: its bytes do not form a PDF this renderer can read"
+        ),
     };
-    let count = pdf.pages().len();
     if count == 0 {
         anyhow::bail!("cannot render {name}: this PDF has no pages");
     }
-    let page_number = match page_arg {
-        Some(page) => {
-            // A page argument the platform cannot index is past any document's end, and is refused
-            // the same way.
-            let page = usize::try_from(page).unwrap_or(usize::MAX);
-            if page == 0 || page > count {
-                anyhow::bail!(
-                    "cannot render {name}: no page {page}: this document has {count} page(s)"
-                );
-            }
-            page
-        }
+    let page = match page_arg {
+        // A page argument the platform cannot index is past any document's end, and is refused the
+        // same way.
+        Some(page) => usize::try_from(page).unwrap_or(usize::MAX),
         None => match count {
             1 => 1,
             count => anyhow::bail!(
@@ -391,18 +413,81 @@ fn render_pdf_page_png(data: &[u8], name: &str, page_arg: Option<u64>) -> anyhow
             ),
         },
     };
-    // The number was checked against the length of this same page tree, so the lookup cannot miss.
-    let page = pdf
-        .pages()
-        .get(page_number - 1)
-        .expect("the page number was checked against this page tree");
-    // A page is never enlarged past its own size — the cap only brings a large one down — and its
-    // pixels come from the one page-to-pixels render the document readings share; the cap and the
-    // PNG encoding are this module's own.
-    let Some(image) = crate::document::render_page_image(page, MAX_LONG_SIDE_PX as f32, 1.0) else {
+    if page == 0 || page > count {
+        anyhow::bail!("cannot render {name}: no page {page}: this document has {count} page(s)");
+    }
+    let page = u32::try_from(page).unwrap_or(u32::MAX);
+    // A page is never enlarged past its own size — the cap only brings a large one down.
+    let image = match crate::document::render_page_image(path, page, MAX_LONG_SIDE_PX, 1.0) {
+        Ok(image) => image,
+        Err(RenderError::NoSuchPage { pages }) => {
+            anyhow::bail!("cannot render {name}: no page {page}: this document has {pages} page(s)")
+        }
+        Err(_) => anyhow::bail!(
+            "cannot render {name}: the page produced no pixels — hint: try a different page or \
+             file"
+        ),
+    };
+    let mut png = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .map_err(|error| {
+            anyhow::anyhow!("cannot render {name}: the picture could not be encoded ({error})")
+        })?;
+    Ok(png)
+}
+
+/// Render one page of a Word document, a workbook or a deck into a PNG picture: the engine draws the
+/// document's pages, the named one is chosen and its own RGBA picture encoded exactly as a PDF page's
+/// is. Synchronous, and run on a blocking thread (see [`picture`]). `name` is the caller's own
+/// spelling of the input, which every refusal quotes back, and `page_arg` is the page the call named.
+fn render_office_page_png(
+    path: &Path,
+    name: &str,
+    page_arg: Option<u64>,
+) -> anyhow::Result<Vec<u8>> {
+    let file_name = crate::util::file_name_or_path(name);
+    let (family, mut pages) = match render_with(
+        path,
+        file_name,
+        Faces::system(),
+        &crate::document::formula_input(),
+    ) {
+        Rendered::Pages { family, pages, .. } => (family, pages),
+        Rendered::Refused(failure) => {
+            anyhow::bail!("cannot render {name}: {}", failure.reason);
+        }
+    };
+    if pages.is_empty() {
+        anyhow::bail!("cannot render {name}: this document has no pages");
+    }
+    let page_number = match page_arg {
+        // A page argument the platform cannot index is past any document's end, and is refused the
+        // same way.
+        Some(page) => usize::try_from(page).unwrap_or(usize::MAX),
+        None => anyhow::bail!(
+            "cannot render {name}: this document has {} page(s) — name the page to render with \
+             \"page\"",
+            pages.len()
+        ),
+    };
+    let Some(index) = page_index(family, &pages, page_number) else {
+        anyhow::bail!(
+            "cannot render {name}: no page {page_number}: this document has {} page(s)",
+            pages.len()
+        );
+    };
+    let Some(picture) = pages[index].picture.take() else {
         anyhow::bail!(
             "cannot render {name}: the page produced no pixels — hint: try a different page or \
              file"
+        );
+    };
+    let Some(image) = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba)
+    else {
+        anyhow::bail!(
+            "cannot render {name}: the page's picture does not hold the pixels it states — hint: \
+             try a different page or file"
         );
     };
     let mut png = Vec::new();
@@ -412,6 +497,24 @@ fn render_pdf_page_png(data: &[u8], name: &str, page_arg: Option<u64>) -> anyhow
             anyhow::anyhow!("cannot render {name}: the picture could not be encoded ({error})")
         })?;
     Ok(png)
+}
+
+/// The page a caller's `page` names: a deck's pages are its slides, so the number names the slide —
+/// a hidden slide keeps its own number, and the page after it is the slide it is — while every other
+/// family's pages are numbered in the document.
+fn page_index(family: Family, pages: &[RenderedPage], page: usize) -> Option<usize> {
+    if family == Family::Pptx {
+        // A deck's pages are its slides, and a page's source names its own: the template is parsed
+        // in one place, `document::slide_of`.
+        return pages.iter().position(|rendered| {
+            rendered
+                .source
+                .as_deref()
+                .and_then(crate::document::slide_of)
+                == Some(page)
+        });
+    }
+    pages.iter().position(|rendered| rendered.number == page)
 }
 
 /// Render one drawing into a PNG picture: parse it, size it, rasterize it, encode it. Synchronous,
@@ -543,8 +646,8 @@ fn refusal(name: &str, error: &usvg::Error) -> anyhow::Error {
         usvg::Error::SvgzFeatureNotEnabled => "its compressed form could not be unwrapped",
     };
     anyhow::anyhow!(
-        "cannot render {name}: {reason} — hint: rendering reads SVG markup, a PDF, and an HTML \
-         page"
+        "cannot render {name}: {reason} — hint: rendering reads SVG markup, a PDF, a Word document, \
+         a workbook, a deck, and an HTML page"
     )
 }
 
@@ -561,9 +664,7 @@ fn fonts() -> &'static Fonts {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
         let bundled = db
-            .load_font_source(fontdb::Source::Binary(Arc::new(
-                crate::docgen::TEXT_FONT_DATA.to_vec(),
-            )))
+            .load_font_source(fontdb::Source::Binary(Arc::new(TEXT_FONT.to_vec())))
             .first()
             .copied()
             .expect("the shipped font carries a face");

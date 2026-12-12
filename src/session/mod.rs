@@ -1433,10 +1433,8 @@ impl SessionStore {
             .map(serde_json::to_string)
             .transpose()
             .context("Failed to encode the branch's chain")?;
-        let extract_json = extract
-            .map(serde_json::to_string)
-            .transpose()
-            .context("Failed to encode the branch's schema")?;
+        // The canonical text, so two spellings of one schema are one stored value.
+        let extract_json = extract.map(crate::extract::Extract::canonical);
         self.conn
             .upsert_row(
                 &format!(

@@ -12,7 +12,6 @@
 //! the reading matrix own where that is and when it is reclaimed.
 
 use crate::document::{DocOutcome, Request};
-use crate::reader_output::Unshown;
 use std::path::Path;
 
 use super::read::{Ask, Picture, Reading, note_line};
@@ -140,7 +139,7 @@ struct Converted {
     images: Vec<std::path::PathBuf>,
     pictures_total: usize,
     notes: Vec<String>,
-    unshown: Unshown,
+    unshown: Vec<String>,
     all_page_text_lost: bool,
     page_text: bool,
     text_asked: bool,
@@ -184,7 +183,6 @@ async fn converted(display: &str, reading: Converted, out_dir: &Path, bounded: b
     };
     let mut notes: Vec<String> = reading
         .unshown
-        .lines()
         .iter()
         .chain(&reading.notes)
         .map(|body| note_line(display, body))
@@ -275,9 +273,8 @@ mod tests {
     use super::*;
     use crate::Tool;
     use crate::Workspace;
+    use crate::document::test_fixtures::{DOCX_BODY, doc_fixture, zip_fixture};
     use crate::document::test_fixtures::{SMALL_PAGE_WITHOUT_MEDIA_BOX, multi_page_pdf};
-    use crate::legacy::test_fixtures::doc_fixture;
-    use crate::ooxml::test_fixtures::{DOCX_BODY, zip_fixture};
     use crate::util::test::{docx_with_images, temp_workspace};
 
     // Owns one test's scratch areas: a conversion registers its artifact directory under a
@@ -584,7 +581,7 @@ mod tests {
     #[tokio::test]
     async fn a_protected_document_is_named() {
         let owner = SpillOwner::new("read-document-test");
-        let (_dir, ws) = temp_workspace(&[("secret.doc", &doc_fixture("secret", &[], true))]);
+        let (_dir, ws) = temp_workspace(&[("secret.doc", &doc_fixture("secret", true))]);
 
         let out = read(&owner, &ws, serde_json::json!({"path": "secret.doc"})).await;
         assert!(out.text.contains("password-protected"), "{}", out.text);
@@ -631,8 +628,8 @@ mod tests {
         assert_eq!(out.image_payloads.len(), 1, "{}", out.text);
     }
 
-    /// A pictures-only reading reports pictures and nothing about text: no "no text" sentence,
-    /// and — for a document this engine cannot draw — the one line that says so, alone.
+    /// A pictures-only reading reports pictures and nothing about text: no "no text" sentence, and
+    /// a document the engine draws returns the pages it was drawn on.
     #[tokio::test]
     async fn a_pictures_reading_reports_no_text_it_never_asked_for() {
         let owner = SpillOwner::new("read-document-test");
@@ -663,24 +660,21 @@ mod tests {
             out.text
         );
 
+        // A Word document is drawn page by page too, so its pictures request returns the page it
+        // was rendered on rather than a refusal — and still says nothing about text.
         let out = read(
             &owner,
             &ws,
             serde_json::json!({"path": "scan.docx", "as": "pictures"}),
         )
         .await;
-        assert!(out.image_payloads.is_empty(), "{}", out.text);
-        assert_eq!(
-            out.text.trim(),
-            format!(
-                "[{}: {}]",
-                crate::util::test::canonical_without_verbatim_prefix(
-                    &ws.as_path().join("scan.docx")
-                )
-                .display(),
-                crate::document::CANNOT_BE_DRAWN
-            ),
-            "the one line says it cannot be drawn, and nothing else"
+        assert_eq!(out.image_payloads.len(), 1, "{}", out.text);
+        assert!(
+            !out.text.contains("extracted text follows")
+                && !out.text.contains(crate::document::NO_TEXT_NOTE)
+                && !out.text.contains(crate::document::NO_TEXT_LAYER_NOTE),
+            "a pictures-only reading returns no text and says nothing about it: {}",
+            out.text
         );
     }
 

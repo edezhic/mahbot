@@ -528,7 +528,7 @@ impl Role {
     /// every other role's set is byte-identical whatever its value. A guest's grant list decides
     /// whether it holds `analyze`, `image_gen` and `video_gen`. [`Tool::is_advertised`]
     /// then drops a tool this machine cannot serve: `computer` without a supported platform backend,
-    /// `document` and `hyperframes` without the bun runtime, `chrome` and `show_tab` while the
+    /// `hyperframes` without the bun runtime, `chrome` and `show_tab` while the
     /// browser daemon is down. `chrome_sessions` is the run-scoped tracker shared with the agent's
     /// `ChromeTool` and its `read`, so every session the run opens — the page an address read
     /// navigates included — is handed to the run-end release queue.

@@ -1642,7 +1642,7 @@ async fn run_action(
     let (use_outcome, resolved_profile) =
         match preflight(action, session, requested_profile, started).await {
             Ok(outcome) => outcome,
-            Err(refused) => return refused,
+            Err(refused) => return *refused,
         };
     // The session exists from here on: chrome-use is handed the lifetime as its cleanup
     // backstop, or the cleanup switched off for a kept one.
@@ -1805,7 +1805,8 @@ async fn execute(action: &Action, name: &str) -> (OutEnvelope, Option<String>) {
 /// The action's pre-flight: the pure argument checks, the keep contract, the helper's
 /// presence, this call's record of use, the profile resolution/bring-up and the readiness gate.
 /// An `Err` is the refusal envelope; the argument and keep refusals come before anything is
-/// recorded.
+/// recorded. The outcome is boxed because `preserve_order` grows every `serde_json::Value` it
+/// carries, which put it past the size clippy accepts in a `Result`'s error.
 async fn preflight(
     action: &Action,
     session: &CliSession,
@@ -1816,52 +1817,68 @@ async fn preflight(
         cli_sessions::UseOutcome,
         Option<crate::chrome::profile::Profile>,
     ),
-    DispatchOutcome,
+    Box<DispatchOutcome>,
 > {
     let name = session.name.as_str();
     // A malformed URL or `--expect` selector is a usage error whatever the environment, so
     // it is answered without a readiness probe that would bury it.
     if let Some(mut refused) = validate_action_args(action) {
         situate(&mut refused, name, started);
-        return Err(DispatchOutcome::plain(refused));
+        return Err(Box::new(DispatchOutcome::plain(refused)));
     }
     // A session's lifetime contract is fixed at creation: `--keep` on an existing unmarked
     // session is a usage error, answered before any environment probe.
     let recorded = match cli_sessions::check_keep(name, session.keep) {
         Ok(recorded) => recorded,
-        Err(error) => return Err(refusal(action, name, OutKind::Usage, &error, started)),
+        Err(error) => {
+            return Err(Box::new(refusal(
+                action,
+                name,
+                OutKind::Usage,
+                &error,
+                started,
+            )));
+        }
     };
     // The pre-action gate: no action is dispatched until the connection to the owner's REAL
     // browser is established, so work never lands in a browser chrome-use launched itself.
     // The probe/cleanup verbs are answered before it. A missing helper is checked BEFORE the
     // gate, so it reports its own precise refusal rather than the long readiness one.
     let Some(path) = cli_path() else {
-        return Err(refusal(
+        return Err(Box::new(refusal(
             action,
             name,
             OutKind::Environment,
             "chrome-use CLI not found",
             started,
-        ));
+        )));
     };
     // `--keep` on an unseen session creates only if chrome-use is not already running it:
     // one predating the record keeps the idle cleanup its daemon started with. This is a usage
     // check, answered before the profile is resolved or anything is launched.
     if session.keep && !recorded && session_running(&path, name).await {
-        return Err(refusal(
+        return Err(Box::new(refusal(
             action,
             name,
             OutKind::Usage,
             &cli_sessions::mark_refusal(name),
             started,
-        ));
+        )));
     }
     // This call's use restarts the lifetime, applies `--keep` and adds the in-flight mark BEFORE
     // the profile bring-up: a sweep must not close the session while a profile is being started,
     // which can take the bring-up's whole bound.
     let use_outcome = match cli_sessions::note_use(name, session.keep) {
         Ok(outcome) => outcome,
-        Err(error) => return Err(refusal(action, name, OutKind::Usage, &error, started)),
+        Err(error) => {
+            return Err(Box::new(refusal(
+                action,
+                name,
+                OutKind::Usage,
+                &error,
+                started,
+            )));
+        }
     };
     SESSION_RECORD_CREATED.store(use_outcome.created, Ordering::Relaxed);
     // The profile is resolved, refused and brought up BEFORE the readiness gate: a bad name must
@@ -1887,14 +1904,14 @@ async fn preflight(
             } else {
                 cli_sessions::note_end(name);
             }
-            return Err(refusal_envelope(
+            return Err(Box::new(refusal_envelope(
                 action,
                 name,
                 refused.kind(),
                 refused.message(),
                 started,
                 refused.profile(),
-            ));
+            )));
         }
     };
     // A named profile was brought up above, so the profile-blind relay gate is skipped: it would
@@ -1909,7 +1926,13 @@ async fn preflight(
         } else {
             cli_sessions::forget(name);
         }
-        return Err(refusal(action, name, OutKind::Environment, &why, started));
+        return Err(Box::new(refusal(
+            action,
+            name,
+            OutKind::Environment,
+            &why,
+            started,
+        )));
     }
     Ok((use_outcome, resolved))
 }

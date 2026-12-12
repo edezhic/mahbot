@@ -2587,12 +2587,12 @@ mod tests {
         assert_eq!(usage.prompt_tokens, Some(150));
         assert_eq!(usage.completion_tokens, Some(60));
         assert!((usage.cost.expect("cost") - 0.0012).abs() < 1e-12);
-        // Parse→re-serialize normalizes key order (BTreeMap) — the stored
-        // TEXT is reference-only; SQL slicing uses cost REAL.
+        // Parse→re-serialize keeps the order the provider wrote — the stored TEXT is
+        // reference-only; SQL slicing uses cost REAL.
         assert_eq!(
             usage.cost_details.as_ref().map(serde_json::Value::to_string),
             Some(
-                r#"{"upstream_inference_completions_cost":0.0004,"upstream_inference_prompt_cost":0.0008}"#
+                r#"{"upstream_inference_prompt_cost":0.0008,"upstream_inference_completions_cost":0.0004}"#
                     .to_string()
             )
         );

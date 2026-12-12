@@ -1165,7 +1165,7 @@ mod tests {
             [
                 "run",
                 "--new",
-                "{\"height\":600,\"width\":800}",
+                "{\"width\":800,\"height\":600}",
                 "--out",
                 "/work/out.png",
                 "--approve-high-memory"
@@ -1175,7 +1175,7 @@ mod tests {
         let args = chain_args(None, Some(&canvas), &[step("fill", None)], output);
         assert_eq!(
             args[..3],
-            ["run", "--new", "{\"height\":600,\"width\":800}"]
+            ["run", "--new", "{\"width\":800,\"height\":600}"]
         );
         assert_eq!(args[3], "--cmd");
         assert!(args.contains(&"--out".to_string()));

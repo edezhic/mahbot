@@ -1181,6 +1181,10 @@ fn main() -> Result<()> {
         return Err(refusal);
     }
 
+    // The document kit a previous build materialized under the storage root is gone from the
+    // product, so nothing else removes it. Only the instance holding the lock may: another build
+    // still running on this root is still using it.
+    mahbot::boot::reclaim_retired_document_kit();
     // The service owns the storage root from here, and its output was captured above. The record
     // says how this launch started; a launcher that lost the service before this line sees it in
     // the file and writes none of its own.

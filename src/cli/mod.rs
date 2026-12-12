@@ -1363,8 +1363,8 @@ pub(crate) const FAMILIES: &[Family] = &[
             },
             Operation {
                 action: Some("render"),
-                purpose: "Draw a picture file: an SVG, one page of a PDF, an HTML file, or an \
-                          http(s) address",
+                purpose: "Draw a picture file: an SVG, a page of a PDF, of a Word document, of a \
+                          workbook or of a deck, an HTML file, or an http(s) address",
                 flags: &[RENDER_PATH_FLAG, RENDER_PAGE_FLAG, OUTPUT_DIR_FLAG],
             },
         ]),
@@ -1698,14 +1698,16 @@ const MCP_ROLE_FLAG: Flag = Flag {
 const RENDER_PATH_FLAG: Flag = Flag {
     arg: "path",
     kind: FlagKind::Path,
-    purpose: "The file to render — an SVG, one page of a PDF or an HTML file — or an http(s) \
-              address; resolved where this command runs, and read with the owner's own authority",
+    purpose: "The file to render — an SVG, a PDF, a Word document, a workbook or a deck, or an \
+              HTML file — or an http(s) address; resolved where this command runs, and read with \
+              the owner's own authority",
 };
 
 const RENDER_PAGE_FLAG: Flag = Flag {
     arg: "page",
     kind: FlagKind::Number,
-    purpose: "The 1-based page to render, for a PDF of several pages",
+    purpose: "The 1-based page to render: a PDF's page, or a Word document's, workbook's or \
+              deck's own page, sheet or slide",
 };
 
 /// The reader's input: a file, a folder or an address.
@@ -1719,9 +1721,9 @@ const READ_PATH_FLAG: Flag = Flag {
 const READ_OFFSET_FLAG: Flag = Flag {
     arg: "offset",
     kind: FlagKind::Number,
-    purpose: "Where the reading starts: the first line (text, source, markdown, an address's \
-              text), page (PDF), sheet (Excel), slide (PowerPoint) or second (audio, video); 0 or \
-              left out is the beginning",
+    purpose: "Where the reading starts, counted from 1 (a second from 0): the line (text, source, \
+              markdown, an address's text), page (PDF), sheet (Excel), slide (PowerPoint) or \
+              second (audio, video); 0 or left out is the beginning",
 };
 
 const READ_LIMIT_FLAG: Flag = Flag {
@@ -1734,7 +1736,9 @@ const READ_LIMIT_FLAG: Flag = Flag {
 const READ_AS_FLAG: Flag = Flag {
     arg: "as",
     kind: FlagKind::Value,
-    purpose: "What to return: `words`, `pictures` or `both`; left out is each kind's own answer",
+    purpose: "What to return: `words`, `pictures` or `both`; left out is each kind's own answer. \
+              A conversation takes at most 6 pictures from one read and says how many it left \
+              out; the folder this command writes has no such limit",
 };
 
 /// The destination every producing operation carries: the command line's OWN
@@ -2877,11 +2881,18 @@ fn publishes_reference(family: &Family) -> bool {
 /// so the help cannot drift from the schema and the reading.
 fn flag_purpose(flag: &Flag) -> String {
     flag.purpose
-        .replace(
-            "{{pdf_metadata_fields}}",
-            &crate::docgen::pdf_metadata_fields_spelled(),
-        )
-        .replace("{{pdf_date_format}}", crate::docgen::pdf_date_format())
+        .replace("{{pdf_metadata_fields}}", &pdf_metadata_fields_spelled())
+        .replace("{{pdf_date_format}}", crate::document::pdf_date_format())
+}
+
+/// The description fields spelled for a model-facing sentence, in the engine's order, each in
+/// backticks and joined as a list.
+fn pdf_metadata_fields_spelled() -> String {
+    let keys: Vec<String> = document_engine::vocabulary::pdf_metadata_fields()
+        .iter()
+        .map(|field| format!("`{}`", field.key))
+        .collect();
+    crate::util::listed(&keys, "and")
 }
 
 /// The flag table of a help: one width-aligned row per flag.
@@ -3483,8 +3494,8 @@ pub(crate) fn resolve_output_dir(named: Option<&str>) -> Result<String, String> 
 ///
 /// The roots come from [`crate::temp`] — the module that owns where the product's
 /// cleaner may act, so the two cannot disagree — plus its data directory, whose
-/// stores, personal-workspace `generated`/`uploads` (swept by its media sweep once a
-/// day old) and document-kit scratch are its own. The test is on the RESOLVED path,
+/// stores and personal-workspace `generated`/`uploads` (swept by its media sweep once a
+/// day old) are its own. The test is on the RESOLVED path,
 /// so a link into one of them is refused all the same ([`crate::util::is_within`]),
 /// and a machine's temp area is refused as a whole.
 fn cleanup_governed(dir: &std::path::Path) -> Option<&'static str> {

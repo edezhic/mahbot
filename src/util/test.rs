@@ -145,7 +145,7 @@ pub(crate) fn docx_with_images(body: &[u8], count: usize) -> Vec<u8> {
         .collect();
     let mut entries: Vec<(&str, &[u8])> = vec![("word/document.xml", body)];
     entries.extend(names.iter().map(|name| (name.as_str(), png.as_slice())));
-    crate::ooxml::test_fixtures::zip_fixture(&entries)
+    crate::document::test_fixtures::zip_fixture(&entries)
 }
 
 // Test-global exclusion is via [`serial_test`] keys: `provider` guards the fake-provider and

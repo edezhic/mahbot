@@ -19,7 +19,7 @@
 //!
 //! `leftovers` decides what the call reports ([`LeftoverPolicy`]): an agent's command keeps its own
 //! exit status and output and names what it could not stop, while a program this product runs for
-//! itself (automation, custom tool, document kit, renderer, browser probes) has its leftover ended
+//! itself (automation, custom tool, renderer, browser probes) has its leftover ended
 //! first and is judged by the status it had already produced
 //! ([`ShellRunResult::EndedWithLeftovers`]).
 //!
@@ -220,7 +220,7 @@ const FALLBACK_ENV_VARS: &[&str] = &[
 ];
 
 /// The environment the product's own work runs in — git ([`crate::git::commands::git_command`]) and
-/// the document kit — and the one an agent's command falls back to until the owner's is read
+/// the renderer — and the one an agent's command falls back to until the owner's is read
 /// ([`agent_env_pairs`]): every [`FALLBACK_ENV_VARS`] name with its baseline value, then the temp
 /// variables bound to the daemon's private temp root. Those come from
 /// [`crate::temp::shell_temp_vars`] — the pair the read-only guard's temp model reads — so the
@@ -481,9 +481,8 @@ fn build_shell_command(command: &str, workspace_root: &Path) -> tokio::process::
 /// process group (Unix) or running under the runner's job (Windows), and `apply_env` as the last
 /// word on the child's environment. Nothing here resolves a name: `program` is already absolute.
 ///
-/// `cwd` is the caller's choice, not necessarily a workspace: the document kit runs inside its own
-/// materialized directory and the renderer inside the product's package directory, so bun cannot
-/// load a config from a workspace ([`crate::docgen`], [`crate::hyperframes`]).
+/// `cwd` is the caller's choice, not necessarily a workspace: a managed runtime's own directory is
+/// no workspace, so it cannot load a config from one ([`crate::hyperframes`]).
 fn program_command_with(
     program: &Path,
     args: &[String],
@@ -606,7 +605,7 @@ enum ShellRunResult {
 ///
 /// `Command` is the agent-facing behaviour (the shell tool's commands in both modes, the
 /// rewritten-line plan runner): the leftover is stopped and the command's own status and output are
-/// the result. `Program` is the program paths' (automation, custom tool, document kit, renderer):
+/// the result. `Program` is the program paths' (automation, custom tool, renderer):
 /// the whole tree is ended at once and the result is the status already produced.
 #[derive(Clone, Copy)]
 pub(super) enum LeftoverPolicy {
@@ -2048,30 +2047,9 @@ pub(crate) async fn run_program_with_timeout(
     )
 }
 
-/// [`run_program_with_timeout`] for the product's OWN work: the run gets the reduced
-/// [`internal_env_pairs`] environment, which holds none of the owner's secrets. The entry point is
-/// separate so no caller has to name an environment to say whose work a run is.
-pub(crate) async fn run_internal_program_with_timeout(
-    cwd: &Path,
-    program: &Path,
-    args: &[String],
-    label: &str,
-) -> anyhow::Result<String> {
-    annotate_run(
-        run_bounded(
-            internal_program_command(cwd, program, args, &[]),
-            RunOwner::Agent,
-            None,
-        )
-        .await,
-        label,
-        None,
-    )
-}
-
-/// The one mapping behind both entry points above: a finished run turned into the caller's answer.
-/// `spill` keeps a run that outgrows the inline budget in its file — applied to the output alone,
-/// so the `[exit status: …]` note still follows a spilled result as it follows an inline one.
+/// A finished run turned into the caller's answer. `spill` keeps a run that outgrows the inline
+/// budget in its file — applied to the output alone, so the `[exit status: …]` note still follows a
+/// spilled result as it follows an inline one.
 ///
 /// A run whose own process exited is a finished run, answered with its output and the note its own
 /// status earns — including one a leftover kept our capture pipe open past the drain bound: that is

@@ -106,7 +106,8 @@ const TYPES: &[&str] = &[
 ];
 
 /// A validated `extract` schema. Equality is the value's: two schemas that differ only in key order
-/// or whitespace are the same schema, because [`serde_json`] orders object keys.
+/// or whitespace are the same schema — whitespace never reaches the value, and the canonical text
+/// is key-sorted by [`sorted`] before it is written.
 ///
 /// `Deserialize` validates, so a schema riding an envelope ([`crate::launch::Step`],
 /// [`crate::Launch`], [`crate::agent::message_router::AgentJob`]) is held to the same subset as one
@@ -539,11 +540,31 @@ fn kind(value: &Value) -> &'static str {
     }
 }
 
-/// A value's canonical JSON text. `serde_json` orders object keys, so two schemas that differ only
-/// in key order or whitespace render the same. A `Value` always serializes: a fallback here would
-/// silently make every schema hash alike and render an empty one into the prompt.
+/// A value's canonical JSON text. Every object's keys are sorted by [`sorted`] first — `serde_json`
+/// keeps the order it is given — so two schemas that differ only in key order or whitespace render
+/// the same. A `Value` always serializes: a fallback here would silently make every schema hash
+/// alike and render an empty one into the prompt.
 fn render(value: &Value) -> String {
-    serde_json::to_string(value).expect("a JSON value always serializes")
+    serde_json::to_string(&sorted(value)).expect("a JSON value always serializes")
+}
+
+/// `value` with every object's keys in order, recursively: two schemas differing only in the order
+/// their keys were written are one schema, and the map's own order is a dependency's to decide
+/// rather than the answer's.
+fn sorted(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|key| (key.clone(), sorted(&map[key])))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+        other => other.clone(),
+    }
 }
 
 #[cfg(test)]

@@ -280,7 +280,7 @@ impl TurnReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ooxml::test_fixtures::{DOCX_BODY, zip_fixture};
+    use crate::document::test_fixtures::{DOCX_BODY, zip_fixture};
     use crate::util::test::{docx_with_images, temp_workspace};
     use tempfile::TempDir;
 
@@ -516,7 +516,7 @@ mod tests {
             (
                 "secret.doc",
                 "secret",
-                crate::legacy::test_fixtures::doc_fixture("secret", &[], true),
+                crate::document::test_fixtures::doc_fixture("secret", true),
                 "password-protected",
             ),
         ] {

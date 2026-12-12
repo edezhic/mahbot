@@ -473,7 +473,7 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
     };
 
     let launch = match recovered_launch(agent_id, ctx, role, chain.as_deref()).await {
-        RecoveredLaunch::Launch(launch) => launch,
+        RecoveredLaunch::Launch(launch) => launch.map(|launch| *launch),
         RecoveredLaunch::Refuse => return false,
         RecoveredLaunch::Retry => return true,
     };
@@ -537,8 +537,9 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
 
 /// The launch a recovered branch continues, or why there is none.
 enum RecoveredLaunch {
-    /// The launch to route, `None` for a built-in role that needs none.
-    Launch(Option<crate::Launch>),
+    /// The launch to route, `None` for a built-in role that needs none. Boxed because a launch
+    /// carries a [`serde_json::Value`], whose own size is a dependency's to decide.
+    Launch(Option<Box<crate::Launch>>),
     /// Nothing to run, ever: a deleted role or a conversation that lost its role name.
     Refuse,
     /// The store could not be read: count the attempt and let the backoff retry later.
@@ -569,7 +570,7 @@ async fn recovered_launch(
             return RecoveredLaunch::Refuse;
         };
         return match crate::custom_role::get(name).await {
-            Ok(Some(record)) => RecoveredLaunch::Launch(Some(crate::Launch {
+            Ok(Some(record)) => RecoveredLaunch::Launch(Some(Box::new(crate::Launch {
                 role: Role::Custom,
                 name: name.to_string(),
                 identifier: ctx.custom_identifier.clone(),
@@ -581,7 +582,7 @@ async fn recovered_launch(
                 reply_to: ctx.reply_to.clone().map(Box::new),
                 chain: chain.cloned().map(Box::new),
                 extract: ctx.extract.clone(),
-            })),
+            }))),
             Ok(None) => {
                 tracing::warn!(
                     agent_id = %agent_id,
@@ -612,7 +613,7 @@ async fn recovered_launch(
             crate::address::AgentAddress::parse(agent_id)
                 .and_then(|address| address.branch_name().map(str::to_string))
         });
-        return RecoveredLaunch::Launch(Some(crate::Launch {
+        return RecoveredLaunch::Launch(Some(Box::new(crate::Launch {
             role: Role::Worker,
             name: String::new(),
             identifier: branch,
@@ -625,7 +626,7 @@ async fn recovered_launch(
             reply_to: ctx.reply_to.clone().map(Box::new),
             chain: chain.cloned().map(Box::new),
             extract: ctx.extract.clone(),
-        }));
+        })));
     }
     RecoveredLaunch::Launch(None)
 }

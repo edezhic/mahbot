@@ -58,9 +58,8 @@
 //! [`RunOwner`] draws the boundary and it is the *only* thing the two owners
 //! differ in. [`RunOwner::Agent`] — the shell tool in both modes, which is also
 //! the path the pipeline's project commands take, the `custom` tool's script
-//! run, the document kit (through [`super::run_internal_program_with_timeout`])
-//! and the renderer tool's package install, browser probe and renders (through
-//! [`super::run_internal_program_outcome`]) — the product's own work, which also
+//! run, and the renderer tool's package install, browser probe and renders
+//! (through [`super::run_internal_program_outcome`]) — the product's own work, which also
 //! gets the reduced internal environment — gets the job. [`RunOwner::Service`] — a
 //! user's automation program — does not: it is not an agent's work and keeps exactly
 //! the treatment it had before job containment existed. Everything *else* the

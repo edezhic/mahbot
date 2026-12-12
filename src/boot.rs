@@ -1,6 +1,7 @@
 //! Process start-up: the store bring-up sequence ([`open_stores`]), the retirement
-//! of the superseded per-user speech model tree, and the diagnostics emitted before
-//! the tracing layer exists. A diagnostic goes to the standard-error funnel at once
+//! of the superseded per-user speech model tree and of the document kit an older
+//! build left under the storage root, and the diagnostics emitted before the
+//! tracing layer exists. A diagnostic goes to the standard-error funnel at once
 //! and is buffered for replay into the logs store (the GUI boot log) once tracing is
 //! live.
 //!
@@ -24,6 +25,16 @@ use crate::util::UnwrapPoison;
 static PRE_TRACING_DIAGNOSTICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static TRACING_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Remove the document kit directory a build before this one materialized under the storage root.
+/// Nothing reads it any more — the kit is gone — so leaving it is leaving megabytes of JavaScript
+/// and a copy of the font under the owner's root for ever.
+pub fn reclaim_retired_document_kit() {
+    let Some(root) = crate::config::storage_root() else {
+        return;
+    };
+    let _ = std::fs::remove_dir_all(root.join("mahbot-document-kit"));
+}
 
 /// Record a boot-time diagnostic: the standard-error funnel now, logs store after tracing init.
 pub(crate) fn boot_diagnostic(message: String) {
@@ -265,6 +276,24 @@ pub fn startup_panic_error(message: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kit directory an earlier build materialized under the storage root is removed, and a
+    /// root without one is left alone.
+    #[test]
+    fn the_retired_document_kit_is_reclaimed() {
+        let root = crate::util::test::test_root();
+        let _ = crate::config::CONFIG.try_set_storage_root(root.clone());
+        assert_eq!(
+            crate::config::storage_root().as_deref(),
+            Some(root.as_path())
+        );
+        let kit = root.join("mahbot-document-kit");
+        std::fs::create_dir_all(kit.join("nested")).expect("the retired kit");
+        std::fs::write(kit.join("kit.js"), b"//").expect("a kit file");
+        reclaim_retired_document_kit();
+        assert!(!kit.exists(), "the retired kit directory is removed");
+        reclaim_retired_document_kit();
+    }
 
     /// A refusal lands in `trace.log` with its store, path and reason, and is still
     /// found under `.context()` wrappers; an environment-caused refusal carries the

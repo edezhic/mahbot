@@ -838,8 +838,8 @@ fn format_log_entry(entry: &LogEntry) -> String {
     out.push_str(&entry.message);
 
     if let Some(obj) = entry.fields.as_object() {
-        // Sort explicitly: serde_json's Map is a BTreeMap in this build, but `preserve_order`
-        // could be enabled by feature unification elsewhere in the graph.
+        // Sort explicitly: `preserve_order` is unified in by `document-engine`, so an object's keys
+        // arrive in the order they were inserted and the line must not depend on it.
         let mut keys: Vec<&String> = obj.keys().collect();
         keys.sort();
         for key in keys {

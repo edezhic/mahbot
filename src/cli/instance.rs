@@ -480,7 +480,6 @@ mod tests {
     /// why the tool's own answer stays word-for-word what an agent reads. An operation that
     /// produces SEVERAL files puts every one there too.
     #[tokio::test]
-    #[ignore = "requires the managed bun runtime, installed on the product's first start; runs only when explicitly invoked"]
     async fn execute_produces_a_document_into_the_destination_the_caller_chose() {
         /// Run one document operation into the destination and return every file the product's own
         /// answer names, each absolute and the destination's child.
@@ -511,9 +510,6 @@ mod tests {
                 .collect()
         }
 
-        if crate::tools::bun::bun_binary_path().is_none() {
-            return;
-        }
         crate::util::test::init_test_stores().await;
         crate::cli::mark_ready();
 
@@ -553,6 +549,26 @@ mod tests {
         )
         .await;
         assert_eq!(parts.len(), 2, "one file per page entry: {parts:?}");
+
+        // The same split again: every part name is taken, so the base moves to the next suffix —
+        // and the first call's parts are left exactly as they were, not deleted by the probe.
+        let again = drive(
+            &destination,
+            serde_json::json!({ "action": "pdf_split", "path": merged.to_string_lossy(), "pages": ["1", "2"], "file_name": "page" }),
+        )
+        .await;
+        assert_eq!(again.len(), 2, "one file per page entry: {again:?}");
+        for part in &parts {
+            assert!(
+                part.exists(),
+                "a second split removed the first one's {}",
+                part.display()
+            );
+        }
+        assert!(
+            again.iter().all(|part| !parts.contains(part)),
+            "a taken name is not reused: {again:?}"
+        );
 
         // The page geometry the command line names: one page cropped to its left half, and that
         // cropped page resized to both sides at once — each answered with a file in the same
@@ -595,11 +611,7 @@ mod tests {
     /// A partly carried-out document operation reaches the caller as `Partial`: the tool's own
     /// flag, never a reading of its wording — and the answer is delivered whole.
     #[tokio::test]
-    #[ignore = "requires the managed bun runtime, installed on the product's first start; runs only when explicitly invoked"]
     async fn execute_reports_a_shortfall_the_document_tool_found() {
-        if crate::tools::bun::bun_binary_path().is_none() {
-            return;
-        }
         crate::util::test::init_test_stores().await;
         crate::cli::mark_ready();
 
@@ -708,9 +720,6 @@ mod tests {
 
         // One page of a PDF is the same action with the page named: the document tool writes the
         // input, and the picture comes back through the same marker as any other.
-        if crate::tools::bun::bun_binary_path().is_none() {
-            return;
-        }
         let created = execute(CallRequest {
             tool: "document".to_string(),
             args: serde_json::json!({

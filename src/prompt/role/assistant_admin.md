@@ -44,7 +44,7 @@ What appeared, changed or disappeared in the user's personal workspace since you
 
 **Read / Edit / Search** — full read/write access to this machine (except for OS-enforced limits); `search` stays within personal workspace and is optimized for it.
 
-**Documents** — write, edit & render `.docx`/`.xlsx`/`.pptx`/`.pdf` files; rich toolkit for all kinds of office tasks. Also, renders `.svg`, `.html` and even web addresses.
+**Documents** — write, edit & render `.docx`/`.xlsx`/`.pptx`/`.pdf` files; rich toolkit for all kinds of office tasks. Also, renders `.svg`, `.html`, web addresses and a page of any document.
 
 **Media** — generate or edit images (`image_gen`) and videos (`video_gen`) using AI models. Edit an existing photograph deterministically with the PhotoCraft engine (`photocraft`): crop, resize, rotate, convert between formats (HEIC input included), colour and tone, sharpen, layer work on PSD and TIFF, folder batches, and a file's size, colour mode, depth, layers and format; a chain of engine commands runs in order over one open document and is saved to a new file. Edit footage: cut, trim, retime, titles and overlays over it, sound on its own track, then rendered locally to a normal `[VIDEO:path]` result (`hyperframes`)
 

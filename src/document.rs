@@ -1,115 +1,77 @@
-//! Document conversion: turn a document's bytes into the text and image files
-//! an agent can read, and report a short user-facing reason when it cannot.
+//! Document reading: what a file is, and the text and pictures a reading of it yields, in the words
+//! the product's own answer prints.
 //!
-//! Shared by the inbound attachment flow ([`crate::channels::enrichment`]), the
-//! read tool and the `mahbot read` command line; nothing here touches channel
-//! state, the database, or the network. [`convert_document_file`] is the bounded
-//! async entry point every caller goes through.
+//! The reading itself is the document engine's ([`document_engine::reading`]); this module is the
+//! product's adapter over it and owns everything the engine leaves to its caller: what to return
+//! ([`Wanted`]), the range in the document's own unit ([`UnitRange`]), how many pictures a
+//! conversation can take ([`MAX_READ_PICTURES`]), every sentence printed around an answer
+//! ([`range_note`] and its kin), and the head-only gate that decides whether a file is converted at
+//! all ([`needs_extraction`]). [`convert_document_file`] is the bounded async entry point every
+//! caller goes through: the inbound attachment flow ([`crate::channels::enrichment`]), the read tool
+//! and the `mahbot read` command line.
 //!
-//! Format detection and the PDF arm live here; the OOXML formats in
-//! [`crate::ooxml`], their pre-OOXML ancestors in [`crate::legacy`], and what a
-//! PDF says beside its page text in [`crate::pdf_marks`].
+//! # The engine reads a document whole; the product selects
 //!
-//! # A reading is a request
+//! A reading answers with one text: its unit blocks under the header the family prints — `Page 1:`,
+//! `Sheet "Totals":`, `Slide 1:` — with the blocks about the document itself beside them (a PDF's
+//! `Description:`, a workbook's `Defined names:`). [`split_text`] takes that text apart at those
+//! headers and numbers its units; the request's range then selects which of them the answer keeps,
+//! and [`range_note`] states which it did.
 //!
-//! Every conversion takes a [`Request`]: what to return ([`Wanted`]), a range in the
-//! document's own unit ([`UnitRange`] — pages, sheets, slides) and how many pictures the
-//! caller can take. [`Request::default`] states nothing and is the document's own answer, which
-//! is what the inbound attachment path reads. Word and the pre-OOXML families print no unit a
-//! range could select, so a stated range there is [`DocOutcome::Refused`]; only a PDF is drawn
-//! as pictures, so the rest answer [`CANNOT_BE_DRAWN`].
+//! A `pictures` reading draws the units the range selects, and a `both` reading adds them to the
+//! document's own pictures — a Word document's pages, a workbook's sheets and a deck's slides
+//! included, so the six-picture limit and the delivery that applies it serve every family alike. An
+//! unstated reading returns the document's own answer and draws no page, because a document with
+//! text is not a document of pictures.
 //!
 //! # Invariants
 //!
-//! - **Pure and CPU-bound.** No state but the shared conversion semaphore; the
-//!   only I/O is reading the input bytes and writing artifacts. Conversion is
-//!   synchronous on purpose: a slow rasterization never stalls an async task.
-//! - **No panics of its own**, for any input including empty or truncated bytes:
-//!   every fallible step degrades to a skipped artifact, a note, or
-//!   [`DocOutcome::Unreadable`]. The structure parse runs inside
-//!   [`std::panic::catch_unwind`] and the `pdf-extract` text pass inside
-//!   [`crate::shutdown::contain_panics`], so a panic costs the pass it happens in:
-//!   in the text pass one page, unless it strikes while the reader is opened, when
-//!   it costs every page. The decoders are trusted, not hardened: a malicious PDF
-//!   can overflow the stack or exhaust memory inside one and abort the process.
-//! - **One page never costs another.** Every page that produced any text
-//!   contributes it, however short, and a page whose text could not be read is
-//!   named in a note; pages without a usable text layer are rasterized so the
-//!   document is still delivered.
-//! - **Content-first detection.** Magic bytes decide the format, and a container
-//!   is opened to read what it really holds: a CFB's directory tells a legacy
-//!   `.doc`/`.xls`/`.ppt` from an encrypted package, a ZIP's entries a
-//!   `.docx`/`.xlsx`/`.pptx`. The name decides only what the content cannot, so a
-//!   renamed file is read for what it is. The gate that decides whether a file is
-//!   converted at all has only its head to read, so a ZIP is still a ZIP by name.
-//! - **`out_dir` is created on demand** and is the only place artifacts are
-//!   written. No artifact name carries a path a file supplies: a package's media
-//!   entry contributes its base name, a legacy picture is named from its slot.
+//! - **Synchronous and CPU-bound.** The only I/O is reading the document and writing — or removing —
+//!   the artifacts beside it; scheduling and how many readings or producing calls run at once are
+//!   this module's one global ([`DOCUMENT_CONVERSIONS`]). Every one runs on a blocking thread, so a
+//!   slow rasterization never stalls an async task.
+//! - **No panics of its own**, for any input including empty or truncated bytes: the engine
+//!   contains its own, and every fallible step here degrades to a skipped artifact, a note, or
+//!   [`DocOutcome::Unreadable`].
+//! - **Content-first detection.** The engine's classifier decides what a file is, and the name
+//!   decides only what the content cannot, so a renamed file is read for what it is. The gate that
+//!   decides whether a file is converted at all has only its head to read, so it asks the magic and
+//!   then the name ([`needs_extraction`]).
+//! - **`out_dir` is created on demand** and is the only place artifacts are written. No artifact
+//!   name carries a path a file supplies.
+//! - **A picture the answer does not deliver is not left on disk**: a words-only reading keeps none,
+//!   and a range or a cap keeps only what it delivers.
+//!
+//! Not the place to produce or edit a document (the `document` tool's own half) or to decide what a
+//! tool's arguments mean. The producing and rendering halves borrow this module's shared pieces:
+//! [`render_page_image`] and [`page_count`] for a PDF page, [`slide_of`] for a deck page's own
+//! number, [`pdf_date_format`] for the spelling a metadata date accepts, and [`formula_input`] for
+//! the moment a workbook's formulas are computed under.
 
-use crate::channels::contract::media_target::{
-    RASTER_DECODE_MAX_ALLOC_BYTES, RASTER_DECODE_MAX_DIMENSION_PX,
-};
-use crate::reader_output::{Unshown, UnshownKind};
-use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_syntax::content::TypedIter;
-use hayro::hayro_syntax::content::ops::TypedInstruction;
-use hayro::hayro_syntax::object::dict::Dict;
-use hayro::hayro_syntax::object::stream::{ImageColorSpace, ImageDecodeParams, Stream};
-use hayro::hayro_syntax::object::{Array, Name, Object, ObjectIdentifier, Rect};
-use hayro::hayro_syntax::page::{Page, Resources};
-use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
-use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::vello_cpu::peniko::ImageAlphaType;
-use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use document_engine::reading::{ImageArtifact, Kind, Reading, RenderError};
+use document_engine::render::{Faces, Rendered, RenderedPage};
+use document_engine::vocabulary::{Family, ppt_marks, ppt_slide_labels, vocabulary};
+use document_engine::{FormulaInput, Moment};
+use image::RgbaImage;
 use image::codecs::jpeg::JpegEncoder;
-use image::{RgbImage, RgbaImage};
-use office_oxide::cfb::CfbReader;
-use pdf_extract::{
-    Document, MediaBox, OutputDev, OutputError, PlainTextOutput, Transform, output_doc_page,
-};
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Cursor;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use zip::ZipArchive;
 
 /// Maximum extracted-text length (Unicode chars) inlined into the message.
 pub(crate) const INLINE_TEXT_MAX_CHARS: usize = 5000;
 
-/// Minimum text-layer length for a page to need no image of itself: shorter is
-/// page-number/decoration noise, so such a page is rasterized too (see [`is_usable_page_text`]).
-const MIN_PAGE_TEXT_CHARS: usize = 16;
-
-/// Slack, in points, on a page's crop box when deciding whether a character is visible:
-/// a character whose origin sits on the edge is text the page shows.
-const CROP_EDGE_SLACK: f64 = 0.5;
-
-/// Target pixel size of the long side of a rasterized page.
-const RASTER_LONG_SIDE_PX: f32 = 1600.0;
-
-/// Maximum rasterization scale, so a tiny page is not blown up past usefulness.
-const RASTER_MAX_SCALE: f32 = 3.0;
-
-/// JPEG quality for rasterized pages: small print stays legible, a page stays a few hundred KB.
-const RASTER_JPEG_QUALITY: u8 = 90;
-
-/// How far up the page tree the inherited resources are read: a file whose `/Parent` entries form
-/// a cycle must not make this walk unbounded. hayro-syntax guards its own page-tree walk with a
-/// visited set rather than a depth, so the chain read here needs a bound of its own.
-const MAX_PAGE_TREE_DEPTH: usize = 64;
-
-const PDF_MAGIC: &[u8] = b"%PDF-";
+pub(crate) const PDF_MAGIC: &[u8] = b"%PDF-";
 /// Magic bytes of a ZIP local file header — OOXML packages and plain archives alike.
 const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 /// CFB/OLE container magic — what a legacy `.doc`/`.xls`/`.ppt` and a genuinely
 /// encrypted OOXML package are both wrapped in.
 pub(crate) const CFB_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
-/// Reason reported for a document whose bytes could not be read or whose conversion panicked.
-const UNREADABLE_REASON: &str = "could not be read";
-/// Bound on concurrent heavy document parses — a conversion, the deck walk a `pptx_edit`
-/// refusal needs, and the parse a container's bytes need to name their family: each holds a
-/// whole document, and a burst would otherwise multiply peak memory.
-static DOCUMENT_CONVERSIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Bound on concurrent heavy document work — a reading, the parse a container's bytes need to name
+/// their family, and a producing call: each holds a whole document, and a burst would otherwise
+/// multiply peak memory.
+pub(crate) static DOCUMENT_CONVERSIONS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(2);
 
 // The inbound attachment path and the read tool each wrap these bodies in their own
 // `[<source>: ...]` prefix (a file name and a path respectively), so the sentence a model
@@ -152,10 +114,10 @@ pub(crate) fn attachable_pictures(images: &[PathBuf]) -> (&[PathBuf], usize) {
 /// Body of the note reporting the pictures a reading's cap left out: how many of the document's
 /// own pictures it delivered, and that the `cap`-picture limit held the rest back. `total` counts
 /// only pictures the reading could produce, so a page it could not draw is never claimed as one.
-/// Deliberately not the wording of [`Unshown`], whose kinds are content the reading itself could
-/// not show.
+/// Deliberately not the wording of a reading's `unshown` report, whose lines are content the
+/// reading itself could not show.
 #[must_use]
-fn left_out_pictures_note(delivered: usize, total: usize, cap: usize) -> String {
+pub(crate) fn left_out_pictures_note(delivered: usize, total: usize, cap: usize) -> String {
     format!("{delivered} of {total} pictures delivered; the {cap}-picture limit left the rest out")
 }
 
@@ -214,14 +176,30 @@ fn count_noun(noun: &str, count: usize) -> &str {
     }
 }
 
-/// Body of the note reporting a document this engine cannot draw: the pictures arm of a request
-/// for a Word, Excel or PowerPoint file, which no reader here renders page by page.
-pub(crate) const CANNOT_BE_DRAWN: &str = "cannot be drawn as a picture yet — this document engine \
-                                          does not render Word, Excel or PowerPoint pages";
-
 /// Reason given a stated range on a document whose kind prints no unit a range could select.
 const NO_UNIT_REASON: &str =
     "cannot be paged yet — this document has no page, sheet or slide a range could select";
+
+/// The reason a reading gives a file whose bytes could not be read at all.
+fn unreadable_reason() -> &'static str {
+    vocabulary().marks.get("reason_could_not_be_read")
+}
+
+/// The reason it gives a document whose pages could not be parsed.
+fn unparsable_reason() -> &'static str {
+    vocabulary().marks.get("reason_could_not_be_parsed")
+}
+
+/// The reason it gives an encrypted document.
+fn password_reason() -> &'static str {
+    vocabulary().marks.get("reason_password_protected")
+}
+
+/// The reason the engine states for a document it reads but does not draw: the legacy binary
+/// formats, whose pages its renderer declines.
+fn legacy_refusal() -> &'static str {
+    vocabulary().marks.get("render_legacy")
+}
 
 /// What a reading was asked to return.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -288,6 +266,12 @@ impl Units {
     pub(crate) fn indices(&self) -> std::ops::Range<usize> {
         self.first..self.first + self.len
     }
+
+    /// Whether the 1-based `unit` is one this selection covers.
+    pub(crate) fn covers(&self, unit: usize) -> bool {
+        unit.checked_sub(1)
+            .is_some_and(|index| self.indices().contains(&index))
+    }
 }
 
 /// One reading's request: what to return, over which range, and how many pictures the caller can
@@ -312,7 +296,11 @@ pub(crate) enum DocOutcome {
         /// counted here — `unshown` reports it.
         pictures_total: usize,
         notes: Vec<String>,
-        unshown: Unshown,
+        /// What the reading found and did not show, as the engine states it: one line per kind,
+        /// in the kinds' own order rather than the order a reading met them. The lines are the
+        /// engine's own, so a reading's report and the sentences a caller prints around it cannot
+        /// word one loss two ways.
+        unshown: Vec<String>,
         /// The reader failed on every page it was asked for, producing no text at all: the
         /// document's text was lost, not absent, so a caller must not report it as one that has
         /// no text. A page whose text survived — even partially — clears this.
@@ -340,51 +328,15 @@ pub(crate) enum DocOutcome {
 }
 
 impl DocOutcome {
-    /// The answer for a stated range that selected none of the document's units: the note names
-    /// the count, and no text was asked for.
-    pub(crate) fn nothing_in_range(note: String) -> Self {
+    /// An answer that is one note and nothing else: a stated range that selected none of the
+    /// document's units, or a pictures request on a family the engine cannot draw.
+    pub(crate) fn note(note: String) -> Self {
         Self::Text {
             text: String::new(),
             images: Vec::new(),
             pictures_total: 0,
             notes: vec![note],
-            unshown: Unshown::default(),
-            all_page_text_lost: false,
-            page_text: false,
-            text_asked: false,
-        }
-    }
-
-    /// A reading whose text is the document's own content: `page_text` is whether it printed
-    /// anything, and `all_page_text_lost` is false. Every picture the reading holds is one a
-    /// complete reading of the same request would deliver; a cap the reading applied itself
-    /// says otherwise.
-    pub(crate) fn text(
-        text: String,
-        images: Vec<PathBuf>,
-        notes: Vec<String>,
-        unshown: Unshown,
-    ) -> Self {
-        Self::Text {
-            page_text: !text.is_empty(),
-            pictures_total: images.len(),
-            text,
-            images,
-            notes,
-            unshown,
-            all_page_text_lost: false,
-            text_asked: true,
-        }
-    }
-
-    /// A pictures request on a document this engine cannot draw: the one note says why.
-    fn cannot_be_drawn() -> Self {
-        Self::Text {
-            text: String::new(),
-            images: Vec::new(),
-            pictures_total: 0,
-            notes: vec![CANNOT_BE_DRAWN.to_string()],
-            unshown: Unshown::default(),
+            unshown: Vec::new(),
             all_page_text_lost: false,
             page_text: false,
             text_asked: false,
@@ -392,383 +344,100 @@ impl DocOutcome {
     }
 }
 
-// Both callers answer a file by its CONTENT: the name is only what the user called it, and
-// the formats that share a container (a CFB, a ZIP) can be told apart no other way. The
-// reading and writing halves of the `document` tool ask this one classifier.
+// Both callers answer a file by its CONTENT: the name is only what the user called it, and the
+// formats that share a container (a CFB, a ZIP) can be told apart no other way. The engine
+// classifies a whole file; the two gates below have only a head or already hold the bytes, so the
+// container test is this module's own and mirrors the engine's classifier rule for rule.
 
-/// What a file really is, decided from its bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum RealFamily {
-    Pdf,
-    Docx,
-    Xlsx,
-    Pptx,
-    LegacyDoc,
-    LegacyXls,
-    LegacyPpt,
-    /// A genuinely encrypted document, which needs a password rather than a reading: a CFB
-    /// holding `EncryptionInfo` and `EncryptedPackage`, or an old binary format that says so.
-    Encrypted,
-    /// None of the formats above — an OLE container that is not an Office document (an Outlook
-    /// `.msg`), a container too broken to open, or bytes that are no document container at all.
-    Other,
-}
-
-/// `bytes`'s real family — the container's own content, never the file's name.
-#[must_use]
-pub(crate) fn real_family(bytes: &[u8]) -> RealFamily {
-    if bytes.starts_with(PDF_MAGIC) {
-        return RealFamily::Pdf;
-    }
-    if bytes.starts_with(CFB_MAGIC) {
-        return cfb_family(bytes);
-    }
-    if bytes.starts_with(ZIP_MAGIC) {
-        return zip_family(bytes);
-    }
-    RealFamily::Other
-}
-
-/// A CFB container's family, from its own directory: the streams it declares are the only
-/// thing separating a legacy `.doc`/`.xls`/`.ppt` from an encrypted OOXML package from an OLE
-/// container that is neither. A container with no family of its own falls back to its name.
-fn cfb_family(bytes: &[u8]) -> RealFamily {
-    let Ok(reader) = CfbReader::new(Cursor::new(bytes)) else {
-        return RealFamily::Other;
-    };
-    // Genuine encryption wins over everything: a package encrypted this way carries these two
-    // streams and nothing readable, so a stray `WordDocument` must not skip the password prompt.
-    if reader.has_stream("EncryptionInfo") && reader.has_stream("EncryptedPackage") {
-        return RealFamily::Encrypted;
-    }
-    if reader.has_stream("WordDocument") {
-        return RealFamily::LegacyDoc;
-    }
-    // Excel 97 writes `Workbook`, the 5.0/95 readers `Book`.
-    if reader.has_stream("Workbook") || reader.has_stream("Book") {
-        return RealFamily::LegacyXls;
-    }
-    if reader.has_stream("PowerPoint Document") {
-        return RealFamily::LegacyPpt;
-    }
-    RealFamily::Other
-}
-
-/// A ZIP container's family, from the package's own entry names. Only the central directory
-/// is read — no entry is ever decompressed — so deciding a family cannot inflate anything.
-fn zip_family(bytes: &[u8]) -> RealFamily {
-    let Ok(archive) = ZipArchive::new(Cursor::new(bytes)) else {
-        return RealFamily::Other;
-    };
-    let has = |part: &str| crate::ooxml::entry_names(&archive).any(|name| name == part);
-    if has(crate::ooxml::DOCX_BODY_PART) {
-        RealFamily::Docx
-    } else if has(crate::ooxml::WORKBOOK_PART) {
-        RealFamily::Xlsx
-    } else if has(crate::ooxml::PPT_PRESENTATION_PART) {
-        RealFamily::Pptx
-    } else {
-        RealFamily::Other
-    }
-}
-
-/// What [`convert_document`] found in `bytes`: the container's family, else the extension's word.
-enum DocumentKind {
-    Pdf,
-    Docx,
-    Xlsx,
-    Pptx,
-    LegacyDoc,
-    LegacyXls,
-    LegacyPpt,
-    /// A genuinely encrypted OOXML package, whatever the name claims.
-    Encrypted,
-    PlainText,
-    Unsupported,
-}
-
-impl DocumentKind {
-    /// Whether this kind prints no unit a range could select — no page, no sheet, no slide: Word,
-    /// the pre-OOXML families, and plain text, which is returned whole.
-    fn has_no_units(&self) -> bool {
-        matches!(
-            self,
-            Self::Docx | Self::LegacyDoc | Self::LegacyXls | Self::LegacyPpt | Self::PlainText
-        )
-    }
-}
-
-/// Whether `head` opens a ZIP container — an OOXML package or a plain archive. A head of
-/// magic alone cannot tell those apart, so this answers only "a ZIP"; [`real_family`] opens
-/// the central directory to say which family a package holds.
+/// Whether `head` opens a ZIP container — an OOXML package or a plain archive. A head of magic
+/// alone cannot tell those apart, so this answers only "a ZIP": what the package holds is the
+/// reading's to say.
 #[must_use]
 pub(crate) fn is_zip_container(head: &[u8]) -> bool {
     head.starts_with(ZIP_MAGIC)
 }
 
-/// Classify `bytes` named `path`: the container's own content first, the name only where the
-/// content cannot decide or there is no container to read. The single dispatch behind
-/// [`convert_document`] and [`needs_extraction`], so detection cannot drift.
-fn classify(bytes: &[u8], path: &Path) -> DocumentKind {
-    if bytes.starts_with(PDF_MAGIC) {
-        return DocumentKind::Pdf;
-    }
-    // Checked before the ZIP attempt: a legacy `.doc`/`.xls`/`.ppt`, an encrypted package and any
-    // other OLE container alike are CFB, and their bytes would otherwise look like corruption.
-    if bytes.starts_with(CFB_MAGIC) {
-        return match real_family(bytes) {
-            RealFamily::Encrypted => DocumentKind::Encrypted,
-            RealFamily::LegacyDoc => DocumentKind::LegacyDoc,
-            RealFamily::LegacyXls => DocumentKind::LegacyXls,
-            RealFamily::LegacyPpt => DocumentKind::LegacyPpt,
-            _ => named_container_kind(path),
-        };
-    }
-    if bytes.starts_with(ZIP_MAGIC) {
-        // The package's own entries win where they name a family, so a real `.xlsx` named `.docx`
-        // reads as a spreadsheet. A ZIP that is no OOXML package keeps the name's verdict — a
-        // broken package named `.docx` is still a corrupt `.docx`.
-        return match real_family(bytes) {
-            RealFamily::Docx => DocumentKind::Docx,
-            RealFamily::Xlsx => DocumentKind::Xlsx,
-            RealFamily::Pptx => DocumentKind::Pptx,
-            _ => named_package_kind(path),
-        };
-    }
-    // A known text extension is decoded lossily; anything else must look like text (UTF-8, no NUL).
-    if crate::util::has_extension(path, crate::util::PLAIN_TEXT_EXTENSIONS) || is_plain_utf8(bytes)
-    {
-        return DocumentKind::PlainText;
-    }
-    DocumentKind::Unsupported
+/// The OOXML package family a name claims, if any.
+fn named_package(path: &Path) -> Option<Family> {
+    let extension = crate::util::extension_of(path)?;
+    Family::ALL
+        .into_iter()
+        .find(|family| *family != Family::Pdf && family.extensions().contains(&extension.as_str()))
 }
 
-/// The OOXML package family a name claims, or [`DocumentKind::Unsupported`] — the fallback
-/// for a ZIP whose entries say nothing.
-fn named_package_kind(path: &Path) -> DocumentKind {
-    match crate::ooxml::family_of(path) {
-        Some(crate::ooxml::Family::Docx) => DocumentKind::Docx,
-        Some(crate::ooxml::Family::Xlsx) => DocumentKind::Xlsx,
-        Some(crate::ooxml::Family::Pptx) => DocumentKind::Pptx,
-        None => DocumentKind::Unsupported,
-    }
-}
-
-/// The kind a name claims for a container whose bytes name no Office document: a package's
-/// name makes the file that package's own reading, and an old format's name hands it to that
-/// family's reader, which answers a file it cannot read as a corrupt one. A name claiming
-/// neither leaves the file to the ordinary read. Only a CFB reaches this.
-fn named_container_kind(path: &Path) -> DocumentKind {
-    if crate::ooxml::family_of(path).is_some() {
-        return named_package_kind(path);
-    }
-    match crate::legacy::named_family(path) {
-        Some(crate::legacy::Family::Doc) => DocumentKind::LegacyDoc,
-        Some(crate::legacy::Family::Xls) => DocumentKind::LegacyXls,
-        Some(crate::legacy::Family::Ppt) => DocumentKind::LegacyPpt,
-        None => DocumentKind::Unsupported,
-    }
-}
-
-/// Whether a document's leading bytes mark one of the containers this module extracts from.
-/// Every arm but the CFB one is magic-local; a CFB's own directory lies past the head, so
-/// every CFB is sent to the full-bytes pass. The text arm is exactly the "no extraction
-/// needed" case.
+/// Whether a document's leading bytes mark one of the containers a reading converts, so that a
+/// plain archive, a picture or a program keeps the ordinary read.
+///
+/// Every answer here is magic-local, because this gate has only a head to read: a CFB is always
+/// handed over — a legacy file or an encrypted package, which the reading tells apart — and a ZIP
+/// only when its name claims a package, since nothing past the head says which it is.
 #[must_use]
 pub(crate) fn needs_extraction(head: &[u8], file_name: &str) -> bool {
-    if head.starts_with(CFB_MAGIC) {
+    if head.starts_with(PDF_MAGIC) || head.starts_with(CFB_MAGIC) {
         return true;
     }
-    matches!(
-        classify(head, Path::new(file_name)),
-        DocumentKind::Pdf
-            | DocumentKind::Docx
-            | DocumentKind::Xlsx
-            | DocumentKind::Pptx
-            | DocumentKind::LegacyDoc
-            | DocumentKind::LegacyXls
-            | DocumentKind::LegacyPpt
-            | DocumentKind::Encrypted
-    )
+    head.starts_with(ZIP_MAGIC) && named_package(Path::new(file_name)).is_some()
 }
 
-/// Convert `bytes` named `file_name` for `request`, writing extracted page/embedded images into
-/// `out_dir` (created if missing). Synchronous and CPU-bound — callers run it on a blocking
-/// thread; format detection is content-first, with the extension as a secondary signal.
-#[must_use]
-fn convert_document(
-    bytes: &[u8],
-    file_name: &str,
-    out_dir: &Path,
-    request: &Request,
-) -> DocOutcome {
-    let kind = classify(bytes, Path::new(file_name));
-    // Word and the pre-OOXML families print no unit a range could select, so a range they are
-    // given is the caller's mistake and is said before the parse it would cost.
-    if request.range.is_stated() && kind.has_no_units() {
-        return DocOutcome::Refused {
-            reason: NO_UNIT_REASON.to_string(),
-        };
-    }
-    // Only a PDF is drawn page by page. Every other kind answers a pictures request with the
-    // reason it cannot be, except the two whose own verdict — a password, an unsupported format
-    // — is what the caller needs first.
-    if request.wanted == Wanted::Pictures
-        && !matches!(
-            kind,
-            DocumentKind::Pdf | DocumentKind::Encrypted | DocumentKind::Unsupported
-        )
-    {
-        return DocOutcome::cannot_be_drawn();
-    }
-    // A words-only reading never writes a picture: the converters are given no output directory,
-    // so nothing is extracted to disk that the answer would discard.
-    let pictures_out = (request.wanted != Wanted::Words).then_some(out_dir);
+/// Whether a kind prints a unit a range could select — a page, a sheet, a slide. Word, the pre-OOXML
+/// families and plain text print none.
+fn has_units(kind: Kind) -> bool {
+    matches!(kind, Kind::Pdf | Kind::Xlsx | Kind::Pptx)
+}
+
+/// Whether the engine draws a kind's pages.
+fn drawable(kind: Kind) -> bool {
+    matches!(kind, Kind::Pdf | Kind::Docx | Kind::Xlsx | Kind::Pptx)
+}
+
+/// The unit a family's range is stated in, and the word its count is printed with.
+fn unit_words(kind: Kind) -> (&'static str, &'static str) {
     match kind {
-        DocumentKind::Pdf => convert_pdf(bytes, out_dir, request),
-        DocumentKind::Encrypted => DocOutcome::Unreadable {
-            reason: "password-protected".to_string(),
-        },
-        DocumentKind::Docx => office_reading(
-            crate::ooxml::convert_docx(bytes, pictures_out),
-            request,
-            None,
-        ),
-        DocumentKind::Xlsx => office_reading(
-            crate::ooxml::convert_xlsx(bytes, pictures_out, request.range),
-            request,
-            Some("sheets"),
-        ),
-        DocumentKind::Pptx => office_reading(
-            crate::ooxml::convert_pptx(bytes, pictures_out, request.range),
-            request,
-            Some("slides"),
-        ),
-        DocumentKind::LegacyDoc => office_reading(
-            crate::legacy::convert(bytes, crate::legacy::Family::Doc, pictures_out),
-            request,
-            None,
-        ),
-        DocumentKind::LegacyXls => office_reading(
-            crate::legacy::convert(bytes, crate::legacy::Family::Xls, pictures_out),
-            request,
-            None,
-        ),
-        DocumentKind::LegacyPpt => office_reading(
-            crate::legacy::convert(bytes, crate::legacy::Family::Ppt, pictures_out),
-            request,
-            None,
-        ),
-        DocumentKind::PlainText => office_reading(
-            DocOutcome::text(
-                String::from_utf8_lossy(bytes).into_owned(),
-                Vec::new(),
-                Vec::new(),
-                Unshown::default(),
-            ),
-            request,
-            None,
-        ),
-        DocumentKind::Unsupported => DocOutcome::Unsupported,
+        Kind::Xlsx => ("workbook", "sheets"),
+        Kind::Pptx => ("presentation", "slides"),
+        _ => ("document", "pages"),
     }
 }
 
-/// What an Office family does with a request: the choice decides whether the reading's text and
-/// its embedded pictures are delivered, and the cap bounds the pictures. `noun` is the unit a
-/// range selects — `None` for the families that have none, whose stated range never reaches here
-/// (see [`convert_document`], which also answers a pictures request before the parse).
-///
-/// The embedded pictures of a package carry no sheet or slide association, so they always cover
-/// the whole document; the note says so until the document engine gains one.
-fn office_reading(reading: DocOutcome, request: &Request, noun: Option<&str>) -> DocOutcome {
-    let DocOutcome::Text {
-        text,
-        mut images,
-        mut notes,
-        unshown,
-        all_page_text_lost,
-        page_text,
-        text_asked,
-        ..
-    } = reading
-    else {
-        return reading;
-    };
-    let pictures_total = images.len();
-    if let Some(cap) = request.picture_cap
-        && images.len() > cap
-    {
-        // The converters have written every media part; the ones the cap holds back must not be
-        // left unnamed on disk. The extraction itself is a package read, not a page render.
-        for path in &images[cap..] {
-            let _ = std::fs::remove_file(path);
-        }
-        images.truncate(cap);
-        notes.push(left_out_pictures_note(images.len(), pictures_total, cap));
-    }
-    // A `both` reading of a family this engine cannot draw says so — unless the stated range
-    // selected nothing, when the range miss is the whole answer and drawing never arose.
-    if request.wanted == Wanted::Both && text_asked {
-        notes.push(CANNOT_BE_DRAWN.to_string());
-    }
-    if request.range.is_stated()
-        && let Some(noun) = noun
-        && !images.is_empty()
-    {
-        notes.push(format!(
-            "the embedded pictures cover the whole document, not only the selected {noun}"
-        ));
-    }
-    DocOutcome::Text {
-        text,
-        images,
-        pictures_total,
-        notes,
-        unshown,
-        all_page_text_lost,
-        page_text,
-        text_asked,
+/// The moment and the seed a workbook's formulas are evaluated with: the product's own clock, read
+/// in the zone the machine states. The seed is left to the engine, which derives one from the
+/// document's own formulas, so one file reads the same way twice.
+pub(crate) fn formula_input() -> FormulaInput {
+    let now = chrono::Local::now();
+    FormulaInput {
+        moment: Some(Moment {
+            unix_seconds: now.timestamp(),
+            zone_offset_minutes: now.offset().local_minus_utc() / 60,
+        }),
+        seed: None,
     }
 }
 
-/// Convert the document at `path`, named `file_name`, into text and images for `request`,
-/// writing extracted rasters into `out_dir`. The single bounded entry point shared by the
-/// inbound attachment path and the read tool. `pdf-extract` panics on malformed input, so the
-/// conversion runs on a blocking thread and its panic is contained at that boundary. The
-/// semaphore is daemon-wide: peak concurrency stays at two, the accepted trade-off.
+/// Convert the document at `path`, named `file_name`, into text and pictures for `request`,
+/// writing its artifacts into `out_dir`. The single bounded entry point shared by the inbound
+/// attachment path and the read tool. The reading runs on a blocking thread and its panic is
+/// contained at that boundary. The semaphore is daemon-wide: peak concurrency stays at two, the
+/// accepted trade-off.
 pub(crate) async fn convert_document_file(
     path: &Path,
     file_name: &str,
     out_dir: &Path,
     request: &Request,
 ) -> DocOutcome {
-    // Held across the read and the conversion, covering the document bytes and the conversion's
-    // rasters (encoding the pages into data URIs happens later, outside this bound).
+    // Held across the whole reading, covering the document's bytes and its rasters.
     let _permit = DOCUMENT_CONVERSIONS.acquire().await;
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "Failed to read the document"
-            );
-            return DocOutcome::Unreadable {
-                reason: UNREADABLE_REASON.to_string(),
-            };
-        }
-    };
     let name = file_name.to_string();
+    let path = path.to_path_buf();
     let out_dir = out_dir.to_path_buf();
     let request = *request;
-    match tokio::task::spawn_blocking(move || convert_document(&bytes, &name, &out_dir, &request))
+    match tokio::task::spawn_blocking(move || convert_document(&path, &name, &out_dir, &request))
         .await
     {
         Ok(outcome) => outcome,
         Err(e) => {
             tracing::warn!(error = %e, "Document conversion failed");
             DocOutcome::Unreadable {
-                reason: UNREADABLE_REASON.to_string(),
+                reason: unreadable_reason().to_string(),
             }
         }
     }
@@ -784,1510 +453,765 @@ pub(crate) async fn run_document_parse<T: Send + 'static>(
     tokio::task::spawn_blocking(f).await.ok()
 }
 
-/// The diagram text a presentation's slides show, keyed by slide part (see
-/// [`crate::ooxml::pptx_diagram_text`]), read through [`run_document_parse`] so both the read
-/// and the parse happen off the async executor and under [`DOCUMENT_CONVERSIONS`]. Best
-/// effort: a file that cannot be read yields an empty map.
-pub(crate) async fn read_pptx_diagram_text(path: &Path) -> HashMap<String, Vec<String>> {
-    let path = path.to_path_buf();
-    run_document_parse(move || {
-        std::fs::read(&path).map_or_else(
-            |_| HashMap::new(),
-            |bytes| crate::ooxml::pptx_diagram_text(&bytes),
-        )
-    })
-    .await
-    .unwrap_or_default()
-}
-
-/// Extract text, page rasters and embedded images from a PDF, over the pages `request` selects.
-///
-/// The document's own answer — [`Wanted::Default`] — is every selected page that produced any
-/// text as a `Page <n>:` block, in page order, however short. A page with a usable text layer
-/// also has its decodable image XObjects inlined, while a page without one is rasterized at
-/// [`RASTER_LONG_SIDE_PX`] instead, which already carries them, so one page yields either its
-/// embedded pictures or its raster. The document's own `Description:` leads the reading, and its
-/// annotations and form fields follow the pages ([`crate::pdf_marks`]); those marks accompany
-/// every reading that returns text, whatever the range, and a pictures-only reading returns none
-/// of them. `page_text` says whether any page produced text of its own.
-///
-/// The text pass is per page ([`PdfTextReader`]), so a page the reader cannot read costs that
-/// page and nothing else; [`UnreadablePages`] names them. A page's text is limited to what
-/// its `/CropBox` shows.
-fn convert_pdf(bytes: &[u8], out_dir: &Path, request: &Request) -> DocOutcome {
-    // The structure parse also settles encryption: it decrypts with the empty user password, so
-    // an owner-password-only document opens, while one that needs a password reports
-    // `Decryption`. hayro also supplies the page list the loops index. A panic in the parse is
-    // caught like one in the text pass below it.
-    let pdf = match std::panic::catch_unwind(|| Pdf::new(bytes.to_vec())) {
-        Ok(Ok(pdf)) => Some(pdf),
-        Ok(Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected))) => {
+/// Convert the document at `path` for `request`: the gates a request is refused by, then the
+/// reading itself. Synchronous and CPU-bound — callers run it on a blocking thread.
+#[must_use]
+fn convert_document(path: &Path, file_name: &str, out_dir: &Path, request: &Request) -> DocOutcome {
+    let kind = match document_engine::reading::detect(path, file_name) {
+        Ok(kind) => kind,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), error = %error, "document: the engine could not classify the file");
             return DocOutcome::Unreadable {
-                reason: "password-protected".to_string(),
+                reason: unreadable_reason().to_string(),
             };
         }
-        Ok(Err(_)) | Err(_) => None,
     };
-    let reader = PdfTextReader::open(bytes);
-    // Neither pass can read the bytes: nothing to deliver in any form.
-    if matches!(reader, PdfTextReader::Unavailable) && pdf.is_none() {
-        return DocOutcome::Unreadable {
-            reason: "could not be parsed".to_string(),
+    match kind {
+        Kind::Encrypted => {
+            return DocOutcome::Unreadable {
+                reason: password_reason().to_string(),
+            };
+        }
+        // A container whose own directory a decoder failed on: the engine's reading says the file
+        // could not be read, rather than claiming the engine does not know the format.
+        Kind::Unreadable => {
+            return DocOutcome::Unreadable {
+                reason: unreadable_reason().to_string(),
+            };
+        }
+        Kind::Unsupported => return DocOutcome::Unsupported,
+        _ => {}
+    }
+    // Word and the pre-OOXML families print no unit a range could select, so a range they are
+    // given is the caller's mistake and is said before the reading it would cost.
+    if request.range.is_stated() && !has_units(kind) {
+        return DocOutcome::Refused {
+            reason: NO_UNIT_REASON.to_string(),
         };
     }
-    // Either list running short degrades safely: a page past the reader's list has no text to
-    // inline, and one past the page tree has nothing to render.
-    let page_count = reader
-        .page_count()
-        .max(pdf.as_ref().map_or(0, |pdf| pdf.pages().len()));
-
-    ensure_out_dir(out_dir);
-
-    let units = request.range.resolve(page_count);
+    // A pictures request on a family the engine does not draw is the reason it cannot be, said
+    // before the reading; the two kinds whose own verdict — a password, an unsupported format —
+    // is what the caller needs first never reach here.
+    if request.wanted == Wanted::Pictures && !drawable(kind) {
+        return DocOutcome::note(legacy_refusal().to_string());
+    }
+    // A PDF's units are its pages, and only the engine's own page list states how many there are:
+    // the text a reading prints numbers the pages that produced text, which is not the count. The
+    // count is a whole-file parse of its own, so it is taken only when the answer turns on it: a
+    // stated range, which is resolved and refused against it, or a pictures or both reading, whose
+    // drawing rules depend on how many pages there are.
+    let pages = match kind {
+        Kind::Pdf
+            if request.range.is_stated()
+                || matches!(request.wanted, Wanted::Pictures | Wanted::Both) =>
+        {
+            match pdf_page_count(path) {
+                Ok(pages) => Some(pages),
+                Err(reason) => return DocOutcome::Unreadable { reason },
+            }
+        }
+        _ => None,
+    };
     // Pictures of a document that holds more than one page must be asked for by page: the whole
     // of a scan is not one answer, and the caller is told how many pages it could ask for.
-    if request.wanted == Wanted::Pictures && !request.range.is_stated() && page_count > 1 {
-        return DocOutcome::NeedsRange { units: page_count };
+    if let Some(pages) = pages
+        && request.wanted == Wanted::Pictures
+        && !request.range.is_stated()
+        && pages > 1
+    {
+        return DocOutcome::NeedsRange { units: pages };
     }
-    // `both` with nothing stated is the document's own answer: the pages that carry no text are
-    // already drawn, and drawing every other one as well is not what the document defaults to.
-    let wanted = match request.wanted {
-        Wanted::Both if !request.range.is_stated() && page_count > 1 => Wanted::Default,
-        wanted => wanted,
+    ensure_out_dir(out_dir);
+    read_document(path, file_name, out_dir, kind, request, pages)
+}
+
+/// How many pages the PDF at `path` holds, or the reason the engine cannot say. The count is the
+/// engine's own: a request for a page past the last is refused with it.
+fn pdf_page_count(path: &Path) -> Result<usize, String> {
+    match page_count(path) {
+        Ok(pages) => Ok(pages),
+        Err(RenderError::PasswordProtected) => Err(password_reason().to_string()),
+        Err(RenderError::Io) => Err(unreadable_reason().to_string()),
+        Err(_) => Err(unparsable_reason().to_string()),
+    }
+}
+
+/// One reading's answer: the engine's reading, the range applied to it, and the pictures the
+/// request wanted drawn beside it. `pages` is a PDF's own page count, and `None` for every family
+/// whose units the reading prints.
+#[expect(clippy::too_many_lines)] // one reading's answer, from the engine's to the caller's
+fn read_document(
+    path: &Path,
+    file_name: &str,
+    out_dir: &Path,
+    kind: Kind,
+    request: &Request,
+    pages: Option<usize>,
+) -> DocOutcome {
+    let reading = document_engine::reading::read_with(path, file_name, out_dir, &formula_input());
+    let (text, artifacts, read_notes, unshown, all_page_text_lost, page_text) = match reading {
+        Reading::Text {
+            text,
+            images,
+            notes,
+            unshown,
+            all_page_text_lost,
+            page_text,
+            ..
+        } => (text, images, notes, unshown, all_page_text_lost, page_text),
+        Reading::Unreadable { reason } => return DocOutcome::Unreadable { reason },
+        Reading::Unsupported => return DocOutcome::Unsupported,
     };
-    let cap = request.picture_cap;
-    let mut reading = match wanted {
-        Wanted::Pictures => read_pdf_pictures(pdf.as_ref(), out_dir, units, page_count, cap),
-        Wanted::Words => read_pdf_words(&reader, pdf.as_ref(), units, page_count),
-        Wanted::Both => read_pdf_both(&reader, pdf.as_ref(), out_dir, units, page_count, cap),
-        Wanted::Default => read_pdf_default(&reader, pdf.as_ref(), out_dir, units, page_count, cap),
+    let split = split_text(kind, &text);
+    // A PDF's own page count is the engine's, and it is the one the answer states: the reading
+    // copies a page's text verbatim, so a line of the document that looks like a page header opens a
+    // block of its own, and a count taken from those blocks would let a line of text invent a page.
+    // The blocks are held to that count, so the text under such a line stays the text of the page it
+    // stands on; every other family states no count but the one its reading prints.
+    let count = pages.unwrap_or(split.count);
+    let split = split.within(count);
+    let units = request.range.resolve(count);
+    let (subject, noun) = unit_words(kind);
+    let mut notes = read_notes;
+    // A stated range that selected nothing is the range miss and the whole answer — except that a
+    // PDF's own description is not a page, so the blocks about the document itself stay.
+    let missed = request.range.is_stated() && units.is_empty();
+    if missed && kind != Kind::Pdf {
+        // Nothing is delivered, so nothing the reading wrote may stay behind.
+        discard(&artifacts, out_dir, &[]);
+        return DocOutcome::note(nothing_in_range_note(subject, count, noun));
+    }
+    // `both` with nothing stated is a PDF's own answer: the pages that carry no text are already
+    // drawn, and drawing every other one as well is not what the document defaults to.
+    let wanted = if kind == Kind::Pdf
+        && request.wanted == Wanted::Both
+        && !request.range.is_stated()
+        && count > 1
+    {
+        Wanted::Default
+    } else {
+        request.wanted
     };
-    let mut notes = reading.notes;
-    if wanted != Wanted::Pictures {
-        // The marks the pages carry (description, comments, form fields) are document content
-        // too: the description leads, the page-named marks follow the pages, and none is gated on
-        // the page text.
-        let marks = pdf.as_ref().map(crate::pdf_marks::read).unwrap_or_default();
-        reading.unshown.merge(&marks.unshown);
-        notes.extend(marks.notes);
-        if let Some(description) = marks.description {
-            reading.blocks.insert(0, description);
-        }
-        reading.blocks.extend(marks.annotations);
-        reading.blocks.extend(marks.fields);
+    // Text was asked for unless the request was pictures only, or its range selected nothing.
+    let text_asked = wanted != Wanted::Pictures && !missed;
+    // A `both` reading of a family this engine cannot draw says so.
+    if wanted == Wanted::Both && !drawable(kind) && text_asked {
+        notes.push(legacy_refusal().to_string());
     }
-    // Aggregated into one log line rather than one per page: a page the page tree does not hold,
-    // or one whose raster could not be built, is one degradation.
-    let undelivered = reading.unshown.count(UnshownKind::Page);
-    if undelivered > 0 {
-        tracing::warn!(
-            pages = undelivered,
-            "document: pages could not be delivered as images"
-        );
+    // The embedded pictures of a package carry no sheet or slide association, so they always cover
+    // the whole document. A PDF's artifacts are numbered by the page they belong to, so only a
+    // stated range narrows them. A request that asked for pictures alone returns the pages and
+    // none of the document's own pictures.
+    let embedded: Vec<PathBuf> = if matches!(wanted, Wanted::Words | Wanted::Pictures) {
+        Vec::new()
+    } else {
+        artifacts
+            .iter()
+            .filter(|artifact| {
+                kind != Kind::Pdf
+                    || !request.range.is_stated()
+                    || artifact_page(&artifact.name).is_none_or(|page| units.covers(page))
+            })
+            .map(|artifact| out_dir.join(&artifact.name))
+            .collect()
+    };
+    if request.range.is_stated() && matches!(kind, Kind::Xlsx | Kind::Pptx) && !embedded.is_empty()
+    {
+        notes.push(format!(
+            "the embedded pictures cover the whole document, not only the selected {noun}"
+        ));
     }
-    // The unread pages lead: they qualify the text and the notes below them.
-    notes.extend(reading.skipped.notes());
-    // A stated range says which pages the reading covers.
-    if request.range.is_stated() && !units.is_empty() {
-        notes.push(range_note(units, page_count, "pages", &[]));
-    }
-    // Text was asked for unless a stated range selected nothing: then the range miss is the
-    // answer, while a document with no pages and no range did ask for text it could not give.
-    let text_asked = wanted != Wanted::Pictures && !(request.range.is_stated() && units.is_empty());
-    // A reading that answers with nothing at all still says what the document is: a structurally
-    // valid document with no pages has no text to lose and no page to draw.
-    if !text_asked && reading.blocks.is_empty() && reading.images.is_empty() && notes.is_empty() {
-        notes.push(nothing_in_range_note("document", page_count, "pages"));
+    // The names this answer delivers, so a drawn page never takes one: a package's media part is
+    // delivered under the name its part carries, and the page steps aside from it. A PDF's page
+    // rasters are left out — drawing a page lands on its own raster's name on purpose, because that
+    // raster is the picture the page holds, delivered once.
+    let mut taken: HashSet<PathBuf> = embedded
+        .iter()
+        .filter(|path| {
+            kind != Kind::Pdf
+                || !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_page_raster)
+        })
+        .cloned()
+        .collect();
+    let drawn = if drawable(kind) && matches!(wanted, Wanted::Pictures | Wanted::Both) {
+        drawn_pages(
+            path, file_name, out_dir, kind, units, &mut taken, &mut notes,
+        )
+    } else {
+        Vec::new()
+    };
+    // A PDF's page pictures come first, as they always have: the rasters of the selected pages, then
+    // the pictures those pages embed. A package's own media comes first and its pages after them.
+    let mut images = if kind == Kind::Pdf {
+        let mut ordered = drawn.clone();
+        ordered.extend(embedded.into_iter().filter(|image| !drawn.contains(image)));
+        ordered
+    } else {
+        let mut ordered = embedded;
+        ordered.extend(drawn);
+        ordered
+    };
+    let pictures_total = apply_cap(&mut images, request.picture_cap, &mut notes);
+    discard(&artifacts, out_dir, &images);
+    // A stated range says which units the reading covers, after the pictures it could not deliver:
+    // a miss names the document's own count, which is what lets the caller name a range inside it.
+    if missed {
+        notes.push(nothing_in_range_note(subject, count, noun));
+    } else if request.range.is_stated() {
+        let names = if kind == Kind::Xlsx {
+            selected_sheets(&split, units)
+        } else {
+            Vec::new()
+        };
+        notes.push(range_note(units, count, noun, &names));
     }
     DocOutcome::Text {
-        text: reading.blocks.join("\n\n"),
-        images: reading.images,
-        pictures_total: reading.pictures_total,
+        text: if wanted == Wanted::Pictures {
+            String::new()
+        } else {
+            split.select(units)
+        },
+        images,
+        pictures_total,
         notes,
-        unshown: reading.unshown,
-        all_page_text_lost: reading.all_page_text_lost,
-        page_text: reading.page_text,
+        unshown,
+        all_page_text_lost: if wanted == Wanted::Pictures {
+            false
+        } else {
+            all_page_text_lost
+        },
+        page_text: wanted != Wanted::Pictures
+            && if has_units(kind) {
+                unit_text_selected(&split, units)
+            } else {
+                page_text
+            },
         text_asked,
     }
 }
 
-/// One PDF reading's answer, before the document's own marks are folded in.
-#[derive(Default)]
-struct PdfReading {
-    blocks: Vec<String>,
-    images: Vec<PathBuf>,
-    pictures_total: usize,
-    notes: Vec<String>,
-    skipped: SkippedImages,
-    unshown: Unshown,
-    all_page_text_lost: bool,
-    page_text: bool,
-    /// What each selected page owes a reading that returns text, in page order; empty for a
-    /// pictures-only reading.
-    owed: Vec<Option<PageOwed>>,
-}
-
-impl PdfReading {
-    /// The reading a text pass starts: its blocks, its notes naming what the reader lost, and
-    /// nothing drawn yet.
-    fn from_text(pass: PdfTextPass, units: Units, page_count: usize) -> Self {
-        let mut reading = Self {
-            blocks: pass.blocks,
-            page_text: pass.page_text,
-            all_page_text_lost: pass.unread.lost_all_page_text(),
-            notes: pass.unread.notes(),
-            owed: pass.owed,
-            ..Self::default()
-        };
-        reading.note_empty_range(units, page_count);
-        reading
-    }
-
-    /// Say so when a stated range selected nothing: the document's own count is what lets the
-    /// caller name a range inside it. A document with no pages and no range is not a range miss.
-    fn note_empty_range(&mut self, units: Units, page_count: usize) {
-        if units.is_empty() && page_count > 0 && self.notes.is_empty() {
-            self.notes
-                .push(nothing_in_range_note("document", page_count, "pages"));
-        }
-    }
-}
-
-/// What the text pass over the selected pages produced.
-struct PdfTextPass {
-    blocks: Vec<String>,
-    /// Whether a page produced usable text. A description or a form list can be all a reading
-    /// says, so a caller reporting no page text reads this rather than testing for emptiness.
-    page_text: bool,
-    /// What each selected page owes besides its text, in page order; `None` for a page the page
-    /// tree does not hold, whose usable text owes nothing else.
-    owed: Vec<Option<PageOwed>>,
-    unread: UnreadablePages,
-}
-
-/// What one selected page owes a reading that returns text: a raster of itself, or its own
-/// embedded pictures.
-#[derive(Clone, Copy)]
-enum PageOwed {
-    /// The page's text is usable: its embedded pictures come with it.
-    Embedded,
-    /// The page has no usable text layer, or the reader failed on it: a raster carries it.
-    Raster,
-}
-
-/// One text pass over the selected pages: each page's text, and what it owes besides.
-fn read_pdf_text(
-    reader: &PdfTextReader,
-    pdf: Option<&Pdf>,
-    units: Units,
-    page_count: usize,
-) -> PdfTextPass {
-    let mut pass = PdfTextPass {
-        blocks: Vec::new(),
-        page_text: false,
-        owed: Vec::new(),
-        unread: UnreadablePages {
-            total: page_count,
-            ..UnreadablePages::default()
-        },
-    };
-    for index in units.indices() {
-        let page_number = index + 1;
-        let page = pdf.and_then(|pdf| pdf.pages().get(index));
-        // What the page shows is what it reads as: a crop box that hides part of the page hides
-        // its text too.
-        let visible = page.and_then(VisibleArea::of);
-        // `None` for a page outside the reader's page list — nothing to read and nothing lost;
-        // a reader that could not be opened fails every page.
-        let read = reader.read_page(page_number, visible);
-        if read.is_some() {
-            // The reader was asked for this page, so its text could have been produced: what
-            // [`UnreadablePages`] counts.
-            pass.unread.attempted += 1;
-        }
-        // What the reader produced for this page, and whether it could finish it.
-        let (text, failed) = match read {
-            Some(PageText::Read(text)) => (text, false),
-            Some(PageText::Failed(text)) => (text, true),
-            None => (String::new(), false),
-        };
-        // Trim so the "\n\n" join does not double up with the extractor's own
-        // trailing whitespace.
-        let text = text.trim();
-        let has_text = !text.is_empty();
-        // Any text the page produced is content, however short: it is kept under the page's label.
-        if has_text {
-            pass.page_text = true;
-            pass.blocks.push(page_block(page_number, text));
-        }
-        if failed {
-            // The page's text stops where the reader did, so an image carries the rest.
-            if has_text {
-                pass.unread.partial.push(page_number);
-            } else {
-                pass.unread.lost.push(page_number);
-            }
-            pass.owed.push(Some(PageOwed::Raster));
-        } else if is_usable_page_text(text) {
-            // A page the page tree does not hold has no pictures to write: its text is all it
-            // owes, and it is never counted as one that could not be delivered.
-            pass.owed.push(page.is_some().then_some(PageOwed::Embedded));
-        } else {
-            // No usable text layer, so the page is rendered — its text kept beside it.
-            pass.owed.push(Some(PageOwed::Raster));
-        }
-    }
-    pass
-}
-
-/// The document's own answer over the selected pages: a page's text where it has a usable one,
-/// its embedded pictures with it, and a raster where it has none.
-fn read_pdf_default(
-    reader: &PdfTextReader,
-    pdf: Option<&Pdf>,
-    out_dir: &Path,
-    units: Units,
-    page_count: usize,
-    cap: Option<usize>,
-) -> PdfReading {
-    let mut reading = PdfReading::from_text(
-        read_pdf_text(reader, pdf, units, page_count),
-        units,
-        page_count,
-    );
-    let mut rasters = Vec::new();
-    let mut embedded = Vec::new();
-    for (index, owed) in units.indices().zip(&reading.owed) {
-        match owed {
-            Some(PageOwed::Raster) => rasters.push(index),
-            Some(PageOwed::Embedded) => embedded.push(index),
-            None => {}
-        }
-    }
-    deliver_pictures(pdf, out_dir, &rasters, &embedded, cap, &mut reading);
-    reading
-}
-
-/// A words-only reading: the selected pages' text, with nothing drawn and no picture counted.
-fn read_pdf_words(
-    reader: &PdfTextReader,
-    pdf: Option<&Pdf>,
-    units: Units,
-    page_count: usize,
-) -> PdfReading {
-    PdfReading::from_text(
-        read_pdf_text(reader, pdf, units, page_count),
-        units,
-        page_count,
-    )
-}
-
-/// Text and pictures: the selected pages' text, a raster of every selected page, then the
-/// embedded pictures of those same pages.
-fn read_pdf_both(
-    reader: &PdfTextReader,
-    pdf: Option<&Pdf>,
-    out_dir: &Path,
-    units: Units,
-    page_count: usize,
-    cap: Option<usize>,
-) -> PdfReading {
-    let mut reading = PdfReading::from_text(
-        read_pdf_text(reader, pdf, units, page_count),
-        units,
-        page_count,
-    );
-    let pages: Vec<usize> = units.indices().collect();
-    deliver_pictures(pdf, out_dir, &pages, &pages, cap, &mut reading);
-    reading
-}
-
-/// A pictures-only reading: every page the range selects, drawn, and no text pass at all.
-fn read_pdf_pictures(
-    pdf: Option<&Pdf>,
-    out_dir: &Path,
-    units: Units,
-    page_count: usize,
-    cap: Option<usize>,
-) -> PdfReading {
-    let mut reading = PdfReading::default();
-    reading.note_empty_range(units, page_count);
-    if units.is_empty() {
-        return reading;
-    }
-    let pages: Vec<usize> = units.indices().collect();
-    deliver_pictures(pdf, out_dir, &pages, &[], cap, &mut reading);
-    reading
-}
-
-/// Deliver one PDF reading's pictures under `cap`: the pages in `rasters` drawn first, then the
-/// embedded pictures of the pages in `embedded`, so a shared cap is never spent on an early page's
-/// embedded pictures while a later scanned page goes undrawn. Only as many pictures are produced
-/// as the cap allows, so a long range never extracts and writes pictures it would discard; the
-/// reading's count and note say what was left out.
-fn deliver_pictures(
-    pdf: Option<&Pdf>,
-    out_dir: &Path,
-    rasters: &[usize],
-    embedded: &[usize],
-    cap: Option<usize>,
-    reading: &mut PdfReading,
-) {
-    let mut writer = PictureWriter::new(out_dir, cap);
-    for &index in rasters {
-        if writer.full() {
-            writer.hold_back();
-        } else {
-            draw_page(
-                pdf,
-                writer.out_dir,
-                index,
-                &mut writer.images,
-                &mut reading.unshown,
-            );
-        }
-    }
-    let mut written = WrittenImages::default();
-    for &index in embedded {
-        let Some(page) = pdf.and_then(|pdf| pdf.pages().get(index)) else {
-            continue;
-        };
-        write_embedded_images(page, index + 1, &mut written, &mut writer);
-    }
-    // A picture the cap held back is one the document holds but this reading could not deliver;
-    // one that could not be produced at all is not counted here — it is in `unshown`.
-    reading.pictures_total = writer.images.len() + writer.held_back;
-    reading.images = writer.images;
-    reading.skipped = writer.skipped;
-    if writer.held_back > 0
-        && let Some(cap) = cap
-    {
-        reading.notes.push(left_out_pictures_note(
-            reading.images.len(),
-            reading.pictures_total,
-            cap,
-        ));
-    }
-}
-
-/// Whether `delivered` pictures have reached `cap`; no cap never stops.
-fn at_picture_cap(delivered: usize, cap: Option<usize>) -> bool {
-    cap.is_some_and(|cap| delivered >= cap)
-}
-
-/// Draw 0-based `index` onto `images`: a page the page tree has no entry for, or one whose raster
-/// could not be built, is a page the reading could not show.
-fn draw_page(
-    pdf: Option<&Pdf>,
-    out_dir: &Path,
-    index: usize,
-    images: &mut Vec<PathBuf>,
-    unshown: &mut Unshown,
-) {
-    let page = pdf.and_then(|pdf| pdf.pages().get(index));
-    if !rasterize_page(page, index + 1, out_dir, images) {
-        unshown.add(UnshownKind::Page, 1);
-    }
-}
-
-enum PageText {
-    /// The page was read. The text is still empty for a page with no text layer, which is ordinary.
-    Read(String),
-    /// The page could not be read; `text` holds whatever it produced first.
-    Failed(String),
-}
-
-/// The pinned reader's per-page text pass over one document. The reader's whole-document entry
-/// points stop at the first page that errors, silently costing every page after it, so its
-/// page-level entry point is driven per page here. Each call re-walks the page tree and
-/// rebuilds the processor — the accepted price of the pages after a failing one.
-#[expect(clippy::large_enum_variant)] // the engine it holds is inherently large
-enum PdfTextReader {
-    /// The document opened: `doc` is the reader's engine and `pages` how many its tree holds. A
-    /// page past the count is one the reader does not know, and is never named as unread.
-    Open { doc: Document, pages: usize },
-    /// The document could not be opened at all, or holds no page: each of its pages counts as
-    /// one whose text failed.
-    Unavailable,
-}
-
-impl PdfTextReader {
-    /// Open `bytes` for reading: [`Self::Unavailable`] when the reader cannot read the file at
-    /// all, or finds no page in it — the text is then missing for every page, which is a loss
-    /// rather than a document without text. Encrypted documents are decrypted with the empty user
-    /// password, so an owner-password-only one is readable. A panic in either step is caught like
-    /// an error and costs the reader, not one page.
-    fn open(bytes: &[u8]) -> Self {
-        let Ok(Ok(mut doc)) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Document::load_mem(bytes)))
-        else {
-            return Self::Unavailable;
-        };
-        if doc.is_encrypted() {
-            let decrypted =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.decrypt("")));
-            if !matches!(decrypted, Ok(Ok(()))) {
-                return Self::Unavailable;
-            }
-        }
-        let Ok(pages) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.get_pages().len()))
-        else {
-            return Self::Unavailable;
-        };
-        if pages == 0 {
-            return Self::Unavailable;
-        }
-        Self::Open { doc, pages }
-    }
-
-    /// The page count the text pass walks to: how many pages the reader holds,
-    /// `0` for one that could not be opened.
-    fn page_count(&self) -> usize {
-        match self {
-            Self::Open { pages, .. } => *pages,
-            Self::Unavailable => 0,
-        }
-    }
-
-    /// The text of 1-based `page_number`, or `None` for a page the reader's page tree does not
-    /// hold — a page it does not know is not an unreadable one. The reader numbers its pages by
-    /// tree order, which is what pairs one page's text with its raster. `visible` limits the text
-    /// to the part the crop box leaves visible. A panic is contained like an error, and the text
-    /// produced before the failure is kept in [`PageText::Failed`].
-    fn read_page(&self, page_number: usize, visible: Option<VisibleArea>) -> Option<PageText> {
-        let Self::Open { doc, pages } = self else {
-            // The reader never opened: nothing was produced and the read failed.
-            return Some(PageText::Failed(String::new()));
-        };
-        // The reader holds pages `1..=pages` in its own `u32` numbering: a page outside that
-        // range is one it does not know.
-        if !(1..=*pages).contains(&page_number) {
-            return None;
-        }
-        // Page numbers count in that numbering and `pages` is its count, so the number fits a
-        // `u32`. `allow`, not `expect`: an unfired expectation would itself warn on 32-bit targets.
-        #[allow(clippy::cast_possible_truncation)]
-        let number = page_number as u32;
-        let mut text = String::new();
-        let outcome = crate::shutdown::contain_panics(|| {
-            if let Some(visible) = visible {
-                let mut output = CropTextOutput::new(&mut text, visible);
-                output_doc_page(doc, &mut output, number)
-            } else {
-                // The page shows all of itself: the plain output, unchanged.
-                let mut output = PlainTextOutput::new(&mut text);
-                output_doc_page(doc, &mut output, number)
-            }
-        });
-        Some(match outcome {
-            Ok(Ok(())) => PageText::Read(text),
-            Ok(Err(_)) | Err(_) => PageText::Failed(text),
-        })
-    }
-}
-
-/// The part of a page's media box its crop box leaves visible, in the page space hayro reports
-/// both boxes in. A page reads as it is drawn: text a crop box hides is not page content, and a
-/// page that prints two variants of a line and crops one out must not deliver both.
-#[derive(Clone, Copy)]
-struct VisibleArea {
-    /// The crop box, already intersected with the media box.
-    crop: Rect,
-}
-
-impl VisibleArea {
-    /// The visible area of `page`, or `None` when its crop box leaves the whole media box
-    /// visible — the ordinary page, which reads through the plain output untouched. The boxes
-    /// are equal up to a tolerance. A crop box the media box does not intersect, or one that
-    /// leaves nothing visible, is read as having no crop rather than as having lost its text.
-    fn of(page: &Page<'_>) -> Option<Self> {
-        /// Difference below which two box edges are the same edge, in points.
-        const TOLERANCE: f64 = 1e-6;
-        let crop = page.intersected_crop_box();
-        let media = page.media_box();
-        if crop.width() <= 0.0 || crop.height() <= 0.0 {
-            return None;
-        }
-        let whole_page = (crop.x0 - media.x0).abs() <= TOLERANCE
-            && (crop.y0 - media.y0).abs() <= TOLERANCE
-            && (crop.x1 - media.x1).abs() <= TOLERANCE
-            && (crop.y1 - media.y1).abs() <= TOLERANCE;
-        (!whole_page).then_some(Self { crop })
-    }
-
-    /// Whether a character drawn at `trm`'s origin, whose glyph runs `width` character-widths at
-    /// `font_size`, is inside the visible area. Both points are user-space ones, so no flip is
-    /// involved. A character on the edge, or one the crop cuts through, is shown.
-    fn shows(&self, trm: &Transform, width: f64, font_size: f64) -> bool {
-        // The far end of the glyph's advance: the origin alone would drop a glyph that reaches
-        // into the box.
-        let advance = width * font_size;
-        self.contains(trm.m31, trm.m32)
-            || self.contains(trm.m11 * advance + trm.m31, trm.m12 * advance + trm.m32)
-    }
-
-    fn contains(&self, x: f64, y: f64) -> bool {
-        x >= self.crop.x0 - CROP_EDGE_SLACK
-            && x <= self.crop.x1 + CROP_EDGE_SLACK
-            && y >= self.crop.y0 - CROP_EDGE_SLACK
-            && y <= self.crop.y1 + CROP_EDGE_SLACK
-    }
-}
-
-/// [`PlainTextOutput`] with the page's visible area applied: a character the crop box hides
-/// never reaches it, so hidden text leaves no gap, while what the page shows is laid out as usual.
-struct CropTextOutput<'a> {
-    inner: PlainTextOutput<&'a mut String>,
-    visible: VisibleArea,
-}
-
-impl<'a> CropTextOutput<'a> {
-    /// A reader over `text` that keeps only what `visible` shows.
-    fn new(text: &'a mut String, visible: VisibleArea) -> Self {
-        Self {
-            inner: PlainTextOutput::new(text),
-            visible,
-        }
-    }
-}
-
-impl OutputDev for CropTextOutput<'_> {
-    fn begin_page(
-        &mut self,
-        page_num: u32,
-        media_box: &MediaBox,
-        art_box: Option<(f64, f64, f64, f64)>,
-    ) -> Result<(), OutputError> {
-        self.inner.begin_page(page_num, media_box, art_box)
-    }
-
-    fn end_page(&mut self) -> Result<(), OutputError> {
-        self.inner.end_page()
-    }
-
-    fn output_character(
-        &mut self,
-        trm: &Transform,
-        width: f64,
-        spacing: f64,
-        font_size: f64,
-        char: &str,
-    ) -> Result<(), OutputError> {
-        if !self.visible.shows(trm, width, font_size) {
-            return Ok(());
-        }
-        self.inner
-            .output_character(trm, width, spacing, font_size, char)
-    }
-
-    fn begin_word(&mut self) -> Result<(), OutputError> {
-        self.inner.begin_word()
-    }
-
-    fn end_word(&mut self) -> Result<(), OutputError> {
-        self.inner.end_word()
-    }
-
-    fn end_line(&mut self) -> Result<(), OutputError> {
-        self.inner.end_line()
-    }
-}
-
-/// Pages whose text the reader could not read: missing text, as against a document with none.
-#[derive(Debug, Default)]
-struct UnreadablePages {
-    /// 1-based numbers of pages that produced no text that could be kept — a loss, not an absence.
-    lost: Vec<usize>,
-    /// Those that produced text, kept for the delivery, and failed after it.
-    partial: Vec<usize>,
-    /// How many pages the reader was asked for — every page it could read at all. With `lost` it
-    /// separates a reader failure from a document with no text.
-    attempted: usize,
-    /// The document's page count, for the count in the note.
-    total: usize,
-}
-
-impl UnreadablePages {
-    /// Whether the text of every page the reader was asked for was lost — the case in which a
-    /// document that delivered no text is not one that has none.
-    fn lost_all_page_text(&self) -> bool {
-        self.attempted > 0 && self.lost.len() == self.attempted
-    }
-
-    /// One compact line per cause, lost pages before partial ones: page ranges plus a count.
-    fn notes(&self) -> Vec<String> {
-        let mut notes = Vec::new();
-        for (pages, suffix) in [(&self.lost, ""), (&self.partial, " in full")] {
-            if !pages.is_empty() {
-                notes.push(format!(
-                    "the text of {} could not be read{suffix} ({} of {} pages)",
-                    page_list(pages),
-                    pages.len(),
-                    self.total
-                ));
-            }
-        }
-        notes
-    }
-}
-
-/// How many ranges a lost-text note names before it stops: the note shares the tool output
-/// budget with the delivered text.
-fn max_note_ranges() -> usize {
-    crate::docgen::rules()["note_page_ranges_max"]
-        .as_u64()
-        .and_then(|count| usize::try_from(count).ok())
-        .expect("assets/docgen/rules.json states how many page ranges a note names")
-}
-
-/// `pages 3, 7-9` for the 1-based `pages`, which are ascending.
-fn page_list(pages: &[usize]) -> String {
-    let noun = if pages.len() == 1 { "page" } else { "pages" };
-    format!("{noun} {}", page_ranges(pages))
-}
-
-/// `3, 7-9, 12` for ascending `pages`: a run of three or more collapses, [`max_note_ranges`] bound.
-fn page_ranges(pages: &[usize]) -> String {
-    let max = max_note_ranges();
-    let mut ranges: Vec<String> = Vec::new();
-    let mut remaining = pages.iter().copied().peekable();
-    while let Some(first) = remaining.next() {
-        let mut last = first;
-        while remaining.peek() == Some(&(last + 1)) {
-            last = remaining.next().unwrap_or(last);
-        }
-        if ranges.len() == max {
-            ranges.push("…".to_string());
-            break;
-        }
-        ranges.push(match last - first {
-            0 => first.to_string(),
-            1 => format!("{first}, {last}"),
-            _ => format!("{first}-{last}"),
-        });
-    }
-    ranges.join(", ")
-}
-
-/// Embedded images left out of the conversion, by cause: a format this pipeline does not
-/// convert, one whose image could not be read or written, and one over the shared raster
-/// envelope. Content of a kind a reading never shows — a video, a drawing — is counted for
-/// [`crate::reader_output::Unshown`] instead.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct SkippedImages {
-    unsupported: usize,
-    failed: usize,
-    oversized: usize,
-}
-
-impl SkippedImages {
-    pub(crate) fn add(&mut self, reason: SkipReason) {
-        match reason {
-            SkipReason::Unsupported => self.unsupported += 1,
-            SkipReason::Failed => self.failed += 1,
-            SkipReason::Oversized => self.oversized += 1,
-        }
-    }
-
-    /// One note per cause that happened: never a decode failure for a format not converted.
-    pub(crate) fn notes(&self) -> Vec<String> {
-        let mut notes = Vec::new();
-        for (count, text) in [
-            (self.unsupported, "in a format this pipeline cannot convert"),
-            (self.failed, "that could not be extracted"),
-            (self.oversized, "over the image size limit"),
-        ] {
-            if count > 0 {
-                notes.push(format!("skipped {count} embedded image(s) {text}"));
-            }
-        }
-        notes
-    }
-}
-
-/// Why one embedded image is not in the conversion.
-#[derive(Clone, Copy)]
-pub(crate) enum SkipReason {
-    Unsupported,
-    Failed,
-    Oversized,
-}
-
-/// Extensions of the embedded media that are vector drawings rather than pixels: a reading
-/// names them as the drawings they are. Like [`crate::util::DELIVERABLE_IMAGE_EXTENSIONS`] it is
-/// asked of a file name and shared by both readers, because both meet it — a package as a media
-/// part's name, a legacy file as a BLIP record type's.
-pub(crate) const DRAWING_EXTENSIONS: &[&str] = &["emf", "wmf", "svg", "pict"];
-
-/// The images already written for the document: image XObject identities plus the form
-/// XObjects whose inline images have been collected. A producer shows one image on many pages.
-#[derive(Default)]
-struct WrittenImages {
-    x_objects: HashSet<ObjectIdentifier>,
-    forms: HashSet<ObjectIdentifier>,
-}
-
-/// The pictures one reading writes into `out_dir`, under the conversation's `cap`. A picture past
-/// the cap is counted onto `held_back` rather than written, so extraction is never spent on a
-/// picture the answer would discard; `images` and `skipped` are what the reading delivers and what
-/// it could not produce.
-struct PictureWriter<'a> {
-    out_dir: &'a Path,
-    cap: Option<usize>,
-    images: Vec<PathBuf>,
-    skipped: SkippedImages,
-    held_back: usize,
-}
-
-impl<'a> PictureWriter<'a> {
-    fn new(out_dir: &'a Path, cap: Option<usize>) -> Self {
-        Self {
-            out_dir,
-            cap,
-            images: Vec::new(),
-            skipped: SkippedImages::default(),
-            held_back: 0,
-        }
-    }
-
-    /// Whether the cap is reached: no cap never stops.
-    fn full(&self) -> bool {
-        at_picture_cap(self.images.len(), self.cap)
-    }
-
-    fn hold_back(&mut self) {
-        self.held_back += 1;
-    }
-}
-
-/// Write every image in scope for `page` — its image XObjects, plus the inline images its own
-/// content stream and those of the forms it paints through draw — into the writer's directory as
-/// `page_<n>_img_<k>.jpg`, pushing each path onto the writer's images and counting each one left
-/// out onto its skipped set. `written` carries what the document has already written: an image
-/// object is skipped when an earlier page wrote it, and a form when an earlier page collected its
-/// images. A picture past the cap is counted onto the writer's held-back count rather than written.
-fn write_embedded_images(
-    page: &Page<'_>,
-    page_number: usize,
-    written: &mut WrittenImages,
-    writer: &mut PictureWriter<'_>,
-) {
-    let mut slot = 0;
-    let (image_streams, form_streams) = page_image_streams(page);
-    for stream in image_streams {
-        if let Some(id) = stream.dict().obj_id()
-            && !written.x_objects.insert(id)
-        {
-            continue;
-        }
-        if writer.full() {
-            writer.hold_back();
-            continue;
-        }
-        if let Some(reason) = write_embedded_image(&stream, page_number, &mut slot, writer) {
-            writer.skipped.add(reason);
-        }
-    }
-    if let Some(content) = page.page_stream() {
-        write_inline_images(content, page_number, &mut slot, writer);
-    }
-    // A form is a content stream an inline image can sit in just as well.
-    for form in form_streams {
-        if let Some(id) = form.dict().obj_id()
-            && !written.forms.insert(id)
-        {
-            continue;
-        }
-        if let Ok(content) = form.decoded() {
-            write_inline_images(&content, page_number, &mut slot, writer);
-        }
-    }
-}
-
-/// Write one decoded image as `page_<n>_img_<k>.jpg`, advancing `slot`. An image that could
-/// not be written is as absent as one that could not be decoded.
-fn write_embedded_image(
-    stream: &Stream<'_>,
-    page_number: usize,
-    slot: &mut usize,
-    writer: &mut PictureWriter<'_>,
-) -> Option<SkipReason> {
-    let jpeg = match embedded_image_jpeg(stream) {
-        Ok(jpeg) => jpeg,
-        Err(reason) => return Some(reason),
-    };
-    let path = writer
-        .out_dir
-        .join(format!("page_{page_number}_img_{slot}.jpg"));
-    *slot += 1;
-    match std::fs::write(&path, jpeg) {
-        Ok(()) => {
-            writer.images.push(path);
-            None
-        }
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "document: failed to write embedded PDF image");
-            Some(SkipReason::Failed)
-        }
-    }
-}
-
-/// Write the inline images (`BI`/`ID`/`EI`) a content stream paints, counting each one left
-/// out onto the writer's skipped set and each one past the cap onto its held-back count. They
-/// carry no object identity to deduplicate by, and are painted once.
-fn write_inline_images(
-    content: &[u8],
-    page_number: usize,
-    slot: &mut usize,
-    writer: &mut PictureWriter<'_>,
-) {
-    let mut operations = TypedIter::new(content);
-    while let Some(operation) = operations.next() {
-        if let TypedInstruction::InlineImage(image) = operation {
-            if writer.full() {
-                writer.hold_back();
-                continue;
-            }
-            if let Some(reason) = write_embedded_image(image.0, page_number, slot, writer) {
-                writer.skipped.add(reason);
-            }
-        }
-    }
-}
-
-/// The `(image XObjects, form XObjects)` in scope for `page`: those its own resources and the
-/// inherited page-tree resources name, plus those inside any form reachable from either — a
-/// form is a container the page paints through, so its images are the page's images.
-fn page_image_streams<'a>(page: &Page<'a>) -> (Vec<Stream<'a>>, Vec<Stream<'a>>) {
-    let mut images = Vec::new();
-    let mut forms = Vec::new();
-    // A form reachable down more than one path is entered once, which also bounds the walk.
-    let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
-    let mut pending: VecDeque<Stream<'a>> = page_x_objects(page).into();
-    while let Some(stream) = pending.pop_front() {
-        if let Some(id) = stream.dict().obj_id()
-            && !visited.insert(id)
-        {
-            continue;
-        }
-        match x_object_subtype(&stream) {
-            XObjectSubtype::Image => images.push(stream),
-            XObjectSubtype::Form => {
-                pending.extend(form_x_objects(&stream));
-                forms.push(stream);
-            }
-            XObjectSubtype::Other => {}
-        }
-    }
-    (images, forms)
-}
-
-/// The XObjects in scope for `page`: those its own resources name, then those the page-tree
-/// resources above it name, most specific level first — a name defined twice is taken from the
-/// most specific definition.
+/// Draw the pages `units` selects, writing each into `out_dir` under the name a reading gives a
+/// page's own raster — one no other picture of this answer holds. A page the renderer could not
+/// produce is a note the engine states, never a failure of the reading.
 ///
-/// PDF gives a page its ancestors' `/Resources` only when it declares none of its own, but files
-/// in the wild do split one resource set across the tree, and an XObject named only above the page
-/// is still one its content can paint, so every level is merged rather than the nearest taken.
-/// hayro-syntax resolves the page tree itself and keeps one resources dictionary per page
-/// (`Resources::parent` is gone), so the chain is walked through the raw `/Parent` dictionaries.
-fn page_x_objects<'a>(page: &Page<'a>) -> Vec<Stream<'a>> {
-    let mut seen: HashSet<Name<'a>> = HashSet::new();
-    let mut streams = Vec::new();
-    let mut level = Some(page.raw().clone());
-    for _ in 0..MAX_PAGE_TREE_DEPTH {
-        let Some(dict) = level else { break };
-        if let Some(own) = dict.get::<Dict<'a>>(b"Resources") {
-            let resources = Resources::new(own);
-            for name in resources.x_objects.keys() {
-                if seen.insert(name.clone())
-                    && let Some(stream) = resources.get_x_object(&name)
-                {
-                    streams.push(stream);
-                }
-            }
+/// A PDF's pages are drawn one call each, as they always were: the engine's whole-document render
+/// draws every page it can and holds them under one byte budget, so a long document would pay for
+/// pages the range does not select and a late page could come back unpictured. A Word document, a
+/// workbook or a deck has no per-page call, so it is drawn whole and the selection taken from it.
+fn drawn_pages(
+    path: &Path,
+    file_name: &str,
+    out_dir: &Path,
+    kind: Kind,
+    units: Units,
+    taken: &mut HashSet<PathBuf>,
+    notes: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    if kind == Kind::Pdf {
+        return drawn_pdf_pages(path, out_dir, units, taken, notes);
+    }
+    let rendered =
+        document_engine::render::render_with(path, file_name, Faces::system(), &formula_input());
+    let (pages, document_notes, unshown) = match rendered {
+        Rendered::Pages {
+            pages,
+            notes,
+            unshown,
+            ..
+        } => (pages, notes, unshown),
+        Rendered::Refused(failure) => {
+            notes.push(failure.reason);
+            return Vec::new();
         }
-        level = dict.get::<Dict<'a>>(b"Parent");
-    }
-    streams
-}
-
-fn form_x_objects<'a>(form: &Stream<'a>) -> Vec<Stream<'a>> {
-    let Some(x_objects) = form
-        .dict()
-        .get::<Dict<'a>>(b"Resources")
-        .and_then(|resources| resources.get::<Dict<'a>>(b"XObject"))
-    else {
-        return Vec::new();
     };
-    x_objects
-        .keys()
-        .filter_map(|name| x_objects.get::<Stream<'a>>(&name))
-        .collect()
-}
-
-/// What a `/XObject` entry holds: only images carry samples, only forms nest further resources.
-enum XObjectSubtype {
-    Image,
-    Form,
-    Other,
-}
-
-fn x_object_subtype(stream: &Stream<'_>) -> XObjectSubtype {
-    match stream.dict().get::<Name<'_>>(b"Subtype").as_deref() {
-        Some(b"Image") => XObjectSubtype::Image,
-        Some(b"Form") => XObjectSubtype::Form,
-        _ => XObjectSubtype::Other,
-    }
-}
-
-/// The JPEG bytes of one image — an image XObject, or an inline image painted by a content
-/// stream: a lone `DCTDecode` stream is passed through verbatim, and anything else goes through
-/// the filter chain into an 8-bit RGB raster at the bounded raster size. Every key is read in
-/// both spellings, because an inline image abbreviates all of them.
-fn embedded_image_jpeg(stream: &Stream<'_>) -> Result<Vec<u8>, SkipReason> {
-    let dict = stream.dict();
-    let width = dict
-        .get::<u32>(b"Width")
-        .or_else(|| dict.get::<u32>(b"W"))
-        .filter(|width| *width > 0)
-        .ok_or(SkipReason::Unsupported)?;
-    let height = dict
-        .get::<u32>(b"Height")
-        .or_else(|| dict.get::<u32>(b"H"))
-        .filter(|height| *height > 0)
-        .ok_or(SkipReason::Unsupported)?;
-    // A declared size the inbound image pipeline could not decode itself is a header bomb rather
-    // than a big image, checked before the passthrough below.
-    if width > RASTER_DECODE_MAX_DIMENSION_PX || height > RASTER_DECODE_MAX_DIMENSION_PX {
-        return Err(SkipReason::Oversized);
-    }
-    // Checked before the colour space and bit depth: a JPEG whose dictionary misnames either is
-    // still a complete JPEG.
-    if is_lone_dct(dict) {
-        return Ok(stream.raw_data().into_owned());
-    }
-    let is_mask = dict
-        .get::<bool>(b"ImageMask")
-        .or_else(|| dict.get::<bool>(b"IM"))
-        .unwrap_or(false);
-    let colour = if is_mask {
-        // A stencil mask is one component — "paint here or do not" — and has no
-        // colour space of its own.
-        ColourSpace::Gray
-    } else {
-        let colour_space = dict
-            .get::<Object<'_>>(b"ColorSpace")
-            .or_else(|| dict.get::<Object<'_>>(b"CS"))
-            .ok_or(SkipReason::Unsupported)?;
-        parse_colour_space(colour_space).ok_or(SkipReason::Unsupported)?
-    };
-    let bits_per_component = dict
-        .get::<u8>(b"BitsPerComponent")
-        .or_else(|| dict.get::<u8>(b"BPC"))
-        .unwrap_or(if is_mask { 1 } else { 8 });
-    if !matches!(bits_per_component, 1 | 2 | 4 | 8 | 16) {
-        return Err(SkipReason::Unsupported);
-    }
-    // The filter chain expands the samples at the declared size, so a declared buffer over the
-    // decode budget is refused rather than allocated.
-    let declared_samples = u64::from(width)
-        * u64::from(height)
-        * u64::from(colour.components())
-        * u64::from(bits_per_component)
-        / 8;
-    if declared_samples > RASTER_DECODE_MAX_ALLOC_BYTES {
-        return Err(SkipReason::Oversized);
-    }
-    let decoded = stream
-        .decoded_image(&ImageDecodeParams {
-            is_indexed: matches!(colour, ColourSpace::Indexed(_)),
-            bpc: Some(bits_per_component),
-            num_components: Some(colour.components()),
-            target_dimension: Some(scaled_dimensions(width, height)),
-            width,
-            height,
-        })
-        .map_err(|_| SkipReason::Failed)?;
-    // A filter chain that returns nothing for a non-empty image failed leniently: the image is
-    // undecodable, not blank.
-    if decoded.data.is_empty() {
-        return Err(SkipReason::Failed);
-    }
-    // What a decoder reports about its own output is authoritative over the dictionary.
-    let (width, height, bits_per_component, colour) = match &decoded.image_data {
-        Some(data) => {
-            // An indexed image keeps its palette: the decoder reports only the base space's count.
-            let colour = if matches!(colour, ColourSpace::Indexed(_)) {
-                colour
-            } else {
-                colour_space_of(data.color_space).map_err(|()| SkipReason::Unsupported)?
-            };
-            (data.width, data.height, data.bits_per_component, colour)
+    notes.extend(document_notes);
+    notes.extend(unshown);
+    let sheets = sheet_order(&pages);
+    let mut images = Vec::new();
+    for page in &pages {
+        if !selected_page(kind, page, &sheets, units) {
+            continue;
         }
-        None => (width, height, bits_per_component, colour),
-    };
-    if !matches!(bits_per_component, 1 | 2 | 4 | 8 | 16) {
-        return Err(SkipReason::Unsupported);
-    }
-    let decode = decode_ranges(dict, colour.components());
-    let shape = ImageShape {
-        width,
-        height,
-        bits_per_component,
-        colour,
-        decode,
-        alpha: decoded
-            .image_data
-            .as_ref()
-            .and_then(|data| data.alpha.as_deref()),
-    };
-    let raster = samples_to_raster(&shape, &decoded.data).ok_or(SkipReason::Failed)?;
-    encode_jpeg(&raster).map_err(|()| SkipReason::Failed)
-}
-
-/// Whether `dict`'s only filter is `DCTDecode` (or `DCT`), i.e. the raw bytes are already a JPEG.
-fn is_lone_dct(dict: &Dict<'_>) -> bool {
-    /// `DCT` is the abbreviation the spec allows for `/DCTDecode`.
-    fn is_dct(name: &Name<'_>) -> bool {
-        name.as_ref() == b"DCTDecode" || name.as_ref() == b"DCT"
-    }
-    match dict
-        .get::<Object<'_>>(b"Filter")
-        .or_else(|| dict.get::<Object<'_>>(b"F"))
-    {
-        Some(Object::Name(name)) => is_dct(&name),
-        Some(Object::Array(filters)) => {
-            let mut entries = filters.iter::<Name<'_>>();
-            entries.next().is_some_and(|name| is_dct(&name)) && entries.next().is_none()
-        }
-        _ => false,
-    }
-}
-
-/// Map a decoder-reported colour space onto the shapes this module converts. A multi-band
-/// decoder whose colour space the dictionary did not describe cannot be converted.
-fn colour_space_of(colour_space: Option<ImageColorSpace>) -> Result<ColourSpace, ()> {
-    match colour_space {
-        Some(ImageColorSpace::Gray) => Ok(ColourSpace::Gray),
-        Some(ImageColorSpace::Rgb) => Ok(ColourSpace::Rgb),
-        Some(ImageColorSpace::Cmyk) => Ok(ColourSpace::Cmyk),
-        Some(ImageColorSpace::Unknown(_)) | None => Err(()),
-    }
-}
-
-/// A colour space an image's samples can be converted from. Anything with a transform of its
-/// own — Lab, Separation, DeviceN, a pattern, an unknown ICC profile — is not one of these.
-enum ColourSpace {
-    Gray,
-    Rgb,
-    Cmyk,
-    Indexed(Vec<[u8; 3]>),
-}
-
-impl ColourSpace {
-    /// Samples per pixel: the component count the filter chain packs its output with.
-    fn components(&self) -> u8 {
-        match self {
-            Self::Gray | Self::Indexed(_) => 1,
-            Self::Rgb => 3,
-            Self::Cmyk => 4,
+        // The engine names a page it could not draw — or that the render's byte budget stopped — in
+        // the page's own `unshown`; only a page it drew can fail to be written here.
+        notes.extend(page.unshown.iter().cloned());
+        let Some(picture) = page.picture.as_ref() else {
+            continue;
+        };
+        match write_page_picture(
+            out_dir,
+            page.number,
+            picture.width,
+            picture.height,
+            &picture.rgba,
+            taken,
+        ) {
+            Some(path) => images.push(path),
+            None => notes.push(format!("page {} could not be written", page.number)),
         }
     }
+    images
 }
 
-/// Parse an image XObject's `/ColorSpace`: a name, or a family array whose first entry is the
-/// family name.
-fn parse_colour_space(object: Object<'_>) -> Option<ColourSpace> {
-    parse_colour_space_within(object, true)
+/// Whether a drawn page is one the selection covers: a deck's and a workbook's pages are their
+/// slides and sheets, a PDF's are its pages, and a Word document's pages are units of their own.
+fn selected_page(kind: Kind, page: &RenderedPage, sheets: &[String], units: Units) -> bool {
+    match kind {
+        Kind::Pdf => units.covers(page.number),
+        Kind::Pptx => page
+            .source
+            .as_deref()
+            .and_then(slide_of)
+            .is_none_or(|slide| units.covers(slide)),
+        Kind::Xlsx => page
+            .source
+            .as_deref()
+            .and_then(sheet_of)
+            .is_none_or(|name| {
+                sheets
+                    .iter()
+                    .position(|sheet| sheet == name)
+                    .is_some_and(|at| units.covers(at + 1))
+            }),
+        _ => true,
+    }
 }
 
-/// [`parse_colour_space`] with `allow_indexed` cleared for the base of an `/Indexed` space: a
-/// crafted chain of nested arrays cannot deepen the walk.
-fn parse_colour_space_within(object: Object<'_>, allow_indexed: bool) -> Option<ColourSpace> {
-    let name = match &object {
-        Object::Name(name) => name.clone(),
-        Object::Array(entries) => entries.iter::<Name<'_>>().next()?,
-        _ => return None,
-    };
-    match name.as_ref() {
-        b"DeviceGray" | b"CalGray" | b"G" => Some(ColourSpace::Gray),
-        b"DeviceRGB" | b"CalRGB" | b"RGB" => Some(ColourSpace::Rgb),
-        b"DeviceCMYK" | b"CMYK" => Some(ColourSpace::Cmyk),
-        b"ICCBased" => match icc_components(object.into_array()?.iter::<Object<'_>>().nth(1)?)? {
-            1 => Some(ColourSpace::Gray),
-            3 => Some(ColourSpace::Rgb),
-            4 => Some(ColourSpace::Cmyk),
-            _ => None,
-        },
-        b"Indexed" | b"I" => {
-            if !allow_indexed {
-                return None;
-            }
-            // `[/Indexed base hival lookup]`: `hival + 1` entries of the base space.
-            let mut entries = object.into_array()?.iter::<Object<'_>>();
-            let base = parse_colour_space_within(entries.nth(1)?, false)?;
-            let hival = usize::try_from(entries.next()?.into_i32()?).ok()?;
-            Some(ColourSpace::Indexed(palette_entries(
-                &base,
-                hival,
-                entries.next()?,
-            )?))
+/// The order a workbook's sheets are drawn in, from the pages themselves: a page's source names
+/// its sheet, so the first page of a sheet not yet seen starts a new one.
+fn sheet_order(pages: &[RenderedPage]) -> Vec<String> {
+    let mut sheets: Vec<String> = Vec::new();
+    for page in pages {
+        if let Some(name) = page.source.as_deref().and_then(sheet_of)
+            && !sheets.iter().any(|seen| seen == name)
+        {
+            sheets.push(name.to_owned());
         }
-        _ => None,
     }
+    sheets
 }
 
-/// The component count (`/N`) of an `/ICCBased` profile stream, limited to the models converted.
-fn icc_components(profile: Object<'_>) -> Option<u8> {
-    let components = match profile {
-        Object::Stream(stream) => stream.dict().get::<u8>(b"N")?,
-        Object::Dict(dict) => dict.get::<u8>(b"N")?,
-        _ => return None,
-    };
-    matches!(components, 1 | 3 | 4).then_some(components)
+/// The sheet a drawn page's source names: `sheet "Totals", page 1`.
+fn sheet_of(source: &str) -> Option<&str> {
+    let template = vocabulary().marks.get("render_sheet_source");
+    let prefix = template
+        .split_once('{')
+        .map_or(template, |(prefix, _)| prefix);
+    let rest = source.strip_prefix(prefix)?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
 }
 
-/// The RGB palette of an `/Indexed` colour space, from a string or a (filtered) stream lookup.
-/// Only a gray or RGB base converts.
-fn palette_entries(base: &ColourSpace, hival: usize, lookup: Object<'_>) -> Option<Vec<[u8; 3]>> {
-    let entry_len = match base {
-        ColourSpace::Gray => 1,
-        ColourSpace::Rgb => 3,
-        _ => return None,
-    };
-    let lookup = match lookup {
-        Object::String(lookup) => lookup.as_bytes().to_vec(),
-        Object::Stream(lookup) => lookup.decoded().ok()?.into_owned(),
-        _ => return None,
-    };
-    let len = hival.checked_add(1)?.checked_mul(entry_len)?;
-    if lookup.len() < len {
-        return None;
-    }
-    Some(
-        lookup[..len]
-            .chunks_exact(entry_len)
-            .map(|entry| match *entry {
-                [gray] => [gray; 3],
-                [red, green, blue] => [red, green, blue],
-                _ => [0, 0, 0],
-            })
-            .collect(),
-    )
+/// The slide a drawn page's source names: `slide 3`.
+pub(crate) fn slide_of(source: &str) -> Option<usize> {
+    let template = vocabulary().marks.get("render_slide_source");
+    let (prefix, suffix) = template.split_once("{n}")?;
+    source
+        .strip_prefix(prefix)?
+        .strip_suffix(suffix)?
+        .parse()
+        .ok()
 }
 
-/// The effective shape of the samples an image's filter chain returned.
-struct ImageShape<'a> {
+/// Write one drawn page into `out_dir` as `page_<n>.jpg` — the name a reading gives a page's own
+/// raster — and return the path it landed at, or `None` when no name is free or the encoder or the
+/// write failed. The name it took is added to `taken`.
+fn write_page_picture(
+    out_dir: &Path,
+    number: usize,
     width: u32,
     height: u32,
-    bits_per_component: u8,
-    colour: ColourSpace,
-    /// One affine range per component, from the `/Decode` array.
-    decode: Vec<(f32, f32)>,
-    /// Per-pixel opacity (JPEG 2000 only), composited over white.
-    alpha: Option<&'a [u8]>,
-}
-
-/// The `/Decode` ranges of an image, one per component; a missing one uses the default `(0, 1)`.
-fn decode_ranges(dict: &Dict<'_>, components: u8) -> Vec<(f32, f32)> {
-    let declared: Vec<(f32, f32)> = dict
-        .get::<Array<'_>>(b"Decode")
-        .or_else(|| dict.get::<Array<'_>>(b"D"))
-        .map(|decode| decode.iter::<(f32, f32)>().collect())
-        .unwrap_or_default();
-    (0..components)
-        .map(|component| {
-            declared
-                .get(usize::from(component))
-                .copied()
-                .unwrap_or((0.0, 1.0))
-        })
-        .collect()
-}
-
-/// Convert decoded samples into an RGB raster, built directly at the bounded target size (see
-/// [`scaled_dimensions`]): a target pixel samples the source position scaled onto it, so the
-/// allocation is bounded for any declared geometry. Samples are packed big-endian at the
-/// shape's bit depth, every row padded to a byte boundary, and a short stream padded with zeroes.
-fn samples_to_raster(shape: &ImageShape<'_>, data: &[u8]) -> Option<RgbImage> {
-    let (width, height) = scaled_dimensions(shape.width, shape.height);
-    let components = usize::from(shape.colour.components());
-    let mut raster = Vec::new();
-    for y in 0..height {
-        let sy = scaled_index(y, shape.height, height);
-        for x in 0..width {
-            let sx = scaled_index(x, shape.width, width);
-            let mut samples = [0u16; 4];
-            for (component, sample) in samples.iter_mut().take(components).enumerate() {
-                *sample = source_sample(shape, data, sx, sy, component);
-            }
-            // The alpha channel is indexed by the *source* pixel (`sy`, `sx`), not the target.
-            let pixel = pixel_rgb(shape, &samples, sy * shape.width as usize + sx);
-            raster.extend_from_slice(&pixel);
-        }
+    rgba: &[u8],
+    taken: &mut HashSet<PathBuf>,
+) -> Option<PathBuf> {
+    let image = RgbaImage::from_raw(width, height, rgba.to_vec())?;
+    let path = page_picture_path(out_dir, number, taken)?;
+    let written = std::fs::File::create(&path).is_ok_and(|file| {
+        JpegEncoder::new_with_quality(file, vocabulary().reading.raster_jpeg_quality)
+            .encode_image(&image)
+            .is_ok()
+    });
+    if !written {
+        // A picture the answer does not deliver is not left on disk.
+        let _ = std::fs::remove_file(&path);
+        return None;
     }
-    RgbImage::from_raw(width, height, raster)
+    taken.insert(path.clone());
+    Some(path)
 }
 
-/// The source index one target index samples — `target * source_len / target_len` — so a
-/// target with the source's own length maps one-to-one.
-fn scaled_index(target: u32, source_len: u32, target_len: u32) -> usize {
-    target as usize * source_len as usize / target_len as usize
+/// Whether a name is a page's own raster — `page_<n>.jpg`, the name a reading gives a page it draws
+/// whole.
+fn is_page_raster(name: &str) -> bool {
+    name.strip_prefix("page_")
+        .and_then(|rest| rest.strip_suffix(".jpg"))
+        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// One sample of the packed source samples at (`sx`, `sy`), component `component`: random
-/// access, because one target row can sample any source row. A position past the end of `data`
-/// reads as zero.
-fn source_sample(
-    shape: &ImageShape<'_>,
-    data: &[u8],
-    sx: usize,
-    sy: usize,
-    component: usize,
-) -> u16 {
-    let bits = usize::from(shape.bits_per_component);
-    let components = usize::from(shape.colour.components());
-    let row_bits = (shape.width as usize * components * bits).div_ceil(8) * 8;
-    let bit = sy * row_bits + (sx * components + component) * bits;
-    let byte = |index: usize| data.get(index).copied().unwrap_or(0);
-    if bits == 16 {
-        // A 16-bit sample is two big-endian bytes.
-        return u16::from(byte(bit / 8)) << 8 | u16::from(byte(bit / 8 + 1));
+/// The name a drawn page's raster takes: `page_<n>.jpg`, or — when a picture this answer delivers
+/// already holds that name, which a package's media part can — the first free spelling
+/// [`crate::util::suffixed_name`] gives it. Two pictures of one answer never share a name, and
+/// neither overwrites the other. A file already at the name is the engine's own artifact for that
+/// page, which the raster replaces: every reading is given a directory of its own.
+fn page_picture_path(out_dir: &Path, number: usize, taken: &HashSet<PathBuf>) -> Option<PathBuf> {
+    let name = format!("page_{number}.jpg");
+    let preferred = out_dir.join(&name);
+    if !taken.contains(&preferred) {
+        return Some(preferred);
     }
-    // A sample is never split across two bytes, so it ends at a known distance from its byte's end.
-    let shift = 8 - bits - bit % 8;
-    (u16::from(byte(bit / 8)) >> shift) & ((1 << bits) - 1)
+    (2..=crate::util::MAX_NAME_SUFFIXES)
+        .map(|suffix| out_dir.join(crate::util::suffixed_name(&name, suffix)))
+        .find(|path| !taken.contains(path))
 }
 
-/// The 8-bit RGB value of the pixel whose `components` samples were just read, composited over
-/// white when there is an alpha channel. `source_pixel` is its linear position in the source.
-fn pixel_rgb(shape: &ImageShape<'_>, samples: &[u16], source_pixel: usize) -> [u8; 3] {
-    // A `/Decode` entry maps the normalised sample through an affine range, the default `(0, 1)`.
-    let channel = |component: usize| {
-        let range = shape.decode.get(component).copied().unwrap_or((0.0, 1.0));
-        scale_sample(samples[component], shape.bits_per_component, range)
-    };
-    let rgb = match &shape.colour {
-        // An indexed sample is the palette index itself: no `/Decode` range is applied to it.
-        ColourSpace::Indexed(palette) => palette
-            .get(usize::from(samples[0]))
-            .copied()
-            .unwrap_or([0, 0, 0]),
-        ColourSpace::Gray => [channel(0); 3],
-        ColourSpace::Rgb => [channel(0), channel(1), channel(2)],
-        // Ink is what a channel subtracts from white, the key channel from all three.
-        ColourSpace::Cmyk => {
-            let key = channel(3);
-            [
-                subtractive(channel(0), key),
-                subtractive(channel(1), key),
-                subtractive(channel(2), key),
-            ]
-        }
-    };
-    match shape.alpha {
-        // JPEG has no alpha channel: a translucent pixel is composited over the white beneath it.
-        Some(alpha) => over_white(rgb, alpha.get(source_pixel).copied().unwrap_or(u8::MAX)),
-        None => rgb,
-    }
-}
-
-/// One ink channel of a CMYK pixel: the ink and the key ink are what the channel takes from white.
-fn subtractive(ink: u8, key: u8) -> u8 {
-    255 - ink.saturating_add(key)
-}
-
-/// Composite one opaque RGB pixel over white with `alpha` of 255 meaning fully opaque.
-fn over_white(rgb: [u8; 3], alpha: u8) -> [u8; 3] {
-    rgb.map(|channel| {
-        let alpha = u32::from(alpha);
-        let blended = (u32::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255;
-        u8::try_from(blended).unwrap_or(u8::MAX)
-    })
-}
-
-/// One sample as a full 8-bit channel: the `/Decode` range is applied to the sample normalised
-/// to `0..=1`, so the default is a rescale onto the byte range.
-fn scale_sample(sample: u16, bits_per_component: u8, (min, max): (f32, f32)) -> u8 {
-    let full = f32::from(u16::try_from((1u32 << bits_per_component) - 1).unwrap_or(u16::MAX));
-    let decoded = min + (max - min) * (f32::from(sample) / full);
-    to_byte(decoded)
-}
-
-/// A normalised channel value as a byte, clamped: a `/Decode` range can map outside `0..=1`.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is clamped to the byte range first"
-)]
-fn to_byte(value: f32) -> u8 {
-    (value * 255.0 + 0.5).clamp(0.0, 255.0) as u8
-}
-
-/// The pixel size an image is written at: the long side bounded by [`RASTER_LONG_SIDE_PX`].
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "pixel dimensions are far below the f32 integer range and the scaled sides are clamped to at least one pixel"
-)]
-fn scaled_dimensions(width: u32, height: u32) -> (u32, u32) {
-    let long_side = width.max(height) as f32;
-    if long_side <= RASTER_LONG_SIDE_PX {
-        return (width, height);
-    }
-    let scale = RASTER_LONG_SIDE_PX / long_side;
-    (
-        ((width as f32 * scale).round() as u32).max(1),
-        ((height as f32 * scale).round() as u32).max(1),
-    )
-}
-
-fn encode_jpeg(image: &RgbImage) -> Result<Vec<u8>, ()> {
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, RASTER_JPEG_QUALITY)
-        .encode_image(image)
-        .map_err(|_| ())?;
-    Ok(jpeg)
-}
-
-/// Rasterize `page` into the pixels of its picture: its visible area on white, scaled so the
-/// long side is at most `long_side` pixels and never blown up past `max_scale`. Shared with the
-/// `document` tool's `render` action; the cap and the encoding each caller brings are their own.
-pub(crate) fn render_page_image(
-    page: &Page<'_>,
-    long_side: f32,
-    max_scale: f32,
-) -> Option<RgbaImage> {
-    // `render_dimensions` clamps zero-area pages, so the long side is at least one and the scale
-    // stays finite.
-    let (width, height) = page.render_dimensions();
-    let scale = (long_side / width.max(height)).min(max_scale);
-    // The scale and the background belong to the pixmap, not to the render: on white, so a page
-    // whose own background is transparent still reads as paper.
-    let pixmap_settings = PixmapSettings {
-        x_scale: scale,
-        y_scale: scale,
-        bg_color: WHITE,
-    };
-    let pixmap = hayro::render(
-        page,
-        &RenderCache::new(),
-        &InterpreterSettings::default(),
-        &RenderSettings::default(),
-        &pixmap_settings,
-    );
-    let (pixel_width, pixel_height) = (pixmap.width(), pixmap.height());
-    let raw = pixmap.take_rgba8(ImageAlphaType::Alpha);
-    RgbaImage::from_raw(u32::from(pixel_width), u32::from(pixel_height), raw)
-}
-
-/// Rasterize `page` (1-based `page_number`) to `<out_dir>/page_<n>.jpg` and push the path onto
-/// `images`, saying whether the page ended up among them: `false` for a page the page tree has
-/// no entry for, and for one whose raster could not be built.
-fn rasterize_page(
-    page: Option<&Page<'_>>,
-    page_number: usize,
+/// A PDF's selected pages, each drawn by the engine's own per-page call at the size a reading's
+/// page pictures have always been. A page the renderer could not produce is named in the notes and
+/// the rest of the selection still arrives. Each call parses the file again — the engine exposes no
+/// open document to draw from — so a selection of N pages costs N parses, the price of staying
+/// inside [`DOCUMENT_CONVERSIONS`]' bound instead of holding a whole drawn document.
+fn drawn_pdf_pages(
+    path: &Path,
     out_dir: &Path,
-    images: &mut Vec<PathBuf>,
-) -> bool {
-    let Some(page) = page else {
-        return false;
-    };
-    let Some(image) = render_page_image(page, RASTER_LONG_SIDE_PX, RASTER_MAX_SCALE) else {
-        tracing::warn!(
-            page = page_number,
-            "document: rasterized page has no pixels"
-        );
-        return false;
-    };
-    let path = out_dir.join(format!("page_{page_number}.jpg"));
-    match std::fs::File::create(&path) {
-        Ok(file) => {
-            let mut encoder = JpegEncoder::new_with_quality(file, RASTER_JPEG_QUALITY);
-            match encoder.encode_image(&image) {
-                Ok(()) => {
-                    images.push(path);
-                    true
-                }
-                Err(e) => {
-                    tracing::warn!(page = page_number, error = %e, "document: JPEG encoding failed for rasterized page");
-                    false
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "document: failed to create rasterized page file");
-            false
+    units: Units,
+    taken: &mut HashSet<PathBuf>,
+    notes: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let reading = vocabulary().reading;
+    let mut images = Vec::new();
+    for index in units.indices() {
+        let page = index + 1;
+        let Ok(number) = u32::try_from(page) else {
+            notes.push(format!("page {page} could not be drawn"));
+            continue;
+        };
+        match render_page_image(
+            path,
+            number,
+            reading.raster_long_side_px,
+            reading.raster_max_scale,
+        ) {
+            Ok(image) => match write_page_picture(
+                out_dir,
+                page,
+                image.width(),
+                image.height(),
+                image.as_raw(),
+                taken,
+            ) {
+                Some(path) => images.push(path),
+                None => notes.push(format!("page {page} could not be written")),
+            },
+            Err(_) => notes.push(format!("page {page} could not be drawn")),
         }
     }
+    images
+}
+
+/// Hold the pictures to `cap`: the ones past it are the ones the document holds and this answer
+/// could not deliver, and the note says how many there were. Returns the count a complete reading
+/// of the same request would deliver.
+fn apply_cap(images: &mut Vec<PathBuf>, cap: Option<usize>, notes: &mut Vec<String>) -> usize {
+    let total = images.len();
+    let Some(cap) = cap else {
+        return total;
+    };
+    if total <= cap {
+        return total;
+    }
+    // A picture the answer does not deliver is not left on disk.
+    for path in images.drain(cap..) {
+        let _ = std::fs::remove_file(path);
+    }
+    notes.push(left_out_pictures_note(images.len(), total, cap));
+    total
+}
+
+/// Remove every picture the reading wrote that the answer does not deliver, so a request that
+/// discards its pictures — a words-only reading, or a range that keeps some pages — leaves nothing
+/// behind on disk.
+fn discard(artifacts: &[ImageArtifact], out_dir: &Path, kept: &[PathBuf]) {
+    for artifact in artifacts {
+        let path = out_dir.join(&artifact.name);
+        if !kept.contains(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// The page an artifact name states, for a PDF's page raster (`page_3.jpg`) and a page's embedded
+/// picture (`page_3_img_0.jpg`): the reading numbers both by the page they belong to.
+fn artifact_page(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("page_")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Whether the text a reading returns holds a selected unit's own content, rather than only the
+/// blocks about the document itself — a PDF's description, a workbook's defined names.
+fn unit_text_selected(split: &Split<'_>, units: Units) -> bool {
+    split
+        .blocks
+        .iter()
+        .any(|block| block.unit.is_some_and(|unit| units.covers(unit)))
 }
 
 /// Create `out_dir` when missing. A failure is logged here and surfaces as an artifact-write one.
-pub(crate) fn ensure_out_dir(out_dir: &Path) {
+fn ensure_out_dir(out_dir: &Path) {
     if let Err(e) = std::fs::create_dir_all(out_dir) {
         tracing::warn!(path = %out_dir.display(), error = %e, "document: failed to create extraction output dir");
     }
 }
 
-/// Write one embedded picture into `out_dir` under the name the caller states — a package's
-/// media part by its own base name, a legacy BLIP by its slot — and return the path it landed
-/// at. A name already taken is suffixed `_2`, `_3`, … ([`crate::util::suffixed_name`]); the
-/// check is against the directory because `out_dir` also holds the attachment, and a package
-/// can hold one base name under two directories. `next_suffix` memoizes the first suffix still
-/// worth trying per name.
-///
-/// A write failure is counted into `skipped`, never raised: the document itself was read.
-pub(crate) fn write_picture(
-    out_dir: &Path,
-    file_name: &str,
-    data: &[u8],
-    next_suffix: &mut HashMap<String, u32>,
-    skipped: &mut SkippedImages,
-) -> Option<PathBuf> {
-    let n = next_suffix.entry(file_name.to_owned()).or_insert(1);
-    while out_dir
-        .join(crate::util::suffixed_name(file_name, *n))
-        .exists()
-    {
-        *n += 1;
-    }
-    let path = out_dir.join(crate::util::suffixed_name(file_name, *n));
-    match std::fs::write(&path, data) {
-        Ok(()) => Some(path),
-        Err(e) => {
-            tracing::warn!(%file_name, error = %e, "document: failed to write an embedded picture");
-            skipped.add(SkipReason::Failed);
-            None
+/// What a line at column 0 opens, in the family's own terms.
+enum Header {
+    /// A block of the unit whose 1-based number the line states: a page, a slide, or one of a
+    /// slide's own notes and comments blocks.
+    Numbered(usize),
+    /// A sheet's block: a workbook's units are numbered in the order its reading prints them.
+    Sheet,
+    /// A block about the document itself, which every range keeps.
+    Kept,
+}
+
+/// One block of a reading's text: the header line that opens it, the lines under it, and which unit
+/// of the document it belongs to — `None` for a block about the document itself.
+struct Block<'a> {
+    unit: Option<usize>,
+    lines: Vec<&'a str>,
+}
+
+impl Block<'_> {
+    /// The block as the answer prints it: its lines without the blank line that separates it from
+    /// the next block, which the join states instead.
+    fn text(&self) -> String {
+        let mut lines = self.lines.as_slice();
+        while let Some((last, rest)) = lines.split_last() {
+            if !last.trim().is_empty() {
+                break;
+            }
+            lines = rest;
         }
+        lines.join("\n")
     }
 }
 
-/// Whether a page's text layer is long enough that the page needs no image of itself: at least
-/// [`MIN_PAGE_TEXT_CHARS`] characters of the trimmed `text`. Only the *rasterization* trigger —
-/// the text is delivered beside the image either way (see [`convert_pdf`]).
-fn is_usable_page_text(text: &str) -> bool {
-    text.chars().count() >= MIN_PAGE_TEXT_CHARS
+/// A reading's text taken apart at the headers its family prints, and how many units it numbers.
+struct Split<'a> {
+    blocks: Vec<Block<'a>>,
+    count: usize,
 }
 
-/// One page's block: the page's own physical number — the numbering the raster file names and the
-/// notes use — and the page's text, kept verbatim rather than indented because it is the document's
-/// own text and is copied out of the answer. Only a page that produced text gets a block.
-fn page_block(page_number: usize, text: &str) -> String {
-    format!("Page {page_number}:\n{text}")
+impl Split<'_> {
+    /// The text a range selects: every block about the document itself, and the unit blocks whose
+    /// unit the range covers.
+    fn select(&self, units: Units) -> String {
+        self.blocks
+            .iter()
+            .filter(|block| block.unit.is_none_or(|unit| units.covers(unit)))
+            .map(Block::text)
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// The same split held to the units the document has. A line of a page's own text that looks
+    /// like a page header opens a block beyond the last page, and the text under it is still the
+    /// text of the page it stands on: it is folded into the last unit rather than dropped, and the
+    /// count becomes the document's own.
+    fn within(mut self, count: usize) -> Self {
+        if count >= 1 && count < self.count {
+            for block in &mut self.blocks {
+                if let Some(unit) = block.unit.as_mut()
+                    && *unit > count
+                {
+                    *unit = count;
+                }
+            }
+            self.count = count;
+        }
+        self
+    }
 }
 
-/// Whether `bytes` are text-like with no container magic: valid UTF-8 and no NUL byte.
-fn is_plain_utf8(bytes: &[u8]) -> bool {
-    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+/// Take a reading's text apart at the headers its family prints: one block per unit, and one for
+/// each block about the document itself.
+fn split_text(kind: Kind, text: &str) -> Split<'_> {
+    let mut blocks: Vec<Block<'_>> = Vec::new();
+    let mut open: Option<Block<'_>> = None;
+    let mut sheets = 0usize;
+    for line in text.lines() {
+        if let Some(header) = header_of(kind, line) {
+            blocks.extend(open.take());
+            let unit = match header {
+                Header::Numbered(unit) => Some(unit),
+                Header::Sheet => {
+                    sheets += 1;
+                    Some(sheets)
+                }
+                Header::Kept => None,
+            };
+            open = Some(Block {
+                unit,
+                lines: vec![line],
+            });
+            continue;
+        }
+        open.get_or_insert_with(|| Block {
+            unit: None,
+            lines: Vec::new(),
+        })
+        .lines
+        .push(line);
+    }
+    blocks.extend(open);
+    Split {
+        count: blocks
+            .iter()
+            .filter_map(|block| block.unit)
+            .max()
+            .unwrap_or_default(),
+        blocks,
+    }
+}
+
+/// What a line opens, if it is a header of `kind`'s family or a block about the document itself.
+fn header_of(kind: Kind, line: &str) -> Option<Header> {
+    match kind {
+        Kind::Pdf => {
+            numbered_header(line, vocabulary().marks.get("block_page")).map(Header::Numbered)
+        }
+        Kind::Pptx => slide_number(line).map(Header::Numbered),
+        Kind::Xlsx => sheet_header(line).then_some(Header::Sheet),
+        _ => None,
+    }
+    .or_else(|| document_header(line))
+}
+
+/// The number a line states through `template` (`Slide {n}:`): the template's own text before and
+/// after `{n}` must surround a plain number.
+fn numbered_header(line: &str, template: &str) -> Option<usize> {
+    let (prefix, suffix) = template.split_once("{n}")?;
+    line.strip_prefix(prefix)?
+        .strip_suffix(suffix)?
+        .parse()
+        .ok()
+}
+
+/// The slide a line opens: `Slide 3:`, the marked spellings a hidden slide and a slide with no text
+/// print, and the notes and comments blocks that follow it.
+fn slide_number(line: &str) -> Option<usize> {
+    let labels = ppt_slide_labels();
+    let marks = ppt_marks();
+    // A unit that holds nothing carries the mark after its header, on the same line — and a hidden
+    // slide that holds nothing carries both, so every mark the line ends with is stripped.
+    let mut line = line;
+    while let Some(stripped) = [marks.hidden_slide.as_str(), marks.no_text.as_str()]
+        .iter()
+        .find_map(|mark| line.strip_suffix(&format!(" {mark}")))
+    {
+        line = stripped;
+    }
+    [&labels.slide, &labels.notes, &labels.comments]
+        .into_iter()
+        .find_map(|template| numbered_header(line, template))
+}
+
+/// Whether a line opens a sheet's block: `Sheet "Totals":`, or the marked spellings a hidden sheet
+/// and a sheet with no valued cell print.
+fn sheet_header(line: &str) -> bool {
+    let marks = &vocabulary().marks;
+    ["xlsx_sheet", "xlsx_sheet_hidden", "xlsx_sheet_very_hidden"]
+        .iter()
+        .filter_map(|key| {
+            marks
+                .get(key)
+                .split_once("{name}")
+                .map(|(prefix, _)| prefix)
+        })
+        .any(|prefix| line.starts_with(prefix))
+}
+
+/// The names of the sheets a range selects, in the workbook's own order.
+fn selected_sheets(split: &Split<'_>, units: Units) -> Vec<String> {
+    split
+        .blocks
+        .iter()
+        .filter(|block| block.unit.is_some_and(|unit| units.covers(unit)))
+        .filter_map(|block| block.lines.first().and_then(|header| sheet_name(header)))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The name a sheet's header states, between the quotes the vocabulary's templates put around it.
+fn sheet_name(header: &str) -> Option<&str> {
+    let start = header.find('"')? + 1;
+    let end = header.rfind('"')?;
+    (end > start).then(|| &header[start..end])
+}
+
+/// What a document-level header opens, if the line is one: the blocks about the document itself,
+/// which every range keeps.
+fn document_header(line: &str) -> Option<Header> {
+    const KEPT: [&str; 5] = [
+        "block_description",
+        "block_annotations",
+        "block_form_fields",
+        "block_defined_names",
+        "pptx_layouts_header",
+    ];
+    let marks = &vocabulary().marks;
+    KEPT.iter()
+        .any(|key| line == marks.get(key))
+        .then_some(Header::Kept)
+}
+
+/// One PDF page as the pixels of its picture: its visible area on white, scaled so the long side is
+/// at most `long_side` pixels and never blown up past `max_scale`. The `document` tool's `render`
+/// action draws one page with it; the cap and the encoding each caller brings are their own.
+pub(crate) fn render_page_image(
+    path: &Path,
+    page: u32,
+    long_side: u32,
+    max_scale: f32,
+) -> Result<RgbaImage, RenderError> {
+    let picture = document_engine::reading::render_page(path, page, long_side, max_scale)?;
+    RgbaImage::from_raw(picture.width, picture.height, picture.rgba).ok_or(RenderError::NoPixels)
+}
+
+/// A PDF's page count, from the engine's own page list: the one place a caller that must name a page
+/// learns how many there are.
+pub(crate) fn page_count(path: &Path) -> Result<usize, RenderError> {
+    match document_engine::reading::render_page(path, u32::MAX, 1, 1.0) {
+        Err(RenderError::NoSuchPage { pages }) => Ok(pages),
+        Err(other) => Err(other),
+        // A page `u32::MAX` that the engine produced is a document this seam cannot count; refusing
+        // it is honest rather than reporting a count of one.
+        Ok(_) => Err(RenderError::Internal),
+    }
+}
+
+/// The spellings a PDF metadata date accepts, as the engine's vocabulary states them.
+pub(crate) fn pdf_date_format() -> &'static str {
+    vocabulary().rules["pdf_date_format"]
+        .as_str()
+        .expect("the engine's vocabulary states the pdf_date_format a metadata date accepts")
 }
 
 /// Builders shared by this module's tests, the read tool's document tests and the
 /// inbound-attachment tests, so every side converts the very same fixtures.
 #[cfg(test)]
 pub(crate) mod test_fixtures {
+    /// A Word package's body: two paragraphs and nothing else.
+    pub(crate) const DOCX_BODY: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First paragraph</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph</w:t></w:r></w:p></w:body></w:document>"#;
+
+    /// A ZIP package of `entries`.
+    pub(crate) fn zip_fixture(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        crate::util::test::zip_bytes(entries)
+    }
+
     /// Assemble numbered objects into a PDF with a valid xref table, computing offsets as it goes.
     pub(crate) fn assemble_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
         assemble_pdf_with_trailer(objects, "")
@@ -2358,18 +1282,15 @@ pub(crate) mod test_fixtures {
         assemble_pdf(&objects)
     }
 
-    /// Page entries for a fixture page that is rasterized but whose pixels no assertion reads:
-    /// at 122x158 pt [`RASTER_MAX_SCALE`] caps the render at 366x474 px, a twelfth of a letter
-    /// page's pixels and of its JPEG encode. A fixture that asserts on the raster's own size keeps
-    /// its letter geometry instead (see `document::tests::pdf_page_without_text_layer_is_rasterized`).
+    /// Page entries for a fixture page that is drawn but whose pixels no assertion reads: at
+    /// 122x158 pt the raster is a fraction of a letter page's pixels and of its JPEG encode.
     pub(crate) const SMALL_PAGE: &str = "/MediaBox [0 0 122 158]";
 
     /// [`SMALL_PAGE`] for a page the text reader must fail on: leaving the `/MediaBox` out is what
-    /// makes it panic, and the `/CropBox` — which the rasterizer intersects with the default page —
-    /// bounds the render the same way.
+    /// makes it fail, and the `/CropBox` bounds the render the same way.
     pub(crate) const SMALL_PAGE_WITHOUT_MEDIA_BOX: &str = "/CropBox [0 0 122 158]";
 
-    /// One page's text that ends where the reader gives up: it panics on an operand it cannot
+    /// One page's text that ends where the reader gives up: it fails on an operand it cannot
     /// show, keeping what it showed before.
     pub(crate) const PAGE_THAT_FAILS_MIDWAY: &[u8] =
         b"BT /F1 24 Tf 12 100 Td (Kept page text long enough) Tj ET BT /F1 24 Tf 12 40 Td 42 Tj ET";
@@ -2487,470 +1408,620 @@ pub(crate) mod test_fixtures {
         }
         format!("<{}>", crate::util::hex_string(&bytes))
     }
+
+    // The legacy files are CFB (compound file) containers. A v3 CFB is a 512-byte header, as
+    // many 512-byte directory sectors as the entries need, a FAT sector and then the streams' own
+    // sectors; these fixtures are built in code so no binary file is committed.
+    //
+    // The mini-stream path is avoided structurally: the root entry declares no stream of its own
+    // (`start = END_OF_CHAIN`, `size = 0`), so the reader reads every stream from its regular
+    // sectors — which is why a stream below the 4096-byte cutoff is still read whole.
+
+    const END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+    const FAT_SECT: u32 = 0xFFFF_FFFD;
+    const FREE_SECT: u32 = 0xFFFF_FFFF;
+    const NO_ENTRY: u32 = 0xFFFF_FFFF;
+
+    /// Assemble a minimal v3 CFB from root-level streams, however many directory entries it takes,
+    /// chained through the FAT like every other chain. The header's directory count stays 0 (a v3
+    /// reader derives the span from the chain) and its FAT-sector count stays 1.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the hand-built fixtures' stream offsets and counts fit the CFB fields by construction"
+    )]
+    pub(crate) fn cfb(streams: &[(&str, &[u8])]) -> Vec<u8> {
+        let dir_sectors = (streams.len() + 1).div_ceil(4) as u32;
+        let fat_sector = dir_sectors;
+        let mut starts = Vec::new();
+        let mut runs = Vec::new();
+        let mut next = fat_sector + 1;
+        for (_, data) in streams {
+            let sectors = data.len().div_ceil(512).max(1) as u32;
+            starts.push(next);
+            runs.push(sectors);
+            next += sectors;
+        }
+        let total_sectors = next as usize;
+        assert!(total_sectors <= 128, "one FAT sector covers 128 sectors");
+
+        let mut file = vec![0u8; 512 * (1 + total_sectors)];
+        file[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        file[0x18..0x1A].copy_from_slice(&0x003Eu16.to_le_bytes());
+        file[0x1A..0x1C].copy_from_slice(&3u16.to_le_bytes());
+        file[0x1C..0x1E].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        file[0x1E..0x20].copy_from_slice(&9u16.to_le_bytes());
+        file[0x20..0x22].copy_from_slice(&6u16.to_le_bytes());
+        file[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes()); // one FAT sector
+        file[0x30..0x34].copy_from_slice(&0u32.to_le_bytes()); // directory at sector 0
+        file[0x38..0x3C].copy_from_slice(&4096u32.to_le_bytes());
+        file[0x3C..0x40].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+        file[0x44..0x48].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+        file[0x4C..0x50].copy_from_slice(&fat_sector.to_le_bytes()); // DIFAT[0] = FAT sector
+        for i in 1..109 {
+            let off = 0x4C + i * 4;
+            file[off..off + 4].copy_from_slice(&FREE_SECT.to_le_bytes());
+        }
+
+        let dir = 512;
+        let root_child = if streams.is_empty() { NO_ENTRY } else { 1 };
+        write_entry(
+            &mut file[dir..dir + 128],
+            "Root Entry",
+            5,
+            root_child,
+            END_OF_CHAIN,
+            0,
+        );
+        for (index, (name, data)) in streams.iter().enumerate() {
+            let right = if index + 1 < streams.len() {
+                (index as u32) + 2
+            } else {
+                NO_ENTRY
+            };
+            let at = dir + (index + 1) * 128;
+            write_entry(
+                &mut file[at..at + 128],
+                name,
+                2,
+                NO_ENTRY,
+                starts[index],
+                data.len() as u32,
+            );
+            file[at + 0x48..at + 0x4C].copy_from_slice(&right.to_le_bytes());
+            let offset = 512 * (starts[index] as usize + 1);
+            file[offset..offset + data.len()].copy_from_slice(data);
+        }
+
+        let fat = 512 * (fat_sector as usize + 1);
+        let mut entries = vec![FREE_SECT; 128];
+        for k in 0..dir_sectors {
+            entries[k as usize] = if k + 1 == dir_sectors {
+                END_OF_CHAIN
+            } else {
+                k + 1
+            };
+        }
+        entries[fat_sector as usize] = FAT_SECT;
+        for (index, &start) in starts.iter().enumerate() {
+            for k in 0..runs[index] {
+                entries[(start + k) as usize] = if k + 1 == runs[index] {
+                    END_OF_CHAIN
+                } else {
+                    start + k + 1
+                };
+            }
+        }
+        for (index, value) in entries.iter().enumerate() {
+            file[fat + index * 4..fat + index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        file
+    }
+
+    fn write_entry(buf: &mut [u8], name: &str, kind: u8, child: u32, start: u32, size: u32) {
+        for (i, unit) in name.encode_utf16().enumerate() {
+            buf[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let name_size = ((name.encode_utf16().count() + 1) * 2) as u16;
+        buf[0x40..0x42].copy_from_slice(&name_size.to_le_bytes());
+        buf[0x42] = kind;
+        buf[0x43] = 1;
+        buf[0x44..0x48].copy_from_slice(&NO_ENTRY.to_le_bytes());
+        buf[0x48..0x4C].copy_from_slice(&NO_ENTRY.to_le_bytes());
+        buf[0x4C..0x50].copy_from_slice(&child.to_le_bytes());
+        buf[0x74..0x78].copy_from_slice(&start.to_le_bytes());
+        buf[0x78..0x7C].copy_from_slice(&size.to_le_bytes());
+    }
+
+    const DOC_TEXT_FC: u32 = 0x400;
+
+    /// A Word 97 FIB ([MS-DOC] §2.5.1): `wIdent` 0xA5EC, the 1Table flag, the `ccp*` lengths and
+    /// the CLX pointer, with `fEncrypted` for the encrypted fixture.
+    fn doc_fib(ccp: &[u32; 8], fc_clx: u32, lcb_clx: u32, encrypted: bool) -> Vec<u8> {
+        let mut fib = vec![0u8; 1024];
+        fib[0..2].copy_from_slice(&0xA5ECu16.to_le_bytes());
+        fib[2..4].copy_from_slice(&0x00C1u16.to_le_bytes());
+        let flags = (1u16 << 9) | (u16::from(encrypted) << 8);
+        fib[0x0A..0x0C].copy_from_slice(&flags.to_le_bytes());
+        for (index, length) in ccp.iter().enumerate() {
+            let at = 0x4C + index * 4;
+            fib[at..at + 4].copy_from_slice(&length.to_le_bytes());
+        }
+        fib[0x01A2..0x01A6].copy_from_slice(&fc_clx.to_le_bytes());
+        fib[0x01A6..0x01AA].copy_from_slice(&lcb_clx.to_le_bytes());
+        fib
+    }
+
+    /// A CLX whose Pcdt holds one Unicode piece per `(fc, char_count)` in order, the CP ranges
+    /// running consecutively from 0.
+    fn doc_clx(pieces: &[(u32, u32)]) -> Vec<u8> {
+        let mut cps = Vec::new();
+        let mut pcds = Vec::new();
+        let mut cp = 0u32;
+        for (fc, char_count) in pieces {
+            cps.extend_from_slice(&cp.to_le_bytes());
+            pcds.extend_from_slice(&0u16.to_le_bytes()); // PCD unused
+            pcds.extend_from_slice(&fc.to_le_bytes()); // Unicode: fc used directly
+            pcds.extend_from_slice(&0u16.to_le_bytes()); // prm
+            cp += char_count;
+        }
+        cps.extend_from_slice(&cp.to_le_bytes());
+        cps.extend_from_slice(&pcds);
+        let mut clx = vec![0x02u8]; // Pcdt
+        clx.extend_from_slice(&(cps.len() as u32).to_le_bytes());
+        clx.extend_from_slice(&cps);
+        clx
+    }
+
+    /// A `.doc` whose main text is `body`, encrypted or not: the `(WordDocument, 1Table)` streams
+    /// of a Word 97 file with one Unicode piece at [`DOC_TEXT_FC`].
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the fixture's piece offsets fit the FIB's 32-bit fields by construction"
+    )]
+    pub(crate) fn doc_fixture(body: &str, encrypted: bool) -> Vec<u8> {
+        let mut word = vec![0u8; DOC_TEXT_FC as usize];
+        let mut ccp = [0u32; 8];
+        let body_len = body.encode_utf16().count() as u32;
+        word.extend(body.encode_utf16().flat_map(u16::to_le_bytes));
+        ccp[0] = body_len;
+        let clx = doc_clx(&[(DOC_TEXT_FC, body_len)]);
+        word[..1024].copy_from_slice(&doc_fib(&ccp, 0, clx.len() as u32, encrypted));
+        cfb(&[("WordDocument", &word), ("1Table", &clx)])
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::test_fixtures::*;
     use super::*;
-    // The CFB container and `.doc` package recipes live with the readers that consume them.
-    use crate::legacy::test_fixtures::{cfb, doc_fixture};
-    use std::io::Write;
 
-    /// A ranged Office reading whose selected sheets or slides carry no text still says its
-    /// embedded pictures cover the whole document: the disclosure is about the pictures, not the
-    /// selected text.
-    #[test]
-    fn a_ranged_office_reading_discloses_whole_document_pictures_without_selected_text() {
-        let reading = DocOutcome::text(
-            String::new(),
-            vec![PathBuf::from("picture.png")],
-            Vec::new(),
-            Unshown::default(),
-        );
-        let request = Request {
-            wanted: Wanted::Both,
-            range: UnitRange {
-                start: Some(1),
-                limit: Some(1),
-            },
-            picture_cap: Some(MAX_READ_PICTURES),
-        };
-        let DocOutcome::Text { notes, .. } = office_reading(reading, &request, Some("sheets"))
-        else {
-            panic!("an office reading is text");
-        };
-        assert!(
-            notes
-                .iter()
-                .any(|note| note.contains("cover the whole document")),
-            "{notes:?}"
-        );
-    }
-
-    /// A zero-page document with no range is not a range miss; a stated range past the end is.
-    #[test]
-    fn an_empty_range_note_needs_a_range_that_missed() {
-        let mut reading = PdfReading::default();
-        reading.note_empty_range(UnitRange::default().resolve(0), 0);
-        assert!(
-            reading.notes.is_empty(),
-            "a zero-page document with no range is not a range miss"
-        );
-        reading.note_empty_range(
-            UnitRange {
-                start: Some(9),
-                limit: None,
-            }
-            .resolve(2),
-            2,
-        );
-        assert!(
-            reading
-                .notes
-                .iter()
-                .any(|note| note.contains("nothing in the range")),
-            "{:?}",
-            reading.notes
-        );
-    }
-
-    /// A `both` reading whose stated range selected no unit is the range miss alone: the family's
-    /// "cannot be drawn yet" is not added to a reading that selected nothing to draw.
-    #[test]
-    fn an_out_of_range_both_read_does_not_also_say_it_cannot_be_drawn() {
-        let request = Request {
-            wanted: Wanted::Both,
-            range: UnitRange {
-                start: Some(9),
-                limit: None,
-            },
-            picture_cap: Some(MAX_READ_PICTURES),
-        };
-        let miss = DocOutcome::nothing_in_range(nothing_in_range_note("workbook", 2, "sheets"));
-        let DocOutcome::Text { notes, .. } = office_reading(miss, &request, Some("sheets")) else {
-            panic!("an office reading is text");
-        };
-        assert!(
-            notes
-                .iter()
-                .any(|note| note.contains("nothing in the range")),
-            "{notes:?}"
-        );
-        assert!(
-            !notes.iter().any(|note| note == CANNOT_BE_DRAWN),
-            "{notes:?}"
-        );
-    }
-
-    /// A document with no pages says its text could not be extracted rather than answering with
-    /// nothing, and a stated range on one is the range miss it is.
-    #[test]
-    fn a_zero_page_document_is_not_silent() {
+    /// Write `bytes` into a fresh directory as `name` and convert it there: the outcome, and the
+    /// directory its artifacts landed in.
+    fn converted(name: &str, bytes: &[u8], request: &Request) -> (DocOutcome, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let bytes = multi_page_pdf(&[]);
-        let DocOutcome::Text {
-            text,
-            notes,
-            text_asked,
-            ..
-        } = convert_document(&bytes, "empty.pdf", dir.path(), &Request::default())
-        else {
-            panic!("a pdf is text");
-        };
-        assert!(text.is_empty());
-        assert!(notes.is_empty(), "{notes:?}");
-        assert!(
-            text_asked,
-            "a no-range read asked for text it could not get"
-        );
-
-        let ranged = Request {
-            range: UnitRange {
-                start: Some(1),
-                limit: None,
-            },
-            ..Request::default()
-        };
-        let DocOutcome::Text {
-            notes, text_asked, ..
-        } = convert_document(&bytes, "empty.pdf", dir.path(), &ranged)
-        else {
-            panic!("a pdf is text");
-        };
-        assert!(!text_asked);
-        assert!(
-            notes
-                .iter()
-                .any(|note| note.contains("nothing in the range")),
-            "{notes:?}"
-        );
-
-        // A pictures request has no text to report a loss of, so the document's own count is the
-        // whole answer.
-        let pictures = Request {
-            wanted: Wanted::Pictures,
-            ..Request::default()
-        };
-        let DocOutcome::Text { notes, .. } =
-            convert_document(&bytes, "empty.pdf", dir.path(), &pictures)
-        else {
-            panic!("a pdf is text");
-        };
-        assert!(
-            notes
-                .iter()
-                .any(|note| note.contains("this document has 0 pages")),
-            "{notes:?}"
-        );
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write the fixture");
+        let outcome = convert_document(&path, name, dir.path(), request);
+        (outcome, dir)
     }
 
-    /// One embedded image XObject for [`pdf_fixture`]: dictionary entries are written verbatim,
-    /// and the stream bytes are raw so real Flate streams can be built.
-    struct ImageXObject {
-        width: u32,
-        height: u32,
-        colour_space: &'static str,
-        /// The single `/Filter`, omitted entirely when the samples are raw.
-        filter: Option<&'static str>,
-        decode_parms: Option<&'static str>,
-        data: Vec<u8>,
-    }
-
-    impl ImageXObject {
-        /// An 8-bit RGB image whose samples are `data`, already encoded by `filter`.
-        fn rgb(width: u32, height: u32, filter: Option<&'static str>, data: Vec<u8>) -> Self {
-            Self {
-                width,
-                height,
-                colour_space: "/DeviceRGB",
-                filter,
-                decode_parms: None,
-                data,
-            }
-        }
-
-        fn decode_parms(mut self, decode_parms: &'static str) -> Self {
-            self.decode_parms = Some(decode_parms);
-            self
-        }
-
-        /// The object body: dictionary plus stream.
-        fn body(&self) -> Vec<u8> {
-            let filter = self
-                .filter
-                .map(|filter| format!(" /Filter /{filter}"))
-                .unwrap_or_default();
-            let decode_parms = self
-                .decode_parms
-                .map(|parms| format!(" /DecodeParms << {parms} >>"))
-                .unwrap_or_default();
-            let mut body = format!(
-                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {} \
-                 /BitsPerComponent 8{filter}{decode_parms} /Length {} >>\nstream\n",
-                self.width,
-                self.height,
-                self.colour_space,
-                self.data.len()
-            )
-            .into_bytes();
-            body.extend_from_slice(&self.data);
-            body.extend_from_slice(b"\nendstream");
-            body
-        }
-    }
-
-    /// A zlib stream of `data`, as a `/FlateDecode` stream carries it.
-    fn flate(data: &[u8]) -> Vec<u8> {
-        let mut encoder =
-            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(data).expect("write flate data");
-        encoder.finish().expect("finish flate stream")
-    }
-
-    /// Build a one-page PDF from `content_stream` and `images` (one XObject per entry, `/Im0`, …).
-    fn pdf_fixture(content_stream: &[u8], images: &[ImageXObject]) -> Vec<u8> {
-        // 1 catalog, 2 page tree, 3 font, 4 page, one object per image, then the
-        // content stream.
-        let contents_id = 5 + images.len();
-        let xobjects = if images.is_empty() {
-            String::new()
-        } else {
-            let refs: Vec<String> = (0..images.len())
-                .map(|slot| format!(" /Im{slot} {} 0 R", 5 + slot))
-                .collect();
-            format!(" /XObject <<{} >>", refs.concat())
-        };
-        let mut objects: Vec<Vec<u8>> = vec![
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec(),
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    /// A two-sheet workbook, so a range has a second sheet to select.
+    fn two_sheet_workbook() -> Vec<u8> {
+        let workbook = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Totals" sheetId="1" r:id="rId1"/><sheet name="Notes" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+        let rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+        let sheet = |cell: &str, text: &str| {
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources \
-                 << /Font << /F1 3 0 R >>{xobjects} >> /Contents {contents_id} 0 R >>"
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="{cell}" t="inlineStr"><is><t>{text}</t></is></c></row></sheetData></worksheet>"#
             )
-            .into_bytes(),
-        ];
-        objects.extend(images.iter().map(ImageXObject::body));
-        objects.push(
-            format!(
-                "<< /Length {} >>\nstream\n{}\nendstream",
-                content_stream.len(),
-                String::from_utf8_lossy(content_stream)
-            )
-            .into_bytes(),
-        );
-        assemble_pdf(&objects)
+            .into_bytes()
+        };
+        let first = sheet("A1", "First sheet value");
+        let second = sheet("A1", "Second sheet value");
+        zip_fixture(&[
+            ("xl/workbook.xml", workbook.as_slice()),
+            ("xl/_rels/workbook.xml.rels", rels.as_slice()),
+            ("xl/worksheets/sheet1.xml", first.as_slice()),
+            ("xl/worksheets/sheet2.xml", second.as_slice()),
+        ])
     }
 
-    /// A one-page PDF with a Helvetica text layer.
-    fn text_pdf(images: &[ImageXObject]) -> Vec<u8> {
-        pdf_fixture(
-            b"BT /F1 24 Tf 72 700 Td (Hello PDF text layer) Tj ET",
-            images,
-        )
-    }
-
-    /// The colour of the uniform 4x2 image the embedded-image tests use.
-    const SOLID_RGB: [u8; 3] = [200, 40, 40];
-
-    /// That image's raw samples, in row order.
-    fn solid_rgb_samples() -> Vec<u8> {
-        SOLID_RGB.repeat(8)
-    }
-
-    /// An inline image (`BI`/`ID`/`EI`) painting the solid 4x2 RGB samples, ASCIIHex-encoded.
-    fn solid_rgb_inline_image() -> String {
-        let hex = crate::util::hex_string(&solid_rgb_samples());
-        format!("BI /W 4 /H 2 /CS /RGB /BPC 8 /F /AHx ID {hex}> EI")
-    }
-
-    /// A one-page PDF with a painted rectangle and no text layer: the page has
-    /// to be rasterized.
-    fn image_only_pdf() -> Vec<u8> {
-        let image = ImageXObject::rgb(4, 2, Some("FlateDecode"), flate(&solid_rgb_samples()));
-        pdf_fixture(b"0.1 0.5 0.9 rg 0 0 612 792 re f", &[image])
-    }
-
-    /// A CFB container's own directory, never the file's name, decides what it is — and a real
-    /// legacy Word `.doc` is the case the name gets wrong: under a modern name it must still read
-    /// with its own reader, not be called a password-protected package.
-    #[test]
-    fn legacy_doc_named_docx_is_read_as_a_legacy_document() {
-        let bytes = doc_fixture("Hello legacy doc", &[], false);
-        assert_eq!(real_family(&bytes), RealFamily::LegacyDoc);
-        let dir = tempfile::tempdir().expect("tempdir");
-        for name in ["words.docx", "words.docm", "words.bin"] {
-            assert!(
-                matches!(
-                    convert_document(&bytes, name, dir.path(), &Request::default()),
-                    DocOutcome::Text { text, .. } if text == "Hello legacy doc"
-                ),
-                "{name} must read as the old document its container says it is"
-            );
-            assert!(
-                needs_extraction(&bytes, name),
-                "{name} must be extracted, not returned as bytes"
-            );
-        }
-    }
-
-    /// Genuine encryption is a password prompt under any name: the two streams an encrypted
-    /// package declares are what matters.
-    #[test]
-    fn encrypted_cfb_is_password_protected_whatever_the_name() {
-        let bytes = cfb(&[
-            ("EncryptionInfo", b"info".as_slice()),
-            ("EncryptedPackage", b"package".as_slice()),
-        ]);
-        assert_eq!(real_family(&bytes), RealFamily::Encrypted);
-        let dir = tempfile::tempdir().expect("tempdir");
-        for name in ["secret.docx", "book.xlsx", "old.doc", "old.xls", "blob.bin"] {
-            assert!(
-                matches!(
-                    convert_document(&bytes, name, dir.path(), &Request::default()),
-                    DocOutcome::Unreadable { reason } if reason == "password-protected"
-                ),
-                "{name} must be a password prompt"
-            );
-        }
-    }
-
-    /// The container's own streams name the legacy family, and a container whose directory names
-    /// no Office document is decided by its name: a `.docx`-named one reaches the package reader
-    /// as a corrupt `.docx`, and a name claiming no document leaves it to the ordinary read.
-    #[test]
-    fn a_cfb_is_classified_by_its_contents_then_its_name() {
-        assert_eq!(
-            real_family(&cfb(&[("Workbook", b"workbook".as_slice())])),
-            RealFamily::LegacyXls
-        );
-        assert_eq!(
-            real_family(&cfb(&[("Book", b"book".as_slice())])),
-            RealFamily::LegacyXls
-        );
-        assert_eq!(
-            real_family(&cfb(&[("PowerPoint Document", b"deck".as_slice())])),
-            RealFamily::LegacyPpt
-        );
-        // A container this reader cannot even open has no family either — the
-        // bare magic is not a document.
-        assert_eq!(real_family(CFB_MAGIC), RealFamily::Other);
-
-        let bytes = cfb(&[("__properties_version1.0", b"outlook".as_slice())]);
-        assert_eq!(real_family(&bytes), RealFamily::Other);
-        let dir = tempfile::tempdir().expect("tempdir");
-        for name in ["mail.msg", "mail.docx", "mail.doc", "blob.bin"] {
-            assert!(needs_extraction(&bytes, name), "{name} must be extracted");
-        }
-        for name in ["mail.msg", "blob.bin"] {
-            assert!(
-                matches!(
-                    convert_document(&bytes, name, dir.path(), &Request::default()),
-                    DocOutcome::Unsupported
-                ),
-                "{name} names no document, so the ordinary read applies"
-            );
-        }
-        assert!(
-            matches!(
-                convert_document(&bytes, "mail.docx", dir.path(), &Request::default()),
-                DocOutcome::Unreadable { reason } if reason == "corrupt or unsupported .docx"
-            ),
-            "a package name makes the reader answer a corrupt .docx"
-        );
-        assert!(
-            matches!(
-                convert_document(&bytes, "mail.doc", dir.path(), &Request::default()),
-                DocOutcome::Unreadable { reason } if reason == "corrupt or unreadable .doc"
-            ),
-            "an old format's name hands the container to that reader"
-        );
-    }
-
-    /// A range is a 1-based first unit and a count, and it never selects past the document: an
-    /// unstated end runs to the last unit, an unstated start from the first, and a start past the
-    /// end selects nothing rather than being pulled back onto it.
+    /// A range resolves against the document's own count: a start past the last selects nothing
+    /// rather than being pulled back onto it, and a `0` start is the first unit.
     #[test]
     fn a_unit_range_resolves_against_the_documents_own_count() {
-        let cases = [
-            // (label, start, limit, count, expected first, expected len)
-            ("nothing stated", None, None, 5, 0, 5),
-            ("a start alone", Some(3), None, 5, 2, 3),
-            ("a limit alone", None, Some(2), 5, 0, 2),
-            ("both", Some(2), Some(2), 5, 1, 2),
-            ("a zero start is the first unit", Some(0), Some(1), 5, 0, 1),
-            (
-                "a start past the end selects nothing",
-                Some(9),
-                None,
-                5,
-                5,
-                0,
-            ),
-            ("a limit larger than the count", None, Some(50), 5, 0, 5),
-            ("the last unit alone", Some(5), Some(1), 5, 4, 1),
-            ("an empty document", None, None, 0, 0, 0),
+        let cases: &[(Option<u64>, Option<u64>, usize, Units)] = &[
+            (None, None, 5, Units { first: 0, len: 5 }),
+            (Some(0), None, 5, Units { first: 0, len: 5 }),
+            (Some(2), Some(2), 5, Units { first: 1, len: 2 }),
+            (Some(5), None, 5, Units { first: 4, len: 1 }),
+            (Some(6), None, 5, Units { first: 5, len: 0 }),
+            (Some(1), Some(0), 5, Units { first: 0, len: 0 }),
+            (Some(1), None, 0, Units { first: 0, len: 0 }),
         ];
-        for (label, start, limit, count, first, len) in cases {
-            let range = UnitRange { start, limit };
+        for (start, limit, count, expected) in cases {
+            let range = UnitRange {
+                start: *start,
+                limit: *limit,
+            };
             assert_eq!(
-                range.resolve(count),
-                Units { first, len },
-                "{label}: {range:?} of {count}"
+                range.resolve(*count),
+                *expected,
+                "{start:?}/{limit:?} of {count}"
             );
             assert_eq!(
                 range.is_stated(),
                 start.is_some() || limit.is_some(),
-                "{label}: whether the caller stated a range"
+                "whether the caller stated a range"
             );
-            assert_eq!(Units { first, len }.is_empty(), len == 0, "{label}");
         }
         assert_eq!(
-            UnitRange {
-                start: Some(2),
-                limit: Some(2)
-            }
-            .resolve(5)
-            .indices()
-            .collect::<Vec<_>>(),
+            Units { first: 1, len: 2 }.indices().collect::<Vec<_>>(),
             vec![1, 2]
         );
+        assert!(!Units { first: 1, len: 2 }.is_empty());
+        assert!(Units { first: 1, len: 0 }.is_empty());
     }
 
-    /// The pictures request names its pages: a document that can be drawn says how many pages it
-    /// holds, and the whole of one is not an answer.
+    /// The gate that decides whether a file is converted has only a head to read: a PDF and a CFB
+    /// are documents whatever their name, and a ZIP is one only when the name says so.
     #[test]
-    fn a_pictures_request_without_a_range_names_the_documents_page_count() {
+    fn only_a_documents_own_head_is_converted() {
+        for name in ["notes.txt", "archive.zip", "picture.png"] {
+            assert!(!needs_extraction(b"plain text", name), "{name}");
+            assert!(!needs_extraction(ZIP_MAGIC, name), "{name}");
+        }
+        for name in ["report.docx", "ledger.xlsx", "deck.pptx"] {
+            assert!(needs_extraction(ZIP_MAGIC, name), "{name}");
+        }
+        assert!(needs_extraction(CFB_MAGIC, "notes.txt"));
+        assert!(needs_extraction(b"%PDF-1.7", "notes.txt"));
+        assert!(is_zip_container(ZIP_MAGIC));
+        assert!(!is_zip_container(b"%PDF-1.7"));
+    }
+
+    /// The two range sentences: what the selection covers, and what a miss names.
+    #[test]
+    fn the_notes_word_a_range_and_a_miss() {
+        assert_eq!(
+            range_note(Units { first: 1, len: 2 }, 4, "pages", &[]),
+            "pages 2-3 of 4"
+        );
+        assert_eq!(
+            range_note(Units { first: 2, len: 1 }, 3, "slides", &[]),
+            "slide 3 of 3"
+        );
+        assert_eq!(
+            range_note(
+                Units { first: 1, len: 1 },
+                2,
+                "sheets",
+                &["Notes".to_string()]
+            ),
+            "sheet 2 of 2: \"Notes\""
+        );
+        assert_eq!(
+            nothing_in_range_note("document", 4, "pages"),
+            "nothing in the range: this document has 4 pages"
+        );
+        assert_eq!(
+            nothing_in_range_note("workbook", 1, "sheets"),
+            "nothing in the range: this workbook has 1 sheet"
+        );
+        assert_eq!(
+            left_out_pictures_note(6, 7, 6),
+            "6 of 7 pictures delivered; the 6-picture limit left the rest out"
+        );
+    }
+
+    /// A reading's text is taken apart at the headers its family prints: a PDF's pages are its
+    /// units, and the description before them and the marks after them belong to no unit, so every
+    /// range keeps them.
+    #[test]
+    fn split_text_numbers_a_pdf_and_keeps_the_documents_own_blocks() {
+        let text = "Description:\n  producer: mahbot\n\nPage 1:\nFirst page\n\nPage 2:\nSecond page\n\nAnnotations:\n  note (A) on page 1:\n    hi";
+        let split = split_text(Kind::Pdf, text);
+        assert_eq!(split.count, 2);
+        assert_eq!(
+            split.select(Units { first: 0, len: 2 }),
+            text,
+            "the whole document is every block, in the reading's own order"
+        );
+        assert_eq!(
+            split.select(Units { first: 1, len: 1 }),
+            "Description:\n  producer: mahbot\n\nPage 2:\nSecond page\n\nAnnotations:\n  note (A) on page 1:\n    hi",
+            "the description and the marks outlive the range; the pages do not"
+        );
+    }
+
+    /// A deck's layout listing is a block about the document, each slide names its own layout, and
+    /// a slide's notes belong to their slide — so a range over the second slide takes its notes and
+    /// leaves the first's.
+    #[test]
+    fn a_deck_names_its_layouts_and_notes_follow_their_slide() {
+        let text = "Layouts:\n  1. DEFAULT\n\nSlide 1:\n  (layout 1) DEFAULT\n  (title) One\n\nSlide 2:\n  (layout 1) DEFAULT\n  (title) Two\n\nSlide 2 notes:\n  Keep it short";
+        let split = split_text(Kind::Pptx, text);
+        assert_eq!(split.count, 2, "the slides are the units");
+        assert_eq!(
+            split.select(Units { first: 0, len: 2 }),
+            "Layouts:\n  1. DEFAULT\n\nSlide 1:\n  (layout 1) DEFAULT\n  (title) One\n\nSlide 2:\n  (layout 1) DEFAULT\n  (title) Two\n\nSlide 2 notes:\n  Keep it short"
+        );
+        assert_eq!(
+            split.select(Units { first: 1, len: 1 }),
+            "Layouts:\n  1. DEFAULT\n\nSlide 2:\n  (layout 1) DEFAULT\n  (title) Two\n\nSlide 2 notes:\n  Keep it short"
+        );
+    }
+
+    /// A workbook's defined names are workbook-level: they follow every sheet and a narrowed range
+    /// keeps them. Its sheets are numbered in the order the reading prints them.
+    #[test]
+    fn a_workbook_range_keeps_its_defined_names() {
+        let text = "Sheet \"Totals\":\n  A1: 1\n\nSheet \"Notes\":\n  A1: 2\n\nDefined names:\n  Rate: Totals!$A$1";
+        let split = split_text(Kind::Xlsx, text);
+        assert_eq!(split.count, 2);
+        assert_eq!(
+            split.select(Units { first: 1, len: 1 }),
+            "Sheet \"Notes\":\n  A1: 2\n\nDefined names:\n  Rate: Totals!$A$1"
+        );
+        assert_eq!(
+            selected_sheets(&split, Units { first: 1, len: 1 }),
+            vec!["Notes".to_string()]
+        );
+    }
+
+    /// A Word document has no unit a range could select, so a stated range is the caller's own
+    /// mistake — and its pictures request draws the pages the engine renders.
+    #[test]
+    fn a_word_document_refuses_a_range_and_is_drawn_for_pictures() {
+        let (outcome, _dir) = converted(
+            "report.docx",
+            &zip_fixture(&[("word/document.xml", DOCX_BODY)]),
+            &Request {
+                range: UnitRange {
+                    start: Some(1),
+                    limit: None,
+                },
+                ..Request::default()
+            },
+        );
+        assert!(
+            matches!(outcome, DocOutcome::Refused { ref reason } if reason == NO_UNIT_REASON),
+            "a range over a Word document is refused: {outcome:?}"
+        );
+
+        let (outcome, dir) = converted(
+            "report.docx",
+            &zip_fixture(&[("word/document.xml", DOCX_BODY)]),
+            &Request {
+                wanted: Wanted::Pictures,
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text {
+            text,
+            images,
+            page_text,
+            text_asked,
+            ..
+        } = outcome
+        else {
+            panic!("a pictures reading is a text outcome");
+        };
+        assert_eq!(text, "", "a pictures reading returns no text");
+        assert!(!page_text && !text_asked);
+        assert_eq!(
+            images,
+            vec![dir.path().join("page_1.jpg")],
+            "a Word document's page is drawn as a picture"
+        );
+        assert!(images[0].is_file(), "the picture is on disk");
+    }
+
+    /// The document's own answer of a Word document is its text and the pictures its package
+    /// embeds, and it draws no page: an Office document always has text.
+    #[test]
+    fn an_unstated_word_reading_draws_no_page() {
+        let (outcome, dir) = converted(
+            "report.docx",
+            &zip_fixture(&[("word/document.xml", DOCX_BODY)]),
+            &Request::default(),
+        );
+        let DocOutcome::Text {
+            text,
+            images,
+            page_text,
+            text_asked,
+            ..
+        } = outcome
+        else {
+            panic!("a reading is a text outcome");
+        };
+        assert_eq!(text, "First paragraph\nSecond paragraph");
+        assert!(page_text && text_asked);
+        assert!(images.is_empty(), "no page is drawn: {images:?}");
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .expect("the artifact directory")
+                .count(),
+            1,
+            "nothing but the document itself is left in the artifact directory"
+        );
+    }
+
+    /// A `both` reading of a Word document returns its text, the package's embedded pictures and
+    /// the pages it was drawn on, in that order.
+    #[test]
+    fn a_both_reading_of_a_word_document_returns_its_embedded_pictures_and_its_pages() {
+        let picture = crate::util::test::solid_png(4, 4);
+        let package = zip_fixture(&[
+            ("word/document.xml", DOCX_BODY),
+            ("word/media/picture.png", picture.as_slice()),
+        ]);
+        let (outcome, dir) = converted(
+            "report.docx",
+            &package,
+            &Request {
+                wanted: Wanted::Both,
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text { text, images, .. } = outcome else {
+            panic!("a reading is a text outcome");
+        };
+        assert!(text.contains("First paragraph"), "{text}");
+        assert_eq!(
+            images,
+            vec![
+                dir.path().join("picture.png"),
+                dir.path().join("page_1.jpg")
+            ],
+            "the package's own picture first, then the page it was drawn on"
+        );
+    }
+
+    /// A package's picture and the page it is drawn on never share a name: a media part named like
+    /// a page's raster is delivered under its own name and the page steps aside from it, so neither
+    /// overwrites the other and no path is named twice.
+    #[test]
+    fn a_packages_picture_and_a_drawn_page_never_share_a_name() {
+        let picture = crate::util::test::solid_png(4, 4);
+        let package = zip_fixture(&[
+            ("word/document.xml", DOCX_BODY),
+            ("word/media/page_1.jpg", picture.as_slice()),
+        ]);
+        let (outcome, dir) = converted(
+            "report.docx",
+            &package,
+            &Request {
+                wanted: Wanted::Both,
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text { images, .. } = outcome else {
+            panic!("a reading is a text outcome");
+        };
+        assert_eq!(
+            images,
+            vec![
+                dir.path().join("page_1.jpg"),
+                dir.path().join("page_1_2.jpg")
+            ],
+            "the package's picture keeps its name and the page takes the next free one"
+        );
+        assert_eq!(
+            std::fs::read(&images[0]).expect("the package's picture"),
+            picture,
+            "the package's picture is delivered unoverwritten"
+        );
+
+        // A pictures-only reading delivers none of the package's own media, so the page takes the
+        // plain name: a suffix with no picture beside it would name a collision nobody can see.
+        let (outcome, dir) = converted(
+            "report.docx",
+            &package,
+            &Request {
+                wanted: Wanted::Pictures,
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text { images, .. } = outcome else {
+            panic!("a reading is a text outcome");
+        };
+        assert_eq!(images, vec![dir.path().join("page_1.jpg")]);
+    }
+
+    /// A PDF's page count is the engine's, never the number of blocks its text happens to open: a
+    /// page whose own text begins with a line that looks like a page header invents no page, so a
+    /// range and a page past the end are both answered against the document's real count.
+    #[test]
+    fn a_line_of_a_pdfs_text_that_looks_like_a_page_header_invents_no_page() {
+        let bytes = multi_page_pdf(&[
+            (
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (First page text long enough) Tj ET",
+            ),
+            (
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Page 7:) Tj ET BT /F1 24 Tf 12 60 Td (Second page \
+                  text) Tj ET",
+            ),
+            (
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Third page text long enough) Tj ET",
+            ),
+        ]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let request = Request {
-            wanted: Wanted::Pictures,
-            ..Request::default()
+        let path = dir.path().join("report.pdf");
+        std::fs::write(&path, &bytes).expect("write the fixture");
+        // The page's own line stands where a page header stands, so the reading's text opens a
+        // block for a seventh page this document does not have.
+        let Reading::Text { text, .. } =
+            document_engine::reading::read_with(&path, "report.pdf", dir.path(), &formula_input())
+        else {
+            panic!("the fixture reads");
         };
         assert!(
-            matches!(
-                convert_document(&image_only_pdf(), "scan.pdf", dir.path(), &request),
-                DocOutcome::Text { images, .. } if images == vec![dir.path().join("page_1.jpg")]
-            ),
-            "a one-page document is drawn whole without a range"
+            text.lines().any(|line| line == "Page 7:"),
+            "the page's own line is printed at column 0: {text}"
         );
-        let bytes = multi_page_pdf(&[
-            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
-            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
-        ]);
+        let outcome = convert_document(&path, "report.pdf", dir.path(), &Request::default());
+        let DocOutcome::Text { text, .. } = outcome else {
+            panic!("a reading is a text outcome");
+        };
         assert!(
-            matches!(
-                convert_document(&bytes, "scan.pdf", dir.path(), &request),
-                DocOutcome::NeedsRange { units: 2 }
-            ),
-            "a two-page scan must be asked for by page"
+            text.contains("Second page text"),
+            "the text under the page's own header-like line is still read: {text}"
+        );
+
+        let outcome = convert_document(
+            &path,
+            "report.pdf",
+            dir.path(),
+            &Request {
+                range: UnitRange {
+                    start: Some(1),
+                    limit: Some(2),
+                },
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text { notes, .. } = outcome else {
+            panic!("a reading is a text outcome");
+        };
+        assert_eq!(
+            notes,
+            ["pages 1-2 of 3"],
+            "the document has three pages, whatever its text prints"
+        );
+
+        let outcome = convert_document(
+            &path,
+            "report.pdf",
+            dir.path(),
+            &Request {
+                range: UnitRange {
+                    start: Some(4),
+                    limit: None,
+                },
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text { notes, .. } = outcome else {
+            panic!("a reading is a text outcome");
+        };
+        assert_eq!(
+            notes,
+            ["nothing in the range: this document has 3 pages"],
+            "a page past the end is refused with the document's own count"
         );
     }
 
-    /// A pictures reading draws exactly the pages its range selects, in page order, and says what
-    /// the cap held back; it carries no page text at all.
+    /// A pictures reading of a multi-page PDF must name its pages, and a stated range draws exactly
+    /// the pages it selects — keeping only the rasters of those pages on disk.
     #[test]
-    fn a_pictures_reading_draws_the_selected_pages_only() {
+    fn a_ranged_pdf_reading_keeps_only_the_selected_pages() {
         let bytes = multi_page_pdf(&[
             (
                 SMALL_PAGE,
@@ -2965,11 +2036,22 @@ mod tests {
                 b"BT /F1 24 Tf 12 100 Td (Page three text long enough) Tj ET",
             ),
         ]);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &bytes,
+        let (outcome, _dir) = converted(
             "report.pdf",
-            dir.path(),
+            &bytes,
+            &Request {
+                wanted: Wanted::Pictures,
+                ..Request::default()
+            },
+        );
+        assert!(
+            matches!(outcome, DocOutcome::NeedsRange { units: 3 }),
+            "a three-page scan must be asked for by page: {outcome:?}"
+        );
+
+        let (outcome, dir) = converted(
+            "report.pdf",
+            &bytes,
             &Request {
                 wanted: Wanted::Pictures,
                 range: UnitRange {
@@ -2988,14 +2070,14 @@ mod tests {
             ..
         } = outcome
         else {
-            panic!("expected a Text outcome for a pictures reading");
+            panic!("a pictures reading is a text outcome");
         };
         assert_eq!(text, "", "a pictures reading returns no text");
         assert!(!page_text);
         assert_eq!(
             images,
             vec![dir.path().join("page_2.jpg")],
-            "only the first page the cap allows is drawn"
+            "only the first page the cap allows is delivered"
         );
         assert_eq!(pictures_total, 2, "the range selected two pages");
         assert_eq!(
@@ -3005,1030 +2087,295 @@ mod tests {
                 "pages 2-3 of 3"
             ]
         );
+        assert!(
+            !dir.path().join("page_3.jpg").exists(),
+            "a picture the cap held back is not left on disk"
+        );
     }
 
-    /// The picture cap covers BOTH sources of one answer: a text page's embedded pictures are held
-    /// back exactly as a page raster is, so a document whose pages carry many pictures never
-    /// attaches more than a conversation can take — and the answer says what was left out.
+    /// A words-only reading of a PDF returns the selected pages' text, draws nothing and says which
+    /// pages it covers — and leaves no picture behind.
     #[test]
-    fn the_default_reading_caps_embedded_pictures_too() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        // Five distinct images on one page with a usable text layer: five embedded pictures.
-        let images: Vec<ImageXObject> = (0..5)
-            .map(|n| {
-                let mut samples = solid_rgb_samples();
-                samples[0] = n;
-                ImageXObject::rgb(4, 2, Some("FlateDecode"), flate(&samples))
-            })
-            .collect();
-        let outcome = convert_document(
-            &text_pdf(&images),
-            "illustrated.pdf",
-            dir.path(),
+    fn a_ranged_pdf_words_reading_returns_the_selected_text_and_draws_nothing() {
+        let bytes = multi_page_pdf(&[
+            (
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Page one text long enough) Tj ET",
+            ),
+            (
+                SMALL_PAGE,
+                b"BT /F1 24 Tf 12 100 Td (Page two text long enough) Tj ET",
+            ),
+        ]);
+        let (outcome, dir) = converted(
+            "report.pdf",
+            &bytes,
             &Request {
-                picture_cap: Some(2),
-                ..Request::default()
+                wanted: Wanted::Words,
+                range: UnitRange {
+                    start: Some(2),
+                    limit: Some(1),
+                },
+                picture_cap: Some(MAX_READ_PICTURES),
             },
         );
         let DocOutcome::Text {
+            text,
             images,
             pictures_total,
             notes,
             ..
         } = outcome
         else {
-            panic!("expected a Text outcome");
+            panic!("a words reading is a text outcome");
         };
-        assert_eq!(images.len(), 2, "the cap bounds the embedded pictures too");
-        assert_eq!(pictures_total, 5, "the document holds five");
+        assert!(text.contains("Page two text long enough"), "{text}");
+        assert!(
+            !text.contains("Page one"),
+            "the range excludes the first page"
+        );
+        assert!(images.is_empty() && pictures_total == 0);
+        assert_eq!(notes, ["page 2 of 2"]);
         assert_eq!(
             std::fs::read_dir(dir.path())
-                .expect("the artifact dir")
+                .expect("the artifact directory")
                 .count(),
-            2,
-            "the pictures the cap held back are never extracted and written"
-        );
-        assert_eq!(
-            notes,
-            ["2 of 5 pictures delivered; the 2-picture limit left the rest out"]
+            1,
+            "a words-only reading writes no picture it would discard"
         );
     }
 
-    /// `both` over a range longer than the cap says what it left out, exactly as the document's
-    /// own answer and a pictures-only reading do: six page rasters fill the cap and the remaining
-    /// pages are named, not silently dropped.
-    #[test]
-    fn a_both_reading_reports_the_pages_the_cap_held_back() {
-        let pages: Vec<(&str, &[u8])> = (0..8)
-            .map(|_| (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f" as &[u8]))
-            .collect();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &multi_page_pdf(&pages),
-            "scan.pdf",
-            dir.path(),
-            &Request {
-                wanted: Wanted::Both,
-                range: UnitRange {
-                    start: Some(1),
-                    limit: None,
-                },
-                picture_cap: Some(6),
-            },
-        );
-        let DocOutcome::Text {
-            images,
-            pictures_total,
-            notes,
-            ..
-        } = outcome
-        else {
-            panic!("expected a Text outcome for a both reading");
-        };
-        assert_eq!(images.len(), 6, "only what can be attached is drawn");
-        assert_eq!(pictures_total, 8);
-        assert_eq!(
-            notes,
-            [
-                "6 of 8 pictures delivered; the 6-picture limit left the rest out",
-                "pages 1-8 of 8"
-            ]
-        );
-    }
-
-    /// A range that selects nothing says so against the document's own page count, and delivers
-    /// nothing at all.
+    /// A range past the last page selects nothing, and the answer names the document's own count.
     #[test]
     fn a_range_past_the_last_page_selects_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let bytes = multi_page_pdf(&[
-            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
-            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
-        ]);
-        let outcome = convert_document(
+        let bytes = multi_page_pdf(&[(
+            SMALL_PAGE,
+            b"BT /F1 24 Tf 12 100 Td (Page one text long enough) Tj ET",
+        )]);
+        let (outcome, _dir) = converted(
+            "report.pdf",
             &bytes,
-            "scan.pdf",
-            dir.path(),
             &Request {
-                wanted: Wanted::Pictures,
                 range: UnitRange {
                     start: Some(9),
                     limit: None,
                 },
-                picture_cap: None,
+                ..Request::default()
             },
         );
         let DocOutcome::Text {
-            text,
-            images,
-            pictures_total,
-            notes,
-            ..
+            notes, text_asked, ..
         } = outcome
         else {
-            panic!("expected a Text outcome for an empty selection");
+            panic!("a reading is a text outcome");
         };
-        assert_eq!(text, "");
-        assert!(images.is_empty(), "nothing was selected: {images:?}");
-        assert_eq!(pictures_total, 0);
-        assert_eq!(
-            notes,
-            ["nothing in the range: this document has 2 pages"],
-            "the note names what the caller could ask for"
+        assert!(
+            !text_asked,
+            "a range that selected nothing asked for no text"
         );
+        assert_eq!(notes, ["nothing in the range: this document has 1 page"]);
     }
 
-    /// A words reading of a range delivers the selected pages' text and draws nothing: no raster
-    /// is written even for a page that has no text layer at all.
+    /// A workbook's range selects sheets by their position, and the note names the sheet it
+    /// covered.
     #[test]
-    fn a_words_reading_returns_the_selected_pages_text_and_draws_nothing() {
-        let bytes = multi_page_pdf(&[
-            (
-                SMALL_PAGE,
-                b"BT /F1 24 Tf 12 100 Td (Page one text long enough) Tj ET",
-            ),
-            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
-            (
-                SMALL_PAGE,
-                b"BT /F1 24 Tf 12 100 Td (Page three text long enough) Tj ET",
-            ),
-        ]);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &bytes,
-            "report.pdf",
-            dir.path(),
+    fn a_ranged_workbook_reading_keeps_only_the_selected_sheet() {
+        let (outcome, _dir) = converted(
+            "ledger.xlsx",
+            &two_sheet_workbook(),
             &Request {
-                wanted: Wanted::Words,
                 range: UnitRange {
-                    start: Some(1),
-                    limit: Some(2),
+                    start: Some(2),
+                    limit: Some(1),
                 },
-                picture_cap: None,
+                ..Request::default()
             },
         );
-        let DocOutcome::Text {
-            text,
-            images,
-            pictures_total,
-            page_text,
-            ..
-        } = outcome
-        else {
-            panic!("expected a Text outcome for a words reading");
+        let DocOutcome::Text { text, notes, .. } = outcome else {
+            panic!("a reading is a text outcome");
         };
-        assert_eq!(text, "Page 1:\nPage one text long enough");
-        assert!(
-            images.is_empty(),
-            "a words reading draws nothing, even a page with no text layer: {images:?}"
-        );
-        assert_eq!(pictures_total, 0);
-        assert!(page_text);
+        assert_eq!(text, "Sheet \"Notes\":\n  A1: Second sheet value");
+        assert_eq!(notes, ["sheet 2 of 2: \"Notes\""]);
     }
 
-    /// `both` over a range delivers the pages' text, a raster of every selected page and then the
-    /// embedded pictures of those pages — and, with nothing stated, is the document's own answer.
+    /// A workbook a range misses is the range miss and nothing else.
     #[test]
-    fn a_both_reading_puts_page_pictures_before_the_embedded_ones() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let image = ImageXObject::rgb(4, 2, Some("FlateDecode"), flate(&solid_rgb_samples()));
-        let bytes = text_pdf(&[image]);
-        // One page, so `both` with nothing stated is the single page's text and pictures.
-        let outcome = convert_document(
-            &bytes,
-            "scan.pdf",
-            dir.path(),
+    fn a_range_past_the_last_sheet_is_the_miss_alone() {
+        let (outcome, _dir) = converted(
+            "ledger.xlsx",
+            &two_sheet_workbook(),
             &Request {
-                wanted: Wanted::Both,
+                range: UnitRange {
+                    start: Some(9),
+                    limit: None,
+                },
                 ..Request::default()
             },
         );
         let DocOutcome::Text {
             text,
-            images,
-            pictures_total,
             notes,
+            images,
             ..
         } = outcome
         else {
-            panic!("expected a Text outcome for a both reading");
+            panic!("a reading is a text outcome");
         };
-        assert_eq!(text, "Page 1:\nHello PDF text layer");
-        assert_eq!(
-            images,
-            vec![
-                dir.path().join("page_1.jpg"),
-                dir.path().join("page_1_img_0.jpg")
-            ],
-            "the page's own picture comes first, its embedded pictures after it"
-        );
-        assert_eq!(pictures_total, 2);
-        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(text, "", "a workbook's miss carries no text of its own");
+        assert!(images.is_empty());
+        assert_eq!(notes, ["nothing in the range: this workbook has 2 sheets"]);
     }
 
-    /// The picture cap bounds the document's own answer too: a page that needs a raster is not
-    /// drawn once the cap is reached, and the count of what the document holds still says so.
+    /// A hidden slide that holds nothing keeps its number: the count is the deck's own, a range
+    /// naming it selects it, and its line opens its own block rather than folding into the slide
+    /// before it. The engine prints both marks on that line — `(hidden slide)` and `(no text)`.
     #[test]
-    fn the_picture_cap_stops_the_default_reading_from_drawing() {
-        let bytes = multi_page_pdf(&[
-            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
-            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
-        ]);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &bytes,
-            "scan.pdf",
-            dir.path(),
-            &Request {
-                picture_cap: Some(1),
-                ..Request::default()
-            },
-        );
-        let DocOutcome::Text {
-            images,
-            pictures_total,
-            notes,
-            ..
-        } = outcome
-        else {
-            panic!("expected a Text outcome for a capped reading");
-        };
-        assert_eq!(images, vec![dir.path().join("page_1.jpg")]);
-        assert_eq!(pictures_total, 2);
-        assert_eq!(
-            notes,
-            ["1 of 2 pictures delivered; the 1-picture limit left the rest out"]
-        );
-    }
-
-    /// Word and the legacy families print no unit a range could select, and none of them can be
-    /// drawn: each answer says so without pretending the request was met.
-    #[test]
-    fn word_and_legacy_documents_refuse_a_range_and_cannot_be_drawn() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let bytes = doc_fixture("Hello legacy doc", &[], false);
-        assert!(
-            matches!(
-                convert_document(
-                    &bytes,
-                    "words.doc",
-                    dir.path(),
-                    &Request {
-                        range: UnitRange {
-                            start: Some(1),
-                            limit: None,
-                        },
-                        ..Request::default()
-                    }
-                ),
-                DocOutcome::Refused { reason } if reason.starts_with("cannot be paged yet")
-            ),
-            "a legacy document has no unit to select"
-        );
-        assert!(
-            matches!(
-                convert_document(
-                    &bytes,
-                    "words.doc",
-                    dir.path(),
-                    &Request {
-                        wanted: Wanted::Pictures,
-                        ..Request::default()
-                    }
-                ),
-                DocOutcome::Text { text, images, notes, page_text, .. }
-                    if text.is_empty()
-                        && images.is_empty()
-                        && notes == [CANNOT_BE_DRAWN]
-                        && !page_text
-            ),
-            "a legacy document cannot be drawn"
-        );
-        assert_eq!(
-            CANNOT_BE_DRAWN,
-            "cannot be drawn as a picture yet — this document engine does not render Word, Excel or PowerPoint pages"
-        );
-    }
-
-    #[test]
-    fn garbage_pdf_is_reported_unreadable() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            b"%PDF-1.7\nthis is not a PDF body at all",
-            "x.pdf",
-            dir.path(),
-            &Request::default(),
-        );
-        assert!(
-            matches!(outcome, DocOutcome::Unreadable { reason } if reason == "could not be parsed")
-        );
-    }
-
-    /// The source colour, within JPEG's own rounding.
-    fn assert_solid_rgb(actual: [u8; 3]) {
-        for (channel, expected) in actual.into_iter().zip(SOLID_RGB) {
-            assert!(
-                channel.abs_diff(expected) <= 20,
-                "expected {SOLID_RGB:?}, got {actual:?}"
-            );
-        }
-    }
-
-    /// Convert a text-layer page carrying `image` and decode the one image file the page wrote.
-    fn decode_written_embedded_image(image: ImageXObject) -> image::RgbImage {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &text_pdf(&[image]),
-            "scan.pdf",
-            dir.path(),
-            &Request::default(),
-        );
-        let DocOutcome::Text { images, notes, .. } = outcome else {
-            panic!("expected Text outcome for a text-layer PDF");
-        };
-        assert!(notes.is_empty(), "nothing was skipped: {notes:?}");
-        assert_eq!(images, vec![dir.path().join("page_1_img_0.jpg")]);
-        image::open(&images[0])
-            .expect("decode the written image")
-            .to_rgb8()
-    }
-
-    /// A text-layer page is never rasterized, so its embedded images have to be decoded and
-    /// written: without that pass the model gets no figures.
-    #[test]
-    fn pdf_text_page_writes_embedded_flate_image() {
-        let written = decode_written_embedded_image(ImageXObject::rgb(
-            4,
-            2,
-            Some("FlateDecode"),
-            flate(&solid_rgb_samples()),
-        ));
-        assert_eq!(written.dimensions(), (4, 2));
-        assert_solid_rgb(written.get_pixel(0, 0).0);
-    }
-
-    /// A form XObject is a container the page paints through, so the images in its own resources
-    /// and content are the page's images; a text page is never rasterized, so both passes walk
-    /// the forms.
-    #[test]
-    fn a_form_xobject_hands_its_images_to_the_page() {
-        let content = "BT /F1 24 Tf 72 700 Td (Hello PDF text layer) Tj ET";
-        // (label, the form's content stream, the form's own resources)
-        let cases = [
-            (
-                "an embedded image in the form's resources",
-                "/Im0 Do".to_string(),
-                " /Resources << /XObject << /Im0 6 0 R >> >>",
-            ),
-            (
-                "an inline image in the form's content",
-                solid_rgb_inline_image(),
-                "",
-            ),
-        ];
-        for (label, form, form_resources) in cases {
-            let objects = vec![
-                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-                b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec(),
-                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources \
-                  << /Font << /F1 3 0 R >> /XObject << /Fm0 5 0 R >> >> /Contents 7 0 R >>"
-                    .to_vec(),
-                format!(
-                    "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792]{form_resources} \
-                     /Length {} >>\nstream\n{form}\nendstream",
-                    form.len()
-                )
-                .into_bytes(),
-                ImageXObject::rgb(4, 2, Some("FlateDecode"), flate(&solid_rgb_samples())).body(),
-                format!(
-                    "<< /Length {} >>\nstream\n{content}\nendstream",
-                    content.len()
-                )
-                .into_bytes(),
-            ];
-
-            let dir = tempfile::tempdir().expect("tempdir");
-            let outcome = convert_document(
-                &assemble_pdf(&objects),
-                "scan.pdf",
-                dir.path(),
-                &Request::default(),
-            );
-            let DocOutcome::Text { images, notes, .. } = outcome else {
-                panic!("{label}: expected Text outcome for a text-layer PDF");
-            };
-            assert!(notes.is_empty(), "{label}: nothing was skipped: {notes:?}");
-            assert_eq!(
-                images,
-                vec![dir.path().join("page_1_img_0.jpg")],
-                "{label}: the image is the page's"
-            );
-        }
-    }
-
-    /// A page's own `/Resources` replace the page tree's rather than extend them, yet a file in the
-    /// wild leaves an image on the tree node for its pages to paint.
-    #[test]
-    fn an_x_object_named_only_by_the_page_tree_is_still_the_pages() {
-        let content = "BT /F1 24 Tf 72 700 Td (Hello PDF text layer) Tj ET";
-        let objects = vec![
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            b"<< /Type /Pages /Kids [4 0 R] /Count 1 /Resources \
-              << /XObject << /Im0 5 0 R >> >> >>"
-                .to_vec(),
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources \
-              << /Font << /F1 3 0 R >> >> /Contents 6 0 R >>"
-                .to_vec(),
-            ImageXObject::rgb(4, 2, Some("FlateDecode"), flate(&solid_rgb_samples())).body(),
+    fn a_hidden_slide_with_no_text_keeps_its_number() {
+        let slide = |show: &str, body: &str| {
             format!(
-                "<< /Length {} >>\nstream\n{content}\nendstream",
-                content.len()
+                r#"<p:sld {show}xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>{body}</p:spTree></p:cSld></p:sld>"#
             )
-            .into_bytes(),
-        ];
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &assemble_pdf(&objects),
-            "scan.pdf",
-            dir.path(),
-            &Request::default(),
-        );
-        let DocOutcome::Text { images, notes, .. } = outcome else {
-            panic!("expected Text outcome for a text-layer PDF");
+            .into_bytes()
         };
-        assert!(notes.is_empty(), "nothing was skipped: {notes:?}");
-        assert_eq!(images, vec![dir.path().join("page_1_img_0.jpg")]);
-    }
-
-    /// A PNG predictor in `/DecodeParms` is what most producers emit, and the filter chain has to
-    /// undo it before the samples can be converted.
-    #[test]
-    fn pdf_text_page_writes_png_predictor_image() {
-        // A 4x2 image in PNG "Up" rows: the first row is raw, the second row's deltas are zero.
-        let mut encoded = vec![2];
-        encoded.extend_from_slice(&SOLID_RGB.repeat(4));
-        encoded.push(2);
-        encoded.extend_from_slice(&[0; 12]);
-        let written = decode_written_embedded_image(
-            ImageXObject::rgb(4, 2, Some("FlateDecode"), flate(&encoded))
-                .decode_parms("/Predictor 12 /Colors 3 /Columns 4 /BitsPerComponent 8"),
-        );
-        assert_eq!(written.dimensions(), (4, 2));
-        assert_solid_rgb(written.get_pixel(0, 0).0);
-    }
-
-    /// An embedded image that cannot be decoded is skipped, and a text page is never rasterized —
-    /// without a note it vanishes.
-    #[test]
-    fn pdf_notes_embedded_images_that_cannot_be_decoded() {
-        // JPEG 2000 bytes this module's decoder rejects outright.
-        let image = ImageXObject::rgb(2, 2, Some("JPXDecode"), b"RGBRGB12".to_vec());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &text_pdf(&[image]),
-            "scan.pdf",
-            dir.path(),
-            &Request::default(),
-        );
-        let DocOutcome::Text { images, notes, .. } = outcome else {
-            panic!("expected Text outcome for a text-layer PDF");
-        };
-        assert!(
-            images.is_empty(),
-            "an undecodable embedded image yields no file"
-        );
-        assert_eq!(
-            notes,
-            ["skipped 1 embedded image(s) that could not be extracted"]
-        );
-    }
-
-    /// The guard's own envelope: a declared geometry over it is refused before any sample is
-    /// decoded, so the note must say that rather than claim a decode failure.
-    #[test]
-    fn pdf_notes_a_declared_geometry_over_the_raster_envelope() {
-        let image = ImageXObject::rgb(20_000, 20_000, None, Vec::new());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &text_pdf(&[image]),
-            "scan.pdf",
-            dir.path(),
-            &Request::default(),
-        );
-        let DocOutcome::Text { images, notes, .. } = outcome else {
-            panic!("expected Text outcome for a text-layer PDF");
-        };
-        assert!(
-            images.is_empty(),
-            "an image over the envelope yields no file"
-        );
-        assert_eq!(
-            notes,
-            ["skipped 1 embedded image(s) over the image size limit"]
-        );
-    }
-
-    /// A lone `DCTDecode` stream already is a complete JPEG: it is written through verbatim.
-    #[test]
-    fn pdf_text_page_passes_jpeg_through_verbatim() {
-        let source = RgbImage::from_pixel(4, 2, image::Rgb(SOLID_RGB));
-        let mut jpeg = Vec::new();
-        JpegEncoder::new_with_quality(&mut jpeg, RASTER_JPEG_QUALITY)
-            .encode_image(&source)
-            .expect("encode the source JPEG");
-        let image = ImageXObject::rgb(4, 2, Some("DCTDecode"), jpeg.clone());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &text_pdf(&[image]),
-            "scan.pdf",
-            dir.path(),
-            &Request::default(),
-        );
-        let DocOutcome::Text { images, notes, .. } = outcome else {
-            panic!("expected Text outcome for a text-layer PDF");
-        };
-        assert!(notes.is_empty(), "nothing was skipped: {notes:?}");
-        assert_eq!(images, vec![dir.path().join("page_1_img_0.jpg")]);
-        assert_eq!(
-            std::fs::read(&images[0]).expect("read the written image"),
-            jpeg
-        );
-    }
-
-    /// An `/Indexed` image's samples are palette indices, not gray levels.
-    #[test]
-    fn pdf_indexed_image_uses_its_palette() {
-        let image = ImageXObject {
-            width: 16,
-            height: 4,
-            colour_space: "[/Indexed /DeviceRGB 3 <FF000000FF000000FF000000FF>]",
-            filter: None,
-            decode_parms: None,
-            // Four columns each of a palette entry: red, green, blue, white.
-            data: [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3].repeat(4),
-        };
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &text_pdf(&[image]),
-            "scan.pdf",
-            dir.path(),
-            &Request::default(),
-        );
-        let DocOutcome::Text { images, notes, .. } = outcome else {
-            panic!("expected Text outcome for a text-layer PDF");
-        };
-        assert!(notes.is_empty(), "nothing was skipped: {notes:?}");
-        assert_eq!(images, vec![dir.path().join("page_1_img_0.jpg")]);
-        let written = image::open(&images[0])
-            .expect("decode the written image")
-            .to_rgb8();
-        assert_eq!(written.dimensions(), (16, 4));
-        let [red, green, blue] = written.get_pixel(5, 0).0;
-        assert!(
-            green > red && green > blue,
-            "the second palette entry is green, got {red},{green},{blue}"
-        );
-    }
-
-    /// A page the reader cannot read costs that page and no other: the pages around it keep their
-    /// text, a page that produced text before failing keeps it under its own label, and the note
-    /// names the lost pages. A page whose text could not be read is never confused with a page
-    /// that has none.
-    #[expect(clippy::too_many_lines)] // the reader's failure modes, one fixture each
-    #[test]
-    fn pdf_keeps_what_the_reader_could_read_and_names_what_it_could_not() {
-        // Page 2 has no MediaBox at all, so the reader panics before it reads
-        // anything from that page; page 4 gives text and then fails mid-page.
-        // Every page here is rasterized but none of its pixels is read, so the
-        // pages are SMALL_PAGE — page 2's crop box is what keeps its render small.
-        let bytes = multi_page_pdf(&[
+        let paragraph =
+            r#"<p:sp><p:txBody><a:p><a:r><a:t>Hidden</a:t></a:r></a:p></p:txBody></p:sp>"#;
+        let bytes = zip_fixture(&[
             (
-                SMALL_PAGE,
-                b"BT /F1 24 Tf 12 100 Td (Page one text long enough) Tj ET",
+                "ppt/presentation.xml",
+                br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId r:id="rId1"/><p:sldId r:id="rId2"/><p:sldId r:id="rId3"/></p:sldIdLst></p:presentation>"#,
             ),
             (
-                SMALL_PAGE_WITHOUT_MEDIA_BOX,
-                b"BT /F1 24 Tf 12 100 Td (Page two text long enough) Tj ET",
+                "ppt/_rels/presentation.xml.rels",
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/><Relationship Id="rId3" Target="slides/slide3.xml"/></Relationships>"#,
             ),
-            (
-                SMALL_PAGE,
-                b"BT /F1 24 Tf 12 100 Td (Page three text long enough) Tj ET",
-            ),
-            (SMALL_PAGE, PAGE_THAT_FAILS_MIDWAY),
+            ("ppt/slides/slide1.xml", slide(r#"show="0" "#, paragraph).as_slice()),
+            ("ppt/slides/slide2.xml", slide("", paragraph).as_slice()),
+            ("ppt/slides/slide3.xml", slide(r#"show="0" "#, "").as_slice()),
         ]);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "report.pdf", dir.path(), &Request::default());
-        let DocOutcome::Text {
-            text,
-            images,
-            notes,
-            all_page_text_lost,
-            ..
-        } = outcome
-        else {
-            panic!("expected Text outcome for a PDF whose pages partly read");
+
+        let (outcome, _dir) = converted("deck.pptx", &bytes, &Request::default());
+        let DocOutcome::Text { text, .. } = outcome else {
+            panic!("a reading is a text outcome");
         };
         assert!(
-            text.contains("Page 1:\nPage one text long enough"),
-            "page 1 carries its own label: {text:?}"
-        );
-        assert!(
-            text.contains("Page 3:\nPage three text long enough"),
-            "page 3 carries its own label: {text:?}"
-        );
-        assert!(
-            text.contains("Page 4:\nKept page text long enough"),
-            "what a page produced before it failed is kept under its label: {text:?}"
-        );
-        assert!(
-            !text.contains("Page two text long enough"),
-            "the reader panics on page 2 before reading it: {text:?}"
-        );
-        assert!(
-            !text.contains("Page 2:"),
-            "the page whose text was lost gets no label: {text:?}"
+            text.contains("Slide 3: (hidden slide) (no text)"),
+            "the marked header opens its own block: {text}"
         );
         assert_eq!(
-            images,
-            vec![dir.path().join("page_2.jpg"), dir.path().join("page_4.jpg")],
-            "only the pages whose text could not be read are rasterized"
-        );
-        assert_eq!(
-            notes,
-            vec![
-                "the text of page 2 could not be read (1 of 4 pages)",
-                "the text of page 4 could not be read in full (1 of 4 pages)",
-            ]
-        );
-        assert!(!all_page_text_lost);
-
-        // Every page yields text and then fails part-way: all of it is kept, but a page that
-        // delivered text is not a loss — the flag must clear.
-        let bytes = pdf_with_all_pages_failing_midway();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "report.pdf", dir.path(), &Request::default());
-        let DocOutcome::Text {
-            text,
-            images,
-            notes,
-            all_page_text_lost,
-            ..
-        } = outcome
-        else {
-            panic!("expected Text outcome for a PDF whose every page failed part-way");
-        };
-        assert_eq!(
-            text.matches("Kept page text long enough").count(),
-            2,
-            "both pages delivered the text they produced before failing: {text:?}"
-        );
-        assert_eq!(
-            images,
-            vec![dir.path().join("page_1.jpg"), dir.path().join("page_2.jpg")],
-            "every page whose text could not be read in full is rasterized"
-        );
-        assert_eq!(
-            notes,
-            vec!["the text of pages 1, 2 could not be read in full (2 of 2 pages)"]
-        );
-        assert!(
-            !all_page_text_lost,
-            "no page's text was lost: both delivered what they produced"
+            split_text(Kind::Pptx, &text).count,
+            3,
+            "a hidden slide that holds nothing is still a slide: {text}"
         );
 
-        // The reader's page table cannot be followed at all while the pages parse: every page's
-        // text is lost, which the note says.
-        let mut bytes = multi_page_pdf(&[(
-            SMALL_PAGE,
-            b"BT /F1 24 Tf 12 100 Td (Hello PDF text layer) Tj ET",
-        )]);
-        // One byte inserted after the header: every xref offset is one short, so the reader cannot
-        // find a page (hayro's structure scan still finds the one the document has).
-        bytes.insert(b"%PDF-1.4\n".len(), b' ');
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "report.pdf", dir.path(), &Request::default());
-        let DocOutcome::Text {
-            text,
-            images,
-            notes,
-            all_page_text_lost,
-            ..
-        } = outcome
-        else {
-            panic!("expected Text outcome for a PDF whose pages parse");
-        };
-        assert!(text.trim().is_empty(), "nothing was read: {text:?}");
-        assert_eq!(images, vec![dir.path().join("page_1.jpg")]);
-        assert_eq!(
-            notes,
-            vec!["the text of page 1 could not be read (1 of 1 pages)"]
+        let (outcome, _dir) = converted(
+            "deck.pptx",
+            &bytes,
+            &Request {
+                range: UnitRange {
+                    start: Some(3),
+                    limit: Some(1),
+                },
+                ..Request::default()
+            },
         );
-        assert!(all_page_text_lost);
-
-        // A text-free page beside one the reader could not read: only the second is named, and the
-        // document is not one whose text failed.
-        let bytes = multi_page_pdf(&[
-            (SMALL_PAGE, b"0.1 0.5 0.9 rg 0 0 122 158 re f"),
-            (
-                SMALL_PAGE_WITHOUT_MEDIA_BOX,
-                b"BT /F1 24 Tf 12 100 Td (Page two text long enough) Tj ET",
-            ),
-        ]);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "scan.pdf", dir.path(), &Request::default());
-        let DocOutcome::Text {
-            text,
-            images,
-            notes,
-            all_page_text_lost,
-            ..
-        } = outcome
-        else {
-            panic!("expected Text outcome for a scan with one unreadable page");
-        };
-        assert!(text.trim().is_empty(), "no text layer to extract: {text:?}");
-        assert_eq!(
-            images,
-            vec![dir.path().join("page_1.jpg"), dir.path().join("page_2.jpg")],
-            "the text-free page and the unreadable one are both delivered as images"
-        );
-        assert_eq!(
-            notes,
-            vec!["the text of page 2 could not be read (1 of 2 pages)"],
-            "only the page that could not be read is named"
-        );
-        assert!(
-            !all_page_text_lost,
-            "page 1 was read and has nothing to read: the document is not one \
-             whose text the reader failed on"
-        );
-    }
-
-    /// The text of 1-based `page_number` as the reader's plain output produces it: what a page
-    /// with no crop box must still read as.
-    fn plain_page_text(bytes: &[u8], page_number: u32) -> String {
-        let doc = Document::load_mem(bytes).expect("load the PDF");
-        let mut text = String::new();
-        {
-            let mut output = PlainTextOutput::new(&mut text);
-            output_doc_page(&doc, &mut output, page_number).expect("read the page");
-        }
-        text
-    }
-
-    /// What the reading derives as 1-based `page_number`'s visible area.
-    fn visible_area(bytes: &[u8], page_number: usize) -> Option<VisibleArea> {
-        let pdf = Pdf::new(bytes.to_vec()).expect("load the PDF structure");
-        VisibleArea::of(pdf.pages().get(page_number - 1)?)
-    }
-
-    /// The text a page's crop box hides is not page content: the word the crop cuts off is not
-    /// delivered and leaves no gap, and a glyph the crop cuts through is kept.
-    #[test]
-    fn pdf_page_text_is_limited_to_its_crop_box() {
-        // "Visible line of text" ends before x=320 and the second word starts at
-        // x=372, so the crop box keeps the first and covers the second. The third
-        // page's crop starts at x=100 while its text starts at x=90, so the first
-        // glyph straddles the edge.
-        const CONTENT: &[u8] =
-            b"BT /F1 24 Tf 72 700 Td (Visible line of text) Tj 300 0 Td (Hidden marker) Tj ET";
-        let bytes = multi_page_pdf(&[
-            ("/MediaBox [0 0 612 792] /CropBox [0 0 320 792]", CONTENT),
-            (
-                "/MediaBox [0 0 612 792]",
-                b"BT /F1 24 Tf 72 700 Td (Page two text long enough) Tj ET",
-            ),
-            (
-                "/MediaBox [0 0 612 792] /CropBox [100 0 512 792]",
-                b"BT /F1 24 Tf 90 700 Td (Straddling edge) Tj ET",
-            ),
-        ]);
-        assert!(
-            visible_area(&bytes, 1).is_some(),
-            "a crop box that hides part of the page is a visible area"
-        );
-        assert!(visible_area(&bytes, 2).is_none(), "page 2 has no crop");
-        assert!(
-            plain_page_text(&bytes, 1).contains("Hidden marker"),
-            "the fixture must set the hidden word inside the page but outside the crop"
-        );
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "cropped.pdf", dir.path(), &Request::default());
         let DocOutcome::Text { text, notes, .. } = outcome else {
-            panic!("expected Text outcome for a PDF with cropped pages");
+            panic!("a reading is a text outcome");
         };
-        assert!(
-            text.contains("Page 1:\nVisible line of text"),
-            "the text inside the crop box is delivered: {text:?}"
-        );
-        assert!(
-            text.contains("Straddling edge"),
-            "a glyph the crop cuts through is not text it hides: {text:?}"
-        );
-        assert!(
-            !text.contains("Hidden"),
-            "the text the crop box hides is not delivered: {text:?}"
-        );
-        assert!(
-            text.contains(&page_block(2, plain_page_text(&bytes, 2).trim())),
-            "the uncropped page reads exactly as the plain output reads it: {text:?}"
-        );
-        assert!(notes.is_empty(), "{notes:?}");
-    }
+        assert!(text.contains("Slide 3: (hidden slide) (no text)"), "{text}");
+        assert_eq!(notes, ["slide 3 of 3"]);
 
-    /// A page that could not be delivered is not silently absent: the report names it.
-    #[test]
-    fn a_page_that_cannot_be_written_is_reported() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        // A file where the artifact directory should be: no raster can be written, and the page is
-        // one the reading could not deliver.
-        let blocked = dir.path().join("not-a-directory");
-        std::fs::write(&blocked, b"").expect("write the file standing in for the directory");
-        // A text-free page, so the reading has to deliver it as a raster.
-        let bytes = multi_page_pdf(&[(
-            "/MediaBox [0 0 612 792]",
-            b"0.1 0.5 0.9 rg 0 0 612 792 re f",
-        )]);
-        let outcome = convert_document(&bytes, "scan.pdf", &blocked, &Request::default());
-        let DocOutcome::Text {
-            images, unshown, ..
-        } = outcome
-        else {
-            panic!("expected Text outcome for a PDF whose page could not be written");
-        };
-        assert!(images.is_empty(), "nothing was written: {images:?}");
-        assert_eq!(unshown.lines(), ["1 page(s) not shown"]);
-    }
-
-    /// The note is a bounded contract: ranges, a count, and a stop — never one number per lost
-    /// page — and the "reader failed" flag only when no page the reader read produced text.
-    #[test]
-    fn unreadable_page_notes_name_ranges_within_a_bound() {
-        let unread = UnreadablePages {
-            lost: vec![1, 2, 3, 7, 9, 11, 13, 15, 17, 19, 21],
-            partial: vec![30, 31],
-            attempted: 44,
-            total: 44,
+        let (outcome, _dir) = converted(
+            "deck.pptx",
+            &bytes,
+            &Request {
+                range: UnitRange {
+                    start: Some(9),
+                    limit: None,
+                },
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text { notes, .. } = outcome else {
+            panic!("a reading is a text outcome");
         };
         assert_eq!(
-            unread.notes(),
-            vec![
-                "the text of pages 1-3, 7, 9, 11, 13, 15, 17, 19, … could not be read (11 of 44 pages)",
-                "the text of pages 30, 31 could not be read in full (2 of 44 pages)",
-            ]
-        );
-        assert!(!unread.lost_all_page_text(), "33 pages kept their text");
-        assert_eq!(page_list(&[5]), "page 5");
-        assert!(
-            UnreadablePages {
-                lost: vec![1, 2],
-                attempted: 2,
-                total: 3,
-                ..UnreadablePages::default()
-            }
-            .lost_all_page_text(),
-            "the reader could only read pages 1 and 2, and failed on both"
-        );
-        assert!(
-            !UnreadablePages {
-                lost: vec![2],
-                attempted: 2,
-                total: 2,
-                ..UnreadablePages::default()
-            }
-            .lost_all_page_text(),
-            "page 1 has no text, which is not the reader failing"
-        );
-        assert!(
-            !UnreadablePages {
-                lost: vec![],
-                partial: vec![30, 31],
-                attempted: 2,
-                ..UnreadablePages::default()
-            }
-            .lost_all_page_text(),
-            "both pages delivered the text they produced, so none was lost"
+            notes,
+            ["nothing in the range: this presentation has 3 slides"],
+            "a miss names the count the hidden slide is part of"
         );
     }
 
-    /// The only coverage of the rasterization path (render → unpremultiply → JPEG), including the
-    /// scale that bounds the rendered page's long side.
+    /// A range that selects nothing delivers nothing, so the pictures the reading wrote on the way
+    /// are removed: the artifact directory holds only the document the caller handed over.
     #[test]
-    fn pdf_page_without_text_layer_is_rasterized() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(
-            &image_only_pdf(),
-            "scan.pdf",
-            dir.path(),
+    fn a_range_miss_leaves_no_picture_behind() {
+        let picture = crate::util::test::solid_png(4, 4);
+        let bytes = zip_fixture(&[
+            (
+                "xl/workbook.xml",
+                br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Totals" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Only sheet</t></is></c></row></sheetData></worksheet>"#,
+            ),
+            ("xl/media/picture.png", picture.as_slice()),
+        ]);
+
+        let (outcome, _dir) = converted("ledger.xlsx", &bytes, &Request::default());
+        let DocOutcome::Text { images, .. } = outcome else {
+            panic!("a reading is a text outcome");
+        };
+        assert!(
+            images.iter().any(|image| image.ends_with("picture.png")),
+            "the fixture's own picture is delivered by a reading that covers it: {images:?}"
+        );
+
+        let (outcome, dir) = converted(
+            "ledger.xlsx",
+            &bytes,
+            &Request {
+                range: UnitRange {
+                    start: Some(9),
+                    limit: None,
+                },
+                ..Request::default()
+            },
+        );
+        let DocOutcome::Text { images, .. } = outcome else {
+            panic!("a reading is a text outcome");
+        };
+        assert!(images.is_empty());
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .expect("the artifact directory")
+                .count(),
+            1,
+            "a miss leaves nothing but the document itself"
+        );
+    }
+
+    /// A PDF whose bytes are not a document is reported unreadable rather than as a document with
+    /// no pages, and an encrypted one is the password verdict.
+    #[test]
+    fn an_unreadable_document_is_named() {
+        let (outcome, _dir) = converted("broken.pdf", b"%PDF-1.4\ngarbage", &Request::default());
+        assert!(
+            matches!(outcome, DocOutcome::Unreadable { ref reason } if reason == "could not be parsed"),
+            "{outcome:?}"
+        );
+        let (outcome, _dir) = converted(
+            "secret.doc",
+            &doc_fixture("secret", true),
             &Request::default(),
         );
-        let DocOutcome::Text {
-            text,
-            images,
-            notes,
-            ..
-        } = outcome
-        else {
-            panic!("expected Text outcome for an image-only PDF");
-        };
-        assert!(text.trim().is_empty(), "no text layer to extract: {text:?}");
-        assert_eq!(images, vec![dir.path().join("page_1.jpg")]);
-        assert!(notes.is_empty(), "nothing was skipped: {notes:?}");
-        let page = image::open(&images[0]).expect("decode the rasterized page");
-        // The 792 px letter page is scaled onto the RASTER_LONG_SIDE_PX target, short of it by
-        // pixel-grid rounding.
-        let long_side = f64::from(page.width().max(page.height()));
-        let target = f64::from(RASTER_LONG_SIDE_PX);
         assert!(
-            long_side <= target && long_side > target - 5.0,
-            "long side {long_side} must be the RASTER_LONG_SIDE_PX target"
+            matches!(outcome, DocOutcome::Unreadable { ref reason } if reason == "password-protected"),
+            "{outcome:?}"
         );
-    }
-
-    /// A page whose text layer is absent still delivers the form values it carries: the marks are
-    /// never gated on the page text, and nothing counts as lost — the page simply has no text. The
-    /// reading says so through `page_text`, and a form with no filled value still names its field.
-    #[test]
-    fn pdf_delivers_its_marks_and_description_beside_the_page_text() {
-        const CONTENT: &[u8] = b"0.1 0.5 0.9 rg 0 0 122 158 re f";
-        const PAGE: &[u8] = b"BT /F1 24 Tf 12 100 Td (Page one text long enough) Tj ET";
-        let mut fixture = PdfFixture::new();
-        let field = fixture.push(
-            "<< /Subtype /Widget /FT /Tx /T (Name) /V (value) /Rect [0 0 0 0] >>".to_string(),
-        );
-        let acroform = fixture.push(format!("<< /Fields [{field}] >>"));
-        let bytes = one_page_pdf(
-            fixture,
-            CONTENT,
-            &format!("{SMALL_PAGE} /Annots [{field}]"),
-            &format!(" /AcroForm {acroform}"),
-        );
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "scan.pdf", dir.path(), &Request::default());
-        let DocOutcome::Text {
-            text,
-            images,
-            notes,
-            all_page_text_lost,
-            page_text,
-            ..
-        } = outcome
-        else {
-            panic!("expected Text outcome for a scan with a form");
-        };
-        assert_eq!(text, "Form fields:\nName (text) on page 1: value");
-        assert_eq!(images, vec![dir.path().join("page_1.jpg")]);
-        assert!(notes.is_empty(), "{notes:?}");
-        assert!(!page_text, "the only text is the form list");
-        assert!(
-            !all_page_text_lost,
-            "the page has no text, so none was lost"
-        );
-
-        // The description is the document's statement about itself, and it leads
-        // the reading; a blank field still names itself.
-        let mut fixture = PdfFixture::new();
-        let field =
-            fixture.push("<< /Subtype /Widget /FT /Tx /T (Name) /Rect [0 0 0 0] >>".to_string());
-        let acroform = fixture.push(format!("<< /Fields [{field}] >>"));
-        let info = fixture.push(format!(
-            "<< /Title {} /Author {} /CreationDate (D:20240102030405Z) >>",
-            pdf_text_string("Annual report"),
-            pdf_text_string("Иван Петров"),
-        ));
-        let font =
-            fixture.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
-        let contents = fixture.push(format!(
-            "<< /Length {} >>\nstream\n{}\nendstream",
-            PAGE.len(),
-            String::from_utf8_lossy(PAGE)
-        ));
-        let page = fixture.reserve();
-        let pages = fixture.push(format!("<< /Type /Pages /Kids [{page}] /Count 1 >>"));
-        fixture.set(
-            &page,
-            format!(
-                "<< /Type /Page /Parent {pages} {SMALL_PAGE} /Resources \
-                 << /Font << /F1 {font} >> >> /Contents {contents} /Annots [{field}] >>"
-            ),
-        );
-        let bytes = fixture.build_with_trailer(
-            &format!("/Pages {pages} /AcroForm {acroform}"),
-            &format!(" /Info {info}"),
-        );
-        let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = convert_document(&bytes, "described.pdf", dir.path(), &Request::default());
-        let DocOutcome::Text { text, notes, .. } = outcome else {
-            panic!("expected Text outcome for a described PDF");
-        };
-        assert_eq!(
-            text,
-            "Description:\n  title: Annual report\n  author: Иван Петров\n  \
-             created: 2024-01-02T03:04:05Z\n\nPage 1:\nPage one text long enough\n\n\
-             Form fields:\nName (text) on page 1: (no value)"
-        );
-        assert!(notes.is_empty(), "{notes:?}");
     }
 }

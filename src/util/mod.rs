@@ -43,10 +43,10 @@ use tracing::error;
 // directly instead.
 pub(crate) use crate::channels::contract::{
     DATA_URI_OMITTED_PREFIX, DELIVERABLE_IMAGE_EXTENSIONS, INBOUND_IMAGE_MAX_INPUT_BYTES,
-    RECORDED_PATH_MAX_CHARS, canonical_or_self, caseless_name_key, decode_html_entities,
-    escape_html, extension_of, file_name_or_path, has_extension, image_format_native_label,
-    is_http_url, is_line_break, is_video_extension, name_stem, neutralized_name, none_if_empty,
-    normalize_reply_text, strip_verbatim_prefix, take_urgent, truncate_bytes, with_block_in_place,
+    RECORDED_PATH_MAX_CHARS, canonical_or_self, caseless_name_key, escape_html, extension_of,
+    file_name_or_path, has_extension, image_format_native_label, is_http_url, is_video_extension,
+    name_stem, neutralized_name, none_if_empty, normalize_reply_text, strip_verbatim_prefix,
+    take_urgent, truncate_bytes, with_block_in_place,
 };
 use crate::channels::contract::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 pub use crate::channels::contract::{UnwrapPoison, truncate};
@@ -1101,36 +1101,17 @@ pub(crate) fn mime_for_extension(path: &std::path::Path) -> &'static str {
     }
 }
 
-/// `text` as one line, for a value or name taken from an untrusted document: every break a text
-/// stack may take ([`is_line_break`]) becomes `\n`, so a document's own text cannot stand where
-/// this reader's lines do. A value carrying its own backslash and `n` reads the same — one line
-/// leaves no other spelling.
-#[must_use]
-pub(crate) fn one_line(text: String) -> String {
-    if !text.chars().any(is_line_break) {
-        return text;
-    }
-    let mut out = String::with_capacity(text.len() + 4);
-    let mut characters = text.chars().peekable();
-    while let Some(character) = characters.next() {
-        match character {
-            '\r' => {
-                characters.next_if_eq(&'\n');
-                out.push_str("\\n");
-            }
-            _ if is_line_break(character) => out.push_str("\\n"),
-            _ => out.push(character),
-        }
-    }
-    out
-}
-
+/// `name` with `n` before its extension: the one spelling a second file of a name takes.
 #[must_use]
 pub(crate) fn suffixed_name(name: &str, n: u32) -> String {
     let stem = name_stem(name);
     let ext = name.strip_prefix(stem).unwrap_or_default();
     format!("{}{ext}", numbered(stem, n))
 }
+
+/// How many suffixes a taken name is moved through before a caller gives up: a folder holding this
+/// many copies of one name is the owner's to clean, not the call's to search.
+pub(crate) const MAX_NAME_SUFFIXES: u32 = 1000;
 
 fn numbered(name: &str, n: u32) -> String {
     if n <= 1 {
