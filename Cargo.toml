@@ -39,15 +39,19 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1.50", default-features = false, features = ["fs", "io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false }
 
-# Native GUI dashboard
-iced = { version = "0.14", default-features = false, features = ["tokio", "wgpu", "markdown", "advanced", "image-without-codecs"] }
+# Native GUI dashboard. The toolkit's defaults are off, so its two display backends
+# are named here: nothing else in the graph turns them on, and without them the
+# windowing library has no platform on Linux and refuses to compile. They matter only
+# there — every other default (tiny-skia, crisp, web-colors, thread-pool,
+# linux-theme-detection) stays off, since it was never this product's choice.
+iced = { version = "0.14", default-features = false, features = ["tokio", "wgpu", "markdown", "advanced", "image-without-codecs", "x11", "wayland"] }
 iced_fonts = { version = "0.3", default-features = false, features = ["lucide", "advanced_text"] }
 # The composer's attach button opens the platform's own file chooser: the macOS
 # open panel, the Windows common dialog, and on Linux the desktop's own chooser
 # over the XDG portal — falling back to a `zenity` process when no portal is
 # running, so no GTK. The portal feature builds without system packages. No
-# default features: the portal's window-identification helper needs Wayland
-# protocol crates the product does not otherwise build.
+# default features: the portal is named alone, since the dialog opens without a
+# parent window and the `wayland` default that finds one is unused here.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # The same markdown parser iced_widget uses (resolved to the lock's 0.12.2 —
 # no new crates). The Sessions transcript pre-scans it to find HTML regions
