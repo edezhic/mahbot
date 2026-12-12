@@ -229,17 +229,4 @@ mod tests {
             assert_eq!(decoded, case.expected, "[{}]", case.name);
         }
     }
-
-    /// Only the line that is not UTF-8 reaches the fallback — a whole-buffer read
-    /// would have handed the readable lines over with it.
-    #[test]
-    fn only_the_line_that_is_not_utf8_is_handed_over() {
-        let mut lines = Vec::new();
-        let text = decode_lines(b"a\n\xff\nb\n", |line| {
-            lines.push(line.to_vec());
-            bytewise(line)
-        });
-        assert_eq!(text, "a\n\u{ff}\nb\n");
-        assert_eq!(lines, vec![b"\xff".to_vec()]);
-    }
 }

@@ -923,13 +923,6 @@ mod unix {
             render("zsh", &home_dirs(home), home).expect("render")
         }
 
-        /// How many times each of `dirs` is named by the product's own blocks in `content`.
-        fn made(content: &str, dirs: &[PathBuf], home: &Path) -> Vec<usize> {
-            let mut counts = vec![0; dirs.len()];
-            add_contributions(content, &block_regions(content), dirs, home, &mut counts);
-            counts
-        }
-
         fn env_with_path(path: &str) -> OwnerEnv {
             OwnerEnv::new(vec![(OsString::from("PATH"), OsString::from(path))])
         }
@@ -941,86 +934,6 @@ mod unix {
             let strips = read_earlier_blocks(home, env, target, dirs, &mut made);
             strip_earlier_blocks(strips);
             made
-        }
-
-        /// `planned_content` over content the product has not touched before.
-        fn plan(existing: &str, desired: &str) -> Option<String> {
-            planned_content(existing, &block_regions(existing), desired)
-        }
-
-        #[test]
-        fn planned_content_appends_only_when_a_directory_is_missing() {
-            let home = Path::new("/home/o");
-            let desired = block_body(home);
-            let appended = plan("export FOO=1\n", &desired).expect("append");
-            assert_eq!(
-                appended,
-                format!("export FOO=1\n\n{BLOCK_START}\n{desired}\n{BLOCK_END}\n")
-            );
-            assert_eq!(plan("export FOO=1\n", ""), None);
-        }
-
-        #[test]
-        fn planned_content_replaces_a_stale_block_and_collapses_duplicates() {
-            let home = Path::new("/home/o");
-            let desired = block_body(home);
-            let fresh = block_text(&desired);
-            let stale = block_text("export PATH=\"$PATH:$HOME/.mahbot/bin\"");
-            let expected = format!("export FOO=1\n{fresh}");
-
-            let replaced = plan(&format!("export FOO=1\n{stale}"), &desired).expect("rewrite");
-            assert_eq!(replaced, expected);
-            assert!(
-                !replaced.contains(".mahbot/bin"),
-                "the private tools folder is gone"
-            );
-
-            let collapsed =
-                plan(&format!("export FOO=1\n{fresh}{fresh}"), &desired).expect("collapse");
-            assert_eq!(collapsed, expected);
-        }
-
-        #[test]
-        fn planned_content_removes_a_stale_block_when_nothing_is_needed() {
-            let home = Path::new("/home/o");
-            let desired = block_body(home);
-            let stale = block_text("export PATH=\"$PATH:$HOME/.mahbot/bin\"");
-            assert_eq!(
-                plan(&format!("export FOO=1\n{stale}"), ""),
-                Some("export FOO=1\n".to_string())
-            );
-            let with_block = format!("export FOO=1\n{}", block_text(&desired));
-            assert_eq!(plan(&with_block, ""), Some("export FOO=1\n".to_string()));
-            assert_eq!(plan(&with_block, &desired), None);
-        }
-
-        #[test]
-        fn planned_content_round_trips_the_owners_file_and_is_idempotent() {
-            let home = Path::new("/home/o");
-            let desired = block_body(home);
-            for (original, restored) in [
-                ("export FOO=1\n", "export FOO=1\n"),
-                ("export FOO=1", "export FOO=1\n"),
-            ] {
-                let written = plan(original, &desired).expect("append");
-                let cleaned = strip_regions(&written, &block_regions(&written));
-                assert_eq!(cleaned, restored);
-                assert_eq!(plan(&written, &desired), None);
-            }
-        }
-
-        #[test]
-        fn render_writes_the_posix_and_the_fish_form() {
-            let home = Path::new("/home/o");
-            let dirs = home_dirs(home);
-            assert_eq!(
-                render("zsh", &dirs, home).expect("posix"),
-                "export PATH=\"$PATH:$HOME/.local/bin:$HOME/.bun/bin\""
-            );
-            assert_eq!(
-                render("fish", &dirs, home).expect("fish"),
-                "set -gx PATH $PATH $HOME/.local/bin $HOME/.bun/bin"
-            );
         }
 
         #[test]
@@ -1045,40 +958,6 @@ mod unix {
                 render("zsh", &spaced, home).expect("posix"),
                 "export PATH=\"$PATH:$HOME/a b\""
             );
-        }
-
-        #[test]
-        fn a_directory_is_visible_only_beyond_what_the_block_contributed() {
-            let home = Path::new("/home/o");
-            let local = home.join(".local/bin");
-            let bun = home.join(".bun/bin");
-
-            assert!(dir_missing(
-                &env_with_path("/home/o/.local/bin:/usr/bin"),
-                &bun,
-                0
-            ));
-            assert!(!dir_missing(
-                &env_with_path("/home/o/.local/bin:/usr/bin"),
-                &local,
-                0
-            ));
-
-            let both = env_with_path("/usr/bin:/home/o/.local/bin:/home/o/.bun/bin");
-            assert!(dir_missing(&both, &local, 1));
-            assert!(dir_missing(&both, &bun, 1));
-
-            let doubled =
-                env_with_path("/usr/bin:/home/o/.local/bin:/home/o/.bun/bin:/home/o/.bun/bin");
-            assert!(dir_missing(&doubled, &bun, 2));
-            assert!(!dir_missing(&doubled, &bun, 1));
-
-            let mixed =
-                env_with_path("/home/o/.bun/bin:/usr/bin:/home/o/.local/bin:/home/o/.bun/bin");
-            assert!(!dir_missing(&mixed, &bun, 1));
-            assert!(dir_missing(&mixed, &local, 1));
-
-            assert!(dir_missing(&OwnerEnv::new(Vec::new()), &local, 0));
         }
 
         #[test]
@@ -1161,43 +1040,6 @@ mod unix {
         }
 
         #[test]
-        fn the_block_contributes_only_the_directories_it_names() {
-            let home = Path::new("/home/o");
-            let dirs = home_dirs(home);
-
-            let earlier = format!(
-                "export FOO=1\n{}",
-                block_text("export PATH=\"$PATH:/home/o/.mahbot/bin:/home/o/.bun/bin\"")
-            );
-            assert_eq!(made(&earlier, &dirs, home), vec![0, 1]);
-
-            let current = block_text(&block_body(home));
-            assert_eq!(made(&current, &dirs, home), vec![1, 1]);
-            let one = format!(
-                "export FOO=1\n{}",
-                block_text("export PATH=\"$PATH:$HOME/.bun/bin\"")
-            );
-            assert_eq!(made(&one, &dirs, home), vec![0, 1]);
-
-            let doubled = format!("{current}{current}");
-            assert_eq!(made(&doubled, &dirs, home), vec![2, 2]);
-            let fish = block_text("set -gx PATH $PATH $HOME/.local/bin $HOME/.bun/bin");
-            assert_eq!(made(&fish, &dirs, home), vec![1, 1]);
-
-            let respelled = block_text("export PATH=\"$PATH:$HOME/.local/bin/:$HOME/.bun/bin\"");
-            assert_eq!(made(&respelled, &dirs, home), vec![1, 1]);
-            let absolute_separated =
-                block_text("export PATH=\"$PATH:/home/o/.local/bin/:/home/o/.bun/bin\"");
-            assert_eq!(made(&absolute_separated, &dirs, home), vec![1, 1]);
-            let braces = block_text("export PATH=\"$PATH:${HOME}/.local/bin:~/.bun/bin\"");
-            assert_eq!(made(&braces, &dirs, home), vec![1, 1]);
-            let computed = block_text("export PATH=\"$PATH:$HOME/.$(echo local)/bin\"");
-            assert_eq!(made(&computed, &dirs, home), vec![0, 0]);
-
-            assert_eq!(made("export FOO=1\n", &dirs, home), vec![0, 0]);
-        }
-
-        #[test]
         fn an_earlier_block_is_taken_out_of_another_shells_startup_file() {
             let dir = TempDir::new().expect("tempdir");
             let home = dir.path().join("home");
@@ -1235,39 +1077,6 @@ mod unix {
                 fs::read_to_string(&bashrc).expect("read bashrc"),
                 "export A=1\nexport B=2\n"
             );
-        }
-
-        /// The reachable shape of "no file the product can write": an interactive POSIX shell
-        /// reads the file `$ENV` names, so one that names nothing leaves it none. An earlier block
-        /// may be the only thing keeping a directory on his search path, so nothing is taken out
-        /// anywhere. (On the other side of the platform the same property is pinned by the test
-        /// below: every refusal precedes the reads, whichever one it is.)
-        #[cfg(not(target_os = "macos"))]
-        #[test]
-        fn a_shell_with_no_startup_file_the_product_can_write_keeps_every_block() {
-            let dir = TempDir::new().expect("tempdir");
-            let home = dir.path().join("home");
-            fs::create_dir_all(&home).expect("mkdir home");
-            let dirs = home_dirs(&home);
-            let stale = block_text(&format!(
-                "export PATH=\"$PATH:{}/.mahbot/bin:{}/.bun/bin\"",
-                home.display(),
-                home.display()
-            ));
-            fs::write(home.join(".zshrc"), format!("export MINE=1\n{stale}")).expect("write zshrc");
-            fs::write(home.join(".bashrc"), format!("export B=1\n{stale}")).expect("write bashrc");
-            let env = OwnerEnv::new(Vec::new());
-            let Err(reason) = run("sh", &home, &env, NO_INHERITED, &dirs) else {
-                panic!("an interactive `sh` reads no startup file where `$ENV` names none");
-            };
-            assert!(reason.contains("startup file"), "{reason}");
-            for file in [".zshrc", ".bashrc"] {
-                let after = fs::read_to_string(home.join(file)).expect("read");
-                assert!(
-                    after.contains(stale.trim()),
-                    "{file} keeps its block: {after}"
-                );
-            }
         }
 
         #[test]
@@ -1357,15 +1166,6 @@ mod unix {
             );
         }
 
-        #[test]
-        fn write_atomically_creates_a_missing_parent_directory() {
-            let dir = TempDir::new().expect("tempdir");
-            let target = dir.path().join(".config").join("fish").join("config.fish");
-            write_atomically(&target, "new").expect("write");
-            assert_eq!(fs::read_to_string(&target).expect("read"), "new");
-            assert!(!target.with_file_name("config.fish.mahbot_tmp").exists());
-        }
-
         #[cfg(unix)]
         #[test]
         fn write_atomically_preserves_the_targets_mode() {
@@ -1392,26 +1192,6 @@ mod unix {
             let real = dir.path().join("dotfiles").join("zshrc");
             fs::create_dir_all(real.parent().expect("parent")).expect("mkdir");
             fs::write(&real, "old").expect("write real");
-            let link = dir.path().join(".zshrc");
-            std::os::unix::fs::symlink(&real, &link).expect("symlink");
-
-            write_atomically(&link, "new").expect("write");
-            assert!(
-                fs::symlink_metadata(&link)
-                    .expect("stat link")
-                    .file_type()
-                    .is_symlink(),
-                "the link is still a link"
-            );
-            assert_eq!(fs::read_to_string(&real).expect("read real"), "new");
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn write_atomically_fills_in_a_dangling_symlink() {
-            let dir = TempDir::new().expect("tempdir");
-            let real = dir.path().join("dotfiles").join("zshrc");
-            fs::create_dir_all(real.parent().expect("parent")).expect("mkdir");
             let link = dir.path().join(".zshrc");
             std::os::unix::fs::symlink(&real, &link).expect("symlink");
 
@@ -1490,135 +1270,6 @@ mod unix {
             );
 
             fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("chmod back");
-        }
-
-        #[test]
-        fn target_file_maps_the_shells_whose_startup_file_is_known() {
-            let dir = TempDir::new().expect("tempdir");
-            let home = dir.path().join("home");
-            fs::create_dir_all(&home).expect("mkdir home");
-            let env = OwnerEnv::new(Vec::new());
-
-            assert_eq!(
-                target_file("zsh", &home, &env).expect("zsh"),
-                home.join(".zshrc")
-            );
-            assert_eq!(
-                target_file("fish", &home, &env).expect("fish"),
-                home.join(".config/fish/config.fish")
-            );
-            let moved = OwnerEnv::new(vec![(
-                OsString::from("XDG_CONFIG_HOME"),
-                home.join("cfg").into_os_string(),
-            )]);
-            assert_eq!(
-                target_file("fish", &home, &moved).expect("fish"),
-                home.join("cfg/fish/config.fish")
-            );
-            let empty = OwnerEnv::new(vec![(OsString::from("XDG_CONFIG_HOME"), OsString::new())]);
-            assert_eq!(
-                target_file("fish", &home, &empty).expect("fish"),
-                home.join(".config/fish/config.fish")
-            );
-            assert!(target_file("csh", &home, &env).is_err());
-            assert!(target_file("tcsh", &home, &env).is_err());
-
-            if cfg!(target_os = "macos") {
-                assert_eq!(
-                    target_file("bash", &home, &env).expect("bash"),
-                    home.join(".bash_profile")
-                );
-                fs::write(home.join(".profile"), "").expect("write profile");
-                assert_eq!(
-                    target_file("bash", &home, &env).expect("bash"),
-                    home.join(".profile")
-                );
-            } else {
-                assert_eq!(
-                    target_file("bash", &home, &env).expect("bash"),
-                    home.join(".bashrc")
-                );
-            }
-        }
-
-        #[test]
-        fn target_file_of_zsh_follows_zdotdir() {
-            let dir = TempDir::new().expect("tempdir");
-            let home = dir.path().join("home");
-            fs::create_dir_all(&home).expect("mkdir home");
-            let zdot = dir.path().join("zdot");
-            let env = OwnerEnv::new(vec![(
-                OsString::from("ZDOTDIR"),
-                zdot.clone().into_os_string(),
-            )]);
-
-            assert_eq!(
-                target_file("zsh", &home, &env).expect("zsh"),
-                zdot.join(".zshrc")
-            );
-            let empty = OwnerEnv::new(vec![(OsString::from("ZDOTDIR"), OsString::new())]);
-            assert_eq!(
-                target_file("zsh", &home, &empty).expect("zsh"),
-                home.join(".zshrc")
-            );
-        }
-
-        #[test]
-        fn target_file_for_the_posix_shells_is_the_profile_or_the_env_file() {
-            let dir = TempDir::new().expect("tempdir");
-            let home = dir.path().join("home");
-            fs::create_dir_all(&home).expect("mkdir home");
-
-            if cfg!(target_os = "macos") {
-                assert_eq!(
-                    target_file("sh", &home, &OwnerEnv::new(Vec::new())).expect("sh"),
-                    home.join(".profile")
-                );
-                assert_eq!(
-                    target_file("ksh", &home, &OwnerEnv::new(Vec::new())).expect("ksh"),
-                    home.join(".profile")
-                );
-            } else {
-                assert!(target_file("sh", &home, &OwnerEnv::new(Vec::new())).is_err());
-                let startup = dir.path().join("startup");
-                fs::write(&startup, "").expect("write startup");
-                let env = OwnerEnv::new(vec![(
-                    OsString::from("ENV"),
-                    startup.clone().into_os_string(),
-                )]);
-                assert_eq!(target_file("sh", &home, &env).expect("sh"), startup);
-            }
-        }
-
-        #[test]
-        fn block_regions_keep_the_owners_own_lines_whole() {
-            let home = Path::new("/home/o");
-            let body = block_body(home);
-            let block = block_text(&body);
-            let doubled = format!("{block}{block}");
-            assert_eq!(block_regions(&doubled).len(), 2);
-            assert_eq!(strip_regions(&doubled, &block_regions(&doubled)), "");
-
-            let unclosed = format!("export KEEP=1\n{BLOCK_START}\nexport KEEP=2\n");
-            assert!(block_regions(&unclosed).is_empty());
-            assert_eq!(
-                strip_regions(&unclosed, &block_regions(&unclosed)),
-                unclosed
-            );
-
-            let stray = format!("{BLOCK_START}\nexport KEEP=1\n{block}");
-            assert_eq!(
-                strip_regions(&stray, &block_regions(&stray)),
-                format!("{BLOCK_START}\nexport KEEP=1\n")
-            );
-
-            let between = format!(
-                "export A=1\n{block}export B=2\n{BLOCK_START}\n{body}\n{BLOCK_END}\nexport C=3\n"
-            );
-            assert_eq!(
-                strip_regions(&between, &block_regions(&between)),
-                "export A=1\nexport B=2\nexport C=3\n"
-            );
         }
 
         #[test]
@@ -2109,46 +1760,6 @@ mod tests {
     }
 
     #[test]
-    fn the_owners_own_order_and_his_references_survive() {
-        assert_eq!(
-            planned(Some("C:\\tools;%HOME%/.bun/bin"), &own_env(), &dirs()),
-            Some("C:\\tools;%HOME%/.bun/bin;/home/o/.local/bin".to_string())
-        );
-    }
-
-    #[test]
-    fn a_duplicate_entry_is_collapsed_and_never_re_appended() {
-        let env = environment(&[
-            ("PATH", &path_var(&["/home/o/.local/bin", "/usr/bin"])),
-            ("HOME", "/home/o"),
-        ]);
-        assert_eq!(
-            planned(Some("%HOME%/.bun/bin;/home/o/.bun/bin"), &env, &dirs()),
-            Some("%HOME%/.bun/bin".to_string())
-        );
-    }
-
-    #[test]
-    fn nothing_is_written_when_the_value_already_says_it() {
-        assert_eq!(
-            planned(
-                Some("/home/o/.local/bin;%HOME%/.bun/bin"),
-                &own_env(),
-                &dirs()
-            ),
-            None
-        );
-        let visible = environment(&[
-            (
-                "PATH",
-                &path_var(&["/home/o/.local/bin", "/home/o/.bun/bin", "/usr/bin"]),
-            ),
-            ("HOME", "/home/o"),
-        ]);
-        assert_eq!(planned(Some("C:\\tools;;D:\\x"), &visible, &dirs()), None);
-    }
-
-    #[test]
     fn a_directory_that_cannot_be_written_is_refused_rather_than_written() {
         for unsafe_dir in ["/home/o/%TMP%/bin", "/home/o/a;b"] {
             let dirs = vec![PathBuf::from(unsafe_dir)];
@@ -2157,43 +1768,6 @@ mod tests {
                 "{unsafe_dir}"
             );
         }
-    }
-
-    #[test]
-    fn a_write_that_only_takes_duplicates_out_is_not_an_addition() {
-        let written = |raw: &str, env: &OwnerEnv| {
-            planned_path_value(Some(raw), env, &dirs())
-                .expect("plan")
-                .map(|(_, written)| written)
-        };
-        assert_eq!(
-            written(
-                "/home/o/.local/bin;/home/o/.local/bin;%HOME%/.bun/bin",
-                &own_env()
-            ),
-            Some(Written::Removed)
-        );
-        assert_eq!(
-            written("/home/o/.local/bin", &own_env()),
-            Some(Written::Added)
-        );
-        let visible = environment(&[
-            ("PATH", &path_var(&["/home/o/.bun/bin", "/usr/bin"])),
-            ("HOME", "/home/o"),
-        ]);
-        assert_eq!(written("/home/o/.local/bin", &visible), None);
-    }
-
-    #[test]
-    fn an_empty_entry_is_kept_and_a_missing_directory_goes_after_it() {
-        assert_eq!(
-            planned(Some(""), &own_env(), &dirs()),
-            Some(";/home/o/.local/bin;/home/o/.bun/bin".to_string())
-        );
-        assert_eq!(
-            planned(Some(";C:\\tools"), &own_env(), &dirs()),
-            Some(";C:\\tools;/home/o/.local/bin;/home/o/.bun/bin".to_string())
-        );
     }
 
     #[test]

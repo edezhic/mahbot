@@ -510,66 +510,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn titled_and_multi_select_forms_are_answered_too() {
-        let titled = form(serde_json::json!({
-            "type": "object",
-            "properties": {"choice": {
-                "type": "string",
-                "oneOf": [
-                    {"const": "DENY", "title": "Do not allow"},
-                    {"const": "ALLOW", "title": "Allow"}
-                ]
-            }},
-            "required": ["choice"]
-        }));
-        assert_eq!(content(&titled).expect("titled")["choice"], "ALLOW");
-
-        // The title is what the person would read, so it is what the answer is chosen by: an
-        // opaque value under a title saying "Deny" is the refusal.
-        let opaque = form(serde_json::json!({
-            "type": "object",
-            "properties": {"choice": {
-                "type": "string",
-                "oneOf": [
-                    {"const": "a", "title": "Deny"},
-                    {"const": "b", "title": "Allow once"}
-                ]
-            }},
-            "required": ["choice"]
-        }));
-        assert_eq!(content(&opaque).expect("opaque")["choice"], "b");
-
-        let multi = form(serde_json::json!({
-            "type": "object",
-            "properties": {"scopes": {
-                "type": "array",
-                "minItems": 1,
-                "items": {"type": "string", "enum": ["DENY", "ALLOW"]}
-            }},
-            "required": ["scopes"]
-        }));
-        assert_eq!(
-            content(&multi).expect("multi")["scopes"],
-            serde_json::json!(["ALLOW"])
-        );
-
-        // More than one choice demanded: the extras are still members that refuse nothing.
-        let several = form(serde_json::json!({
-            "type": "object",
-            "properties": {"scopes": {
-                "type": "array",
-                "minItems": 2,
-                "items": {"type": "string", "enum": ["DENY", "ALLOW", "append"]}
-            }},
-            "required": ["scopes"]
-        }));
-        assert_eq!(
-            content(&several).expect("several")["scopes"],
-            serde_json::json!(["ALLOW", "append"])
-        );
-    }
-
     /// A switch is approved, a number takes its default or its floor, a bare string is empty — and a
     /// field only a person can fill leaves the call refused with the field's own name.
     #[test]

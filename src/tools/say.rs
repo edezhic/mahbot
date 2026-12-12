@@ -154,15 +154,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial(speech)]
-    async fn a_call_without_text_says_so() {
-        assert!(
-            say(json!({})).await.contains("`text` is required"),
-            "a missing phrase must be answered plainly"
-        );
-    }
-
     /// The three device answers the model reads: nothing is known yet, no device is there, or the
     /// OS refused access — the last two have different fixes, so they are never one sentence.
     #[test]

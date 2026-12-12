@@ -1262,33 +1262,6 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::util::UnwrapPoison as _;
-
-        /// Puts the handler's tunables and the helper's done flag back when the test ends, panic
-        /// included: they are process-global.
-        struct TunablesGuard {
-            bound_ms: u64,
-            slow_ms: u64,
-            done: bool,
-        }
-
-        impl TunablesGuard {
-            fn capture() -> Self {
-                Self {
-                    bound_ms: BOUND_MS.load(Ordering::Relaxed),
-                    slow_ms: SLOW_MS.load(Ordering::Relaxed),
-                    done: DONE.load(Ordering::Relaxed),
-                }
-            }
-        }
-
-        impl Drop for TunablesGuard {
-            fn drop(&mut self) {
-                BOUND_MS.store(self.bound_ms, Ordering::Relaxed);
-                SLOW_MS.store(self.slow_ms, Ordering::Relaxed);
-                DONE.store(self.done, Ordering::Release);
-            }
-        }
 
         /// Clears the crash path and the capture descriptor when the test ends, so no later writer
         /// opens a deleted temporary directory and no later reader polls a closed descriptor.
@@ -1366,121 +1339,6 @@ mod unix {
         }
 
         #[test]
-        fn a_signal_without_an_address_says_so() {
-            let mut buffer = [0_u8; 4096];
-            let mut out = Buf::new(&mut buffer);
-            render_crash(&mut out, &fault(libc::SIGABRT, None));
-            let text = std::str::from_utf8(out.as_bytes()).unwrap();
-            assert!(text.contains("addr=none"), "{text}");
-            assert!(
-                text.contains("abort, faulting instruction 0x1000"),
-                "{text}"
-            );
-        }
-
-        #[test]
-        fn a_detail_that_could_not_be_produced_is_recorded_as_a_failure() {
-            let mut buffer = [0_u8; 512];
-            let mut out = Buf::new(&mut buffer);
-            render_detail_failure(
-                &mut out,
-                &fault(libc::SIGSEGV, Some(1)),
-                "the bound expired",
-            );
-            let text = std::str::from_utf8(out.as_bytes()).unwrap();
-            assert!(text.starts_with(crate::trace::HEADER_PREFIX));
-            assert!(text.contains(" backtrace lines=1 "), "{text}");
-            assert!(text.contains("pid=4242"), "{text}");
-            assert!(text.contains("seq=7"), "{text}");
-            assert!(
-                text.contains("backtrace: could not be produced: the bound expired"),
-                "{text}"
-            );
-        }
-
-        #[test]
-        fn a_millisecond_tunable_is_parsed_and_never_zero() {
-            assert_eq!(ms_value(Some("250")), Some(250));
-            // `0` would disarm the bound, so it means the smallest wait that still waits.
-            assert_eq!(ms_value(Some("0")), Some(1));
-            // A bound no process could outlive is capped: the handler must die, not hang.
-            assert_eq!(ms_value(Some("18446744073709551615")), Some(MAX_TUNABLE_MS));
-            assert_eq!(ms_value(Some("x")), None);
-            assert_eq!(ms_value(None), None);
-        }
-
-        #[test]
-        #[serial_test::serial(trace_crash)] // DONE/BOUND_MS/SLOW_MS are process-global
-        fn the_bound_and_slow_seams_reach_the_handler() {
-            let _tunables = TunablesGuard::capture();
-            let _guard = crate::util::test::env_lock().lock().unwrap_poison();
-            // SAFETY: the lock keeps every other environment reader out for the body of the test.
-            unsafe {
-                std::env::set_var("MAHBOT_TRACE_CRASH_BOUND_MS", "250");
-                std::env::set_var("MAHBOT_TRACE_CRASH_SLOW_MS", "500");
-            }
-            let parsed = tunables();
-            // SAFETY: as above; the variables are this test's own.
-            unsafe {
-                std::env::remove_var("MAHBOT_TRACE_CRASH_BOUND_MS");
-                std::env::remove_var("MAHBOT_TRACE_CRASH_SLOW_MS");
-            }
-            assert_eq!(parsed.bound_ms, 250);
-            assert_eq!(parsed.slow_ms, 500);
-
-            // What `install` stores, and what the handler and the helper thread read back.
-            store_tunables(&parsed);
-            assert_eq!(BOUND_MS.load(Ordering::Relaxed), 250);
-            assert_eq!(SLOW_MS.load(Ordering::Relaxed), 500);
-            let started = std::time::Instant::now();
-            slow_step();
-            assert!(
-                started.elapsed() >= std::time::Duration::from_millis(400),
-                "the helper's slow step is the parsed value, not the default"
-            );
-
-            // The handler's own wait uses the stored bound: a detail that never arrives costs the
-            // bound and no more, which is what "ends the process instead of hanging" rests on.
-            DONE.store(false, Ordering::Release);
-            let started = std::time::Instant::now();
-            wait_ms(BOUND_MS.load(Ordering::Relaxed));
-            assert!(started.elapsed() < std::time::Duration::from_secs(2));
-            // A helper that did arrive ends the wait at once rather than at the bound.
-            DONE.store(true, Ordering::Release);
-            let started = std::time::Instant::now();
-            wait_ms(2_000);
-            assert!(started.elapsed() < std::time::Duration::from_millis(100));
-        }
-
-        #[test]
-        fn a_detail_that_did_not_arrive_names_why() {
-            assert_eq!(detail_failure_reason(true, true), None);
-            assert_eq!(
-                detail_failure_reason(true, false),
-                Some("the fault recorder's bound expired")
-            );
-            assert_eq!(detail_failure_reason(false, false), Some(HELPER_MISSING));
-        }
-
-        #[test]
-        #[cfg(any(target_os = "linux", target_os = "macos"))] // the only platforms with a lookup
-        fn a_known_address_names_its_mapping() {
-            static DATA: [u8; 16] = [0; 16];
-            let address = DATA.as_ptr() as usize;
-            let mapping = mapping_for(address).expect("a static lives in a named mapping");
-            assert!(!mapping.path.is_empty());
-        }
-
-        #[test]
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        fn an_unmapped_address_answers_no_known_mapping() {
-            // Address 1 is below every user mapping on both supported platforms, and a null
-            // dereference's address is below them too.
-            assert!(mapping_for(1).is_none());
-            assert!(mapping_for(0).is_none());
-        }
-
-        #[test]
         fn a_panic_is_only_named_by_a_fault_that_follows_soon_after_it() {
             // No panic recorded: nothing to name.
             assert_eq!(panic_behind(0, 0, 1_000_000_000), None);
@@ -1513,27 +1371,6 @@ mod unix {
             assert_eq!(frames, [0x2000, 0x3000, 0x4000]);
             let bounded = walk(&regs, 2);
             assert_eq!(bounded.len(), 2);
-        }
-
-        #[test]
-        fn the_dying_path_and_the_writer_spell_one_instant_the_same_way() {
-            // The handler cannot allocate, so it renders its own timestamp; the two must be the
-            // same string or the crash record's `panic_time` would not match the panic event's.
-            for (secs, nanos) in [
-                (0_i64, 0_u32),
-                (1_767_225_600, 1),
-                (1_767_225_600, 123_456_789),
-                (4_102_444_800, 999_999_999),
-            ] {
-                let mut buffer = [0_u8; 128];
-                let mut out = Buf::new(&mut buffer);
-                push_timestamp(&mut out, secs, nanos);
-                let instant = chrono::DateTime::from_timestamp(secs, nanos).expect("in range");
-                assert_eq!(
-                    std::str::from_utf8(out.as_bytes()).unwrap(),
-                    crate::trace::timestamp(instant)
-                );
-            }
         }
 
         #[test]

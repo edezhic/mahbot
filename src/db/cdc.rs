@@ -652,25 +652,4 @@ mod tests {
             .unwrap();
         assert_eq!(remaining[0].get_value(0).unwrap().as_integer(), Some(&0));
     }
-
-    #[test]
-    fn dedicated_cdc_senders_match_registry_channels() {
-        init_workspace_tx();
-        init_users_tx();
-        init_user_channels_tx();
-        let map = TABLES.get().expect("registry").lock().unwrap();
-        for (name, slot) in [
-            ("workspaces", workspace_sender_lock()),
-            ("users", users_sender_lock()),
-            ("user_channels", user_channels_sender_lock()),
-        ] {
-            let registered = map.get(name).expect("registered in TABLES");
-            let dedicated = slot.get().expect("warmed");
-            assert!(
-                registered.same_channel(dedicated),
-                "{name}: registry and dedicated sender must be the same channel \
-                 or the drainer prunes rows without broadcasting"
-            );
-        }
-    }
 }

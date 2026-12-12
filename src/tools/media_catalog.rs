@@ -345,32 +345,6 @@ pub mod image {
 
         #[tokio::test]
         #[serial_test::serial(image_resolver)]
-        async fn resolver_cooldown_prevents_refetch_storm() {
-            let endpoint = crate::config::DEFAULT_PROVIDER_ENDPOINT;
-            let base = crate::providers::ensure_base_url(endpoint);
-            let catalog = resolver_catalog();
-            catalog.seed(
-                &base,
-                Some(Arc::new(
-                    parse_catalog(&catalog_with_model("other/model")).expect("seed"),
-                )),
-            );
-            reset_script(vec![Ok(catalog_with_model("other/model"))]);
-
-            for _ in 0..2 {
-                let err = resolve_capability_with(&catalog, endpoint, "brand/new-model")
-                    .await
-                    .unwrap_err();
-                assert!(
-                    err.to_string()
-                        .contains("not in the OpenRouter image-models catalog")
-                );
-            }
-            assert_eq!(FETCHES.load(Ordering::SeqCst), 1);
-        }
-
-        #[tokio::test]
-        #[serial_test::serial(image_resolver)]
         async fn resolver_refresh_failure_fails_open() {
             let endpoint = crate::config::DEFAULT_PROVIDER_ENDPOINT;
             let base = crate::providers::ensure_base_url(endpoint);

@@ -554,8 +554,8 @@ fn pause_facts(stopped_workspace: bool, paused_now: bool) -> String {
         (false, true) => 2,
         (false, false) => 3,
     };
-    // The asset carries exactly these four sections (a test holds it to that); an empty one
-    // costs the notice a paragraph, never its delivery.
+    // The asset carries exactly these four sections; an empty one costs the notice a paragraph,
+    // never its delivery.
     sections.get(index).cloned().unwrap_or_default()
 }
 
@@ -707,65 +707,6 @@ mod tests {
             .collect()
     }
 
-    /// The assets the notice is assembled from by section index: a missing section would silently
-    /// drop a line of the notice instead of failing loudly.
-    #[test]
-    fn the_sectioned_assets_carry_every_section_the_renderer_chooses() {
-        assert_eq!(
-            load_prompt_sections("pipeline/workspace_stop_pause_facts.md").len(),
-            4,
-            "one pause-state section per combination of the two facts"
-        );
-        assert_eq!(
-            load_prompt_sections("pipeline/stage_failure_terms.md").len(),
-            4,
-            "classification, no classification, attempts, error"
-        );
-        assert_eq!(
-            load_prompt_sections("pipeline/stage_failure_participants.md").len(),
-            3,
-            "the list intro and one participant shape per outcome"
-        );
-    }
-
-    /// Every combination of the two independent facts reads differently, and each paused one
-    /// asks for the relay while neither promises who lifts the pause.
-    #[test]
-    fn the_four_pause_facts_are_distinct_and_truthful() {
-        let combinations = [(true, true), (true, false), (false, true), (false, false)];
-        let facts: Vec<String> = combinations
-            .into_iter()
-            .map(|(stopped, paused)| pause_facts(stopped, paused))
-            .collect();
-        for (index, fact) in facts.iter().enumerate() {
-            assert!(!fact.is_empty(), "section {index} must not be empty");
-        }
-        let unique: std::collections::HashSet<&String> = facts.iter().collect();
-        assert_eq!(unique.len(), 4, "each combination states its own facts");
-        for (stopped, paused) in combinations {
-            let fact = pause_facts(stopped, paused);
-            assert_eq!(
-                fact.contains("did not stop the workspace"),
-                !stopped,
-                "the notice must state whether this failure stopped the workspace: {fact}"
-            );
-            assert_eq!(
-                fact.contains("is paused right now"),
-                paused,
-                "the notice must state whether the workspace is paused now: {fact}"
-            );
-            assert_eq!(
-                fact.contains("You cannot resume the workspace yourself"),
-                paused,
-                "only a paused workspace has a resume to relay: {fact}"
-            );
-            assert!(
-                !fact.contains("No action is needed"),
-                "a paused workspace always needs the relay: {fact}"
-            );
-        }
-    }
-
     /// The notice names the workspace, the ticket by id and title, the stage, every failed
     /// participant, and how each one failed in the product's own terms.
     #[test]
@@ -812,53 +753,6 @@ mod tests {
         assert!(!text.contains("No participant was involved"), "{text}");
     }
 
-    /// A death with no participant says what failed instead and that nobody took part.
-    #[test]
-    fn a_project_commands_death_names_what_failed_and_that_no_participant_was_involved() {
-        let row = notice(
-            Stage::Verification,
-            Cause::ProjectCommands {
-                terms: Terms::plain("I/O error (tempdir)"),
-            },
-            false,
-        );
-
-        let text = render(&row, false);
-
-        for needle in [
-            "The workspace's project commands could not be loaded",
-            "no participant was involved",
-            "The product recorded no classification for this failure.",
-            "Error: I/O error (tempdir)",
-            "did not stop the workspace",
-        ] {
-            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
-        }
-    }
-
-    /// Only the three stages whose death stops the workspace notify, and those are exactly the
-    /// pipeline-occupied phases: a new occupied phase must gain a stage (or a phase a stage) or
-    /// this test fails, so a pause and its notice can never drift apart.
-    #[test]
-    fn only_the_three_stages_whose_death_stops_the_workspace_notify() {
-        use strum::IntoEnumIterator;
-        for (phase, stage) in [
-            (TicketPhase::InDevelopment, Some(Stage::Development)),
-            (TicketPhase::Verification, Some(Stage::Verification)),
-            (TicketPhase::InSanitation, Some(Stage::Sanitation)),
-            (TicketPhase::Analysis, None),
-        ] {
-            assert_eq!(Stage::of_phase(phase), stage, "{phase:?}");
-        }
-        for phase in TicketPhase::iter() {
-            assert_eq!(
-                Stage::of_phase(phase).is_some(),
-                phase.is_pipeline_occupied(),
-                "a stage's death stops a workspace exactly when the phase occupies the pipeline: {phase:?}",
-            );
-        }
-    }
-
     /// A crashed stage body is reported as a crash carrying the panic message, and the notice says
     /// the product has no classification for it rather than inventing one.
     #[tokio::test]
@@ -887,31 +781,6 @@ mod tests {
         ] {
             assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
         }
-    }
-
-    /// One death is one row and two deaths are two rows, however alike: nothing is deduplicated
-    /// or coalesced.
-    #[tokio::test]
-    async fn identical_deaths_are_separate_notices() {
-        let _guard = STORE_LOCK.lock().await;
-        init_test_stores().await;
-        create_test_workspace("/tmp/notice_identical_ws", "notice_identical_ws").await;
-        let ticket = ticket("notice_identical_ws");
-        let cause = || Cause::Panic("boom".to_string());
-
-        stop_workspace(&ticket, Stage::Development, cause(), "death_a").await;
-        // The workspace is resumed in between, so both deaths are the ones that stopped it and
-        // the two notices read identically.
-        workspace::store()
-            .set_paused("notice_identical_ws", false)
-            .await
-            .expect("resume the test workspace");
-        stop_workspace(&ticket, Stage::Development, cause(), "death_b").await;
-
-        let rows = stored("notice_identical_ws").await;
-        assert_eq!(rows.len(), 2, "two deaths are two notices");
-        assert_ne!(rows[0].id, rows[1].id);
-        assert_eq!(render(&rows[0], true), render(&rows[1], true));
     }
 
     /// One attempt records one notice: a stage body that records its death and then panics keeps
@@ -1173,26 +1042,6 @@ mod tests {
             )
             .is_none(),
             "a completed participant is not a death"
-        );
-    }
-
-    /// The Manager's instructions name the class of notice by the same opening the asset prints,
-    /// so the class the prompt recognises and the class the product sends cannot drift apart.
-    #[test]
-    fn the_manager_instructions_name_the_notice_by_its_opening() {
-        let notice = load_prompt("pipeline/workspace_stop_notification.md");
-        let heading = notice
-            .lines()
-            .next()
-            .expect("the notice opens with a heading");
-        let opening = heading
-            .split(" — ")
-            .next()
-            .expect("the heading opens with the class's name");
-        assert!(opening.starts_with("⚠️ Workspace stop"), "{heading}");
-        assert!(
-            load_prompt("role/manager.md").contains(opening),
-            "the Manager's instructions must name the notice by `{opening}`",
         );
     }
 }

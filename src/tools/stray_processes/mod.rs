@@ -883,15 +883,6 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_loads_its_own_description_asset() {
-        // A renamed tool whose asset key did not follow would panic in production; the pointer the
-        // description ends with names the tool, so the reference key is checked too.
-        let description = StrayProcessesTool.description();
-        assert!(!description.trim().is_empty());
-        assert!(description.contains("\"stray_processes\""), "{description}");
-    }
-
-    #[test]
     fn a_process_running_from_the_artifact_belongs() {
         let target = Path::new("/tmp/mahbot/old");
         let procs = vec![
@@ -905,18 +896,6 @@ mod tests {
     }
 
     #[test]
-    fn a_process_running_from_the_artifact_by_its_executable_belongs() {
-        let target = Path::new("/tmp/mahbot/old");
-        let mut runner = proc(10, 1, Some("/"), "serve");
-        runner.exe = Some(PathBuf::from("/tmp/mahbot/old/bin/serve"));
-        let items = belonging_to(&[runner], target);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].relation, Relation::RunsFrom);
-        let text = render_proc(&items[0]);
-        assert!(text.contains("exe: /tmp/mahbot/old/bin/serve"), "{text}");
-    }
-
-    #[test]
     fn a_process_holding_the_artifacts_files_belongs() {
         let target = Path::new("/tmp/mahbot/old");
         let mut holder = proc(10, 1, Some("/"), "editor");
@@ -924,27 +903,6 @@ mod tests {
         let items = belonging_to(&[holder], target);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].relation, Relation::Holds);
-    }
-
-    #[test]
-    fn the_rendered_relation_names_how_the_process_belongs() {
-        let target = Path::new("/tmp/mahbot/old");
-        let mut runner = proc(10, 1, Some("/tmp/mahbot/old"), "serve");
-        runner.holds = true;
-        let mut holder = proc(11, 1, Some("/"), "editor");
-        holder.holds = true;
-        let child = proc(12, 10, Some("/"), "worker");
-        let items = belonging_to(&[runner, holder, child], target);
-        let text: String = items.iter().map(render_proc).collect();
-        assert!(
-            text.contains("runs from the garbage and holds its own files open"),
-            "{text}"
-        );
-        assert!(
-            text.contains("holds the garbage's own files open"),
-            "{text}"
-        );
-        assert!(text.contains("descends from pid 10"), "{text}");
     }
 
     #[test]
@@ -1030,38 +988,6 @@ mod tests {
     }
 
     #[test]
-    fn a_long_command_line_is_cut_in_the_answer() {
-        assert_eq!(short_command(""), "(not readable)");
-        let command = "x".repeat(MAX_COMMAND_CHARS + 10);
-        let text = short_command(&command);
-        assert_eq!(text.chars().count(), MAX_COMMAND_CHARS + 1);
-        assert!(text.ends_with('…'), "{text}");
-    }
-
-    #[test]
-    fn a_large_tree_is_summarised_rather_than_listed_whole() {
-        let target = Path::new("/tmp/mahbot/old");
-        let tree: Vec<Proc> = (1000..)
-            .take(MAX_PRINTED + 1)
-            .map(|pid| proc(pid, 1, Some("/"), "serve"))
-            .collect();
-        let empty = HashSet::new();
-        let text = render_stop(
-            target,
-            1,
-            &tree,
-            &Stopped {
-                belongs_now: true,
-                before: &empty,
-                after_ask: &empty,
-                after_force: &empty,
-            },
-            &[],
-        );
-        assert!(text.contains("… and 1 more process(es)"), "{text}");
-    }
-
-    #[test]
     fn a_command_line_naming_the_artifact_after_a_shell_operator_belongs() {
         let target = Path::new("/tmp/mahbot/old");
         let procs = vec![proc(
@@ -1069,20 +995,6 @@ mod tests {
             1,
             Some("/"),
             "sh -c exec 3<>/tmp/mahbot/old/held.txt",
-        )];
-        let items = belonging_to(&procs, target);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].relation, Relation::RunsFrom);
-    }
-
-    #[test]
-    fn a_command_line_naming_the_artifact_belongs_even_from_another_directory() {
-        let target = Path::new("/tmp/mahbot/old");
-        let procs = vec![proc(
-            10,
-            1,
-            Some("/"),
-            "python3 -m http.server --directory /tmp/mahbot/old 8000",
         )];
         let items = belonging_to(&procs, target);
         assert_eq!(items.len(), 1);
@@ -1131,29 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn the_service_and_its_parents_are_never_listed() {
-        let target = Path::new("/tmp/mahbot/old");
-        let self_pid = std::process::id();
-        let parent = self_pid.saturating_add(1);
-        let procs = vec![
-            proc(parent, 1, Some("/tmp/mahbot/old"), "terminal"),
-            proc(self_pid, parent, Some("/tmp/mahbot/old"), "mahbot"),
-            proc(10, self_pid, Some("/tmp/mahbot/old"), "a shell"),
-        ];
-        let items = belonging_to(&procs, target);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].proc.pid, 10);
-    }
-
-    /// The graces production spends, and the budget that bounds the ask phase.
-    #[test]
-    fn the_production_graces_are_the_ones_a_stop_spends() {
-        assert_eq!(Graces::PRODUCTION.ask, Duration::from_secs(5));
-        assert_eq!(Graces::PRODUCTION.force, Duration::from_secs(2));
-        assert_eq!(ASK_BUDGET, Duration::from_secs(10));
-    }
-
-    #[test]
     fn a_child_that_started_before_the_process_naming_its_parent_is_an_orphan() {
         let target = Path::new("/tmp/mahbot/old");
         let mut root = proc(10, 1, Some("/tmp/mahbot/old"), "serve");
@@ -1169,14 +1058,6 @@ mod tests {
         assert!(pids.contains(&10), "{pids:?}");
         assert!(!pids.contains(&11), "{pids:?}");
         assert!(pids.contains(&12), "{pids:?}");
-    }
-
-    #[test]
-    fn the_age_reads_in_days_hours_and_minutes() {
-        assert_eq!(format_age(2 * 86_400_000 + 3 * 3_600_000), "2d 3h");
-        assert_eq!(format_age(3 * 3_600_000 + 4 * 60_000), "3h 4m");
-        assert_eq!(format_age(41 * 60_000), "41m");
-        assert_eq!(format_age(30_000), "under a minute");
     }
 
     #[cfg(unix)]

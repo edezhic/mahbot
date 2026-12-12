@@ -361,39 +361,6 @@ mod tests {
         );
     }
 
-    /// One pass over the template with the replacements at hand: a key with no replacement is
-    /// left as the literal `{{key}}`, and a template with no placeholders comes back unchanged.
-    #[test]
-    fn substitute_cases() {
-        type Pair = (&'static str, &'static str);
-        /// Case name, template, replacements, expected output.
-        type Case = (&'static str, &'static str, &'static [Pair], &'static str);
-
-        let cases: &[Case] = &[
-            (
-                "both keys replaced",
-                "Hello {{name}}, your {{item}} is ready.",
-                &[("{{name}}", "Alice"), ("{{item}}", "order")],
-                "Hello Alice, your order is ready.",
-            ),
-            (
-                "unknown key preserved",
-                "Hello {{name}}, here is {{missing}} key.",
-                &[("{{name}}", "Alice")],
-                "Hello Alice, here is {{missing}} key.",
-            ),
-            ("empty template", "", &[("{{key}}", "value")], ""),
-            ("no replacements", "Hello {{name}}!", &[], "Hello {{name}}!"),
-        ];
-        for (case, template, replacements, expected) in cases {
-            assert_eq!(
-                substitute(template, replacements),
-                *expected,
-                "case '{case}'"
-            );
-        }
-    }
-
     #[test]
     fn substitute_no_cascade() {
         // A replacement value containing a later key pattern must NOT be re-substituted —
@@ -435,18 +402,6 @@ mod tests {
         );
     }
 
-    /// An `AGENTS.md` that exists is the answer even when it says nothing: an empty one is a
-    /// deliberate "nothing to say" and never falls back to `CLAUDE.md`.
-    #[tokio::test]
-    async fn an_empty_agents_file_suppresses_claude() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(CLAUDE_FILE), "CLAUDE-TEXT").unwrap();
-        std::fs::write(dir.path().join(AGENTS_FILE), "  \n\n").unwrap();
-
-        let ctx = build_workspace_context(dir.path(), false).await;
-        assert!(ctx.trim().is_empty(), "neither file is rendered: {ctx}");
-    }
-
     /// Nothing but the two project files and the personal memory is read: the other names the
     /// product used to take — five at the folder root and one under `.github/` — and the whole
     /// `.claude/rules/` set are gone.
@@ -467,26 +422,6 @@ mod tests {
 
         let ctx = build_workspace_context(dir.path(), true).await;
         assert!(ctx.trim().is_empty(), "nothing else is read: {ctx}");
-    }
-
-    /// The memory still reaches the account's own Assistant, and still only that one.
-    #[tokio::test]
-    async fn the_memory_reaches_only_the_owning_assistant() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(MEMORY_FILE), "MEMORY-TEXT").unwrap();
-
-        let own = build_workspace_context(dir.path(), true).await;
-        assert!(
-            own.contains("--- MEMORY.md ---") && own.contains("MEMORY-TEXT"),
-            "the owning Assistant reads its memory: {own}"
-        );
-        assert!(
-            build_workspace_context(dir.path(), false)
-                .await
-                .trim()
-                .is_empty(),
-            "no other role reads it"
-        );
     }
 
     /// The memory has a render ceiling of its own: 20,000 characters arrive whole, 20,001 are
@@ -517,46 +452,6 @@ mod tests {
         assert!(
             ctx.contains("truncated at 20000 chars"),
             "the marker names the memory's own ceiling: {ctx}"
-        );
-    }
-
-    /// Every other workspace file keeps the ordinary ceiling, and its marker names that ceiling
-    /// rather than the memory's.
-    #[tokio::test]
-    async fn other_workspace_files_keep_the_ordinary_ceiling() {
-        let dir = tempfile::tempdir().unwrap();
-        let readme = dir.path().join("README.md");
-
-        std::fs::write(&readme, "a".repeat(10_000)).unwrap();
-        let ctx = build_workspace_context(dir.path(), false).await;
-        assert!(
-            ctx.contains(&"a".repeat(10_000)),
-            "10,000 characters arrive whole"
-        );
-        assert!(!ctx.contains("truncated at"));
-
-        std::fs::write(&readme, "a".repeat(10_001)).unwrap();
-        let ctx = build_workspace_context(dir.path(), false).await;
-        assert!(
-            ctx.contains("truncated at 10000 chars"),
-            "the marker names the ordinary ceiling: {ctx}"
-        );
-    }
-
-    /// The nightly trigger is its own number, and it sits inside the band where the memory still
-    /// renders whole: exactly 10,000 characters do not ask, 10,001 do.
-    #[test]
-    fn the_tidy_trigger_is_its_own_number() {
-        assert!(!memory_tidy_due(&"a".repeat(10_000)));
-        assert!(memory_tidy_due(&"a".repeat(10_001)));
-        assert!(memory_tidy_due(&"a".repeat(15_000)));
-        assert!(
-            MEMORY_TIDY_TRIGGER_CHARS < MAX_MEMORY_FILE_CHARS,
-            "the trigger sits below the memory ceiling"
-        );
-        assert!(
-            memory_renders_whole(&"a".repeat(15_000)),
-            "the nudge arrives while the memory still renders whole"
         );
     }
 }

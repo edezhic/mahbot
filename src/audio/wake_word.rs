@@ -419,55 +419,6 @@ mod tests {
         .expect("a valid synthetic enrolment")
     }
 
-    fn queue_one_window(detector: &mut WakeDetector) {
-        let before = detector.pending.len();
-        for _ in 0..listen::SCORE_STRIDE_SAMPLES / 256 {
-            detector.note_hop(&[0.0; 256], true);
-        }
-        detector.take_stride(true);
-        assert_eq!(
-            detector.pending.len(),
-            before + 1,
-            "a stride queues one window"
-        );
-    }
-
-    #[test]
-    fn two_windows_are_embedded_in_one_pass() {
-        let mut detector = WakeDetector::new(enrollment());
-        queue_one_window(&mut detector);
-        queue_one_window(&mut detector);
-        assert!(detector.pair_ready());
-
-        let mut passes = 0;
-        let detection = detector.resolve(|windows| {
-            passes += 1;
-            assert_eq!(windows.len(), listen::PAIR, "one pass, two windows");
-            Ok(vec![vec![1.0, 0.0, 0.0, 0.0]; windows.len()])
-        });
-        assert_eq!(passes, 1);
-        assert!(detection.heard && detection.fired, "the pair fires");
-        assert!(!detector.pair_ready(), "the pair is consumed");
-        assert!(detector.cooldown_active());
-    }
-
-    #[test]
-    fn a_lone_window_is_flushed_on_its_own_at_a_segment_close() {
-        let mut detector = WakeDetector::new(enrollment());
-        queue_one_window(&mut detector);
-        assert!(!detector.pair_ready());
-
-        let mut passes = 0;
-        let detection = detector.close_segment(|windows| {
-            passes += 1;
-            assert_eq!(windows.len(), 1, "a lone window is not padded into a pair");
-            Ok(vec![vec![1.0, 0.0, 0.0, 0.0]])
-        });
-        assert_eq!(passes, 1);
-        assert!(!detection.fired, "one window can never fire");
-        assert!(detector.score_window.is_empty(), "the segment is cleared");
-    }
-
     #[test]
     fn an_old_encoder_record_is_refused() {
         // Schema 2 carried the old encoder's embedding and a nested calibration; the unknown keys

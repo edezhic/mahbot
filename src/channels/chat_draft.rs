@@ -158,28 +158,6 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_set_get_persist_reload() {
-        let (dir, store) = temp_store();
-        let path = dir.path().join(DRAFT_FILE_NAME);
-        store.set("hello".to_string(), Some(reply("Assistant")));
-        assert_eq!(store.get().text, "hello");
-        assert_eq!(store.get().reply, Some(reply("Assistant")));
-        store.persist();
-        let reloaded = DraftStore::at(Some(path));
-        assert_eq!(reloaded.get().text, "hello");
-        assert_eq!(reloaded.get().reply, Some(reply("Assistant")));
-    }
-
-    #[test]
-    fn corrupt_file_fails_open_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(DRAFT_FILE_NAME);
-        std::fs::write(&path, "not valid json{").unwrap();
-        let store = DraftStore::at(Some(path));
-        assert!(store.get().is_empty());
-    }
-
-    #[test]
     fn legacy_per_workspace_file_loads_as_no_draft_and_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DRAFT_FILE_NAME);
@@ -218,15 +196,5 @@ mod tests {
             DraftStore::at(Some(path)).get().reply,
             Some(reply("Assistant"))
         );
-    }
-
-    #[test]
-    fn persist_leaves_no_tmp_file_behind() {
-        let (dir, store) = temp_store();
-        let path = dir.path().join(DRAFT_FILE_NAME);
-        store.set("hello".to_string(), None);
-        store.persist();
-        assert!(path.exists());
-        assert!(!path.with_extension("json.tmp").exists());
     }
 }

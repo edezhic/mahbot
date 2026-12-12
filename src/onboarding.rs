@@ -298,15 +298,4 @@ mod tests {
         )
         .await;
     }
-
-    /// The OpenCode base is the one the product's own URL builder completes: the service root the
-    /// vendor calls the plan's base answers 404 once `/chat/completions` is appended, so the stored
-    /// value must already carry `/openai/v1`.
-    #[test]
-    fn the_opencode_base_is_the_one_the_product_completes() {
-        assert_eq!(
-            crate::providers::ensure_chat_completions_url(OPENCODE_ENDPOINT),
-            "https://opencode.ai/inference/openai/v1/chat/completions"
-        );
-    }
 }

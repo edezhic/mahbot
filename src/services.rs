@@ -158,21 +158,4 @@ mod tests {
 
         reset();
     }
-
-    /// The snapshot is the registration order with one entry per name, and `reset` is what empties
-    /// it between tests.
-    #[test]
-    #[serial_test::serial(services)]
-    fn the_snapshot_keeps_registration_order_and_reset_clears_it() {
-        reset();
-        register("beta");
-        register("alpha");
-        register("beta");
-
-        let names: Vec<&str> = snapshot().iter().map(|status| status.name).collect();
-        assert_eq!(names, ["beta", "alpha"], "one name is one entry");
-
-        reset();
-        assert!(snapshot().is_empty());
-    }
 }

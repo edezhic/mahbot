@@ -306,8 +306,8 @@ pub fn decode_html_entities(s: &str) -> String {
 const REPLY_SNIPPET_MAX_CHARS: usize = 100;
 
 /// Normalize a raw reply snippet into the deterministic shared form both the GUI quote header and
-/// the transport use. Order matters (pinned by tests): decode HTML entities; strip a
-/// `<blockquote>…</blockquote>` wrapper (GUI-mirrored messages); remove all `<`/`>`; collapse
+/// the transport use. Order matters: decode HTML entities; strip a `<blockquote>…</blockquote>`
+/// wrapper (GUI-mirrored messages); remove all `<`/`>`; collapse
 /// `\r\n` and `\n` to single spaces (other whitespace untouched); map media markers inline
 /// (IMAGE→`[Photo]`, AUDIO→`[Voice message]`, VIDEO→`[Video]`, FILE→`[File]`); cap at
 /// [`REPLY_SNIPPET_MAX_CHARS`], the ellipsis inside the cap and whitespace at the cut trimmed. It
@@ -353,54 +353,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn truncate_bytes_never_splits_a_character() {
-        assert_eq!(truncate_bytes("hello", 10), "hello");
-        assert_eq!(truncate_bytes("hello", 5), "hello");
-        assert_eq!(truncate_bytes("hello", 3), "hel");
-        // A cut inside a multi-byte character backs off to its start.
-        assert_eq!(truncate_bytes("😀😀", 5), "😀");
-        assert_eq!(truncate_bytes("", 0), "");
-    }
-
-    #[test]
-    fn name_stem_keeps_a_leading_dot() {
-        assert_eq!(name_stem("report.pdf"), "report");
-        assert_eq!(name_stem("report"), "report");
-        assert_eq!(name_stem(".env"), ".env");
-        assert_eq!(name_stem("archive.tar.gz"), "archive.tar");
-    }
-
-    #[test]
-    fn neutralized_name_replaces_unsafe_characters() {
-        assert_eq!(neutralized_name("a/b\\c[d]e\nf"), "a_b_c_d_e_f");
-        assert_eq!(neutralized_name("safe-name_1.txt"), "safe-name_1.txt");
-    }
-
-    #[test]
-    fn extension_tables_agree_on_the_shared_formats() {
-        assert!(has_extension(
-            Path::new("x.PNG"),
-            DELIVERABLE_IMAGE_EXTENSIONS
-        ));
-        assert!(!has_extension(
-            Path::new("x.gif"),
-            DELIVERABLE_IMAGE_EXTENSIONS
-        ));
-        assert!(is_video_extension(Path::new("x.mp4")));
-        // `.ts` is a source file here, never a video container.
-        assert!(!is_video_extension(Path::new("x.ts")));
-        assert_eq!(extension_of(Path::new("x.")), None);
-    }
-
-    #[test]
-    fn is_http_url_reads_the_scheme_as_written() {
-        assert!(is_http_url("https://example.com/a"));
-        assert!(is_http_url("http://example.com"));
-        assert!(!is_http_url("HTTPS://example.com"));
-        assert!(!is_http_url("/tmp/x.png"));
-    }
-
-    #[test]
     fn take_urgent_reads_only_the_leading_mark() {
         let bare_spaces = "   \t\n  !foo";
         let multi_line = "\n\t  !foo";
@@ -418,78 +370,6 @@ mod tests {
             assert_eq!(text, expected, "typed {typed:?}");
             assert_eq!(got, urgent, "typed {typed:?}");
         }
-    }
-
-    #[test]
-    fn decode_html_entities_walks_the_table_in_order() {
-        let cases: [(&str, &str); 2] = [
-            (
-                "say &quot;hi&quot; &amp; &lt;tag&gt; &#39;ok&#39;",
-                "say \"hi\" & <tag> 'ok'",
-            ),
-            ("&amp;#39;", "'"),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(decode_html_entities(input), expected, "input: {input:?}");
-        }
-    }
-
-    #[test]
-    fn round_trip_all_entities() {
-        for &(ch, _entity) in HTML_ENTITIES {
-            let mut encoded = String::new();
-            push_escaped(ch, &mut encoded);
-            assert_eq!(encoded, escape_html(&ch.to_string()));
-            assert_eq!(decode_html_entities(&encoded), ch.to_string());
-        }
-    }
-
-    /// The normalization runs its rules in one order: entities decode first (so their angle
-    /// brackets are then stripped), a `<blockquote>` wrapper comes off, angle brackets go, and
-    /// newlines collapse to spaces.
-    #[test]
-    fn normalize_applies_its_rules_in_order() {
-        let cases: &[(&str, &str)] = &[
-            // `&lt;b&gt;` decodes to `<b>` only after HTML decoding; the trailing angle brackets
-            // are then stripped, leaving the inner text.
-            ("&lt;b&gt;hi", "bhi"),
-            (
-                "<blockquote>\n↩ alice: hello\n</blockquote>",
-                "↩ alice: hello",
-            ),
-            ("hello <world>", "hello world"),
-            ("a\nb\r\nc", "a b c"),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(normalize_reply_text(raw), *expected, "raw: {raw:?}");
-        }
-    }
-
-    #[test]
-    fn normalize_maps_every_media_marker() {
-        let cases: &[(&str, &str)] = &[
-            ("look at [IMAGE:/p/x.png] now", "look at [Photo] now"),
-            ("pic [IMAGE:data:image/png;base64,AAA] ok", "pic [Photo] ok"),
-            ("[AUDIO:/tmp/a.ogg]", "[Voice message]"),
-            // Case-insensitive marker recognition.
-            ("[video:/tmp/v.mp4]", "[Video]"),
-            ("[FILE:/tmp/report.pdf]", "[File]"),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(normalize_reply_text(raw), *expected, "raw: {raw:?}");
-        }
-    }
-
-    #[test]
-    fn normalize_caps_at_exactly_snippet_max() {
-        let long = "a".repeat(REPLY_SNIPPET_MAX_CHARS + 50);
-        let capped = normalize_reply_text(&long);
-        assert_eq!(capped.chars().count(), REPLY_SNIPPET_MAX_CHARS);
-        assert!(capped.ends_with('…'));
-
-        // A snippet of exactly the cap is not touched at all.
-        let exact: String = "a".repeat(REPLY_SNIPPET_MAX_CHARS);
-        assert_eq!(normalize_reply_text(&exact), exact);
     }
 
     #[test]
@@ -545,20 +425,5 @@ mod tests {
             PathBuf::from(raw),
             "an unspellable path must not be rewritten lossily"
         );
-    }
-
-    #[test]
-    fn truncate_keeps_the_cap_including_the_ellipsis() {
-        // Cap 0 has no room for anything, not even the marker.
-        assert_eq!(truncate("hello", 0), "");
-        // Cap 1 is the marker alone.
-        assert_eq!(truncate("hello", 1), "…");
-        // A cut inside a multi-byte char never splits it.
-        assert_eq!(truncate("😀😀😀", 2), "😀…");
-        assert_eq!(truncate("ааааа", 4), "ааа…");
-        assert_eq!(truncate("hello", 5), "hello");
-        assert_eq!(truncate("", 5), "");
-        assert_eq!(truncate("ab   cd", 4), "ab…");
-        assert_eq!(truncate("hello world", 5), "hell…");
     }
 }

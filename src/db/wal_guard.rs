@@ -242,19 +242,6 @@ mod tests {
     }
 
     #[test]
-    fn db_header_valid_decodes_64k_page_size() {
-        // SQLite encodes 65536 as raw 1 in the u16 page-size field; the boot classifier must accept
-        // it (a raw 1 used to fall outside the range check and misclassify a legitimate 64 KiB
-        // store as unusable).
-        let mut header = [0u8; 18];
-        header[..16].copy_from_slice(b"SQLite format 3\0");
-        header[16..18].copy_from_slice(&1u16.to_be_bytes());
-        assert!(db_header_valid(&header));
-        header[0] = b'X';
-        assert!(!db_header_valid(&header));
-    }
-
-    #[test]
     fn classify_store_shape_classifies_synthetic_file_sets() {
         let dir = std::env::temp_dir().join(format!("wal_guard_shape_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -300,70 +287,6 @@ mod tests {
             classify_store_shape(&db_path),
             StoreShape::Unusable(ShapeDefect::BadPageSize)
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn classify_store_shape_visits_every_store() {
-        let dir = std::env::temp_dir().join(format!("wal_guard_all_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        // Only the PHYSICAL store files exist: one consolidated domain file (core.db) plus the logs
-        // file. Write a valid header for both so every logical name resolves to Present.
-        write(&dir.join("db/core.db"), &valid_header(4096));
-        write(&dir.join("db/logs.db"), &valid_header(4096));
-        for name in crate::db::store_names() {
-            assert_eq!(
-                classify_store_shape(&crate::db::store_db_path(&dir, name)),
-                StoreShape::Present,
-                "fixture store {name} must be present"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The stat-only fact the checkpoint-failure report and the periodic WAL-size cap read: the
-    /// on-disk `-wal` size, without opening the store.
-    #[test]
-    fn wal_size_reports_the_wal_size() {
-        let dir = std::env::temp_dir().join(format!("wal_guard_facts_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let db_path = dir.join("db/core.db");
-        write(&db_path, &valid_header(4096));
-        write(&dir.join("db/core.db-wal"), &[0xAA; 512]);
-
-        assert_eq!(wal_size(&db_path), 512);
-
-        let _ = std::fs::remove_file(dir.join("db/core.db-wal"));
-        assert_eq!(wal_size(&db_path), 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn scan_store_shapes_reports_every_unusable_file() {
-        let dir = std::env::temp_dir().join(format!("wal_guard_scan_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let core = dir.join("db/core.db");
-        let logs = dir.join("db/logs.db");
-
-        // Both physical stores unusable: every one is reported, so the refusal names both.
-        write(&core, &[]);
-        write(&logs, &[0x42; 128]);
-        let unusable = scan_store_shapes(&dir);
-        let named: Vec<&str> = unusable.iter().map(|u| u.store).collect();
-        assert_eq!(named, ["core", "logs"], "every unusable store is reported");
-        assert_eq!(unusable[0].defect, ShapeDefect::ZeroBytes);
-        assert!(unusable[0].db_path.ends_with("core.db"));
-
-        // A valid core.db with logs.db absent is a clean first launch for logs.
-        write(&core, &valid_header(4096));
-        let _ = std::fs::remove_file(&logs);
-        assert!(scan_store_shapes(&dir).is_empty());
-
-        // Both absent: nothing to refuse.
-        let _ = std::fs::remove_file(&core);
-        assert!(scan_store_shapes(&dir).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

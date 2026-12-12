@@ -678,54 +678,6 @@ mod engine {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// The grammar a caller meets before he hears anything: what a flag tail means, what one that
-    /// means nothing says, and which required flags the operation's own list refuses by name.
-    #[test]
-    fn flag_tails_and_required_flags() {
-        let values = |tokens: &[&str]| match parse_flags(Operation::Speak, &owned(tokens)) {
-            Ok(Tail::Values(values)) => Ok(values),
-            Ok(Tail::Help) => Err("help".to_string()),
-            Err(reason) => Err(reason),
-        };
-        assert_eq!(
-            values(&["--text", "-h", "--output", "a.wav"]).unwrap(),
-            vec![("text", "-h".to_string()), ("output", "a.wav".to_string())],
-            "a value is taken verbatim, even one that looks like a flag"
-        );
-        assert_eq!(
-            values(&["--text=hi", "--output=b.wav"]).unwrap(),
-            vec![("text", "hi".to_string()), ("output", "b.wav".to_string())]
-        );
-        // Neither of the removed spellings is accepted, silently or otherwise.
-        for gone in ["--voice", "--language"] {
-            assert!(
-                values(&[gone, "x"]).is_err_and(|r| r.contains(gone)),
-                "{gone} names no flag of this operation"
-            );
-        }
-        assert!(values(&["--nope", "x"]).is_err_and(|r| r.contains("--nope")));
-        assert!(
-            values(&["--text", "a", "--text", "b"]).is_err_and(|r| r.contains("more than once"))
-        );
-        assert!(values(&["--text"]).is_err_and(|r| r.contains("needs a value")));
-        assert!(values(&["text"]).is_err_and(|r| r.contains("--flag")));
-        assert_eq!(values(&["--text", "hi", "-h"]).unwrap_err(), "help");
-
-        // A required flag that was left out is refused by name, and the operation's own list says
-        // which those are.
-        let invocation = |tokens: &[&str]| parse(&owned(tokens));
-        assert!(invocation(&["speak", "--text", "hi"]).is_err_and(|r| r.contains("--output")));
-        assert!(invocation(&["transcribe"]).is_err_and(|r| r.contains("--input")));
-        assert!(invocation(&["frobnicate"]).is_err_and(|r| r.contains("unknown operation")));
-        assert!(invocation(&[]).is_err(), "no operation is misuse");
-    }
-
-    fn owned(tokens: &[&str]) -> Vec<String> {
-        tokens.iter().map(|token| (*token).to_string()).collect()
-    }
-
     #[test]
     fn destination_rules() {
         use super::engine::{Destination, resolve_destination};

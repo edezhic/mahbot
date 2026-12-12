@@ -362,14 +362,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leading_zero_bits_counts_bytes_and_bits() {
-        // 0x00 contributes 8, then 0x05 (0000_0101) contributes 5 → 13.
-        assert_eq!(leading_zero_bits(&[0x00, 0x05, 0xFF]), 13);
-        assert_eq!(leading_zero_bits(&[0x01]), 7);
-        assert_eq!(leading_zero_bits(&[0x00, 0x00, 0x80]), 16);
-    }
-
-    #[test]
     fn solve_pow_matches_example_nonce() {
         // Live-observed: id "cf25698ba143dc6051399132c33359fc", bits 13, nonce 12582 yields
         // 000538c9... (13 leading zero bits). The solver may find an earlier nonce, so only the

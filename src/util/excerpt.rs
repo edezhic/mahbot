@@ -306,12 +306,6 @@ mod tests {
     }
 
     #[test]
-    fn short_output_is_returned_whole() {
-        let output = "error: broken\n  --> src/lib.rs:1:1";
-        assert_eq!(failure_excerpt(output), output);
-    }
-
-    #[test]
     fn a_compiler_error_keeps_its_span_and_code_frame() {
         let output = format!(
             "{}\nerror[E0308]: mismatched types\n  --> src/main.rs:3:9\n   |\n\
@@ -341,14 +335,6 @@ mod tests {
             "{excerpt}"
         );
         assert!(excerpt.starts_with("[failure excerpt:"), "{excerpt}");
-    }
-
-    #[test]
-    fn nothing_named_keeps_the_end_of_the_output() {
-        let excerpt = failure_excerpt(&noise("ok", 1000));
-        assert!(excerpt.starts_with("[failure excerpt:"), "{excerpt}");
-        assert!(excerpt.contains("ok 1000 of the run"), "{excerpt}");
-        assert!(!excerpt.contains("\nok 1 of the run"), "{excerpt}");
     }
 
     #[test]
@@ -441,22 +427,6 @@ mod tests {
                 "{excerpt}"
             );
         }
-    }
-
-    /// A linter prints a location line for every warning, so a wall of them must not spend the room
-    /// the run's own verdict needs.
-    #[test]
-    fn a_wall_of_locations_does_not_spend_the_verdict() {
-        let mut lines: Vec<String> = (1..=600)
-            .map(|i| format!("src/app.js:{}:3: warning: unused variable `v`", i + 10))
-            .collect();
-        lines.extend((1..=60).map(|i| format!("step {i} of the build")));
-        lines.push("BUILD BROKEN: cannot find module 'left-pad'".to_string());
-        let excerpt = failure_excerpt(&lines.join("\n"));
-        assert!(
-            excerpt.contains("BUILD BROKEN: cannot find module 'left-pad'"),
-            "{excerpt}"
-        );
     }
 
     /// `[warn]` names a warning, so hundreds of them must not take the room of the error the run

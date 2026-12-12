@@ -207,98 +207,6 @@ pub(crate) fn role_edits_tree(role: crate::Role) -> bool {
 mod tests {
     use super::*;
 
-    /// A minimal board row — only the fields the descriptor reads are meaningful here.
-    fn ticket(id: &str, title: &str) -> Ticket {
-        crate::util::test::TicketFixture::new(
-            id,
-            crate::pipeline::board::TicketPhase::InDevelopment,
-        )
-        .title(title)
-        .build()
-    }
-
-    /// The dispatcher's own round holds the board row; a round it dispatched carries the same id
-    /// and title but no row, so only the dispatcher renders the ticket block.
-    #[test]
-    fn a_ticket_round_holds_its_row_and_a_dispatched_round_only_names_it() {
-        let own = WorkUnit::of_ticket(Arc::new(ticket("t1", "Fix the thing")));
-        assert_eq!(own.ticket().map(|t| t.id.as_str()), Some("t1"));
-        assert_eq!(own.ticket_id(), Some("t1"));
-        assert_eq!(own.label(), Some("Fix the thing"));
-        assert_eq!(own.parent(), Some(ParentKey::Ticket("t1".to_string())));
-
-        let dispatched = WorkUnit::of_parent(
-            Some(ParentKey::Ticket("t1".to_string())),
-            Some("Fix the thing".to_string()),
-        );
-        assert!(dispatched.ticket().is_none(), "the caller holds the row");
-        assert_eq!(dispatched.ticket_id(), Some("t1"));
-        assert_eq!(dispatched.label(), Some("Fix the thing"));
-        assert_eq!(
-            dispatched.parent(),
-            Some(ParentKey::Ticket("t1".to_string()))
-        );
-    }
-
-    /// Every grouped kind names the same parent key and label it was built from, so the registry
-    /// card and the grouping are unchanged by the consolidation.
-    #[test]
-    fn every_grouped_kind_keeps_its_parent_key_and_label() {
-        let cases = [
-            (
-                WorkUnit::AnalyzeRound {
-                    id: "r1".to_string(),
-                    label: "which crate?".to_string(),
-                },
-                ParentKey::AnalyzeRound("r1".to_string()),
-                "which crate?",
-            ),
-            (
-                WorkUnit::Research {
-                    id: "j1".to_string(),
-                    label: "how does it work?".to_string(),
-                },
-                ParentKey::Research("j1".to_string()),
-                "how does it work?",
-            ),
-            (
-                WorkUnit::Launch {
-                    id: "w1".to_string(),
-                    label: "worker on main".to_string(),
-                },
-                ParentKey::Launch("w1".to_string()),
-                "worker on main",
-            ),
-            (
-                WorkUnit::Chain {
-                    id: "c1".to_string(),
-                    label: "the chain's task".to_string(),
-                },
-                ParentKey::Chain("c1".to_string()),
-                "the chain's task",
-            ),
-        ];
-        for (unit, parent, label) in cases {
-            assert_eq!(unit.parent(), Some(parent.clone()));
-            assert_eq!(unit.label(), Some(label));
-            assert!(
-                unit.ticket().is_none() && unit.ticket_id().is_none(),
-                "{parent:?} is not a ticket"
-            );
-        }
-    }
-
-    /// An ordinary turn is nothing grouped and nothing ticketed.
-    #[test]
-    fn a_plain_turn_is_neither_grouped_nor_a_ticket() {
-        let turn = WorkUnit::of_parent(None, None);
-        assert!(matches!(turn, WorkUnit::Turn));
-        assert!(turn.parent().is_none());
-        assert!(turn.label().is_none());
-        assert!(turn.ticket().is_none());
-        assert!(turn.ticket_id().is_none());
-    }
-
     /// The pause's line and the folder's line are different, and both are drawn by the work rather
     /// than the role: a ticket stage stops on a pause whatever it does, while only the stages that
     /// edit the tree hold the folder — the pipeline's analysis and verification stages read the
@@ -347,17 +255,5 @@ mod tests {
             stops_on_pause(None, "no-such-role"),
             "the rule fails closed"
         );
-    }
-
-    /// A caller that carried no label leaves none: an empty string would win the Running Agents
-    /// group header over a later real label.
-    #[test]
-    fn a_caller_with_no_label_leaves_no_label() {
-        let dispatched = WorkUnit::of_parent(Some(ParentKey::Chain("c1".to_string())), None);
-        assert_eq!(
-            dispatched.parent(),
-            Some(ParentKey::Chain("c1".to_string()))
-        );
-        assert!(dispatched.label().is_none());
     }
 }

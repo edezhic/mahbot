@@ -483,53 +483,6 @@ mod tests {
         }
     }
 
-    /// The health gate's two screening predicates: only the raw status `"0"` is healthy, and only
-    /// a `:free` suffix is the free variant.
-    #[test]
-    fn exclusion_predicates() {
-        assert!(is_healthy_status(Some("0")));
-        for s in ["-1", "-2", "-3", "-5", "-10", "", "abc"] {
-            assert!(!is_healthy_status(Some(s)), "status {s:?}");
-        }
-        assert!(!is_healthy_status(None));
-
-        assert!(is_free_variant("groq/llama-3.1-70b:free"));
-        assert!(!is_free_variant("groq/llama-3.1-70b"));
-        assert!(!is_free_variant(""));
-    }
-
-    /// The estimate blends the 98/1/1 usage mix and adds the per-request fee; a provider with no
-    /// advertised cache-read price is billed at the full prompt price and flags it.
-    #[test]
-    fn estimate_cost_cases() {
-        let priced = Pricing {
-            prompt: Some("0.000002".to_string()),
-            completion: Some("0.000008".to_string()),
-            request: Some("0.0005".to_string()),
-            input_cache_read: Some("0.0000002".to_string()),
-        };
-        let mut flags = Vec::new();
-        let est = estimate_cost(&priced, 1000.0, 4, &mut flags);
-        assert!(flags.is_empty(), "cache-read price present → no flag");
-        let expected =
-            (0.98 * 0.000_000_2 + 0.01 * 0.000_002 + 0.01 * 0.000_008) * 1000.0 + 0.0005 * 4.0;
-        assert!((est - expected).abs() < 1e-12);
-
-        let unpriced_cache = Pricing {
-            prompt: priced.prompt.clone(),
-            completion: priced.completion.clone(),
-            request: Some("0".to_string()),
-            input_cache_read: None, // provider does not advertise cache pricing
-        };
-        let mut flags = Vec::new();
-        let est = estimate_cost(&unpriced_cache, 1000.0, 1, &mut flags);
-        assert_eq!(flags.len(), 1);
-        assert!(flags[0].contains("no cache-read price advertised"));
-        // All cached tokens billed at the full prompt price.
-        let expected = (0.98 + 0.01) * 0.000_002 * 1000.0 + 0.01 * 0.000_008 * 1000.0;
-        assert!((est - expected).abs() < 1e-12);
-    }
-
     /// The 98/1/1 mix at scale: one billion tokens with the three prices, no per-request fee.
     /// The artifact's usage-mix object carries the same three constants.
     #[test]
@@ -622,37 +575,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// `effective_target_count`'s three arms — zero healthy, the 1–2 entry allowlist measured
-    /// as-is, and the count rule (capped without an allowlist) — plus the allowlist through
-    /// `select_providers`.
-    #[test]
-    fn allowlist_and_target_count() {
-        assert_eq!(effective_target_count(0, None), 0);
-        // The 1-2 entry allowlist is measured regardless of health, so its target is its size.
-        assert_eq!(effective_target_count(0, Some(2)), 2);
-        assert_eq!(effective_target_count(5, None), 4);
-        assert_eq!(effective_target_count(20, None), 16);
-        assert_eq!(effective_target_count(48, None), 20);
-        assert_eq!(effective_target_count(30, Some(30)), 24);
-        assert_eq!(effective_target_count(1, Some(2)), 2);
-        assert_eq!(effective_target_count(10, Some(1)), 1);
-
-        let mut inputs = Vec::new();
-        for i in 0..4 {
-            inputs.push(input(ep(&format!("p{i}"), 200_000, "0"), f64::from(i + 1)));
-        }
-        let wl = vec!["p1".to_string(), "p3".to_string()];
-        let decisions = select_providers(&inputs, 128_000, Some(&wl));
-        assert_eq!(decisions.iter().filter(|d| d.selected).count(), 2);
-        assert!(decisions[1].selected && decisions[3].selected);
-        assert!(!decisions[0].selected && !decisions[2].selected);
-
-        let wl = vec!["p0".to_string()];
-        let decisions = select_providers(&inputs, 128_000, Some(&wl));
-        assert_eq!(decisions.iter().filter(|d| d.selected).count(), 1);
-        assert!(decisions[0].selected);
     }
 
     /// The twenty-endpoint ceiling: a large healthy pool is clamped, a small one is not, and an

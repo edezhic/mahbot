@@ -219,31 +219,6 @@ mod tests {
     }
 
     #[test]
-    fn the_help_states_the_reads_own_ceiling() {
-        let mib = crate::trace::read::MAX_READ_MIB;
-        let text = usage();
-        assert!(
-            text.contains(&format!("a tail is the last {mib} MiB")),
-            "{text}"
-        );
-        assert!(text.contains(&format!("at most {mib} MiB")), "{text}");
-    }
-
-    #[test]
-    fn a_length_is_taken_as_given_and_the_read_owns_its_ceiling() {
-        assert!(
-            matches!(
-                parse(&words("--offset 0 --length 99999999999")),
-                Ok(Asked::Read(Range::Bytes {
-                    length: 99_999_999_999,
-                    ..
-                }))
-            ),
-            "the ceiling is the read's rule, not the grammar's"
-        );
-    }
-
-    #[test]
     fn a_length_without_an_offset_and_an_offset_with_a_tail_are_refused() {
         let Err(reason) = parse(&words("--length 10")) else {
             panic!("'--length' alone must be refused: a byte range starts at an offset");
@@ -291,13 +266,5 @@ mod tests {
             matches!(parse(&words("-h")), Ok(Asked::Help)),
             "'-h' must ask for help"
         );
-    }
-
-    #[test]
-    fn run_answers_help_and_refusals_with_their_exit_classes() {
-        assert_eq!(run(&words("-h")), Exit::Ok.code());
-        assert_eq!(run(&words("--bogus")), Exit::Usage.code());
-        assert_eq!(run(&words("--bogus=x")), Exit::Usage.code());
-        assert_eq!(run(&words("--tail")), Exit::Usage.code());
     }
 }

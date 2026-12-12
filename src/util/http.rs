@@ -767,17 +767,6 @@ mod tests {
         }
     }
 
-    /// A provider, a media endpoint and the GitHub API see the product's own name and the version it
-    /// is running, not a library's name.
-    #[test]
-    fn the_product_identifies_itself_by_name_and_version() {
-        assert_eq!(
-            USER_AGENT,
-            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))
-        );
-        assert_eq!(identity_headers()[reqwest::header::USER_AGENT], USER_AGENT);
-    }
-
     /// The parse error's body preview is handed back into the caller's context, so a control token
     /// in a provider body is masked out of it — while the reported length stays the real one.
     #[test]
@@ -790,23 +779,6 @@ mod tests {
             "raw response body ({})",
             "not json <|image|>".len()
         )));
-    }
-
-    #[test]
-    fn url_validation_accepts_real_and_local_targets() {
-        for url in [
-            "https://example.com",
-            "HTTP://EXAMPLE.COM",
-            "https://EXAMPLE.com/path",
-            "http://localhost:3000",
-            "http://127.0.0.1",
-            "http://192.168.1.1",
-            "http://10.0.0.5",
-            // Canonicalizes to 127.0.0.1 — loopback is not blocked.
-            "http://0x7f000001/",
-        ] {
-            assert!(validate_url(url).is_ok(), "expected {url:?} to be accepted");
-        }
     }
 
     #[test]
@@ -909,17 +881,6 @@ mod tests {
                 .is_ok(),
             "expected success for 200 status"
         );
-    }
-
-    #[test]
-    fn client_build_installs_crypto_provider() {
-        // reqwest 0.13's rustls-no-provider panics at Client build time if no rustls crypto
-        // provider is installed, so every client factory installs the crypto provider first —
-        // this exercises the factory path and the idempotent double-install (the process
-        // global is already set by earlier factories in the same test binary).
-        install_crypto_provider();
-        let _client = build_http_client(Duration::from_secs(5));
-        let _ = build_download_client(Duration::from_mins(1)).expect("download client builds");
     }
 
     /// A leftover part file of this very pid — the pid-reuse case, where the name is

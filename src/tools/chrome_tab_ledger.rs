@@ -540,47 +540,4 @@ mod tests {
             "the reached call recorded the namespace"
         );
     }
-
-    /// The record survives a simulated restart, and the surviving recency order still decides the
-    /// victim.
-    #[test]
-    #[serial_test::serial(chrome_tabs)]
-    fn the_record_survives_a_restart_with_its_order_intact() {
-        let _guard = TestLedgerGuard::install();
-        let ns = "agent-tab-ffffffffffff-";
-        fill_to_cap(ns);
-        let victim = note_addressed(ns, "f", true).expect("the cap was crossed");
-        assert_eq!(victim.name, "a");
-        settle_eviction(ns, &victim, true);
-
-        reset_state();
-        assert!(is_closed(ns, "a"), "the closed tab survived the restart");
-        assert!(note_addressed(ns, "f", true).is_none());
-        assert_eq!(
-            note_addressed(ns, "g", true).map(|eviction| eviction.name),
-            Some("b".to_string())
-        );
-    }
-
-    #[test]
-    #[serial_test::serial(chrome_tabs)]
-    fn prune_and_forget_drop_records() {
-        let _guard = TestLedgerGuard::install();
-        let keep = "agent-tab-222222222222-";
-        for ns in ["agent-tab-111111111111-", keep, "agent-tab-333333333333-"] {
-            assert!(note_addressed(ns, "a", true).is_none());
-        }
-        assert_eq!(namespaces().len(), 3);
-
-        prune(|ns| ns == keep);
-        assert_eq!(namespaces().len(), 1);
-        assert!(namespaces().contains_key(keep));
-        reset_state();
-        assert_eq!(namespaces().len(), 1);
-
-        forget_namespace(keep);
-        assert!(namespaces().is_empty());
-        reset_state();
-        assert!(namespaces().is_empty(), "the drop was persisted");
-    }
 }

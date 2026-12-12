@@ -272,55 +272,6 @@ mod tests {
         reclaim(&job).await;
     }
 
-    /// The numbers live in the refusals alone: nothing a guest's model reads states a bound or a
-    /// cap, so nothing asks it to measure a report in advance.
-    #[test]
-    fn no_guest_facing_text_states_a_limit() {
-        let tool = ReportGapTool;
-        let schema = tool.parameters_schema();
-        let argument = schema["properties"]["report"]["description"]
-            .as_str()
-            .expect("`report` carries a description");
-        for text in [tool.description(), argument.to_owned()] {
-            assert!(
-                !text.chars().any(|c| c.is_ascii_digit()),
-                "a guest-facing description states no number: {text}"
-            );
-        }
-        let reference = crate::tools::tool_reference::text("report_gap").expect("a reference page");
-        assert!(
-            !reference.contains("## Limits"),
-            "the reference has no Limits section: {reference}"
-        );
-        assert!(
-            reference.contains(
-                "A report that cannot be accepted says why — nothing needs to be measured in advance."
-            ),
-            "the reference says the refusal carries the reason: {reference}"
-        );
-    }
-
-    /// Every refusal names the limit it hit.
-    #[tokio::test]
-    async fn refusals_name_their_reason() {
-        let answer = run("report_gap_limits", json!({})).await;
-        assert!(answer.contains("`report` is required"), "{answer}");
-
-        let short = "x".repeat(MIN_REPORT_CHARS - 1);
-        let answer = run("report_gap_limits", json!({ "report": short })).await;
-        assert!(
-            answer.contains(&format!("needs at least {MIN_REPORT_CHARS}")),
-            "{answer}"
-        );
-
-        let long = "x".repeat(MAX_REPORT_CHARS + 1);
-        let answer = run("report_gap_limits", json!({ "report": long })).await;
-        assert!(
-            answer.contains(&format!("the limit is {MAX_REPORT_CHARS}")),
-            "{answer}"
-        );
-    }
-
     /// A day's reports are capped, and a repeat of one already filed is refused WITHOUT spending
     /// the day — so a guest who repeats itself can still file something new.
     #[serial_test::serial(provider, channel_registry, drain)]

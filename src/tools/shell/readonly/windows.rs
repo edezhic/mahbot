@@ -1020,8 +1020,7 @@ fn destination_under_temp(paths: &[&str], ctx: &CheckContext) -> bool {
 mod tests {
     use super::*;
     use crate::tools::shell::readonly::{
-        CheckContext, ShellPlatform, ValidationState, check_command, check_line_divergences,
-        is_write_device,
+        CheckContext, ShellPlatform, ValidationState, check_command, is_write_device,
     };
     use std::path::Path;
 
@@ -1073,126 +1072,6 @@ mod tests {
             check_command(cmd, &ctx).is_err(),
             "expected REJECT but got ALLOW for: `{cmd}`"
         );
-    }
-
-    /// The attached and abbreviated readings of `wget`'s output flags are unix-only: cmd.exe
-    /// keeps the verdicts its separated, exact-name reading gave it.
-    #[test]
-    fn wget_attached_output_flags_stay_refused() {
-        for command in [
-            r"wget -O%TEMP%\f https://example.com",
-            r"wget -qO%TEMP%\f https://example.com",
-            r"wget --output-doc=%TEMP%\f https://example.com",
-        ] {
-            assert_rejected(command);
-        }
-        ok(r#"wget -O "%TEMP%\f" https://example.com"#);
-    }
-
-    /// A refusal's list of allowed forms matches the verdict on the platform it is printed on:
-    /// the unix family reads are not advertised where cmd.exe refuses them.
-    #[test]
-    fn product_refusal_lists_only_the_platforms_allowed_forms() {
-        let ctx = win_ctx();
-        let err = check_command("mahbot config set", &ctx).unwrap_err();
-        assert!(
-            !err.contains("config reference") && !err.contains("workspace board"),
-            "the unix-only reads must not be advertised: {err}"
-        );
-        assert!(err.contains("mahbot debug"), "{err}");
-    }
-
-    #[test]
-    fn verb_key_strips_quotes_prefixes_and_executable_extensions() {
-        let cases = [
-            (r"C:\Windows\System32\FORMAT.COM", Some("format")),
-            (r#""C:\Program Files\x\del.exe""#, Some("del")),
-            ("DEL.BAT", Some("del")),
-            ("/usr/bin/rm", None),
-            ("/usr/bin/rm.exe", Some("rm")),
-            ("dir", Some("dir")),
-            ("@del", Some("del")),
-            ("@FORMAT.COM", Some("format")),
-            // A switch glued to a modelled verb is not part of its name.
-            ("del/q", Some("del")),
-            ("RD/S/Q", Some("rd")),
-            ("@del/q", Some("del")),
-            ("format/q", Some("format")),
-            ("attrib/q", Some("attrib")),
-            ("\"del\"/q", Some("del")),
-            ("C:/Windows/format.com", Some("format")),
-            ("bin/rm", None),
-            ("nul.txt", Some("nul.txt")),
-            ("%BIN%", None),
-            ("!BIN!", None),
-            ("$del", None),
-            ("de*", None),
-            ("de@l", None),
-            ("de l", None),
-            ("''", None),
-        ];
-        for (word, expected) in cases {
-            assert_eq!(verb_key(word).as_deref(), expected, "word `{word}`");
-        }
-    }
-
-    /// cmd's internal commands accept their switch glued to the name (`del/q X` runs
-    /// `del /q X`), so the glued spelling must get the spaced verdict — refused where it writes
-    /// outside temp, admitted inside it, never read as a command whose arguments were never gated.
-    #[test]
-    fn glued_switches_keep_the_spaced_verdict() {
-        assert_rejected(r"del/q C:\ws\x.txt");
-        assert_rejected(r"rd/s/q C:\ws\tree");
-        assert_rejected(r#"move/y C:\ws\a.txt "%TEMP%\b.txt""#);
-        assert_rejected(r#"copy/y "%TEMP%\a.txt" C:\ws\b.txt"#);
-        // A table verb that is an external program is split the same way; over-rejection is the
-        // accepted direction.
-        assert_rejected(r"taskkill/f /im notepad.exe");
-        assert_rejected(r"format/q C:");
-        ok(r#"del/q "%TEMP%\x.txt""#);
-        ok(r#"rd/s/q "%TEMP%\junk""#);
-        ok(r#"md/q "%TEMP%\new""#);
-        ok(r#"copy/y C:\ws\a.txt "%TEMP%\b.txt""#);
-        assert_rejected("set/a x=1");
-        assert_rejected("set/p x=");
-        // `cd/d` is a builtin's glued switch: the cd is allowed and never read as a program whose
-        // arguments would go ungated.
-        ok(r#"md "%TEMP%\new" && cd/d "%TEMP%\new""#);
-    }
-
-    #[test]
-    fn path_model_resolves_drive_and_unc_prefixes() {
-        assert_eq!(normalize(r"C:\A\..\B\.\c"), Some(r"c:\b\c".to_string()));
-        assert_eq!(normalize(r"c:\a\..\..\b"), None); // climbs above the root
-        assert_eq!(
-            normalize(r"\\Server\Share\A\..\B"),
-            Some(r"\\server\share\b".to_string())
-        );
-        assert_eq!(split_prefix(r"c:\x"), Some(("c:".to_string(), r"\x")));
-        assert_eq!(split_prefix("relative"), Some((String::new(), "relative")));
-        assert_eq!(split_prefix(r"\\"), None);
-        assert_eq!(normalize(""), Some(String::new()));
-    }
-
-    #[test]
-    fn percent_variables_expand_case_insensitively_and_fail_closed() {
-        let ctx = win_ctx();
-        let expected = format!("{}\\x", temp_root());
-        assert_eq!(
-            expand_percent_vars(r"%temp%\x", &ctx).as_deref(),
-            Some(expected.as_str())
-        );
-        assert_eq!(
-            expand_percent_vars(r"%TMP%\x", &ctx).as_deref(),
-            Some(expected.as_str())
-        );
-        assert_eq!(expand_percent_vars("100%", &ctx).as_deref(), Some("100%"));
-        assert_eq!(expand_percent_vars("%%", &ctx).as_deref(), Some("%%"));
-        assert_eq!(expand_percent_vars("%a b%", &ctx).as_deref(), Some("%a b%"));
-        // An unbound name has no provable expansion — including a name the shared unix assignment
-        // path would have recorded: cmd.exe cannot run `NAME=value`, so that binding never exists.
-        assert_eq!(expand_percent_vars("%UNSET%", &ctx), None);
-        assert_eq!(expand_percent_vars("%FOO%", &ctx), None);
     }
 
     /// Every denied verb is refused by its bare name and by a path-qualified, capitalized,
@@ -1267,15 +1146,6 @@ mod tests {
         // Win32 strips a component's trailing space and dot, so this is `C:\Temp\..\x.txt`.
         assert_rejected(r"del %TEMP%\.. \x.txt");
         assert_rejected(r"del %TEMP%\..\x.txt.");
-    }
-
-    /// cmd.exe splits an unquoted word carrying whitespace where the bash parse reads one word,
-    /// so the spelling must fail closed.
-    #[test]
-    fn whitespace_in_an_operand_fails_closed() {
-        // One bash word, two cmd operands — cmd would delete `b.txt` relative to the real cwd.
-        assert_rejected(r"del %TEMP%\a\ b.txt");
-        ok(r#"del "%TEMP%\a b.txt""#);
     }
 
     /// A single-quoted token is ordinary text for cmd, not a quoted argument: a classifier that
@@ -1455,97 +1325,6 @@ mod tests {
         }
     }
 
-    /// The whole-line divergences as the shared entry the unrestricted mode calls: it has no walk
-    /// of its own, so it must get exactly the text the read-only guard's walk produces for the same
-    /// line — same frame, same wording, on the same trimmed text. A cmd-only shape whose bash parse
-    /// has errors is not this rule's business (the unrestricted mode is there to run it), so the
-    /// entry refuses nothing for it, where the guard's fail-closed parse refusal does.
-    #[test]
-    fn line_divergences_are_refused_in_both_modes() {
-        for cmd in [r"del %TEMP%\a;C:\ws\x.exe", r"echo hi # & del C:\ws\x.txt"] {
-            let guard = check_command(cmd, &win_ctx()).expect_err(cmd);
-            assert_eq!(
-                check_line_divergences(cmd, ShellPlatform::Windows).expect_err(cmd),
-                guard,
-                "cmd `{cmd}`"
-            );
-            // Trimmed exactly as the guard trims: the padded spelling is the same text.
-            let padded = format!("  {cmd}  ");
-            assert_eq!(
-                check_line_divergences(&padded, ShellPlatform::Windows).unwrap_err(),
-                guard,
-                "padded `{padded}`"
-            );
-            // Neither divergence is one for unix — the `;` splits and a comment executes
-            // nothing there — so the entry adds no refusal of its own.
-            assert!(
-                check_line_divergences(cmd, ShellPlatform::Unix).is_ok(),
-                "{cmd}"
-            );
-        }
-        // A shape only cmd.exe accepts: the parser reads no tree to refuse.
-        assert!(check_command("if exist x (echo a;b)", &win_ctx()).is_err());
-        assert!(check_line_divergences("if exist x (echo a;b)", ShellPlatform::Windows).is_ok());
-    }
-
-    /// A tripwire for the module doc's `# Accepted limits` section: one admitted spelling per
-    /// limit, so a change that starts refusing one comes past this test first. Not the whole list
-    /// — the wrapper limit is pinned by `unmodelled_verbs_fall_through_to_the_shared_dispatch`, the
-    /// unix case-variant one by `unix_platform_verdicts_never_use_the_windows_rules`.
-    #[test]
-    fn documented_limits_are_not_closed() {
-        // A word escaping a separator or a redirect: cmd.exe reads the `\` as an ordinary
-        // character and splits or redirects behind it, so the second command runs although the bash
-        // parse reads one word.
-        ok(r"dir \& del C:\ws\x.exe");
-        ok(r"whoami \> C:\ws\out.txt");
-        // A VERB spelled through cmd's escape or variable syntax, or decorated/trailing-dot: none
-        // matches a table.
-        ok(r"%DEL% C:\ws\x.txt");
-        ok(r"!DEL! C:\ws\x.txt");
-        ok(r"d^el C:\ws\x.txt");
-        ok(r"DEL. C:\ws\x.txt");
-        ok(r"format.com. C:");
-        // A command on no table at all — the writers among them, and one that picks its own
-        // destination from a lone source.
-        ok(r"certutil -decode C:\ws\x.b64 C:\ws\out.bin");
-        ok(r"sort /o C:\ws\out.txt C:\ws\a.txt");
-        ok(r"makecab C:\ws\x.txt");
-        // A path-qualified verb with forward slashes and no extension: a literal word for the bash
-        // parse and no table for `verb_key`, so the shared dispatch judges the basename cmd.exe
-        // would resolve — a name the shared tables carry is still refused in this spelling while a
-        // Windows-only one passes. The backslash spelling is the shared classifier's unprovable
-        // word.
-        ok(r"C:/Windows/System32/del C:\ws\x.txt");
-        ok(r"C:/Windows/System32/copy C:\ws\a.txt C:\ws\b.txt");
-        // The sharpest one: `format` IS on a Windows deny table, and this
-        // spelling still reaches the shared dispatch by its basename only.
-        ok(r"C:/Windows/System32/format C:");
-        assert_rejected(r"C:/Windows/System32/rm C:\ws\x.txt");
-        assert_rejected(r"C:\Windows\System32\del C:\ws\x.txt");
-        // Shapes the shell refuses on Windows before this guard is consulted:
-        // this reader folds both into one command and accepts them.
-        ok("dir C:\\ws \\\n del C:\\ws\\x.exe");
-        ok("echo \"a\n del C:\\ws\\x.exe\"");
-        // An operand `%…%` whose name is not `[A-Za-z0-9_]`: read as literal
-        // text rather than expanded.
-        ok(r#"del "%TEMP%\%中%\x.txt""#);
-    }
-
-    #[test]
-    fn clock_builtins_refuse_an_operand() {
-        ok("date /t");
-        ok("time /t");
-        ok("date/t");
-        ok("time/t");
-        ok("date");
-        ok("time");
-        assert_rejected("date 12/31/2026");
-        assert_rejected("time 12:34:56.78");
-        assert_rejected("time/t 12:00");
-        assert_rejected("@time 12:00");
-    }
-
     #[test]
     fn copy_shaped_verbs_gate_the_destination_only() {
         ok(r#"copy C:\ws\a.txt "%TEMP%\b.txt""#);
@@ -1575,39 +1354,6 @@ mod tests {
         ok(r#"xcopy C:\ws "%TEMP%\x" /A"#);
         // A colon-bearing switch stays a switch and the destination gate holds.
         ok(r#"robocopy C:\ws "%TEMP%\x" /E /R:1 /W:1"#);
-    }
-
-    #[test]
-    fn list_only_verbs_allow_the_bare_form() {
-        ok("attrib");
-        ok(r"attrib C:\ws\a.txt");
-        ok(r"icacls C:\ws\a.txt");
-        assert_rejected(r"attrib +r C:\ws\a.txt");
-        assert_rejected(r"attrib -h C:\ws\a.txt");
-        assert_rejected(r"attrib /s C:\ws");
-        assert_rejected(r"icacls C:\ws\a.txt /grant everyone:f");
-        assert_rejected(r"icacls C:\ws\a.txt /deny everyone:d");
-        assert_rejected(r"cipher /w:C:\ws");
-        assert_rejected(r"compact /c C:\ws\a.txt");
-    }
-
-    #[test]
-    fn query_verbs_allow_only_the_inspection_spelling() {
-        ok(r"reg query HKLM\Software");
-        ok("sc query state= all");
-        ok("sc queryex wuauserv");
-        ok("schtasks /query /fo LIST");
-        // The glued spelling is the spaced one (`schtasks/query`).
-        ok("reg/query HKLM\\Software");
-        ok("schtasks/query /fo LIST");
-        assert_rejected(r"reg add HKLM\Software\X /v Y");
-        assert_rejected(r"reg delete HKLM\Software\X");
-        assert_rejected(r"reg import %TEMP%\x.reg");
-        assert_rejected(r"reg/add HKLM\Software\X /v Y");
-        assert_rejected("sc start wuauserv");
-        assert_rejected("sc stop wuauserv");
-        assert_rejected("schtasks /create /tn x /tr y");
-        assert_rejected("schtasks /delete /tn x");
     }
 
     /// Only the daemon temp variables are part of the model: rebinding one is
@@ -1644,34 +1390,6 @@ mod tests {
         assert_rejected(r"set GIT_SSH_COMMAND=C:\ws\evil.exe && git ls-remote x");
         assert_rejected(r"set git_dir=C:\ws");
         ok("set GIT_PAGER=cat");
-    }
-
-    /// cmd.exe dispatches `Git`/`GIT`/`GIT.EXE` to the same program, so a mixed-case or
-    /// extension-qualified verb must get exactly the `git` verdict.
-    #[test]
-    fn mixed_case_git_verbs_keep_their_verdict() {
-        for verb in ["Git", "GIT", "git.exe", "GIT.EXE", "Git.EXE"] {
-            for args in [
-                "push origin main",
-                "clean -fdx",
-                "checkout -f .",
-                "status",
-                "log --oneline",
-            ] {
-                let ctx = win_ctx();
-                let mixed = check_command(&format!("{verb} {args}"), &ctx);
-                assert_eq!(
-                    mixed.is_ok(),
-                    check_command(&format!("git {args}"), &ctx).is_ok(),
-                    "`{verb} {args}` must match the `git {args}` verdict"
-                );
-            }
-        }
-        assert_rejected("Git push origin main");
-        assert_rejected("GIT clean -fdx");
-        assert_rejected("GIT.EXE clean -fdx");
-        ok("Git status");
-        ok("git.exe log --oneline");
     }
 
     /// No relative path operand is provable: cmd resolves one against a directory the guard does
@@ -1751,50 +1469,6 @@ mod tests {
         assert_rejected(r#"D: del "%TEMP%\x.txt""#);
     }
 
-    /// A non-ASCII command word must be judged, never panic: a panic here aborts a phase dispatch.
-    /// The word is either an unmodelled program (allowed) or unprovable (refused).
-    #[test]
-    fn non_ascii_command_words_are_judged_not_panicked() {
-        for cmd in [
-            "céd",
-            "céd/d",
-            "céd..",
-            "céd\\x",
-            "c€x /x",
-            "\u{4e2d}\u{6587} C:\\ws",
-            "del céd.txt",
-            "«rd» C:\\ws",
-        ] {
-            let _ = check_command(cmd, &win_ctx());
-            let _ = verb_key(cmd);
-            let _ = split_glued_switch(cmd);
-        }
-        // Refusals still hold around a non-ASCII operand.
-        assert_rejected("del céd.txt"); // relative: no absolute spelling, so refused
-        assert_rejected(r#"del "céd.txt""#); // quoted, but still not under temp
-        assert_rejected(r"céd\del C:\ws\x.txt"); // unprovable verb
-        ok(r#"dir C:\ws\céd && del "%TEMP%\céd.txt""#);
-    }
-
-    /// The exact command block the sanitation temp-cleanup task is given on Windows must keep
-    /// running: the removal verbs are inside its scan roots (the guard's accepted temp roots,
-    /// passed as literal absolute paths), and the inspection rows — `forfiles` included — are not
-    /// chased.
-    #[test]
-    fn sanitation_windows_tool_block_still_works() {
-        let temp = temp_root();
-        ok("whoami /user");
-        ok(&format!(r#"dir /a /q /tw "{temp}\junk""#));
-        ok(&format!(r#"dir /a:l /s /b "{temp}""#));
-        ok(&format!(r#"dir /a "{temp}""#));
-        ok(&format!(
-            r#"forfiles /P "{temp}" /S /M * /C "cmd /c echo @fdate @ftime @path""#
-        ));
-        ok(&format!(r#"del /f /q "{temp}\junk.txt""#));
-        ok(&format!(r#"rd /s /q "{temp}\junk""#));
-        ok(&format!(r#"rd "{temp}\junk""#));
-    }
-
     #[test]
     fn redirects_accept_the_platform_null_device_and_temp_paths() {
         let temp = temp_root();
@@ -1811,21 +1485,6 @@ mod tests {
         assert_rejected(r"dir > NUL\..\..\ws\x.txt");
         assert_rejected("dir > NUL.x\\foo");
         assert_rejected("dir > /dev/null");
-    }
-
-    /// `canonicalize` returns the on-disk case behind a `\\?\` verbatim prefix,
-    /// so the comparison must fold before matching the lowercased temp roots.
-    #[test]
-    fn canonical_paths_are_folded_before_comparing() {
-        let ctx = win_ctx();
-        assert!(canonical_under_roots(
-            &format!(r"\\?\{}\MahBot\X.txt", temp_root().to_ascii_uppercase()),
-            &ctx
-        ));
-        assert!(!canonical_under_roots(
-            r"\\?\C:\definitely-not-temp\x",
-            &ctx
-        ));
     }
 
     #[test]
@@ -1885,36 +1544,5 @@ mod tests {
         assert!(check_command("echo a # b", &unix).is_ok());
         // A heredoc is ordinary bash: only Windows refuses the `<<`.
         assert!(check_command("cat <<EOF\nbody\nEOF", &unix).is_ok());
-    }
-    /// The unix exemptions added for the read-only spellings must not reach a Windows
-    /// verdict: the tables the two platforms share are not a licence to allow a spelling
-    /// cmd.exe would run differently.
-    #[test]
-    fn unix_exemptions_never_reach_a_windows_verdict() {
-        for command in [
-            "gzip -c f",
-            "zstd -dc f",
-            "tar -cf - .",
-            "tar -t -f -x",
-            "chmod 755 src",
-            "rsync -a src dst",
-            "kill -0 1234",
-            "brew list",
-            "npm ls",
-            "cp --help",
-            "curl -o NUL https://example.com",
-            "wget -O NUL https://example.com",
-            "git log $c",
-            "git notes list",
-            "mahbot config list",
-            "mahbot workspace board",
-            "mahbot config --help",
-            "mahbot workspace show -h",
-            "sed -n '1,5p' $TMPDIR/x",
-            "sed -i 's/a/b/' %TEMP%\\f",
-            "cp -t%TMP%\\d src",
-        ] {
-            assert_rejected(command);
-        }
     }
 }

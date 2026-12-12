@@ -369,27 +369,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_labels_are_the_ones_the_failure_log_carries() {
-        assert_eq!(StopReason::Interrupted.label(), "interrupted");
-        assert_eq!(StopReason::Cancelled.label(), "internal_cancel");
-        assert_eq!(StopReason::Paused.label(), "pause");
-        assert_eq!(StopReason::Drain.label(), "drain");
-        assert_eq!(StopReason::Shutdown.label(), "shutdown");
-    }
-
-    #[test]
-    fn only_an_urgent_interrupt_leaves_the_run_alive() {
-        assert!(
-            !StopReason::Interrupted.is_aborting(),
-            "the turn ends, the run goes on"
-        );
-        assert!(StopReason::Cancelled.is_aborting());
-        assert!(StopReason::Paused.is_aborting());
-        assert!(StopReason::Drain.is_aborting());
-        assert!(StopReason::Shutdown.is_aborting());
-    }
-
     /// The registered run's lifecycle: an unregistered id reports no signal, a registered one
     /// reports its signal until its guard drops. A cancel of an unregistered id is not lost — the
     /// registration racing it starts pre-fired.

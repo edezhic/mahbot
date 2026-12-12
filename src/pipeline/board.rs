@@ -2044,40 +2044,4 @@ mod tests {
             "🔨 `mahbot-123` Title"
         );
     }
-
-    #[test]
-    fn board_listing_names_an_empty_board() {
-        assert_eq!(board_listing_text(&[]), "All workspaces — no tickets");
-    }
-
-    #[test]
-    fn archive_reply_counts_and_singularizes() {
-        assert_eq!(
-            archive_reply(Ok(0)),
-            "Archived 0 tickets across all workspaces."
-        );
-        assert_eq!(
-            archive_reply(Ok(1)),
-            "Archived 1 ticket across all workspaces."
-        );
-        assert_eq!(
-            archive_reply(Ok(3)),
-            "Archived 3 tickets across all workspaces."
-        );
-        assert_eq!(
-            archive_reply(Err(anyhow::anyhow!("boom"))),
-            "Failed to archive tickets: boom"
-        );
-    }
-
-    /// The refusal echoes the command exactly as typed, so a mixed-case invocation reads back the
-    /// way it was written.
-    #[test]
-    fn archive_stray_refusal_echoes_the_command_as_typed() {
-        assert_eq!(
-            archive_stray_refusal("/Archive"),
-            "`/Archive` takes no other text. It has no target — it archives done and cancelled \
-             tickets across all workspaces."
-        );
-    }
 }

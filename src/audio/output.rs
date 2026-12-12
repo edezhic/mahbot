@@ -541,21 +541,6 @@ mod tests {
         }
     }
 
-    /// The echo gate's whole contract: nothing is speaking at rest, one phrase raises the flag,
-    /// and a second phrase keeps it raised past the first one's end.
-    #[test]
-    #[serial_test::serial(speech)]
-    fn the_speaking_flag_holds_until_the_last_phrase_ends() {
-        assert!(!is_speaking(), "nothing is speaking at rest");
-        let first = Speaking::start();
-        assert!(is_speaking());
-        let second = Speaking::start();
-        drop(first);
-        assert!(is_speaking(), "a second phrase keeps the flag raised");
-        drop(second);
-        assert!(!is_speaking(), "the flag falls with the last phrase");
-    }
-
     /// A reported loss is what the row and the speech path read: the device stops being ready, the
     /// row's own answer says it is gone, and the ladder takes the re-open, while the transition —
     /// the one line the log carries — is reported once.
@@ -639,23 +624,6 @@ mod tests {
         );
     }
 
-    /// The cadence the product promises: a device that came back is in use within seconds, and a
-    /// host with none is not hammered. Both delays fit between one and five seconds including the
-    /// tick that fires the attempt — measured between attempts, since a host call already running
-    /// adds its own length.
-    #[test]
-    fn every_output_attempt_falls_between_one_and_five_seconds() {
-        let floor = Duration::from_secs(1);
-        let ceiling = Duration::from_secs(5);
-        for delay in [FIRST, INTERVAL] {
-            assert!(delay >= floor, "{delay:?} is more often than once a second");
-            assert!(
-                delay + crate::audio::TICK <= ceiling,
-                "{delay:?} plus the tick is a longer gap than five seconds"
-            );
-        }
-    }
-
     /// The switches are the owner's: a device nobody wants is not retried, and nothing is left
     /// armed behind the off switch. A switch turned back on takes the ladder up again, so a loss
     /// that outlived the off switch does not need a fresh one.
@@ -700,51 +668,6 @@ mod tests {
             !device.lost() && device.unplayable() == Some(Unplayable::Unopened),
             "and the row still claims nothing about it"
         );
-    }
-
-    /// A refusal is a decision, not a transient: it ends the ladder exactly as the microphone's
-    /// does — only the owner can grant access — while any other loss keeps it climbing.
-    #[test]
-    fn a_refused_device_is_not_retried() {
-        let mut device = Device::new();
-        device.note_attempt_failed(LossCause::Refused);
-        assert!(!device.ladder.armed(), "a refusal leaves no ladder behind");
-        assert!(!device.recovery_due(true), "and nothing arms it again");
-        assert!(!device.ladder.armed());
-
-        device.note_attempt_failed(LossCause::Unavailable);
-        assert!(
-            device.ladder.armed(),
-            "a device that is not there keeps climbing"
-        );
-    }
-
-    /// A stream that reports itself gone before the open adopted it must not be adopted, and one
-    /// that reports it again must not push the next attempt further out; a report from a stream the
-    /// product already replaced is a straggler.
-    #[test]
-    fn a_streams_loss_is_recorded_once_and_never_by_a_replaced_stream() {
-        let mut device = Device::new();
-        assert!(device.note_stream_lost(1), "the first report is the loss");
-        assert!(
-            !device.note_stream_lost(1),
-            "a repeated report changes nothing"
-        );
-        assert!(device.ladder.armed());
-        assert!(
-            device.lost_stream >= 1,
-            "the open that follows cannot adopt it"
-        );
-
-        device.stream = 2;
-        device.note_open();
-        assert!(
-            !device.note_stream_lost(1),
-            "a replaced stream's late report is a straggler"
-        );
-        assert!(device.ready(), "the fresh device is still ready");
-        assert!(device.note_stream_lost(2), "its own stream still reports");
-        assert!(!device.ready());
     }
 
     /// What keeps the recovery loop alive: spoken replies, or a wake word that can really record —

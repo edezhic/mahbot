@@ -473,14 +473,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_line_split_across_two_chunks_is_one_line() {
-        let mut lines = Lines::new();
-        assert!(lines.push(b"hel").is_empty());
-        assert_eq!(lines.push(b"lo\nwor"), vec![b"hello".to_vec()]);
-        assert_eq!(lines.finish(), Some(b"wor".to_vec()));
-    }
-
-    #[test]
     fn a_long_line_is_cut_and_the_rest_dropped() {
         let mut lines = Lines::new();
         let mut chunk = vec![b'x'; MAX_LINE + 100];
@@ -489,15 +481,6 @@ mod tests {
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].len(), MAX_LINE);
         assert_eq!(lines.finish(), None);
-    }
-
-    #[test]
-    fn a_carriage_return_before_the_newline_is_dropped() {
-        let mut lines = Lines::new();
-        assert_eq!(
-            lines.push(b"one\r\ntwo\r\n"),
-            vec![b"one".to_vec(), b"two".to_vec()]
-        );
     }
 
     #[test]

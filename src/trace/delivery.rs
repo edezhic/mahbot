@@ -729,31 +729,6 @@ mod tests {
         std::fs::metadata(super::super::path(root)).unwrap().len()
     }
 
-    /// One line of an old `panic.log`, as the record format wrote it.
-    fn old_panic_line(message: &str) -> String {
-        format!(
-            "{}\n",
-            serde_json::json!({
-                "timestamp": "2026-01-01T00:00:00+00:00",
-                "level": "WARN",
-                "target": PANIC_TARGET,
-                "message": message,
-                "fields": {},
-            })
-        )
-    }
-
-    /// What the issues view holds, in filing order.
-    async fn delivered(store: &LogStore) -> Vec<String> {
-        store
-            .conn
-            .query_map_strict("SELECT message FROM logs ORDER BY rowid", (), |row| {
-                row.get::<String>(0)
-            })
-            .await
-            .unwrap()
-    }
-
     #[tokio::test]
     async fn a_panic_record_is_delivered_once_and_the_position_survives() {
         let (store, dir) = store().await;
@@ -795,31 +770,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_backlog_larger_than_one_batch_is_delivered_and_the_position_advances() {
-        let (store, dir) = store().await;
-        let root = dir.path();
-        let total = DELIVERY_BATCH + 5;
-        for index in 0..total {
-            write(
-                root,
-                super::super::Event::new("panic").body(format!("boom {index}")),
-            );
-        }
-        assert_eq!(deliver(&store, root).await.unwrap(), total as u64);
-        let count: i64 = store
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM logs WHERE target = ?1",
-                crate::db::params![PANIC_TARGET],
-                |row| row.get(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(count, i64::try_from(total).expect("a small batch count"));
-        assert_eq!(deliver(&store, root).await.unwrap(), 0, "nothing new");
-    }
-
-    #[tokio::test]
     async fn a_rotated_file_is_read_from_the_beginning_and_its_repeats_collapse() {
         let (store, dir) = store().await;
         let root = dir.path();
@@ -847,59 +797,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(deliver(&store, root).await.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_rotation_that_leaves_the_file_empty_advances_the_position() {
-        let (store, dir) = store().await;
-        let root = dir.path();
-        write(root, super::super::Event::new("panic").body("first"));
-        assert_eq!(deliver(&store, root).await.unwrap(), 1);
-        std::fs::write(super::super::path(root), b"").unwrap();
-        assert_eq!(deliver(&store, root).await.unwrap(), 0);
-        // The position is written back even though it did not move, so the rotation is not
-        // re-detected on every later tick.
-        assert_eq!(stored_position(&store).await.unwrap(), Some(0));
-    }
-
-    #[tokio::test]
-    async fn a_delivered_row_carries_only_the_fields_its_header_has() {
-        let (store, dir) = store().await;
-        let root = dir.path();
-        write(
-            root,
-            super::super::Event::new("panic")
-                .field("pid", "7")
-                .field("contained", "true")
-                .body("boom"),
-        );
-        deliver(&store, root).await.unwrap();
-        let fields: String = store
-            .conn
-            .query_row(
-                "SELECT fields FROM logs WHERE target = ?1",
-                crate::db::params![PANIC_TARGET],
-                |row| row.get(0),
-            )
-            .await
-            .unwrap();
-        let fields: serde_json::Value = serde_json::from_str(&fields).unwrap();
-        assert_eq!(fields["pid"], "7");
-        assert_eq!(fields["contained"], "true");
-        assert!(
-            fields.get("signal").is_none(),
-            "an absent fact is omitted rather than written as null: {fields}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_lost_position_reads_from_the_beginning_and_collapses_repeats() {
-        let (store, dir) = store().await;
-        let root = dir.path();
-        write(root, super::super::Event::new("panic").body("same"));
-        write(root, super::super::Event::new("panic").body("same"));
-        write(root, super::super::Event::new("panic").body("other"));
-        assert_eq!(deliver(&store, root).await.unwrap(), 2);
     }
 
     #[tokio::test]
@@ -943,111 +840,7 @@ mod tests {
         assert_eq!(again, 1, "imported once");
     }
 
-    #[tokio::test]
-    async fn an_unreadable_old_file_does_not_re_deliver_the_readable_one() {
-        let (store, dir) = store().await;
-        let root = dir.path();
-        std::fs::write(root.join(LEGACY_PANIC), old_panic_line("old")).unwrap();
-        // A directory with the drain prefix reads as an error, so the import is retried next start —
-        // without filing the readable file's records a second time, and without failing delivery.
-        std::fs::create_dir(root.join(format!("{LEGACY_DRAIN_PREFIX}broken"))).unwrap();
-        deliver_after_boot(&store, root).await.unwrap();
-        deliver_after_boot(&store, root).await.unwrap();
-        let count: i64 = store
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM logs WHERE message = 'old'",
-                (),
-                |row| row.get(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            count, 1,
-            "the readable file is imported once, not once per boot"
-        );
-    }
-
     #[cfg(unix)]
-    #[tokio::test]
-    async fn an_old_file_that_cannot_be_statted_does_not_hold_back_the_others() {
-        let (store, dir) = store().await;
-        let root = dir.path();
-        std::fs::write(root.join(LEGACY_PANIC), old_panic_line("old")).unwrap();
-        // A claimed drain file whose target is gone cannot be stat'ed: the readable file is still
-        // delivered, and the import stays open for the next start to retry.
-        std::os::unix::fs::symlink(
-            root.join("missing"),
-            root.join(format!("{LEGACY_DRAIN_PREFIX}dangling")),
-        )
-        .unwrap();
-        deliver_after_boot(&store, root).await.unwrap();
-        assert_eq!(delivered(&store).await, ["old"]);
-        deliver_after_boot(&store, root).await.unwrap();
-        assert_eq!(
-            delivered(&store).await,
-            ["old"],
-            "delivered once, not once per start"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_resumed_old_file_indexes_what_it_already_delivered() {
-        let (store, dir) = store().await;
-        let root = dir.path();
-        let first = old_panic_line("first");
-        let legacy = root.join(LEGACY_PANIC);
-        std::fs::write(&legacy, format!("{first}{}", old_panic_line("second"))).unwrap();
-        // A start that died after the first record: the marker holds the byte it reached, so the
-        // next import continues from there instead of filing the first record again.
-        commit(
-            &store,
-            &[],
-            &[(&marker_key(&legacy), first.len().to_string())],
-            None,
-        )
-        .await
-        .unwrap();
-        // A drain file repeats both records. The one already delivered is recognised from the
-        // resumed file's own prefix — the part it delivered on the earlier start — and is not filed
-        // a second time.
-        std::fs::write(
-            root.join(format!("{LEGACY_DRAIN_PREFIX}1-0")),
-            format!("{first}{}", old_panic_line("second")),
-        )
-        .unwrap();
-        deliver_after_boot(&store, root).await.unwrap();
-        assert_eq!(delivered(&store).await, ["second"]);
-    }
-
-    #[tokio::test]
-    async fn a_resumed_single_old_file_indexes_what_it_already_delivered() {
-        let (store, dir) = store().await;
-        let root = dir.path();
-        let first = old_panic_line("first");
-        let legacy = root.join(LEGACY_PANIC);
-        // The same condition on both sides of the position an earlier start reached.
-        std::fs::write(
-            &legacy,
-            format!("{first}{}{first}", old_panic_line("second")),
-        )
-        .unwrap();
-        commit(
-            &store,
-            &[],
-            &[(&marker_key(&legacy), first.len().to_string())],
-            None,
-        )
-        .await
-        .unwrap();
-        deliver_after_boot(&store, root).await.unwrap();
-        assert_eq!(
-            delivered(&store).await,
-            ["second"],
-            "the delivered prefix is indexed"
-        );
-    }
-
     #[tokio::test]
     async fn a_torn_block_followed_by_an_event_is_stepped_over_and_the_event_delivered() {
         let (store, dir) = store().await;

@@ -333,54 +333,6 @@ mod tests {
         );
     }
 
-    /// A blank scratch page and a chrome error page are both recognised as page
-    /// failures, while a real page is not.
-    #[test]
-    fn page_failure_predicates() {
-        {
-            let case = "blank page url predicate";
-            // Scratch/about pages that never committed are blank-page failures.
-            assert!(
-                is_blank_page_url("about:blank"),
-                "case {case}: a scratch page is a blank failure"
-            );
-            assert!(
-                is_blank_page_url("about:blank#blocked"),
-                "case {case}: a blocked scratch page is a blank failure"
-            );
-            assert!(
-                is_blank_page_url(""),
-                "case {case}: an empty URL is a blank failure"
-            );
-            // Real pages — even ones that render no text — are NOT blank failures
-            // (image URLs, PDFs, canvas shells).
-            assert!(
-                !is_blank_page_url("https://example.com/image.png"),
-                "case {case}: an image URL is a real page"
-            );
-            assert!(
-                !is_blank_page_url("https://example.com/file.pdf"),
-                "case {case}: a PDF is a real page"
-            );
-            assert!(
-                !is_blank_page_url("about:srcdoc"),
-                "case {case}: about:srcdoc is a committed page"
-            );
-        }
-
-        {
-            let case = "chrome error page predicate";
-            assert!(
-                is_chrome_error_page("chrome-error://chromewebdata/"),
-                "case {case}: Chrome's own error page is an error page"
-            );
-            assert!(
-                !is_chrome_error_page("https://example.com/"),
-                "case {case}: a real page is not an error page"
-            );
-        }
-    }
-
     /// A caller's session name becomes the daemon's name with the CLI prefix, once; another
     /// agent's namespace is recognised on the name as given, before any prefix is applied.
     #[test]

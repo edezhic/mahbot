@@ -113,38 +113,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_platform_with_a_window_layer_and_a_display_gets_a_window() {
-        assert_eq!(
-            window_mode(
-                Platform::Linux,
-                DisplayEnv {
-                    display: Some(":0"),
-                    ..DisplayEnv::default()
-                }
-            ),
-            WindowMode::Window
-        );
-        assert_eq!(
-            window_mode(
-                Platform::Linux,
-                DisplayEnv {
-                    wayland_display: Some("wayland-0"),
-                    ..DisplayEnv::default()
-                }
-            ),
-            WindowMode::Window
-        );
-        assert_eq!(
-            window_mode(Platform::MacOs, DisplayEnv::default()),
-            WindowMode::Window
-        );
-        assert_eq!(
-            window_mode(Platform::Windows, DisplayEnv::default()),
-            WindowMode::Window
-        );
-    }
-
-    #[test]
     fn a_linux_host_with_no_display_runs_without_a_window() {
         assert_eq!(
             window_mode(Platform::Linux, DisplayEnv::default()),

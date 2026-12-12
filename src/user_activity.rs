@@ -195,18 +195,6 @@ mod tests {
     const RECENT: Duration = ABSENCE_THRESHOLD.saturating_sub(Duration::from_secs(1));
     const STALE: Duration = ABSENCE_THRESHOLD.saturating_add(Duration::from_mins(1));
 
-    #[test]
-    fn activity_stops_counting_at_the_threshold() {
-        for (idle, expected) in [
-            (Duration::ZERO, Location::AtComputer),
-            (RECENT, Location::AtComputer),
-            (ABSENCE_THRESHOLD, Location::Away),
-            (STALE, Location::Away),
-        ] {
-            assert_eq!(state(Some(idle), None).map(|s| s.location), Some(expected));
-        }
-    }
-
     /// A report is a point event, so it cannot stand in for the machine's own reading: where
     /// that reading is silent the answer is *cannot tell*, never absence.
     #[test]

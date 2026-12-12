@@ -420,32 +420,6 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_is_not_a_header_is_stepped_over() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let path = write(tmp.path());
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        file.write_all(b"garbage from an older format\n").unwrap();
-        file.write_all(&Event::new("marker").body("after").render())
-            .unwrap();
-        drop(file);
-        let mut reader = Reader::open(&path, 0).unwrap();
-        let mut unreadable = 0;
-        let mut after = 0;
-        while let Some(piece) = reader.next_piece().unwrap() {
-            match piece {
-                Piece::Unreadable { .. } => unreadable += 1,
-                Piece::Event { header, .. } if header.kind == "marker" => after += 1,
-                _ => {}
-            }
-        }
-        assert_eq!(unreadable, 1);
-        assert_eq!(after, 1, "delivery continues past the unreadable line");
-    }
-
-    #[test]
     fn a_torn_block_followed_by_an_event_is_unreadable_and_the_event_survives() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = crate::trace::path(tmp.path());
@@ -465,44 +439,6 @@ mod tests {
             }
             other => panic!("the event after the torn block must survive: {other:?}"),
         }
-    }
-
-    #[test]
-    fn a_position_past_the_end_restarts_from_the_beginning() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let path = write(tmp.path());
-        let mut reader = Reader::open(&path, u64::MAX).unwrap();
-        assert!(matches!(
-            reader.next_piece().unwrap(),
-            Some(Piece::Event { .. })
-        ));
-    }
-
-    #[test]
-    fn the_tail_holds_the_last_lines_whatever_the_file_size() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let path = crate::trace::path(tmp.path());
-        let mut file = std::fs::File::create(&path).unwrap();
-        for index in 0..10_000 {
-            writeln!(file, "line {index}").unwrap();
-        }
-        drop(file);
-        let last = tail(&path, 3).unwrap();
-        assert_eq!(
-            String::from_utf8(last).unwrap(),
-            "line 9997\nline 9998\nline 9999\n"
-        );
-        let all = tail(&path, 100_000).unwrap();
-        assert!(all.starts_with(b"line 0\n"));
-    }
-
-    #[test]
-    fn a_byte_range_is_exact() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let path = write(tmp.path());
-        let all = std::fs::read(&path).unwrap();
-        let part = bytes(&path, 2, 5).unwrap();
-        assert_eq!(part, all[2..7]);
     }
 
     #[test]

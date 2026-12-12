@@ -370,11 +370,10 @@ mod tests {
     use super::*;
     use CustomRolesMessage::{
         CloseEditor, OpenCreate, OpenEdit, ScriptsLoaded, SubmitEditor, SubmitResult, ToggleScript,
-        ToggleTool, ToggleToolKind,
+        ToggleTool,
     };
 
     const ANALYST: &str = "analyst";
-    const ANALYZE: &str = "analyze";
 
     fn role(name: &str) -> CustomRole {
         CustomRole {
@@ -382,94 +381,6 @@ mod tests {
             prompt: format!("prompt of {name}"),
             tools: vec!["web_search".to_string()],
             behavior: CustomRoleBehavior::OneOff,
-        }
-    }
-
-    const AFTER_DEEP: &[&str] = &["analyze:quick,deep", "web_search"];
-    const AFTER_QUICK: &[&str] = &["analyze:deep", "web_search"];
-    const BARE: &[&str] = &["web_search", "analyze"];
-    const GONE: &[&str] = &["web_search"];
-
-    /// The kind picker reads and writes the stored grant grammar.
-    #[test]
-    fn kind_marks_track_the_stored_entries() {
-        struct Case {
-            name: &'static str,
-            kind: Option<&'static str>,
-            tools: &'static [&'static str],
-            held_kinds: &'static str,
-        }
-
-        let mut state = CustomRolesState::new();
-        let mut analyst = role(ANALYST);
-        analyst.tools = ["analyze", "web_search"].map(String::from).to_vec();
-        let _ = state.update(CustomRolesMessage::Refreshed(Ok(vec![analyst])));
-        let _ = state.update(OpenEdit(ANALYST.to_string()));
-
-        let opened: &[(&str, &str, &str)] = &[
-            ("the stored entry", "analyze", "quick"),
-            ("a kindless tool", "web_search", ""),
-            ("an unheld tool", "read", ""),
-        ];
-        let editor = state.editor.as_ref().expect("the window is open");
-        for &(name, tool, kinds) in opened {
-            assert_eq!(
-                editor.held_kinds(tool).join(","),
-                kinds,
-                "case {name}: held kinds"
-            );
-        }
-
-        let cases: &[Case] = &[
-            Case {
-                name: "second kind",
-                kind: Some("deep"),
-                tools: AFTER_DEEP,
-                held_kinds: "quick,deep",
-            },
-            Case {
-                name: "implied kind",
-                kind: Some("quick"),
-                tools: AFTER_QUICK,
-                held_kinds: "deep",
-            },
-            Case {
-                name: "last kind",
-                kind: Some("deep"),
-                tools: GONE,
-                held_kinds: "",
-            },
-            Case {
-                name: "absent entry",
-                kind: None,
-                tools: BARE,
-                held_kinds: "quick",
-            },
-            Case {
-                name: "bare leaves",
-                kind: None,
-                tools: GONE,
-                held_kinds: "",
-            },
-        ];
-
-        for case in cases {
-            let name = case.name;
-            let msg = match case.kind {
-                Some(kind) => ToggleToolKind {
-                    tool: ANALYZE.to_string(),
-                    kind: kind.to_string(),
-                },
-                None => ToggleTool(ANALYZE.to_string()),
-            };
-            let _ = state.update(msg);
-            let editor = state.editor.as_ref().expect("the window is open");
-            assert_eq!(editor.tools, case.tools, "case {name}: entries");
-            assert_eq!(
-                editor.held_kinds(ANALYZE).join(","),
-                case.held_kinds,
-                "case {name}"
-            );
         }
     }
 

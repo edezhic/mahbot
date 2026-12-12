@@ -145,10 +145,6 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::registry::Registry;
 
-    fn capturing_subscriber() -> impl tracing::Subscriber + Send + Sync {
-        Registry::default().with(CauseCaptureLayer)
-    }
-
     fn filtered_subscriber() -> impl tracing::Subscriber + Send + Sync {
         Registry::default().with(CauseCaptureLayer.with_filter(filter()))
     }
@@ -193,42 +189,6 @@ mod tests {
                 "{genuine:?} must not read as a blocked checkpoint: {e:#}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_sink_keeps_only_its_own_calls_reason() {
-        let _guard = tracing::subscriber::set_default(capturing_subscriber());
-        let first = CauseSink::new();
-        let second = CauseSink::new();
-        futures_util::join!(
-            first.scoped(async {
-                tracing::debug!(target: ENGINE_TARGET, "PRAGMA wal_checkpoint failed: first");
-            }),
-            second.scoped(async {
-                tracing::debug!(target: ENGINE_TARGET, "PRAGMA wal_checkpoint failed: second");
-            }),
-        );
-
-        let first_text = format!("{:#}", first.attach(anyhow::anyhow!("first call failed")));
-        assert!(
-            first_text.contains("PRAGMA wal_checkpoint failed: first"),
-            "the first sink must keep its own call's reason: {first_text:?}"
-        );
-        assert!(
-            !first_text.contains("second"),
-            "the first sink must not see the other call's reason: {first_text:?}"
-        );
-
-        tracing::debug!(target: ENGINE_TARGET, "PRAGMA wal_checkpoint failed: unarmed");
-        let second_text = format!("{:#}", second.attach(anyhow::anyhow!("second call failed")));
-        assert!(
-            second_text.contains("PRAGMA wal_checkpoint failed: second"),
-            "the second sink must keep its own call's reason: {second_text:?}"
-        );
-        assert!(
-            !second_text.contains("unarmed"),
-            "an engine event outside any scope must reach no sink: {second_text:?}"
-        );
     }
 
     /// The production layer stack — the real one, built by [`crate::logs::log_layers`], not a

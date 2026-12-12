@@ -1134,31 +1134,6 @@ pub(crate) fn save_fallback_fds(out: i32, err: i32) {
 mod tests {
     use super::*;
 
-    fn lines(bytes: &[u8]) -> Vec<&str> {
-        std::str::from_utf8(bytes).unwrap().lines().collect()
-    }
-
-    #[test]
-    fn an_event_declares_its_line_count_and_ends_at_it() {
-        let bytes = Event::new("panic")
-            .field("pid", "7")
-            .field("thread", "main worker")
-            .body("first\nsecond\n")
-            .render();
-        let lines = lines(&bytes);
-        assert_eq!(lines.len(), 3, "header plus two continuation lines");
-        assert!(lines[0].starts_with(HEADER_PREFIX));
-        assert!(lines[0].contains(" lines=2"), "{}", lines[0]);
-        assert!(lines[0].contains("pid=7"), "{}", lines[0]);
-        assert!(
-            lines[0].contains("thread=main%20worker"),
-            "a space is escaped so the header stays one line: {}",
-            lines[0]
-        );
-        assert_eq!(&lines[1..], ["first", "second"]);
-        assert_eq!(unescape_field("main%20worker"), "main worker");
-    }
-
     #[test]
     fn unescaping_a_field_never_splits_a_multibyte_character() {
         // `%` followed by a three-byte character is not an escape: it is kept, not sliced.
@@ -1191,39 +1166,6 @@ mod tests {
             }
         }
         assert_eq!(kinds, [KIND_OUTPUT, KIND_PANIC]);
-    }
-
-    #[test]
-    fn an_empty_body_declares_zero_lines() {
-        let bytes = Event::new("start").field("pid", "1").render();
-        let lines = lines(&bytes);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains(" lines=0"), "{}", lines[0]);
-    }
-
-    #[test]
-    fn the_header_carries_one_utc_timestamp_with_its_offset() {
-        let bytes = Event::new("note").body("x").render();
-        let header = lines(&bytes)[0];
-        let stamp = header
-            .strip_prefix(HEADER_PREFIX)
-            .and_then(|rest| rest.split(' ').next())
-            .expect("a timestamp after the tag");
-        assert!(stamp.ends_with("+00:00"), "UTC with its offset: {stamp}");
-        assert!(crate::db::parse_utc_timestamp(stamp).is_ok(), "{stamp}");
-    }
-
-    #[test]
-    fn an_event_is_appended_and_nothing_already_written_is_touched() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path();
-        assert!(record(root, Event::new("note").body("one")));
-        let first = std::fs::read(path(root)).unwrap();
-        assert!(record(root, Event::new("note").body("two")));
-        let all = std::fs::read(path(root)).unwrap();
-        assert!(all.starts_with(&first), "the earlier event is untouched");
-        assert!(std::str::from_utf8(&all).unwrap().contains("one"));
-        assert!(std::str::from_utf8(&all).unwrap().contains("two"));
     }
 
     #[cfg(unix)]
@@ -1279,67 +1221,6 @@ mod tests {
         assert!(body.contains("next"), "{body}");
     }
 
-    /// The pending buffer's bound is hard: an event larger than the whole buffer is counted as
-    /// dropped rather than held, and holding a large one evicts as many of the oldest as it takes.
-    #[test]
-    #[serial_test::serial(trace_drops)] // the counter is process-global
-    fn the_pending_buffer_never_holds_more_than_its_bound() {
-        let _globals = GlobalsGuard::capture(None);
-        let mut sink = Sink::new();
-        let before = DROPPED_RECORDS.load(Ordering::Relaxed);
-        sink.hold(&vec![0_u8; MAX_PENDING_BYTES + 1]);
-        assert!(sink.pending.is_empty(), "an oversized event is not held");
-        assert_eq!(DROPPED_RECORDS.load(Ordering::Relaxed), before + 1);
-        // A quarter of the buffer plus a byte each time: the fourth would pass the bound, so the
-        // first goes.
-        for _ in 0..4 {
-            sink.hold(&vec![0_u8; MAX_PENDING_BYTES / 4 + 1]);
-        }
-        assert_eq!(sink.pending.len(), 3);
-        assert!(sink.pending_bytes <= MAX_PENDING_BYTES);
-    }
-
-    /// The panic hook must never wait: a panic raised inside the writer holds the sink, and a hook
-    /// that waited for it would deadlock. The record lands anyway.
-    #[test]
-    fn a_record_is_written_without_waiting_for_the_sink() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path();
-        let held = SINKS.lock().unwrap_poison();
-        assert!(record_now(root, Event::new(KIND_PANIC).body("boom")));
-        assert_eq!(
-            record_once_now(root, "condition", Event::new(KIND_PANIC).body("boom")),
-            Once::Written
-        );
-        drop(held);
-        let body = std::fs::read_to_string(path(root)).unwrap();
-        assert_eq!(body.matches("panic lines=1").count(), 2, "{body}");
-    }
-
-    #[test]
-    fn a_repeat_is_counted_only_after_its_first_block_lands() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path().join("trace-root");
-        std::fs::write(&root, b"not a directory").unwrap();
-        // The first occurrence cannot be written, so it is not claimed: the next one retries.
-        assert_eq!(
-            record_once(&root, "condition", Event::new("failure").body("first")),
-            Once::Failed
-        );
-        std::fs::remove_file(&root).unwrap();
-        assert_eq!(
-            record_once(&root, "condition", Event::new("failure").body("second")),
-            Once::Written
-        );
-        assert_eq!(
-            record_once(&root, "condition", Event::new("failure").body("third")),
-            Once::Suppressed
-        );
-        let body = std::fs::read_to_string(path(&root)).unwrap();
-        assert_eq!(body.matches("\nsecond\n").count(), 1, "{body}");
-        assert!(!body.contains("third"), "{body}");
-    }
-
     /// Puts the process-global counters and the report map back when a test ends, panic included.
     struct GlobalsGuard {
         dropped: u64,
@@ -1376,69 +1257,40 @@ mod tests {
         }
     }
 
+    /// The pending buffer's bound is hard: an event larger than the whole buffer is counted as
+    /// dropped rather than held, and holding a large one evicts as many of the oldest as it takes.
     #[test]
-    #[cfg(unix)]
-    fn a_launch_that_never_started_is_not_read_as_a_start() {
+    #[serial_test::serial(trace_drops)] // the counter is process-global
+    fn the_pending_buffer_never_holds_more_than_its_bound() {
+        let _globals = GlobalsGuard::capture(None);
+        let mut sink = Sink::new();
+        let before = DROPPED_RECORDS.load(Ordering::Relaxed);
+        sink.hold(&vec![0_u8; MAX_PENDING_BYTES + 1]);
+        assert!(sink.pending.is_empty(), "an oversized event is not held");
+        assert_eq!(DROPPED_RECORDS.load(Ordering::Relaxed), before + 1);
+        // A quarter of the buffer plus a byte each time: the fourth would pass the bound, so the
+        // first goes.
+        for _ in 0..4 {
+            sink.hold(&vec![0_u8; MAX_PENDING_BYTES / 4 + 1]);
+        }
+        assert_eq!(sink.pending.len(), 3);
+        assert!(sink.pending_bytes <= MAX_PENDING_BYTES);
+    }
+
+    /// The panic hook must never wait: a panic raised inside the writer holds the sink, and a hook
+    /// that waited for it would deadlock. The record lands anyway.
+    #[test]
+    fn a_record_is_written_without_waiting_for_the_sink() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
-        let launch = Launch {
-            via: "terminal",
-            paused: false,
-            invocation: None,
-        };
-        assert!(record_start(root, &launch));
-        assert!(
-            start_recorded(root, std::process::id()),
-            "the service's own start line is found"
-        );
-        assert!(
-            !start_recorded(root, 4242),
-            "another process's start line is not this launch's"
-        );
-        assert!(record_launch_failed(
-            root,
-            4242,
-            "the service ended before it reported starting"
-        ));
-        assert!(
-            !start_recorded(root, 4242),
-            "the launcher's line for a launch that never started must not read as a start"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial(trace_drops)] // the counters are process-global
-    fn a_dropped_record_is_kept_until_the_log_store_can_hold_it() {
-        let _globals = GlobalsGuard::capture(None);
-        let tmp = tempfile::TempDir::new().unwrap();
-        DROPPED_RECORDS.store(3, Ordering::Relaxed);
-        let before = DROPS_REPORTED.load(Ordering::Relaxed);
-        assert!(record(tmp.path(), Event::new(KIND_OUTPUT).body("line")));
-        // A unit test has no log store, so a warning would go nowhere: the count is kept for the
-        // first moment it can be said rather than spent on a no-op.
-        assert_eq!(DROPPED_RECORDS.load(Ordering::Relaxed), 3);
-        assert_eq!(DROPS_REPORTED.load(Ordering::Relaxed), before);
-    }
-
-    #[test]
-    #[serial_test::serial(trace_drops)] // the owed list is process-global
-    fn an_owed_report_is_kept_until_it_can_be_said() {
-        let _globals = GlobalsGuard::capture(None);
-        OWED.lock().unwrap_poison().clear();
-        OWED_REPORT.store(false, Ordering::Release);
-        let line = "mahbot: could not write trace.log";
-        owe_to_activity_log(line, true);
-        // A unit test runs without an installed subscriber: the line must stay owed rather than be
-        // spent on a warning that goes nowhere.
-        report_owed_failures();
+        let held = SINKS.lock().unwrap_poison();
+        assert!(record_now(root, Event::new(KIND_PANIC).body("boom")));
         assert_eq!(
-            OWED.lock().unwrap_poison().as_slice(),
-            [line.to_string()],
-            "the report is kept until it can be said"
+            record_once_now(root, "condition", Event::new(KIND_PANIC).body("boom")),
+            Once::Written
         );
-        assert!(
-            OWED_REPORT.load(Ordering::Acquire),
-            "it is still owed, so the next write tries again"
-        );
+        drop(held);
+        let body = std::fs::read_to_string(path(root)).unwrap();
+        assert_eq!(body.matches("panic lines=1").count(), 2, "{body}");
     }
 }

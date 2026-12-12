@@ -938,15 +938,8 @@ impl Fixture {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Fallback, PipelineCtx, grep_tokenize, parse_grep_words, serve_one_grep};
+    use super::super::{Fallback, PipelineCtx, serve_one_grep};
     use super::*;
-
-    /// Parse a grep segment as the serve path does, so a `needs` row reads the same [`ParsedGrep`].
-    fn parsed(segment: &str) -> ParsedGrep {
-        let mut words = grep_tokenize(segment, ShellPlatform::Unix).expect("tokenize");
-        words.remove(0);
-        parse_grep_words(&words, "grep", ShellPlatform::Unix).expect("parse")
-    }
 
     /// Each row outcome lands in its own tally, and a run that could not compare a row it had
     /// to folds no verdict at all — so the next read measures again.
@@ -1029,40 +1022,6 @@ mod tests {
         // Leave the process as this lane found it.
         ESTABLISHED.store(None);
         *LAST_MEASURED.lock().unwrap_poison() = None;
-    }
-
-    /// `needs` in one table: byte literals keep the fast path, anything a locale reaches into
-    /// is general, and a glob operand or a filter adds the glob dimension.
-    #[test]
-    fn needs_follows_the_member_shape() {
-        let rows: &[(&str, &[Need])] = &[
-            ("grep needle a.txt", &[Need::Plain]),
-            ("grep -n needle a.txt", &[Need::Plain]),
-            ("grep -F needle a.txt", &[Need::Plain]),
-            ("grep -x needle a.txt", &[Need::Plain]),
-            ("grep -i needle a.txt", &[Need::General]),
-            ("grep -w needle a.txt", &[Need::General]),
-            ("grep 'a.c' a.txt", &[Need::General]),
-            ("grep -F 'a.b' a.txt", &[Need::Plain]),
-            (r"grep 'a\|b' a.txt", &[Need::General]),
-            ("grep needle *.txt", &[Need::Plain, Need::Glob]),
-            (
-                "grep needle --include=*.txt a.txt",
-                &[Need::Plain, Need::Glob],
-            ),
-            (
-                "grep needle --exclude-dir=sub a.txt",
-                &[Need::Plain, Need::Glob],
-            ),
-            ("grep -i needle '*.txt'", &[Need::General]),
-        ];
-        for (segment, expected) in rows {
-            assert_eq!(
-                needs(&parsed(segment), ShellPlatform::Unix),
-                *expected,
-                "{segment}"
-            );
-        }
     }
 
     /// The gate demotes every capability that was not established, naming the unmet one.

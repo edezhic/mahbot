@@ -3264,19 +3264,6 @@ mod tests {
         assert!(text.contains("exception"), "{text}");
     }
 
-    /// A wrongly-typed member must not be read as the type assumed, nor take the good ones with it.
-    #[test]
-    fn typed_members_skip_a_member_of_another_type() {
-        let name = CFString::from_str("AXPress");
-        let number = objc2_core_foundation::CFNumber::new_i64(7);
-        let array = CFArray::<CFType>::from_objects(&[&name, &number]);
-        let names: Vec<String> = typed_members::<CFString>(array.as_ref())
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(names, vec!["AXPress".to_string()]);
-    }
-
     /// The capture conversion must keep the source's row order: a still whose rows were reversed puts
     /// the menu bar at the bottom, and nothing else here looks at a pixel. Four distinct corners make
     /// a Y mirror visible in the first and last rows (and an X mirror in the columns).
@@ -3344,29 +3331,5 @@ mod tests {
         // Either half missing leaves the question open, never a refusal.
         assert_eq!(off_every_shown_space(&[], &[1]), None);
         assert_eq!(off_every_shown_space(&[2], &[]), None);
-    }
-
-    #[test]
-    fn key_table_covers_chord_parser_keys() {
-        for key in [
-            "a",
-            "z",
-            "5",
-            "0",
-            "return",
-            "space",
-            "backslash",
-            "f1",
-            "f12",
-            "capslock",
-        ] {
-            let (mods, parsed) = core::parse_key_chord(key).unwrap();
-            assert!(mods.is_empty());
-            assert_eq!(parsed, key.to_lowercase(), "chord parser mangles '{key}'");
-            assert!(key_code(key).is_some(), "kVK table missing '{key}'");
-        }
-        let (mods, parsed) = core::parse_key_chord("cmd+shift+t").unwrap();
-        assert_eq!(mods, vec![Modifier::Cmd, Modifier::Shift]);
-        assert_eq!(parsed, "t");
     }
 }

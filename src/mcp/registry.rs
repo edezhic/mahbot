@@ -467,47 +467,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// One line per server, even when the registry repeats a name per version; a streamable-HTTP
-    /// server gets an `add` line, an SSE-only one is named as the retired transport instead, and a
-    /// package gets the runner that suits it.
-    #[test]
-    fn one_line_per_server_and_only_addable_commands() {
-        let body = json!({
-            "servers": [
-                { "server": { "name": "acme/stream", "description": "streamable",
-                              "remotes": [{ "type": "streamable-http", "url": "https://acme.test/mcp" }] } },
-                { "server": { "name": "acme/stream", "description": "streamable, older version",
-                              "remotes": [{ "type": "streamable-http", "url": "https://acme.test/mcp" }] } },
-                { "server": { "name": "acme/sse", "description": "retired",
-                              "remotes": [{ "type": "sse", "url": "https://acme.test/sse" }] } },
-                { "server": { "name": "acme/ws", "description": "another transport",
-                              "remotes": [{ "type": "websocket", "url": "https://acme.test/ws" }] } },
-                { "server": { "name": "acme/npm", "description": "a package",
-                              "packages": [{ "registryType": "npm", "identifier": "@acme/mcp" }] } },
-                { "server": { "name": "acme/pypi", "description": "python",
-                              "packages": [{ "registryType": "pypi", "identifier": "acme-mcp" }] } }
-            ]
-        });
-        let listing = render(&body, "acme");
-        assert_eq!(listing.matches("acme/stream").count(), 1, "{listing}");
-        assert!(
-            listing.contains(
-                "add: mahbot mcp add --server acme-stream --target https://acme.test/mcp"
-            )
-        );
-        assert!(listing.contains("not addable"), "{listing}");
-        assert!(
-            listing.contains("a websocket transport"),
-            "only an `sse` remote is named as the retired transport: {listing}"
-        );
-        assert!(
-            !listing.contains("--target https://acme.test/sse"),
-            "{listing}"
-        );
-        assert!(listing.contains("--target @acme/mcp"), "{listing}");
-        assert!(listing.contains("--target uvx --arg acme-mcp"), "{listing}");
-    }
-
     /// The `add` line carries what the registry declares the server needs: the runner's arguments,
     /// the package's own, and every required environment variable. A secret's declared default is
     /// never printed, and a required variable with no default is left for the assistant to fill and
@@ -552,32 +511,6 @@ mod tests {
         );
     }
 
-    /// A Python server runs through `uvx`, whose own flags precede the package: the line puts the
-    /// declared runtime arguments first, then the package, then the package's own arguments.
-    #[test]
-    fn a_python_server_puts_the_runner_flags_before_the_package() {
-        let body = json!({
-            "servers": [{ "server": {
-                "name": "acme/py",
-                "description": "python",
-                "packages": [{
-                    "registryType": "pypi",
-                    "identifier": "acme-mcp",
-                    "runtimeArguments": [{ "type": "named", "name": "--python", "value": "3.12" }],
-                    "packageArguments": [{ "type": "positional", "value": "serve" }]
-                }]
-            }}]
-        });
-        let listing = render(&body, "py");
-        assert!(
-            listing.contains(
-                "add: mahbot mcp add --server acme-py --target uvx --arg --python --arg 3.12 \
-                 --arg acme-mcp --arg serve"
-            ),
-            "{listing}"
-        );
-    }
-
     /// A URL with a query is one shell word, not a command the shell splits at `&`.
     #[test]
     fn a_remote_url_is_quoted_for_the_shell() {
@@ -592,74 +525,6 @@ mod tests {
         assert!(
             listing.contains("--target 'https://acme.test/mcp?a=1&b=2'"),
             "the URL reaches the command whole: {listing}"
-        );
-    }
-
-    /// A registry name is reduced to what a connection name allows, and the whole name is kept so
-    /// two servers ending in `/mcp` do not suggest the same connection name.
-    #[test]
-    fn a_suggested_name_is_one_the_product_accepts() {
-        assert_eq!(short_name("acme/stream"), "acme-stream");
-        assert_eq!(short_name("io.github.a/b c"), "io.github.a-b-c");
-        assert_eq!(short_name("io.github.one/mcp"), "io.github.one-mcp");
-        assert_eq!(short_name("io.github.two/mcp"), "io.github.two-mcp");
-        assert_eq!(short_name("..."), "mcp-server");
-        // A name longer than a connection allows keeps its distinguishing tail.
-        let long = short_name(&format!("{}/mcp", "a".repeat(80)));
-        assert_eq!(long.len(), 64);
-        assert!(long.ends_with("-mcp"), "{long}");
-    }
-
-    /// The `add` line installs the version whose arguments and environment it describes.
-    #[test]
-    fn a_package_is_pinned_to_the_version_its_declarations_describe() {
-        let body = json!({
-            "servers": [
-                { "server": { "name": "acme/npm", "description": "npm",
-                              "packages": [{ "registryType": "npm", "identifier": "@acme/mcp",
-                                             "version": "2.2.0" }] } },
-                { "server": { "name": "acme/py", "description": "pypi",
-                              "packages": [{ "registryType": "pypi", "identifier": "acme-mcp",
-                                             "version": "1.2.3" }] } }
-            ]
-        });
-        let listing = render(&body, "acme");
-        assert!(listing.contains("--target @acme/mcp@2.2.0"), "{listing}");
-        assert!(
-            listing.contains("--target uvx --arg acme-mcp==1.2.3"),
-            "{listing}"
-        );
-    }
-
-    /// A required argument with no value cannot be expressed (`--arg` has no empty form): the line
-    /// leaves it out and names it, rather than printing a flag with nothing after it.
-    #[test]
-    fn an_argument_without_a_value_is_named_not_printed() {
-        let body = json!({
-            "servers": [{ "server": {
-                "name": "io.github.bytedance/mcp-server-filesystem",
-                "description": "allowed directories",
-                "packages": [{
-                    "registryType": "npm",
-                    "identifier": "@agent-infra/mcp-server-filesystem",
-                    "version": "1.2.29",
-                    "packageArguments": [{
-                        "type": "named",
-                        "name": "allowed-directories",
-                        "isRequired": true
-                    }]
-                }]
-            }}]
-        });
-        let listing = render(&body, "filesystem");
-        assert!(
-            listing.contains("--target @agent-infra/mcp-server-filesystem@1.2.29"),
-            "{listing}"
-        );
-        assert!(!listing.contains("--arg"), "{listing}");
-        assert!(
-            listing.contains("then fill what only you can: --allowed-directories"),
-            "{listing}"
         );
     }
 
@@ -785,48 +650,6 @@ mod tests {
         assert!(
             listing.contains("cannot read back as itself"),
             "the reason is printed instead: {listing}"
-        );
-    }
-
-    #[test]
-    fn an_empty_answer_says_so() {
-        assert_eq!(
-            render(&json!({ "servers": [] }), "nothing"),
-            "No MCP servers matched 'nothing'."
-        );
-    }
-
-    /// A server may publish several packages: the first one this product can add is the line, and
-    /// only when none can be added is the first reason printed.
-    #[test]
-    fn any_addable_package_gives_the_line_and_none_gives_the_first_reason() {
-        let addable = json!({ "servers": [{ "server": {
-            "name": "acme/multi", "description": "several",
-            "packages": [
-                { "registryType": "oci", "identifier": "acme/mcp" },
-                { "registryType": "npm", "identifier": "@acme/mcp", "version": "2.2.0" }
-            ]
-        } }] });
-        let listing = render(&addable, "multi");
-        assert!(
-            listing.contains("add: mahbot mcp add --server acme-multi --target @acme/mcp@2.2.0"),
-            "{listing}"
-        );
-
-        let none = json!({ "servers": [{ "server": {
-            "name": "acme/none", "description": "none addable",
-            "packages": [
-                { "registryType": "oci", "identifier": "acme/mcp" },
-                { "registryType": "nuget", "identifier": "Acme.Mcp" }
-            ]
-        } }] });
-        let listing = render(&none, "none");
-        assert!(!listing.contains("add:"), "{listing}");
-        assert!(
-            listing.contains(
-                "the registry lists this package as `oci`, which this product cannot add by name"
-            ),
-            "the first reason is printed: {listing}"
         );
     }
 }

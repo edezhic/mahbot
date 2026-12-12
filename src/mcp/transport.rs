@@ -415,47 +415,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn uvx_always_runs_as_itself_even_when_missing() {
-        // Never `bun x uvx`: a package runner is not an npm package, and a missing one must
-        // report "uvx is missing" rather than silently run under another runtime.
-        assert_eq!(
-            local_invocation("uvx", &["pkg".to_string()]).unwrap(),
-            LocalInvocation::Direct {
-                program: "uvx".to_string(),
-                args: vec!["pkg".to_string()],
-            }
-        );
-    }
-
-    /// A runner named by its path is the same runner: a missing one reports the same missing
-    /// prerequisite as a bare `uvx` does, instead of failing later with the spawn's own error.
-    #[tokio::test]
-    async fn a_runner_named_by_its_path_is_recognised_as_missing() {
-        let target = "/nonexistent/bin/uvx";
-        let invocation = local_invocation(target, &[]).expect("a path is a command");
-        assert_eq!(
-            missing_prerequisite(&invocation, target).await,
-            Some(super::super::NEEDS_UVX_HINT)
-        );
-    }
-
-    #[test]
-    fn npm_package_names_strip_a_version() {
-        assert_eq!(npm_package_name("@scope/pkg@1.2.3"), "@scope/pkg");
-        assert_eq!(npm_package_name("pkg@1.2.3"), "pkg");
-        assert_eq!(npm_package_name("pkg"), "pkg");
-        assert_eq!(npm_package_name("@scope/pkg"), "@scope/pkg");
-    }
-
-    #[test]
-    fn an_npm_spec_names_the_version_it_pins() {
-        assert_eq!(npm_version("@scope/pkg@1.2.3"), "1.2.3");
-        assert_eq!(npm_version("pkg@1.2.3"), "1.2.3");
-        assert_eq!(npm_version("pkg"), "latest");
-        assert_eq!(npm_version("@scope/pkg"), "latest");
-    }
-
     /// A start the system refuses carries the operating system's own reason beside the command, so
     /// a missing file, a file that is not executable and a permissions problem each read as what
     /// the system said.

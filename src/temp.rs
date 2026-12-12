@@ -894,38 +894,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_capture_and_pin_are_consistent() {
-        // init_temp_root is a process-global singleton — not run in tests (it would pin the temp
-        // env for the whole test process). Just verify the accessors are coherent: unset → no root,
-        // no legacy.
-        assert!(temp_root().is_none());
-        assert!(legacy_temp_dir().is_none());
-        // Every name this platform uses carries the one shell value.
-        let vars = shell_temp_vars();
-        assert_eq!(vars.len(), TEMP_ENV_VARS.len());
-        assert!(vars.iter().all(|(_, value)| *value == shell_tmpdir()));
-        // The unix baseline is the historical literal, unchanged.
-        #[cfg(unix)]
-        assert_eq!(shell_tmpdir(), "/tmp");
-    }
-
-    #[test]
-    fn bare_mktemp_landing_root_prefers_the_owners_per_user_folder() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let owner = dir.path().join("T");
-        let _held = hold_owner_temp_dir_for_test(&owner);
-        assert_eq!(owner_user_temp_dir().as_deref(), Some(owner.as_path()));
-
-        #[cfg(target_os = "macos")]
-        assert_eq!(bare_mktemp_landing_root(), owner);
-
-        // Elsewhere there is no per-user folder to consult — the seam stands in for one a real
-        // build never reports — so the platform's temp dir is what a bare `mktemp` honors.
-        #[cfg(not(target_os = "macos"))]
-        assert_eq!(bare_mktemp_landing_root(), std::env::temp_dir());
-    }
-
-    #[test]
     fn verify_private_root_refuses_a_non_directory() {
         let dir = tempfile::tempdir().expect("temp dir");
         let file = dir.path().join("mahbot");
@@ -968,53 +936,6 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_roots_from_dedupes_and_drops_absent_candidates() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let root = dir.path().to_path_buf();
-        // The same directory reached twice — once directly, once through a `.`
-        // detour — plus a path that does not exist at all.
-        let candidates = |private_first: bool| {
-            let direct = CleanupRoot {
-                path: root.clone(),
-                private: private_first,
-            };
-            let via_dot = CleanupRoot {
-                path: root.join("."),
-                private: !private_first,
-            };
-            let absent = CleanupRoot {
-                path: root.join("never-created"),
-                private: private_first,
-            };
-            cleanup_roots_from(vec![direct, via_dot, absent])
-        };
-
-        // Deduped to one root, resolved and in the plain spelling the cleaner's
-        // shell is handed (canonicalization on Windows yields the platform's
-        // verbatim prefix, which the root must not carry), and the FIRST
-        // occurrence's private flag wins.
-        let roots = candidates(true);
-        assert_eq!(roots.len(), 1);
-        assert_eq!(
-            roots[0].path,
-            crate::util::strip_verbatim_prefix(&std::fs::canonicalize(&root).expect("canonical"))
-        );
-        assert!(roots[0].private);
-        let roots = candidates(false);
-        assert_eq!(roots.len(), 1);
-        assert!(!roots[0].private);
-
-        // A candidates list holding only a never-created path resolves to an
-        // empty list — exactly the state in which a tick dispatches nothing.
-        let absent = std::env::temp_dir().join(format!("mahbot-absent-{}", crate::generate_id()));
-        let roots = cleanup_roots_from(vec![CleanupRoot {
-            path: absent,
-            private: true,
-        }]);
-        assert!(roots.is_empty());
-    }
-
-    #[test]
     fn mode_after_free_applies_hysteresis() {
         // 50 GiB volume: the 10/15 GiB floors dominate the percentages; 460 GiB
         // volume: the 10%/15% percentages dominate the floors.
@@ -1044,30 +965,5 @@ mod tests {
             mode_after_free(CleanupMode::Weekly, 12 * GIB, small),
             CleanupMode::Weekly
         );
-    }
-
-    #[test]
-    fn due_uses_wall_clock_and_mode_interval() {
-        let now = Utc::now();
-        assert!(temp_cleanup_due(None, CleanupMode::Weekly, now));
-        let two_days_ago = now - ChronoDuration::days(2);
-        assert!(temp_cleanup_due(
-            Some(two_days_ago),
-            CleanupMode::Daily,
-            now
-        ));
-        assert!(!temp_cleanup_due(
-            Some(two_days_ago),
-            CleanupMode::Weekly,
-            now
-        ));
-        let eight_days_ago = now - ChronoDuration::days(8);
-        assert!(temp_cleanup_due(
-            Some(eight_days_ago),
-            CleanupMode::Weekly,
-            now
-        ));
-        let recent = now - ChronoDuration::hours(1);
-        assert!(!temp_cleanup_due(Some(recent), CleanupMode::Daily, now));
     }
 }

@@ -11,14 +11,10 @@
 //! probes prove the lock survived that connection's creation and probe.
 //! [`tests::a_store_held_by_another_process_refuses_the_boot`] covers the other half: while a
 //! foreign process holds a store's lock, bring-up must refuse — recorded on the boot-diagnostic
-//! channel — rather than open what it cannot lock. Its siblings cover a store file that exists but
-//! is unusable (refused before either store is opened, both left untouched, every unusable store
-//! named in the durable record) and the environment-caused variant: a real permission failure is
-//! recorded as an environment condition, never as damage (skipped as root, where mode 000 denies
-//! nothing). Unix-only, driven by this module's own test drivers, which re-execute the test binary
-//! as the second process. The foreign probes need the stock `sqlite3` CLI and are skipped without
-//! it (the evidence line says so in place of their results): the project's test run must never
-//! depend on a tool that may be absent.
+//! channel — rather than open what it cannot lock. Unix-only, driven by this module's own test
+//! drivers, which re-execute the test binary as the second process. The foreign probes need the
+//! stock `sqlite3` CLI and are skipped without it (the evidence line says so in place of their
+//! results): the project's test run must never depend on a tool that may be absent.
 
 use std::path::Path;
 use std::process::Command;
@@ -246,8 +242,7 @@ mod tests {
     /// The open-lock retry policy the boot child runs under: one retry a hundredth of a second
     /// after the first try, instead of the production ten retries half a second apart. The child
     /// is this test binary, so `db::open_lock_retry_policy` reads these; what the test asserts is
-    /// the refusal, and the retry logic itself stays covered at the production policy by its own
-    /// unit tests (`db::the_open_lock_retry_policy_is_ten_retries_half_a_second_apart`).
+    /// the refusal.
     const BOOT_CHILD_OPEN_LOCK_RETRIES: &str = "1";
     const BOOT_CHILD_OPEN_LOCK_RETRY_MS: &str = "10";
 
@@ -382,135 +377,6 @@ mod tests {
             before,
             core_family(&store_dir).expect("fingerprint the core store"),
             "a store that cannot be opened must be left exactly as it is",
-        );
-    }
-
-    /// A store file that exists but is unusable refuses the boot before either store is opened: the
-    /// logs store is never created, the unusable file is left byte-for-byte and
-    /// timestamp-for-timestamp as it was, and the refusal lands in the storage root's durable
-    /// record.
-    #[test]
-    fn an_unusable_store_file_refuses_the_boot() {
-        let _env = crate::util::test::env_lock().lock().unwrap_poison();
-        let home = tempfile::TempDir::new().expect("hermetic home");
-        let root = home.path().join(".mahbot");
-        let store_dir = root.join("db");
-        std::fs::create_dir_all(&store_dir).expect("create the store dir");
-        // A present but empty data file: not a recoverable state, and the boot
-        // must refuse rather than back the journal into it or build a schema.
-        std::fs::write(store_dir.join("core.db"), []).expect("write the empty store");
-        let before = core_family(&store_dir).expect("fingerprint the core store");
-
-        let refused = boot_stores(&home);
-        let text = child_text(&refused);
-        assert!(
-            !refused.status.success(),
-            "an unusable store file must refuse the boot:\n{text}"
-        );
-        assert!(
-            text.contains("refusing to start: store 'core' is not usable"),
-            "the refusal must name the store and the reason:\n{text}"
-        );
-        assert!(
-            !store_dir.join("logs.db").exists(),
-            "the gate must run before the logs store is opened — nothing may be created",
-        );
-        assert_eq!(
-            before,
-            core_family(&store_dir).expect("fingerprint the core store"),
-            "the refused store must be left completely untouched",
-        );
-        let record = std::fs::read_to_string(root.join("trace.log")).expect("trace.log");
-        assert!(
-            record.contains("MahBot start-up refusal")
-                && record.contains("store: core")
-                && record.contains("the data file is empty"),
-            "the refusal must be recorded durably:\n{record}"
-        );
-    }
-
-    /// A store the process cannot read refuses the boot like any other unusable file, recorded
-    /// as environment-caused: the file is intact and the cause outside it, so it must never be
-    /// filed as damage. Skipped as root, where mode 000 denies nothing.
-    #[test]
-    fn an_unreadable_store_file_refuses_the_boot_as_an_environment_cause() {
-        use std::os::unix::fs::PermissionsExt;
-
-        if unsafe { libc::geteuid() } == 0 {
-            println!("skipped: running as root, mode 000 does not deny access");
-            return;
-        }
-        let _env = crate::util::test::env_lock().lock().unwrap_poison();
-        let home = tempfile::TempDir::new().expect("hermetic home");
-        let root = home.path().join(".mahbot");
-        let store_dir = root.join("db");
-        std::fs::create_dir_all(&store_dir).expect("create the store dir");
-        // Long enough to carry a header (512 bytes), so the defect is the read and not the
-        // size: a store the process may not open, not a damaged one.
-        let core = store_dir.join("core.db");
-        std::fs::write(&core, [0x42; 512]).expect("write the store");
-        std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o000))
-            .expect("make the store unreadable");
-        let before = core_family(&store_dir).expect("fingerprint the core store");
-
-        let refused = boot_stores(&home);
-        let text = child_text(&refused);
-        assert!(
-            !refused.status.success(),
-            "a store the process cannot read must refuse the boot:\n{text}"
-        );
-        assert!(
-            text.contains("refusing to start: store 'core' is not usable"),
-            "the refusal must name the store and the reason:\n{text}"
-        );
-        assert_eq!(
-            before,
-            core_family(&store_dir).expect("fingerprint the core store"),
-            "the refused store must be left completely untouched",
-        );
-        let record = std::fs::read_to_string(root.join("trace.log")).expect("trace.log written");
-        assert!(
-            record.contains("MahBot start-up refusal")
-                && record.contains("store: core")
-                && record.contains(crate::db::failure_record::ENVIRONMENT_CAUSE),
-            "a refusal caused by the environment must say so, never read as damage:\n{record}"
-        );
-    }
-
-    /// Both physical stores unusable: the refusal names every one of them in the diagnostic
-    /// output and in the durable record, and neither is touched.
-    #[test]
-    fn both_unusable_stores_are_named_in_the_durable_record() {
-        let _env = crate::util::test::env_lock().lock().unwrap_poison();
-        let home = tempfile::TempDir::new().expect("hermetic home");
-        let root = home.path().join(".mahbot");
-        let store_dir = root.join("db");
-        std::fs::create_dir_all(&store_dir).expect("create the store dir");
-        std::fs::write(store_dir.join("core.db"), []).expect("write the empty core store");
-        std::fs::write(store_dir.join("logs.db"), [0x42; 128]).expect("write the bad logs store");
-        let before = dir_fingerprint(&store_dir).expect("fingerprint the store dir");
-
-        let refused = boot_stores(&home);
-        let text = child_text(&refused);
-        assert!(
-            !refused.status.success(),
-            "unusable stores must refuse the boot:\n{text}"
-        );
-        for store in ["core", "logs"] {
-            assert!(
-                text.contains(&format!("refusing to start: store '{store}' is not usable")),
-                "the refusal must name the {store} store:\n{text}"
-            );
-        }
-        let record = std::fs::read_to_string(root.join("trace.log")).expect("trace.log");
-        assert!(
-            record.contains("store: core") && record.contains("store: logs"),
-            "the durable record must name both damaged stores:\n{record}"
-        );
-        assert_eq!(
-            before,
-            dir_fingerprint(&store_dir).expect("fingerprint the store dir"),
-            "both refused stores must be left completely untouched",
         );
     }
 

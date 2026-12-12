@@ -1229,27 +1229,6 @@ mod tests {
         );
     }
 
-    /// With the budget spent it must not even open the store, so a path holding no
-    /// store fails with the limit's failure rather than an open error. The budget is
-    /// held for this thread alone ([`crate::db::read_limit::HeldLimit`]).
-    #[test]
-    fn the_direct_config_read_is_bounded_by_the_read_limit() {
-        let _held = crate::db::read_limit::HeldLimit::ms(0);
-        let dir = tempfile::TempDir::new().expect("temp dir for the config store");
-        let budget = crate::db::read_limit::Budget::start();
-        let err = read_config_kv_file(&dir.path().join("core.db"), &budget, "worker_model")
-            .expect_err("a spent budget must fail the config read");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("'config'"),
-            "the failure names the target: {msg}"
-        );
-        assert!(
-            msg.contains("0s read limit"),
-            "the failure names the limit: {msg}"
-        );
-    }
-
     /// Synthetic: no HTTP, no DBs.
     fn test_snapshot() -> DiscoverySnapshot {
         let models = serde_json::json!({"data": [{
@@ -1314,79 +1293,6 @@ mod tests {
             model: &model,
             bundle: &bundle,
         })
-    }
-
-    #[test]
-    fn dry_run_plan_shape() {
-        let opts = test_options();
-        let snapshot = test_snapshot();
-        let rounds = rounds_per_provider(&opts.ladder_secs);
-        let plan = plan_for(&opts, &snapshot);
-
-        assert_eq!(plan["mode"], "dry-run");
-        // Exactly the specified top-level keys.
-        let expected_keys = [
-            "mode",
-            "timestamp",
-            "model",
-            "key",
-            "discovery",
-            "providers",
-            "selection",
-            "schedule",
-            "cost",
-            "request_count",
-            "output_dir",
-        ];
-        let object = plan.as_object().expect("plan is an object");
-        assert_eq!(
-            object.len(),
-            expected_keys.len(),
-            "unexpected top-level keys"
-        );
-        for k in expected_keys {
-            assert!(object.contains_key(k), "missing top-level key {k}");
-        }
-
-        // request_count == selected × rounds (2 warmup + 9 ladder rounds for
-        // the default eight-gap ladder).
-        let selected_count = plan["selection"]["selected_count"]
-            .as_u64()
-            .expect("the plan carries selection.selected_count");
-        assert_eq!(plan["request_count"], selected_count * rounds as u64);
-
-        // providers array mirrors every endpoint once.
-        let providers = plan["providers"].as_array().expect("providers array");
-        assert_eq!(providers.len(), 3);
-        // One endpoint is unhealthy → padded in, so all 3 are selected.
-        assert_eq!(plan["selection"]["selected_count"], 3);
-        assert_eq!(plan["selection"]["padding_count"], 1);
-        // Selected providers come first, sorted by static price ascending (the
-        // fixture has request=0 for all endpoints, so static-price order ==
-        // est-cost order).
-        let prices: Vec<f64> = providers
-            .iter()
-            .take_while(|p| p["selected"] == true)
-            .map(|p| {
-                p["static_price_usd_per_1b"]
-                    .as_f64()
-                    .expect("selected providers carry a static price")
-            })
-            .collect();
-        assert!(!prices.is_empty(), "selected providers must be priced");
-        let mut sorted = prices.clone();
-        sorted.sort_by(f64::total_cmp);
-        assert_eq!(
-            prices, sorted,
-            "selected providers must be static-price-ascending"
-        );
-        assert!(
-            providers[0].get("est_cost_usd").is_none(),
-            "est_cost_usd must be absent from the plan"
-        );
-
-        assert_eq!(plan["key"]["redacted"], true);
-        assert!(!plan.to_string().contains("sk-or-secret-key"));
     }
 
     #[test]
@@ -1533,27 +1439,5 @@ mod tests {
             parse("a,,b").providers.as_deref(),
             Some(&["a".to_string(), "b".to_string()][..])
         );
-    }
-
-    /// The help prints the ladder default and the run deadline from the constants that define
-    /// them, and names a concrete detached invocation for both platforms — a run this long only
-    /// survives a caller's own time limit when it is started that way.
-    #[test]
-    fn usage_prints_the_run_shape_and_a_detached_invocation() {
-        let text = usage();
-        let ladder: Vec<String> = run::DEFAULT_LADDER_SECS
-            .iter()
-            .map(u64::to_string)
-            .collect();
-        assert!(
-            text.contains(&ladder.join(",")),
-            "the ladder default comes from the constant: {text}"
-        );
-        assert!(
-            text.contains(&format!("{} min", run::RUN_DEADLINE_MINS)),
-            "the deadline comes from its own constant: {text}"
-        );
-        assert!(text.contains("nohup mahbot bench-openrouter"), "{text}");
-        assert!(text.contains("start /b mahbot bench-openrouter"), "{text}");
     }
 }

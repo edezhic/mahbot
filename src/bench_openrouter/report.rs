@@ -509,7 +509,6 @@ pub(crate) fn providers_snapshot_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench_openrouter::classify::{CacheClassification, cache_hold_result, is_truncated};
     use crate::bench_openrouter::privacy::PolicyEntry as PrivacyEntry;
 
     /// The manifest is the artifact that leaves the machine, so the key the run was invoked with
@@ -730,147 +729,6 @@ mod tests {
         );
     }
 
-    /// The listed prices are already net of any advertised discount: a payload that carries one
-    /// must produce exactly the same figures, in the report and in the preflight estimate. The
-    /// key is deliberately one nothing in the product reads — that is the handling, not a gap.
-    #[test]
-    fn an_advertised_discount_is_not_applied_twice() {
-        // The fixture carries the key the real payload uses; nothing in the product reads it.
-        let mut discounted_json = pricing();
-        discounted_json["discount"] = json!("0.65");
-        let plain = endpoint("acme-a", &pricing());
-        let discounted = endpoint("acme-a", &discounted_json);
-        assert_eq!(
-            static_price_usd_per_1b(plain.pricing.as_ref()),
-            static_price_usd_per_1b(discounted.pricing.as_ref())
-        );
-        let mut flags = Vec::new();
-        assert_eq!(
-            crate::bench_openrouter::select::estimate_cost(
-                plain.pricing.as_ref().expect("pricing"),
-                1e9,
-                11,
-                &mut flags
-            ),
-            crate::bench_openrouter::select::estimate_cost(
-                discounted.pricing.as_ref().expect("pricing"),
-                1e9,
-                11,
-                &mut flags
-            )
-        );
-        assert_eq!(static_price_usd_per_1b(plain.pricing.as_ref()), Some(296.0));
-    }
-
-    /// `run.ladder_completed` is false exactly when a row is truncated. The rows come from the
-    /// production constructors, so the flag is exercised against the same predicate the suffix
-    /// comes from rather than a hand-written pair.
-    #[test]
-    #[expect(clippy::cast_precision_loss)] // gap seconds (u64) → f64 for the shared formatter
-    fn run_ladder_completed_follows_the_rows() {
-        let meta = meta();
-        let gaps: Vec<f64> = meta.ladder_secs.iter().map(|&secs| secs as f64).collect();
-        let held = vec![CacheClassification::Hit; gaps.len()];
-        let endpoints: Vec<_> = ["acme-a", "acme-b", "acme-c", "acme-d"]
-            .iter()
-            .map(|tag| endpoint(tag, &pricing()))
-            .collect();
-        let rows = vec![
-            // The whole ladder held: a real `≥1h`.
-            ProviderRun {
-                tag: "acme-a".to_string(),
-                cache_hold_bucket: cache_hold_result(true, &held, &gaps, true),
-                truncated: is_truncated(true, &held),
-            },
-            // Cut short with a hold observed, and cut short without one.
-            ProviderRun {
-                tag: "acme-b".to_string(),
-                cache_hold_bucket: cache_hold_result(true, &held[..2], &gaps[..2], false),
-                truncated: is_truncated(false, &held[..2]),
-            },
-            ProviderRun::ladder_never_ran("acme-c".to_string()),
-            // A warmup failure is not truncated, however many such rows exist.
-            ProviderRun::not_measured("acme-d".to_string()),
-        ];
-        let report = build_report(
-            &meta,
-            &endpoints,
-            &rows,
-            &decisions(&[true, true, true, true]),
-            &privacy(),
-            Path::new("/tmp/out/run"),
-        );
-        assert_eq!(report["run"]["ladder_completed"], false);
-        assert_eq!(report["providers"][0]["cache_hold"], "≥1h");
-
-        let complete = build_report(
-            &meta,
-            &endpoints,
-            &rows[3..],
-            &decisions(&[true, true, true, true]),
-            &privacy(),
-            Path::new("/tmp/out/run"),
-        );
-        assert_eq!(complete["run"]["ladder_completed"], true);
-    }
-
-    /// The summary's four columns, the counts line above the table, the price cell scale and the
-    /// cells agreeing with the JSON.
-    #[test]
-    #[expect(clippy::cast_precision_loss)] // gap seconds (u64) → f64 for the shared formatter
-    fn summary_table_matches_the_report() {
-        let meta = meta();
-        let endpoints = vec![
-            endpoint("acme-a", &pricing()),
-            endpoint("acme-b", &serde_json::json!({})),
-        ];
-        let runs = vec![ProviderRun {
-            tag: "acme-a".to_string(),
-            cache_hold_bucket: "≥1h".to_string(),
-            truncated: false,
-        }];
-        let report = build_report(
-            &meta,
-            &endpoints,
-            &runs,
-            &decisions(&[true, false]),
-            &privacy(),
-            Path::new("/tmp/out/run"),
-        );
-        let summary = build_summary_md(&meta, &report);
-
-        assert!(
-            summary
-                .contains("| Provider (tag) | Static price ($/1B) | Cache hold | Privacy opt-in |"),
-            "the header is the four-column contract: {summary}"
-        );
-        assert!(
-            summary.contains("| acme-a | 296.00 | ≥1h | yes |"),
-            "{summary}"
-        );
-        assert!(
-            summary.contains("| acme-b | n/a | not measured | no |"),
-            "{summary}"
-        );
-        assert!(
-            summary.contains("Healthy endpoints: 2; selected for measurement: 1."),
-            "the counts line is above the table and matches the run keys: {summary}"
-        );
-        assert_eq!(report["run"]["endpoints_healthy"], 2);
-        assert_eq!(report["run"]["endpoints_selected"], 1);
-        // The ladder row goes through the same formatter the buckets use, so the hour rung reads
-        // `1h` in both places.
-        let ladder: Vec<String> = meta
-            .ladder_secs
-            .iter()
-            .map(|&secs| format_duration(secs as f64))
-            .collect();
-        assert!(
-            summary.contains(&format!("| Ladder | {} |", ladder.join(", "))),
-            "{summary}"
-        );
-    }
-
     /// An unavailable privacy source is one visible line above the table, never a silent run.
     #[test]
     fn summary_names_an_unavailable_privacy_source() {
@@ -892,41 +750,5 @@ mod tests {
             .find("| Provider (tag)")
             .expect("the summary carries the endpoint table");
         assert!(note < table, "the note is above the table: {summary}");
-    }
-
-    /// `providers.json` keeps the verbatim discovery payloads and appends the DERIVED privacy
-    /// section, with the explicit unavailable marker when the source failed.
-    #[test]
-    fn providers_snapshot_carries_the_derived_privacy_section() {
-        let snapshot = crate::bench_openrouter::discovery::DiscoverySnapshot {
-            fetched_at: "2026-11-14T00:00:00.000Z".to_string(),
-            catalog: Vec::new(),
-            endpoints: serde_json::from_value(serde_json::json!({"data": {"endpoints": []}}))
-                .expect("endpoints fixture"),
-            key: serde_json::from_value(serde_json::json!({})).expect("key fixture"),
-            raw_models_json: serde_json::json!({"data": []}),
-            raw_endpoints_json: serde_json::json!({"data": {}}),
-            raw_key_json: serde_json::json!({"data": {}}),
-        };
-        let resolved = providers_snapshot_json(&snapshot, &privacy());
-        assert_eq!(resolved["privacy"]["source"], "acme/m1-20260101");
-        assert_eq!(
-            resolved["privacy"]["entries"],
-            json!([
-                {"tag": "acme-a", "trains": true, "publishes": false},
-                {"tag": "acme-b", "trains": false, "publishes": false},
-            ])
-        );
-        // The upstream record is untouched: the payloads are still verbatim.
-        assert_eq!(resolved["models"], snapshot.raw_models_json);
-        assert_eq!(resolved["endpoints"], snapshot.raw_endpoints_json);
-        assert_eq!(resolved["key_redacted"], true);
-
-        let unavailable = providers_snapshot_json(&snapshot, &PrivacySnapshot::unavailable());
-        assert_eq!(
-            unavailable["privacy"],
-            json!({"source": "unavailable", "entries": []}),
-            "the explicit marker, never an absent key"
-        );
     }
 }

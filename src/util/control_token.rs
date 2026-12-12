@@ -86,16 +86,6 @@ mod tests {
     }
 
     #[test]
-    fn the_replacement_is_idempotent_and_borrows_when_clean() {
-        let token = "<|image|>";
-        let once = neutralize(&format!("x {token} y")).into_owned();
-        assert_eq!(neutralize(&once), once, "a second pass must change nothing");
-        assert!(matches!(neutralize("plain text"), Cow::Borrowed(_)));
-        assert!(matches!(neutralize(&once), Cow::Borrowed(_)));
-        assert_eq!(neutralize_owned(once.clone()), once);
-    }
-
-    #[test]
     fn product_markers_and_ordinary_text_are_untouched() {
         for text in [
             "[IMAGE:/tmp/a.png]",

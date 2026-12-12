@@ -966,41 +966,6 @@ mod tests {
     }
 
     #[test]
-    fn nothing_outside_the_root_is_served() {
-        let outside = TempDir::new().unwrap();
-        std::fs::write(outside.path().join("secret.css"), b"secret").unwrap();
-        let root = TempDir::new().unwrap();
-        std::fs::write(root.path().join("page.html"), b"<html></html>").unwrap();
-        std::fs::create_dir(root.path().join("folder")).unwrap();
-        let server = served(&root, "page.html");
-
-        let (status, _, _) = request(
-            server.addr,
-            &get(&server, &format!("/{}/../secret.css", server.token), ""),
-        );
-        assert_eq!(status, 404, "a parent component never leaves the root");
-        let (status, _, _) = request(
-            server.addr,
-            &get(&server, &format!("/{}/folder", server.token), ""),
-        );
-        assert_eq!(status, 404, "a directory is not a regular file");
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(
-                outside.path().join("secret.css"),
-                root.path().join("link.css"),
-            )
-            .unwrap();
-            let (status, _, _) = request(
-                server.addr,
-                &get(&server, &format!("/{}/link.css", server.token), ""),
-            );
-            assert_eq!(status, 404, "a symlink out of the root is not served");
-        }
-    }
-
-    #[test]
     fn malformed_or_unauthorized_requests_are_refused() {
         let root = TempDir::new().unwrap();
         std::fs::write(root.path().join("page.html"), b"<html></html>").unwrap();

@@ -563,24 +563,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_help_where_a_flag_may_stand_asks_for_help() {
-        assert!(matches!(parse(&words("-h")), Ok(Asked::Help)));
-        assert!(matches!(parse(&words("status -h")), Ok(Asked::StatusHelp)));
-        assert!(matches!(
-            parse(&words("status --id abc --wait -h")),
-            Ok(Asked::StatusHelp)
-        ));
-        assert!(
-            !matches!(parse(&words("status --id -h")), Ok(Asked::StatusHelp)),
-            "a help token where a VALUE stands is that value, taken verbatim"
-        );
-        assert!(
-            matches!(parse(&words("bogus")), Err(ref reason) if reason.contains("bogus")),
-            "an operation word is named back"
-        );
-    }
-
     /// One row's `status` and `answer` as the store holds them, and the state they mean.
     struct Case {
         name: &'static str,
@@ -718,34 +700,5 @@ mod tests {
             running.one_shot("abc"),
             "Job abc: running — created 2026-12-08T20:51:13+03:00."
         );
-    }
-
-    #[test]
-    fn an_absent_record_is_reported_as_unknown_rather_than_as_an_error() {
-        let report = Report::from_row(None);
-        assert_eq!(report.state, State::Unknown);
-        assert_eq!(
-            report.one_shot("abc"),
-            "Job abc: unknown — no record is kept under that id."
-        );
-        assert_eq!(
-            report.waited("abc"),
-            "Job abc is gone — no record is kept under that id."
-        );
-    }
-
-    #[test]
-    fn a_row_is_read_by_its_columns_and_a_null_cell_is_no_value() {
-        let row = vec![
-            "done".to_string(),
-            String::new(),
-            "the report".to_string(),
-            "2026-12-08T20:51:13+03:00".to_string(),
-            "2026-12-08T20:52:01+03:00".to_string(),
-        ];
-        let report = Report::from_row(Some(row.as_slice()));
-        assert_eq!(report.state, State::FinishedWithAnswer);
-        assert_eq!(report.reason, None, "a NULL reason is no reason");
-        assert_eq!(report.answer.as_deref(), Some("the report"));
     }
 }

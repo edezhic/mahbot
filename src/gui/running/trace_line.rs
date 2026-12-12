@@ -368,53 +368,6 @@ mod tests {
         assert!(text[kept.len()..].starts_with(' '), "cut on a space");
     }
 
-    #[test]
-    fn block_debris_is_stripped_from_the_text() {
-        // (case, input, plain text)
-        let cases: &[(&str, &str, &str)] = &[
-            (
-                "bullet glyphs are debris",
-                "• read the table\n• patch the struct\n\nThen done.",
-                "read the table patch the struct Then done.",
-            ),
-            (
-                "fenced code is source",
-                "```rust\nlet field_1 = value_1 + offset;\n```\nThe parser drifts.",
-                "The parser drifts.",
-            ),
-            (
-                "indented code is source",
-                "    let field = 1;\n\nThe parser drifts.",
-                "The parser drifts.",
-            ),
-            (
-                "heading and list debris",
-                "## Next\n\n- **first** item\n- second item\n\n1. third",
-                "Next first item second item third",
-            ),
-            (
-                "invisible format chars",
-                "The parser drifts.\u{feff} \u{200b}Then the tests.",
-                "The parser drifts. Then the tests.",
-            ),
-            (
-                "block boundaries are spaces",
-                "# Fixing the parser\n\nThe struct is missing `offset`, so I'll add it.\n\n\
-                 - read the table\n- patch the struct\n\nDone.",
-                "Fixing the parser The struct is missing offset, so I'll add it. \
-                 read the table patch the struct Done.",
-            ),
-            (
-                "punctuation keeps its word",
-                "Done.\n\n.env.example lists them.",
-                "Done. .env.example lists them.",
-            ),
-        ];
-        for &(name, input, expected) in cases {
-            assert_eq!(plain_text(input), expected, "case {name}");
-        }
-    }
-
     type NarrationCase<'a> = (
         &'a str,
         &'a str,

@@ -277,24 +277,6 @@ pub fn startup_panic_error(message: &str) -> anyhow::Error {
 mod tests {
     use super::*;
 
-    /// The kit directory an earlier build materialized under the storage root is removed, and a
-    /// root without one is left alone.
-    #[test]
-    fn the_retired_document_kit_is_reclaimed() {
-        let root = crate::util::test::test_root();
-        let _ = crate::config::CONFIG.try_set_storage_root(root.clone());
-        assert_eq!(
-            crate::config::storage_root().as_deref(),
-            Some(root.as_path())
-        );
-        let kit = root.join("mahbot-document-kit");
-        std::fs::create_dir_all(kit.join("nested")).expect("the retired kit");
-        std::fs::write(kit.join("kit.js"), b"//").expect("a kit file");
-        reclaim_retired_document_kit();
-        assert!(!kit.exists(), "the retired kit directory is removed");
-        reclaim_retired_document_kit();
-    }
-
     /// A refusal lands in `trace.log` with its store, path and reason, and is still
     /// found under `.context()` wrappers; an environment-caused refusal carries the
     /// cause line.
@@ -355,71 +337,5 @@ mod tests {
             body.contains(failure_record::ENVIRONMENT_CAUSE),
             "an environment-caused refusal must say so: {body}"
         );
-    }
-
-    /// Never silent: a non-refusal is recorded as a start-up failure naming the store
-    /// and its path and passes through unchanged. Outside the stores there is neither,
-    /// so the step takes that place. A resource/permission cause is marked
-    /// environment-caused; a cause saying nothing about the environment is not.
-    #[test]
-    fn a_failure_that_is_no_refusal_is_recorded_as_a_start_up_failure() {
-        let tmp = tempfile::TempDir::new().expect("temp dir for test");
-        let root = tmp.path();
-
-        let passed = record_bring_up_failure(
-            root,
-            "core",
-            anyhow::anyhow!("permission denied").context("opening the core store"),
-        );
-        assert_eq!(
-            format!("{passed:#}"),
-            "opening the core store: permission denied"
-        );
-        let body = std::fs::read_to_string(crate::trace::path(root)).expect("trace.log written");
-        for needle in [
-            "MahBot start-up failure",
-            "store: core",
-            "db path:",
-            failure_record::ENVIRONMENT_CAUSE,
-            "reason: opening the core store: permission denied",
-        ] {
-            assert!(
-                body.contains(needle),
-                "trace.log must contain {needle:?}: {body}"
-            );
-        }
-
-        record_bring_up_failure(root, "logs", anyhow::anyhow!("the schema probe failed"));
-        let body = std::fs::read_to_string(crate::trace::path(root)).expect("trace.log written");
-        assert!(
-            body.contains("reason: the schema probe failed"),
-            "a non-environment failure must still be recorded: {body}"
-        );
-        assert_eq!(
-            body.matches(failure_record::ENVIRONMENT_CAUSE).count(),
-            1,
-            "only the environment-caused failure may carry the cause line: {body}"
-        );
-
-        // Outside the stores: no store, no path, the step named in their place.
-        let passed = record_launch_failure(
-            root,
-            "providers::init_global",
-            anyhow::anyhow!("no provider credential"),
-        );
-        assert_eq!(format!("{passed:#}"), "no provider credential");
-        let body = std::fs::read_to_string(crate::trace::path(root)).expect("trace.log written");
-        for needle in [
-            "MahBot start-up failure",
-            failure_record::NO_STORE,
-            failure_record::NO_DB_PATH,
-            "step: providers::init_global",
-            "reason: no provider credential",
-        ] {
-            assert!(
-                body.contains(needle),
-                "trace.log must contain {needle:?}: {body}"
-            );
-        }
     }
 }

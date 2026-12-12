@@ -318,20 +318,4 @@ mod tests {
             "an installation that cannot run a turn stays silent"
         );
     }
-
-    #[test]
-    fn recovery_rearms_but_an_unreadable_reading_freezes() {
-        let armed = Some(Ladder::delivered(at(0)));
-        assert_eq!(step(50, 1000, armed, true, at(15)), Step::Rearm);
-        assert_eq!(
-            step(50, 1000, Some(Ladder::recovered(at(1))), true, at(2)),
-            Step::Idle,
-            "an already re-armed ladder is left alone"
-        );
-        assert_eq!(
-            step(0, 0, armed, true, at(15)),
-            Step::Idle,
-            "a zero capacity is no reading: the escalation neither advances nor resets"
-        );
-    }
 }

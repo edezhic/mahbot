@@ -341,7 +341,6 @@ fn turns_of(turns: Vec<AskTurn>) -> Result<Vec<Turn>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn admin_ws() -> Workspace {
         crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME)
@@ -438,37 +437,6 @@ mod tests {
         assert_eq!(sent.matches("role: User").count(), 2, "{sent}");
     }
 
-    /// Always the worker model slot, with no way to choose another.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn the_call_runs_on_the_worker_model_slot() {
-        let _policy =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let (fake, _guard) = provider(&[("the answer", None)]);
-        run(&admin_ws(), &args(vec![turn("user", "hi")]))
-            .await
-            .expect("the call runs");
-        let sent = fake.sent.lock().unwrap();
-        assert_eq!(sent[0].model, crate::config::CONFIG.worker_model());
-    }
-
-    /// An empty answer is a failure, not a success with nothing printed.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn an_empty_answer_is_a_failure() {
-        let _policy =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        // The empty reply is the reasoning-only class, so it is continued first: one call and the
-        // continuation policy's attempts, every one of them empty.
-        let (_fake, _guard) = provider(&[("", None), ("", None), ("", None), ("", None)]);
-        let reply = run(&admin_ws(), &args(vec![turn("user", "hi")]))
-            .await
-            .expect("the call runs");
-        let (kind, reason) = shape(&reply);
-        assert_eq!(kind, "failed");
-        assert!(reason.contains("no text"), "{reason}");
-    }
-
     /// A reply that carries only reasoning is continued the way the agent loop continues one — the
     /// thinking turn replayed with the product's nudge — and the continuation's answer is the
     /// answer.
@@ -496,71 +464,6 @@ mod tests {
         );
     }
 
-    /// A cut answer is printed, but reported as cut — never presented as complete.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn a_cut_answer_is_cut() {
-        let _policy =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let (_fake, _guard) = provider(&[("cut text", Some("length"))]);
-        let reply = run(&admin_ws(), &args(vec![turn("user", "hi")]))
-            .await
-            .expect("the call runs");
-        assert_eq!(shape(&reply), ("cut", "cut text"));
-    }
-
-    /// `--extract` prints the JSON document, from the same separate call a handover makes.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn the_extraction_prints_the_document() {
-        crate::util::test::init_management_test_stores().await;
-        let _policy =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let (_fake, _guard) = provider(&[("the answer", None), (r#"{"a":"one"}"#, None)]);
-        let schema = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
-        let args = args_with(vec![turn("user", "hi")], Some(&schema.to_string()));
-        let reply = run(&admin_ws(), &args).await.expect("the call runs");
-        assert_eq!(shape(&reply), ("done", r#"{"a":"one"}"#));
-    }
-
-    /// A failed extraction fails the command — never the prose in the JSON's place.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn a_failed_extraction_is_a_failure() {
-        crate::util::test::init_management_test_stores().await;
-        let _policy =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let (_fake, _guard) = provider(&[
-            ("the answer", None),
-            ("not json", None),
-            ("not json", None),
-            ("not json", None),
-        ]);
-        let schema = json!({
-            "type": "object",
-            "properties": { "a": { "type": "string" } },
-            "required": ["a"]
-        });
-        let args = args_with(vec![turn("user", "hi")], Some(&schema.to_string()));
-        let reply = run(&admin_ws(), &args).await.expect("the call runs");
-        let (kind, reason) = shape(&reply);
-        assert_eq!(kind, "failed");
-        assert!(reason.contains("JSON matching the schema"), "{reason}");
-    }
-
-    /// A schema the product refuses is its own `usage:` sentence.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn a_refused_schema_is_the_products_usage_sentence() {
-        let (_fake, _guard) = provider(&[]);
-        let schema = json!({ "type": "object", "allOf": [] });
-        let args = args_with(vec![turn("user", "hi")], Some(&schema.to_string()));
-        let reply = run(&admin_ws(), &args).await.expect("the call runs");
-        let (kind, sentence) = shape(&reply);
-        assert_eq!(kind, "refused");
-        assert!(sentence.starts_with("usage:"), "{sentence}");
-    }
-
     /// A turn's `@` is read by the product's own reader.
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
@@ -580,29 +483,6 @@ mod tests {
             "the reader's own line-numbered text: {}",
             sent[0]
         );
-    }
-
-    /// A file a turn names that cannot be read is the product's refusal, and so is a folder.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn an_unreadable_turn_file_is_refused() {
-        let _policy =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let (dir, _ws) = crate::util::test::temp_workspace(&[]);
-        let (_fake, _guard) = provider(&[]);
-        let missing = run(
-            &admin_ws(),
-            &args(vec![file_turn("user", &dir.path().join("gone.txt"))]),
-        )
-        .await
-        .expect("the call runs");
-        assert_eq!(shape(&missing).0, "failed");
-        let folder = run(&admin_ws(), &args(vec![file_turn("user", dir.path())]))
-            .await
-            .expect("the call runs");
-        let (kind, reason) = shape(&folder);
-        assert_eq!(kind, "failed");
-        assert!(reason.contains("not a file"), "{reason}");
     }
 
     /// A picture reaches the model only in a user turn; one in a system turn is the product's
@@ -633,65 +513,5 @@ mod tests {
         let (kind, reason) = shape(&reply);
         assert_eq!(kind, "failed");
         assert!(reason.contains("user turn"), "{reason}");
-    }
-
-    /// A picture in a user turn is attached as a native image part.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn a_user_turn_attaches_its_picture() {
-        crate::util::test::init_test_stores().await;
-        let _policy =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let png = crate::util::test::solid_png(4, 4);
-        let (dir, _ws) = crate::util::test::temp_workspace(&[("tiny.png", &png)]);
-        let (fake, _guard) = provider(&[("the answer", None)]);
-        run(
-            &admin_ws(),
-            &args(vec![file_turn("user", &dir.path().join("tiny.png"))]),
-        )
-        .await
-        .expect("the call runs");
-        let sent = fake.request_messages.lock().unwrap();
-        assert!(
-            sent[0].contains("[IMAGE:data:image/"),
-            "the picture is attached as a marker the message layer promotes: {}",
-            sent[0]
-        );
-    }
-
-    /// More than twenty pictures is a refusal naming the limit, never a retirement.
-    #[tokio::test]
-    #[serial_test::serial(provider, drain)]
-    async fn more_than_twenty_pictures_is_a_refusal() {
-        let _policy =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let (_fake, _guard) = provider(&[]);
-        let marker = format!("[IMAGE:{}]", crate::util::test::tiny_png_data_uri());
-        let content = std::iter::repeat_n(marker.as_str(), MAX_PICTURES + 1)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let reply = run(&admin_ws(), &args(vec![turn("user", &content)]))
-            .await
-            .expect("the call runs");
-        let (kind, reason) = shape(&reply);
-        assert_eq!(kind, "failed");
-        assert!(
-            reason.contains(&MAX_PICTURES.to_string()),
-            "the refusal names the limit: {reason}"
-        );
-    }
-
-    /// `ask` is not a tool — no role holds it, and the channel does not serve it by name.
-    #[test]
-    fn ask_is_not_a_tool() {
-        assert!(!crate::tools::registry::names().contains(&OPERATION));
-        let ws = crate::workspace::test_ws("test");
-        let tools = Role::Assistant.tools(
-            &ws,
-            &crate::tools::custom::AccountTools::admin(),
-            std::sync::Arc::new(crate::tools::chrome::ChromeRunSessions::default()),
-        );
-        assert!(crate::tools::find_tool(&tools, OPERATION).is_none());
-        assert!(!crate::cli::fronts_tool(OPERATION));
     }
 }

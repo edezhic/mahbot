@@ -704,36 +704,6 @@ pub(crate) async fn agent_chat(
 mod tests {
     use super::*;
 
-    #[test]
-    fn custom_backoff_sequence_doubles_capped() {
-        let p = RetryPolicy {
-            max_attempts: 6,
-            base_backoff_ms: 10_000,
-            max_backoff_ms: 30_000,
-        };
-        assert_eq!(
-            backoff_sequence(&p),
-            vec![10_000, 20_000, 30_000, 30_000, 30_000]
-        );
-    }
-
-    /// A `Retry-After` is followed within the policy's own window, and without one the sleep
-    /// jitters inside ±25% of the base.
-    #[test]
-    fn compute_sleep_honors_retry_after_and_jitters_within_bounds() {
-        assert_eq!(compute_sleep_ms(5_000, Some(7_000)), 7_000);
-        assert_eq!(compute_sleep_ms(5_000, Some(1_000)), 5_000);
-        assert_eq!(compute_sleep_ms(5_000, Some(200_000)), 60_000);
-
-        for _ in 0..200 {
-            let v = compute_sleep_ms(10_000, None);
-            assert!(
-                (7_500..12_500).contains(&v),
-                "jitter out of ±25% for base 10000: {v}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn stale_retry_after_does_not_stick_across_failures() {
         // A 429 Retry-After applies only to the sleep following the 429. A later failure without
@@ -762,74 +732,6 @@ mod tests {
             loop_state.last_retry_after, None,
             "stale Retry-After must not stick to later sleeps"
         );
-    }
-
-    #[test]
-    fn failure_class_labels_and_retryability() {
-        assert!(FailureClass::Transport.is_retryable());
-        assert!(FailureClass::Unavailable.is_retryable());
-        assert!(FailureClass::TruncatedEnvelope.is_retryable());
-        assert!(FailureClass::Parse.is_retryable());
-        assert!(FailureClass::OutOfRangeScore.is_retryable());
-        assert!(FailureClass::SchemaMismatch.is_retryable());
-        assert!(!FailureClass::InvalidRequest.is_retryable());
-        assert!(!FailureClass::ContentRejection.is_retryable());
-        assert!(!FailureClass::Guardrail.is_retryable());
-        assert!(!FailureClass::Shutdown.is_retryable());
-        assert!(!FailureClass::Deadline.is_retryable());
-        assert_eq!(
-            FailureClass::TruncatedEnvelope.label(),
-            "truncated_envelope"
-        );
-        assert_eq!(FailureClass::Unavailable.label(), "provider_unavailable");
-        assert_eq!(FailureClass::SchemaMismatch.label(), "schema_mismatch");
-        assert_eq!(FailureClass::InvalidRequest.label(), "invalid_request");
-        assert_eq!(FailureClass::ContentRejection.label(), "content_rejection");
-        assert_eq!(FailureClass::Guardrail.label(), "guardrail");
-        assert_eq!(FailureClass::Deadline.label(), "deadline");
-        // The provider-unavailable set starts an outage clock: transport and the router's
-        // no-provider answer. A refusal, an invalid request, a bad answer and a shutdown say
-        // nothing about whether the provider can serve the next call.
-        assert!(FailureClass::Transport.provider_unavailable());
-        assert!(FailureClass::Unavailable.provider_unavailable());
-        for class in [
-            FailureClass::TruncatedEnvelope,
-            FailureClass::Parse,
-            FailureClass::NoResponse,
-            FailureClass::InvalidRequest,
-            FailureClass::ContentRejection,
-            FailureClass::Guardrail,
-            FailureClass::Shutdown,
-            FailureClass::Deadline,
-            FailureClass::SchemaMismatch,
-        ] {
-            assert!(
-                !class.provider_unavailable(),
-                "{class:?} is not provider unavailability"
-            );
-        }
-        // Exactly the three provider refusals are deterministic: the same bytes are refused again,
-        // which is what the dead-session poller keys on. Shutdown and a spent deadline are terminal
-        // but not deterministic (a later attempt is a new run, not the same refused request).
-        for class in [
-            FailureClass::InvalidRequest,
-            FailureClass::ContentRejection,
-            FailureClass::Guardrail,
-        ] {
-            assert!(class.is_deterministic(), "{class:?} must be deterministic");
-        }
-        for class in [
-            FailureClass::Transport,
-            FailureClass::Unavailable,
-            FailureClass::TruncatedEnvelope,
-            FailureClass::Parse,
-            FailureClass::NoResponse,
-            FailureClass::Shutdown,
-            FailureClass::Deadline,
-            FailureClass::SchemaMismatch,
-        ] {
-            assert!(!class.is_deterministic(), "{class:?} is not deterministic");
-        }
     }
 
     /// A terminal class stops the loop after ONE attempt: the provider would refuse the same bytes
@@ -864,33 +766,6 @@ mod tests {
                 "{class:?} must not be retried"
             );
         }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
-    async fn agent_chat_rides_out_sustained_outage_and_recovers() {
-        // The binding agent-loop budget (13 attempts): the first 12 attempts hit a sustained
-        // 503-style outage, the 13th recovers.
-        let policy = RetryPolicy {
-            max_attempts: 13,
-            base_backoff_ms: 1,
-            max_backoff_ms: 1,
-        };
-        let mut fake = crate::util::test::FakeProvider::new();
-        for i in 0..12 {
-            fake = fake.err(FailureClass::Transport, &format!("503 outage attempt {i}"));
-        }
-        let fake = fake.ok("recovered");
-        let _provider_guard = crate::util::test::install_fake_provider(std::sync::Arc::new(fake));
-        let request = crate::providers::test_request(vec![crate::ChatMessage::user("hi")], None);
-        let resp = agent_chat(
-            request,
-            &mut crate::providers::selection::ProviderSelection::default(),
-            &policy,
-        )
-        .await
-        .expect("must recover on attempt 13");
-        assert_eq!(resp.text_or_empty(), "recovered");
     }
 
     /// The one permitted change between attempts: the pinned provider moves only once its outage

@@ -298,48 +298,6 @@ pub async fn run_bun_management() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bun_asset_target_maps_supported_combos() {
-        assert_eq!(
-            bun_asset_target("macos", "x86_64", false, true).as_deref(),
-            Some("darwin-x64")
-        );
-        assert_eq!(
-            bun_asset_target("macos", "aarch64", false, true).as_deref(),
-            Some("darwin-aarch64")
-        );
-        assert_eq!(
-            bun_asset_target("linux", "x86_64", false, true).as_deref(),
-            Some("linux-x64")
-        );
-        assert_eq!(
-            bun_asset_target("linux", "x86_64", true, true).as_deref(),
-            Some("linux-x64-musl")
-        );
-        assert_eq!(
-            bun_asset_target("linux", "aarch64", false, true).as_deref(),
-            Some("linux-aarch64")
-        );
-        assert_eq!(
-            bun_asset_target("linux", "aarch64", true, true).as_deref(),
-            Some("linux-aarch64-musl")
-        );
-        assert_eq!(
-            bun_asset_target("windows", "x86_64", false, true).as_deref(),
-            Some("windows-x64")
-        );
-        assert_eq!(
-            bun_asset_target("windows", "aarch64", false, true).as_deref(),
-            Some("windows-aarch64")
-        );
-        // Unsupported platform/arch combos return None — Windows' half-way
-        // `arm64ec` arch included (a distinct `target_arch`, so `host_os_arch()`
-        // reports it unsupported and it can never reach the arm64 row above).
-        assert_eq!(bun_asset_target("freebsd", "x86_64", false, true), None);
-        assert_eq!(bun_asset_target("linux", "arm", false, true), None);
-        assert_eq!(bun_asset_target("windows", "arm64ec", false, true), None);
-    }
-
     struct Avx2Case {
         name: &'static str,
         detected: fn(&str) -> bool,

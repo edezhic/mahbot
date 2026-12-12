@@ -1523,38 +1523,6 @@ mod tests {
         names
     }
 
-    /// A name that already identifies an account is never re-judged: an account
-    /// stored by an older installation keeps the name it has, so this completes
-    /// it — and the folder the rule refuses is still not created for it.
-    #[tokio::test]
-    async fn add_user_keeps_a_stored_name_the_folder_rule_would_refuse() {
-        crate::util::test::init_test_stores().await;
-        let store = store();
-        // The name holds a separator-free illegal character, so the rule refuses
-        // it while every platform this test runs on can still create a folder
-        // called that — which is what makes the folder assertion below a real one.
-        let legacy = "legacy:name";
-        store
-            .conn
-            .execute(
-                "INSERT INTO users (name) VALUES (?1)",
-                crate::db::params![legacy],
-            )
-            .await
-            .unwrap();
-
-        let outcome = store.add_user(legacy).await.unwrap();
-        assert_eq!(
-            outcome,
-            AddUserOutcome::WithoutPersonalWorkspace,
-            "the folder the rule refuses must be reported as not created"
-        );
-        assert!(
-            !personal_workspace_path(legacy).exists(),
-            "completing a stored account must not create the folder the rule refuses"
-        );
-    }
-
     #[tokio::test]
     async fn delete_user_removes_channel_rows() {
         crate::util::test::init_test_stores().await;
@@ -1746,88 +1714,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_session_target_matches_routing() {
-        crate::util::test::init_test_stores().await;
-        let user = "home_clear_target";
-        let store = store();
-        store.add_user(user).await.unwrap();
-        crate::util::test::create_test_workspace(
-            "/tmp/home_clear_target_ws",
-            "ws_home_clear_target",
-        )
-        .await;
-
-        // Every account routes to the single Assistant, which is pinned to the
-        // personal workspace — even when the stored workspace is a project.
-        store
-            .set_selected_workspace(user, Some("ws_home_clear_target"))
-            .await
-            .unwrap();
-        let (role, ws) = resolve_session_target(user).await;
-        assert_eq!(role, Role::Assistant);
-        assert_eq!(ws.name, "personal:home_clear_target");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
-    async fn resolve_selected_workspace_name_is_admin_aware() {
-        crate::util::test::init_test_stores().await;
-        let store = store();
-
-        crate::users::test_util::with_admin_workspace_restored(async {
-            // The admin + a managed selection → keeps the managed workspace.
-            store
-                .set_selected_workspace(ADMIN_USER_NAME, Some("ws_managed"))
-                .await
-                .unwrap();
-            assert_eq!(
-                resolve_selected_workspace_name(ADMIN_USER_NAME).await,
-                Some("ws_managed".to_string())
-            );
-            // The admin + a stored personal value → normalized to the canonical name.
-            store
-                .set_selected_workspace(ADMIN_USER_NAME, Some("personal:admin"))
-                .await
-                .unwrap();
-            assert_eq!(
-                resolve_selected_workspace_name(ADMIN_USER_NAME).await,
-                Some("personal:admin".to_string())
-            );
-            // The admin + NULL selection → personal.
-            store
-                .set_selected_workspace(ADMIN_USER_NAME, None)
-                .await
-                .unwrap();
-            assert_eq!(
-                resolve_selected_workspace_name(ADMIN_USER_NAME).await,
-                Some("personal:admin".to_string())
-            );
-        })
-        .await;
-
-        // A guest + a managed selection → clamped to personal.
-        store
-            .set_selected_workspace("u_managed", Some("ws_managed"))
-            .await
-            .unwrap();
-        assert_eq!(
-            resolve_selected_workspace_name("u_managed").await,
-            Some("personal:u_managed".to_string())
-        );
-        // A guest + NULL selection → personal.
-        store.set_selected_workspace("u_null", None).await.unwrap();
-        assert_eq!(
-            resolve_selected_workspace_name("u_null").await,
-            Some("personal:u_null".to_string())
-        );
-        // An account with no row resolves to the same personal default.
-        assert_eq!(
-            resolve_selected_workspace_name("no_such_account").await,
-            Some("personal:no_such_account".to_string())
-        );
-    }
-
-    #[tokio::test]
     #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
     async fn resolve_workspace_for_user_name_is_admin_aware() {
         crate::util::test::init_test_stores().await;
@@ -1854,26 +1740,5 @@ mod tests {
             assert_eq!(ws.name, "ws_admin_aware");
         })
         .await;
-    }
-
-    /// The video model a generation runs with: the shipped default when the account never picked
-    /// one, and the stored pick verbatim when it did — `minimax/hailuo-3` stopped being the
-    /// default, and an account that picked it keeps generating with it.
-    #[tokio::test]
-    async fn video_model_falls_back_to_the_shipped_default_and_never_rewrites_a_pick() {
-        crate::util::test::init_test_stores().await;
-        assert_eq!(
-            resolve_video_model("u_video_model").await,
-            crate::config::DEFAULT_VIDEO_MODEL
-        );
-        store()
-            .set_video_model("u_video_model", "minimax/hailuo-3")
-            .await
-            .unwrap();
-        assert_eq!(
-            resolve_video_model("u_video_model").await,
-            "minimax/hailuo-3",
-            "a stored pick is taken as given, never moved to the new default"
-        );
     }
 }

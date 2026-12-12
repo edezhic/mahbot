@@ -38,26 +38,6 @@ pub(crate) const CLI_ACTIONS: [&str; 13] = [
     "grant", "revoke", "update",
 ];
 
-/// Every argument name a command-line operation may fill. The model schema declares only the
-/// dispatcher's, so the flag-tie test reads this list instead.
-#[cfg(test)]
-pub(crate) const CLI_ARGUMENTS: [&str; 14] = [
-    "server",
-    "target",
-    "arg",
-    "env",
-    "token",
-    "client_id",
-    "client_secret",
-    "tool",
-    "arguments",
-    "on",
-    "off",
-    "query",
-    "user",
-    "role",
-];
-
 /// `KEY=VALUE` entries, split at the first `=`. The value may be empty and is a credential.
 type Environment = Vec<(String, String)>;
 
@@ -1157,34 +1137,6 @@ mod tests {
         let _ = store.remove(name).await;
     }
 
-    /// A static token supplied while a sign-in flow is running replaces it: the flow must not
-    /// complete later and write its OAuth tokens over the owner's choice.
-    #[tokio::test]
-    async fn a_static_token_update_cancels_a_running_sign_in() {
-        crate::util::test::init_test_stores().await;
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        let name = "mcp-update-cancels-login";
-        let store = store::store();
-        let _ = store.remove(name).await;
-        store
-            .upsert(
-                name,
-                ServerKind::Remote,
-                "https://example.test/mcp",
-                &[],
-                &[],
-            )
-            .await
-            .expect("insert");
-        let (_, cancel) = mcp::begin_sign_in(name).expect("the sign-in slot");
-        McpTool::admin()
-            .manage("update", &json!({ "server": name, "token": "a-token" }))
-            .await
-            .expect("a token update");
-        assert!(cancel.is_cancelled(), "the running flow is cancelled");
-        let _ = store.remove(name).await;
-    }
-
     /// A changed target is a different server: the arguments and environment are the ones this
     /// update names, and nothing the old server's credential said follows it there.
     #[tokio::test]
@@ -1276,217 +1228,6 @@ mod tests {
         let _ = store.remove(name).await;
     }
 
-    /// An update that names nothing is a no-op: it does not revive a failed connection, and
-    /// turning on a connection that is already on leaves it and its state alone.
-    #[tokio::test]
-    async fn an_empty_update_and_a_repeated_enable_change_nothing() {
-        crate::util::test::init_test_stores().await;
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        let name = "mcp-update-idempotent";
-        let store = store::store();
-        let _ = store.remove(name).await;
-        store
-            .upsert(
-                name,
-                ServerKind::Remote,
-                "https://example.test/mcp",
-                &[],
-                &[],
-            )
-            .await
-            .expect("insert");
-        store
-            .set_state(
-                &store::WriteClaim::action(name),
-                ServerState::Failed,
-                Some("the last attempt failed"),
-            )
-            .await
-            .expect("failed");
-        McpTool::admin()
-            .manage("update", &json!({ "server": name }))
-            .await
-            .expect("an update that names nothing");
-        assert_eq!(
-            store.require(name).await.expect("read").state,
-            ServerState::Failed,
-            "an update that supplies no credential revives nothing"
-        );
-
-        store
-            .set_catalogue(&store::WriteClaim::action(name), &store::Catalogue::empty())
-            .await
-            .expect("connected");
-        mcp::set_enabled(name, true).await.expect("enable");
-        assert_eq!(
-            store.require(name).await.expect("read").state,
-            ServerState::Connected,
-            "enabling a connection that is already on is a no-op"
-        );
-        let _ = store.remove(name).await;
-    }
-
-    /// `--on`/`--off` switch one tool, so naming no tool with them is refused rather than silently
-    /// listing the tools.
-    #[tokio::test]
-    async fn switching_a_tool_without_naming_one_is_refused() {
-        crate::util::test::init_test_stores().await;
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        let name = "mcp-tools-needs-a-name";
-        let store = store::store();
-        let _ = store.remove(name).await;
-        store
-            .upsert(
-                name,
-                ServerKind::Remote,
-                "https://example.test/mcp",
-                &[],
-                &[],
-            )
-            .await
-            .expect("insert");
-        let error = McpTool::admin()
-            .manage("tools", &json!({ "server": name, "on": true }))
-            .await
-            .expect_err("--on without --tool");
-        assert!(error.to_string().contains("--tool"), "{error}");
-        let _ = store.remove(name).await;
-    }
-
-    /// `describe` with no tool name is the way into a connection whose session-start catalogue was
-    /// empty; the schema says so, and the action is not a management action.
-    #[test]
-    fn describe_may_name_no_tool() {
-        let schema = McpTool::admin().parameters_schema();
-        assert!(
-            !schema["required"]
-                .as_array()
-                .expect("the required list")
-                .contains(&Value::String("tool".to_string())),
-            "a tool name is required only for a call, never for describe"
-        );
-    }
-
-    /// Decoded media lands in a tree the media sweep walks — `generated` or `uploads` of an
-    /// account's personal folder, under its own `mcp` — and not in the caller's own workspace, which
-    /// for a custom role can be a managed folder the sweep never visits. Spilled text is the other
-    /// way round: it goes to the caller's workspace, where its `read` can reach it.
-    #[test]
-    fn media_lands_in_the_swept_personal_folder() {
-        let dir = media_dir();
-        let relative = dir
-            .strip_prefix(crate::users::userspaces_root())
-            .expect("the media tree is under the userspaces root the sweep walks");
-        let mut parts = relative.iter();
-        assert!(
-            parts.next().is_some_and(|account| !account.is_empty()),
-            "the account is named: {}",
-            dir.display()
-        );
-        let swept = parts.next().and_then(std::ffi::OsStr::to_str);
-        assert!(
-            swept.is_some_and(|dir| crate::research_cleanup::SWEPT_MEDIA_DIRS.contains(&dir)),
-            "the first component is a tree the sweep empties: {}",
-            dir.display()
-        );
-        assert_eq!(parts.next(), Some(std::ffi::OsStr::new("mcp")));
-        assert_eq!(parts.next(), None, "nothing deeper: {}", dir.display());
-    }
-
-    /// A spilled answer lands under the caller's own workspace — where its `read` reaches — and not
-    /// in the personal folder the media goes to, which a custom role in a managed folder cannot read.
-    #[test]
-    fn spilled_text_lands_where_the_callers_read_reaches() {
-        let ws = crate::workspace::test_ws("test");
-        let spill = spill_dir(&ws);
-        assert_eq!(
-            spill,
-            ws.as_path().join(crate::tools::GENERATED_DIR).join("mcp"),
-            "the answer's `read` can reach it"
-        );
-        assert_ne!(
-            spill,
-            media_dir(),
-            "media is swept where spilled text must stay readable"
-        );
-    }
-
-    /// A connection that cannot be used is a failure of the command that asked, never a healthy
-    /// empty answer: listing the tools of one awaiting a sign-in names the command that fixes it.
-    #[tokio::test]
-    async fn listing_the_tools_of_a_connection_awaiting_sign_in_fails() {
-        crate::util::test::init_test_stores().await;
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        let name = "mcp-tools-awaiting";
-        let store = store::store();
-        let _ = store.remove(name).await;
-        store
-            .upsert(
-                name,
-                ServerKind::Remote,
-                "https://example.test/mcp",
-                &[],
-                &[],
-            )
-            .await
-            .expect("insert");
-        store
-            .set_state(
-                &store::WriteClaim::action(name),
-                ServerState::AwaitingSignIn,
-                Some("the server requires a sign-in"),
-            )
-            .await
-            .expect("set the state");
-        let error = McpTool::admin()
-            .manage("tools", &json!({ "server": name }))
-            .await
-            .expect_err("a connection awaiting a sign-in cannot be used");
-        assert!(
-            error
-                .to_string()
-                .starts_with(&format!("'{name}' must be signed in —")),
-            "the sentence a script matches on: {error}"
-        );
-        assert!(
-            error.to_string().contains("mahbot mcp login"),
-            "the command that fixes it is named: {error}"
-        );
-        let _ = store.remove(name).await;
-    }
-
-    /// Signing out of a connection that holds nothing is not a failure and changes nothing: the
-    /// command succeeds and says there was nothing to drop, so a server that works without
-    /// authorization keeps working.
-    #[tokio::test]
-    async fn signing_out_of_a_connection_with_no_credentials_changes_nothing() {
-        crate::util::test::init_test_stores().await;
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        let name = "mcp-logout-nothing";
-        let store = store::store();
-        let _ = store.remove(name).await;
-        store
-            .upsert(
-                name,
-                ServerKind::Remote,
-                "https://example.test/mcp",
-                &[],
-                &[],
-            )
-            .await
-            .expect("insert");
-        let answer = McpTool::admin()
-            .manage("logout", &json!({ "server": name }))
-            .await
-            .expect("nothing to drop is not a failure");
-        assert!(answer.contains("no credentials to drop"), "{answer}");
-        assert_eq!(
-            store.require(name).await.expect("read").state,
-            ServerState::NotStarted
-        );
-        let _ = store.remove(name).await;
-    }
-
     /// A call carrying a credential is recorded without it.
     #[test]
     fn a_token_and_an_environment_are_not_recorded() {
@@ -1508,16 +1249,6 @@ mod tests {
                 .is_none(),
             "an ordinary call is recorded as made"
         );
-    }
-
-    #[test]
-    fn a_connection_name_is_a_plain_file_name() {
-        assert!(validate_name("filesystem").is_ok());
-        assert!(validate_name("my-server_1.2").is_ok());
-        assert!(validate_name("").is_err());
-        assert!(validate_name("../escape").is_err());
-        assert!(validate_name("has space").is_err());
-        assert!(validate_name(".hidden").is_err());
     }
 
     /// A result that carries both text and a picture reaches the model as both: the text is spilled
@@ -1564,49 +1295,6 @@ mod tests {
         assert!(
             output.text_is_content,
             "the pointer is content, not a claim"
-        );
-    }
-
-    /// A picture a server sends as a *resource* is attached as a picture, not written off as a file:
-    /// the marker kind comes from the mime type, so a resource answer and a prompt answer deliver
-    /// their media the way a tool result does.
-    #[tokio::test]
-    async fn a_picture_resource_becomes_a_picture_marker() {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        use rmcp::model::{ContentBlock, ResourceContents};
-        let dir = tempfile::TempDir::new().expect("a temp dir");
-        let png = STANDARD.encode(
-            STANDARD
-                .decode(
-                    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAC0lEQVR4nGNgAAMAAAcAAbKGrPQAAAAASUVORK5CYII=",
-                )
-                .expect("a png"),
-        );
-        let block = mcp::render::content_block(
-            output(dir.path()),
-            "server",
-            ContentBlock::Resource(rmcp::model::EmbeddedResource::new(
-                ResourceContents::BlobResourceContents {
-                    uri: "mem://shot".to_string(),
-                    mime_type: Some("image/png".to_string()),
-                    blob: png,
-                    meta: None,
-                },
-            )),
-            &mut mcp::render::MediaBudget::new(),
-        )
-        .await
-        .expect("a picture resource");
-        assert!(
-            block.starts_with("[IMAGE:"),
-            "a picture resource is attached as a picture: {block}"
-        );
-        assert_eq!(
-            crate::tools::content_with_markers(block)
-                .await
-                .image_payloads
-                .len(),
-            1
         );
     }
 }

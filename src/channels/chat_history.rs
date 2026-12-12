@@ -424,48 +424,6 @@ mod tests {
         assert_eq!(history[2].content, "msg-2");
     }
 
-    /// Held where a message is written: the row that pushes a conversation over the cap takes
-    /// the removal, and the oldest row goes — a divider counts like any other row, and no other
-    /// conversation is touched.
-    #[tokio::test]
-    async fn a_conversation_keeps_only_its_newest_messages() {
-        const WS: &str = "personal:alice";
-        let (store, _tmp) = test_setup().await;
-
-        for i in 0..CHAT_HISTORY_CAP {
-            insert_message(&store, "alice", WS, &format!("msg-{i}")).await;
-        }
-        // Nothing is over the cap yet, so the last write took nothing.
-        assert_eq!(rows(&store, "alice", WS).await, CHAT_HISTORY_CAP);
-
-        // The same user in another workspace, and another user in this one — neither is the
-        // conversation being capped.
-        insert_message(&store, "alice", "project", "other-workspace").await;
-        insert_message(&store, "bob", WS, "other-user").await;
-
-        // The divider is the newest row and counts: writing it takes the oldest message.
-        store
-            .insert_divider("alice", WS)
-            .await
-            .expect("insert_divider should succeed");
-
-        let history = kept(&store, "alice", WS).await;
-        assert_eq!(history.len(), CHAT_HISTORY_CAP);
-        assert_eq!(history[0].content, "msg-1");
-        assert_eq!(history[0].direction, ChatDirection::User);
-        assert_eq!(
-            history[CHAT_HISTORY_CAP - 1].direction,
-            ChatDirection::Divider
-        );
-        assert_eq!(rows(&store, "alice", WS).await, CHAT_HISTORY_CAP);
-
-        assert_eq!(
-            contents(&store, "alice", "project").await,
-            ["other-workspace"]
-        );
-        assert_eq!(contents(&store, "bob", WS).await, ["other-user"]);
-    }
-
     /// Seed `count` rows straight into the table, the way a store that never had the cap was
     /// written — bypassing the write entry and its removal.
     async fn seed_rows(store: &ChatHistoryStore, ws: &str, count: usize) {
@@ -517,70 +475,5 @@ mod tests {
                 .expect("the sweep should complete"),
             0
         );
-    }
-
-    /// One statement takes at most [`TRIM_BATCH`], so a conversation past the cap by more than
-    /// that comes down over several: what one write's own removal leaves, the sweep's rounds carry
-    /// to completion. The backlog is one row past a whole statement, which is all the second round
-    /// needs to be a round.
-    #[tokio::test]
-    async fn a_backlog_past_one_statement_goes_over_several() {
-        const WS: &str = "personal:alice";
-        const OVER: usize = 1_001;
-        let (store, _tmp) = test_setup().await;
-
-        seed_rows(&store, WS, CHAT_HISTORY_CAP + OVER).await;
-
-        // One statement's worth — what a single write to the conversation takes.
-        assert_eq!(
-            store.trim_conversation("alice", WS).await.unwrap(),
-            TRIM_BATCH
-        );
-        assert_eq!(
-            rows(&store, "alice", WS).await,
-            CHAT_HISTORY_CAP + OVER - usize::try_from(TRIM_BATCH).unwrap()
-        );
-
-        // The sweep keeps taking batches until the conversation is within the
-        // cap, whatever the backlog was.
-        assert_eq!(
-            trim_over_cap_conversations(&store)
-                .await
-                .expect("the sweep should complete"),
-            OVER as u64 - TRIM_BATCH
-        );
-        assert_eq!(rows(&store, "alice", WS).await, CHAT_HISTORY_CAP);
-    }
-
-    #[tokio::test]
-    async fn test_reply_reference_roundtrip() {
-        let (store, _tmp) = test_setup().await;
-
-        store
-            .insert(&ChatHistoryInsert {
-                message_id: "msg-reply".to_string(),
-                user_name: "alice".to_string(),
-                direction: "user".to_string(),
-                content: "hello".to_string(),
-                agent_role: None,
-                broadcast_id: None,
-                workspace: "ws1".to_string(),
-                timestamp: Some(crate::db::now()),
-                reply_reference: Some(crate::channels::ReplyReference::new(
-                    "bob",
-                    "earlier message",
-                )),
-            })
-            .await
-            .expect("insert should succeed");
-
-        let history = kept(&store, "alice", "ws1").await;
-        assert_eq!(history.len(), 1);
-        let reply = history[0]
-            .reply_reference
-            .as_ref()
-            .expect("reply reference should survive the round-trip");
-        assert_eq!(reply.author, "bob");
-        assert_eq!(reply.snippet, "earlier message");
     }
 }

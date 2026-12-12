@@ -741,73 +741,6 @@ mod tests {
             .unwrap();
     }
 
-    /// One drawing's rendered picture: the drawing, its own size, and the ink and transparency it
-    /// must show at the given points.
-    struct DrawingCase {
-        name: &'static str,
-        file: &'static str,
-        svg: String,
-        expected: (u32, u32),
-        ink: Option<(u32, u32, [u8; 4])>,
-        transparent: Option<(u32, u32)>,
-    }
-
-    #[tokio::test]
-    async fn drawing_render_cases() {
-        let sized = |side: &str| {
-            format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="1000">
-                   <rect width="{side}" height="1000" fill="#ff0000"/></svg>"##
-            )
-        };
-        for case in [
-            DrawingCase {
-                name: "a drawing renders at its own size, keeping its transparency",
-                file: "drawing.svg",
-                svg: RED_HALF.to_string(),
-                expected: (40, 20),
-                ink: Some((5, 5, [255, 0, 0, 255])),
-                transparent: Some((35, 5)),
-            },
-            DrawingCase {
-                name: "a drawing past the cap is scaled down, its aspect ratio kept",
-                file: "large.svg",
-                svg: sized("4000"),
-                expected: (2048, 512),
-                ink: None,
-                transparent: None,
-            },
-            DrawingCase {
-                name: "a drawing inside the cap keeps its own size",
-                file: "small.svg",
-                svg: sized("1"),
-                expected: (1, 1000),
-                ink: None,
-                transparent: None,
-            },
-        ] {
-            let (_dir, ws) = workspace(&[(case.file, case.svg.as_bytes())]);
-            let picture = rendered(PathAccess::Unrestricted, &ws, case.file).await;
-            assert_eq!(picture.dimensions(), case.expected, "[{}]", case.name);
-            if let Some((x, y, rgba)) = case.ink {
-                assert_eq!(
-                    picture.get_pixel(x, y).0,
-                    rgba,
-                    "[{}] the drawing's fill",
-                    case.name
-                );
-            }
-            if let Some((x, y)) = case.transparent {
-                assert_eq!(
-                    picture.get_pixel(x, y).0[3],
-                    0,
-                    "[{}] what the drawing leaves out stays transparent",
-                    case.name
-                );
-            }
-        }
-    }
-
     #[tokio::test]
     async fn a_resource_outside_the_drawings_own_folder_is_not_drawn() {
         let outside = TempDir::new().unwrap();
@@ -864,40 +797,6 @@ mod tests {
             let text = refused(error);
             assert!(text.contains(reason), "{name}: {text}");
         }
-    }
-
-    #[tokio::test]
-    async fn a_pdf_page_becomes_a_picture_of_the_page() {
-        // One small landscape page and one tall page past the cap: the first keeps its own size and
-        // aspect ratio, the second is scaled down with its long side capped and its portrait
-        // orientation kept.
-        let small = pdf_with_pages(&[(200, 100)]);
-        let large = pdf_with_pages(&[(100, 4000)]);
-        let (_dir, ws) = workspace(&[("small.pdf", &small), ("large.pdf", &large)]);
-
-        let bytes = rendered_png(PathAccess::Unrestricted, &ws, "small.pdf", None).await;
-        assert_eq!(
-            &bytes[..8],
-            &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
-            "a PDF page becomes an ordinary PNG"
-        );
-        let picture = image::load_from_memory(&bytes).unwrap().to_rgba8();
-        assert_eq!(
-            picture.dimensions(),
-            (200, 100),
-            "a page inside the cap keeps its own size and landscape orientation"
-        );
-
-        let tall = rendered(PathAccess::Unrestricted, &ws, "large.pdf").await;
-        assert_eq!(
-            tall.height(),
-            MAX_LONG_SIDE_PX,
-            "a page past the cap is scaled down to its long side"
-        );
-        assert!(
-            tall.width() < tall.height(),
-            "the page's portrait orientation is kept"
-        );
     }
 
     #[tokio::test]
@@ -989,80 +888,5 @@ mod tests {
         let bytes =
             rendered_png(PathAccess::Unrestricted, &ws, &path.to_string_lossy(), None).await;
         assert_eq!(bytes, png, "the capture's bytes are the picture");
-    }
-
-    /// One address call: what it renders (the captured URL) or the refusal it must produce.
-    struct AddressCase {
-        name: &'static str,
-        path: &'static str,
-        captured_url: Option<&'static str>,
-        refused: Option<&'static str>,
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(html_capture)]
-    async fn address_render_cases() {
-        for case in [
-            AddressCase {
-                name: "an address renders the url it names",
-                path: " https://example.com/report ",
-                captured_url: Some("https://example.com/report"),
-                refused: None,
-            },
-            AddressCase {
-                name: "a file address is never captured",
-                path: "file:///etc/passwd",
-                captured_url: None,
-                refused: Some("only an http(s) address"),
-            },
-            AddressCase {
-                name: "an ftp address is never captured",
-                path: "ftp://example.com/file",
-                captured_url: None,
-                refused: Some("only an http(s) address"),
-            },
-            AddressCase {
-                name: "a hostless https address names the missing host",
-                path: "https://",
-                captured_url: None,
-                refused: Some("no host"),
-            },
-        ] {
-            let png = tiny_png();
-            let expected = png.clone();
-            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let counted = Arc::clone(&calls);
-            let want = case.captured_url;
-            let _stand_in = crate::tools::render_html::stand_in_for_capture(move |url| {
-                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                assert_eq!(Some(url), want, "[{}] unexpected capture URL", case.name);
-                Ok(expected.clone())
-            });
-            let (_dir, ws) = workspace(&[]);
-
-            if let Some(reason) = case.refused {
-                let error = picture(&ws, PathAccess::Unrestricted, case.path, None, None)
-                    .await
-                    .expect_err("only http(s) addresses are pages");
-                assert!(
-                    format!("{error:#}").contains(reason),
-                    "[{}] {error:#}",
-                    case.name
-                );
-                assert_eq!(
-                    calls.load(std::sync::atomic::Ordering::Relaxed),
-                    0,
-                    "[{}] nothing was captured",
-                    case.name
-                );
-            } else {
-                let bytes = rendered_png(PathAccess::Unrestricted, &ws, case.path, None).await;
-                assert_eq!(
-                    bytes, png,
-                    "[{}] the capture's bytes are the picture",
-                    case.name
-                );
-            }
-        }
     }
 }

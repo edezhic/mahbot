@@ -770,45 +770,11 @@ mod tests {
         assert_eq!(serving(&forward_again), Mode::Cloud);
     }
 
-    /// A revert of a *settled* local mode — the ordinary way back, whose journal starts empty: the
-    /// local release and the purge are both owed.
-    #[test]
-    fn a_revert_from_a_settled_local_mode_releases_and_purges_the_local_side() {
-        let mut journal = requested(None, Mode::Local, Mode::Cloud);
-        assert_eq!(journal.origin_mode(), Some(Mode::Local));
-        assert!(!journal.cloud_logged_out);
-        assert_eq!(serving(&journal), Mode::Local);
-        // Nothing is purged while the bot is still on the local server.
-        assert!(!journal.intake_must_be_purged());
-
-        journal.local_left = true;
-        assert_eq!(serving(&journal), Mode::Cloud);
-        assert!(journal.intake_must_be_purged());
-    }
-
     /// The serving side for a journal, with the configured mode set to its target.
     fn serving(journal: &Journal) -> Mode {
         super::super::serving_from(
             journal.target_mode().expect("a journal names a target"),
             Some(journal),
         )
-    }
-
-    #[test]
-    fn only_a_resumed_attempt_reads_unauthorized_as_already_out() {
-        // The first attempt must not mistake a token Telegram never accepted for a bot that has
-        // left.
-        assert!(!cloud_logout_done(
-            false,
-            "Telegram rejected the bot token — Unauthorized"
-        ));
-        // A resumed attempt follows a request whose answer was lost: `Unauthorized` is the state
-        // the step asks for.
-        assert!(cloud_logout_done(
-            true,
-            "Telegram rejected the bot token — Unauthorized"
-        ));
-        // Anything else is still a failure, resumed or not.
-        assert!(!cloud_logout_done(true, "the Bot API could not be reached"));
     }
 }

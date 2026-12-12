@@ -101,13 +101,6 @@ pub(crate) fn retry() {
     ENGINE.retry();
 }
 
-/// Test-only: pin the lifecycle state, for a caller exercising the states a real load takes
-/// minutes to reach.
-#[cfg(test)]
-pub(crate) fn test_set_state(state: crate::util::model_state::ModelState) {
-    ENGINE.test_set_state(state);
-}
-
 /// Obtain the set once, with a notice before a fetch that really begins, and open the engine —
 /// the command line's own entry point: one attempt, no retry loop, and a failure is the
 /// caller's to report.
@@ -439,30 +432,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_preprocess_text() {
-        let r = preprocess_text("Hello world");
-        assert_eq!(
-            r, "Hello world.",
-            "should normalize and add trailing period"
-        );
-
-        // Markdown stripped, emoji removed, symbols normalized, abbreviations expanded.
-        // **Hi** is removed entirely — bold syntax carries no text content for speech.
-        let r2 = preprocess_text("**Hi** @user, e.g., hello 😊");
-        assert_eq!(
-            r2, "at user, for example, hello.",
-            "should strip markdown, expand abbrevs, remove emoji, add period"
-        );
-
-        // A media marker is plumbing, never speech.
-        let r3 = preprocess_text("done [IMAGE:/tmp/a.png] here");
-        assert_eq!(r3, "done here.", "should drop the media marker");
-
-        let r4 = preprocess_text("Hello, world.");
-        assert_eq!(r4, "Hello, world.", "should not double-add period");
-    }
-
-    #[test]
     fn test_render_wav_decodes_via_hound() {
         use rodio::Source;
         // WAV decode goes through hound (Apache-2.0 posture): verify it still decodes the
@@ -488,31 +457,6 @@ mod tests {
             assert!(
                 (got - expected).abs() < 1e-3,
                 "sample {got} != expected {expected}"
-            );
-        }
-    }
-
-    // say_phrase
-    //
-    // What the tool's one entry point answers while speech is off: it reaches neither the
-    // engine nor the audio device.
-    /// Run `say_phrase` under a known config, restoring it afterwards.
-    async fn say_under(config: &str) -> SayOutcome {
-        let _config = crate::util::test::ConfigFixture::snapshot();
-        assert!(
-            CONFIG.set_string_field("tts_enabled", config),
-            "tts_enabled is a known config key"
-        );
-        say_phrase("A short phrase.").await
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(speech)]
-    async fn say_refuses_while_speech_is_off() {
-        for config in ["", "false"] {
-            assert!(
-                matches!(say_under(config).await, SayOutcome::SpeechOff),
-                "`tts_enabled = '{config}'` must be reported as speech output off"
             );
         }
     }

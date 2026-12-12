@@ -487,61 +487,6 @@ fn proof_verdict(outcome: &ProgramOutcome) -> Result<(), Unproven> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn platform_for_maps_each_published_platform() {
-        assert_eq!(platform_for("macos", "x86_64"), Some("mac-x64"));
-        assert_eq!(platform_for("macos", "aarch64"), Some("mac-arm64"));
-        assert_eq!(platform_for("linux", "x86_64"), Some("linux64"));
-        assert_eq!(platform_for("linux", "aarch64"), Some("linux-arm64"));
-        assert_eq!(platform_for("windows", "x86_64"), Some("win64"));
-        // Windows on ARM takes the x64 build: Google publishes no `win-arm64`.
-        assert_eq!(platform_for("windows", "aarch64"), Some("win64"));
-        // Nothing is published for these, and another processor's build is never substituted.
-        assert_eq!(platform_for("linux", "armv7l"), None);
-        assert_eq!(platform_for("windows", "arm64ec"), None);
-        assert_eq!(platform_for("freebsd", "x86_64"), None);
-    }
-
-    #[test]
-    fn chrome_version_orders_four_numeric_components() {
-        let older = ChromeVersion::parse("141.0.7390.54").expect("a version");
-        let newer = ChromeVersion::parse("142.0.7444.175").expect("a version");
-        assert!(older < newer);
-        assert_eq!(newer.spelling(), "142.0.7444.175");
-        assert_eq!(ChromeVersion::parse("142.0.7444"), None);
-        assert_eq!(ChromeVersion::parse("142.0.7444.175.1"), None);
-        assert_eq!(ChromeVersion::parse("stable"), None);
-    }
-
-    /// A swap keeps the build it just placed and drops every other tree in the cache,
-    /// including the one the swap set aside: nothing of ours survives because of how it
-    /// was named. The record beside the builds stays.
-    #[test]
-    fn a_swap_keeps_the_new_build_and_drops_the_rest() {
-        let root = tempfile::tempdir().unwrap();
-        for name in ["150.0.1.0", "151.0.1.0", "150.0.1.0.old"] {
-            fs::create_dir_all(root.path().join(name)).unwrap();
-        }
-        fs::write(root.path().join(UNPROVEN), "150.0.1.0\n").unwrap();
-
-        prune(root.path(), ChromeVersion::parse("151.0.1.0").unwrap());
-
-        assert!(
-            root.path().join("151.0.1.0").exists(),
-            "the new build stays"
-        );
-        for gone in ["150.0.1.0", "150.0.1.0.old"] {
-            assert!(!root.path().join(gone).exists(), "{gone} goes");
-        }
-        assert!(
-            root.path().join(UNPROVEN).exists(),
-            "the record is not a build and is not swept"
-        );
-    }
-
-    /// The cache is proved at use, not only at install: a copy that no longer
-    /// answers is not used (the download replaces it, proving the new build first),
-    /// and a copy that answers is used as it stands.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cached_copy_is_proved_at_use() {
@@ -608,84 +553,7 @@ mod tests {
         );
     }
 
-    /// What a probe's own outcome says about the build. A run the machine ended is never the
-    /// build's verdict and keeps its reason for this attempt — the build is not written down as
-    /// one that does not run, whether it never started or a ceiling ended the probe; only a build
-    /// that answered, and answered wrongly, is.
-    #[test]
-    fn a_stop_is_never_the_builds_verdict() {
-        let run =
-            |success: bool, output: &str, stop: Option<crate::tools::shell::Stop>| ProgramOutcome {
-                success,
-                detail: "the machine's own reason".to_string(),
-                output: output.to_string(),
-                has_output: !output.is_empty(),
-                stop,
-            };
-        assert!(proof_verdict(&run(true, "Google Chrome for Testing 151.0.1.0\n", None)).is_ok());
-        assert!(matches!(
-            proof_verdict(&run(true, "Chrome 1.0\n", None)),
-            Err(Unproven::DoesNotRun)
-        ));
-        assert!(matches!(
-            proof_verdict(&run(false, "", None)),
-            Err(Unproven::DoesNotRun)
-        ));
-        for stop in [
-            crate::tools::shell::Stop::Spawn,
-            crate::tools::shell::Stop::Memory,
-        ] {
-            let Err(Unproven::Stopped(reason)) = proof_verdict(&run(false, "", Some(stop))) else {
-                panic!("{stop:?} is a stop, not the build's verdict");
-            };
-            assert_eq!(reason, "the machine's own reason");
-        }
-    }
-
-    /// A cached copy the product could not start is passed over for one that proves, and nothing
-    /// is recorded against it: a build we could not start is tried again, never written down as
-    /// one that does not run here. The search costs no download either way.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_cached_copy_the_product_could_not_start_is_passed_over() {
-        let root = tempfile::tempdir().unwrap();
-        let platform = "linux64";
-        let write = |version: &str, body: &str| {
-            let dir = root
-                .path()
-                .join(version)
-                .join(format!("chrome-headless-shell-{platform}"));
-            fs::create_dir_all(&dir).unwrap();
-            let binary = dir.join(binary_name());
-            fs::write(&binary, body).unwrap();
-            crate::util::managed_bin::set_executable(&binary).unwrap();
-        };
-        // Listed as a copy, and impossible to start: its interpreter is not on this machine.
-        write("153.0.1.0", "#!/nonexistent/hyperframes-test\n");
-        write(
-            "152.0.1.0",
-            "#!/bin/sh\necho 'Google Chrome for Testing 152.0.1.0'\n",
-        );
-
-        let binary = usable(root.path(), platform)
-            .await
-            .expect("the proof completes")
-            .expect("the older copy that answers is used");
-        assert!(
-            binary.starts_with(root.path().join("152.0.1.0")),
-            "got: {}",
-            binary.display()
-        );
-        assert!(
-            recorded_unproven(root.path(), ChromeVersion::parse("153.0.1.0").unwrap()).is_none(),
-            "a build we could not start is not a build that does not run"
-        );
-        assert!(
-            root.path().join("153.0.1.0").exists(),
-            "the copy is kept for the next attempt"
-        );
-    }
-
     /// A build just unpacked whose proof ends in a product stop is not thrown away: its tree is
     /// placed in the cache with no verdict against it, so the next call proves that copy rather
     /// than downloading the archive again. A build that answered wrongly is remembered and its

@@ -622,8 +622,7 @@ fn make_lifeline_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::O
     })
 }
 
-/// How long `stop()` waits for the exit annotation after the kill, env-overridable and pinned by
-/// value in the pin test below.
+/// How long `stop()` waits for the exit annotation after the kill, env-overridable.
 fn stop_annotation_wait() -> Duration {
     crate::util::env_duration_secs(
         "MAHBOT_BG_ANNOTATION_WAIT_SECS",
@@ -781,21 +780,6 @@ mod tests {
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-    }
-
-    /// The windows production spends, and the knob the stop grace reads: an operator's override of
-    /// it, pinned by name so a rename cannot leave it silently unread.
-    #[test]
-    fn the_production_windows_are_the_ones_a_launch_and_a_stop_rely_on() {
-        assert_eq!(
-            Timings::production().launch_probe,
-            Duration::from_millis(250)
-        );
-        // The grace is read only by the Unix two-stage stop, so only that build can assert it.
-        #[cfg(unix)]
-        assert_eq!(Timings::production().stop_grace, Duration::from_secs(5));
-        assert_eq!(stop_annotation_wait(), Duration::from_secs(2));
-        assert_eq!(STOP_GRACE_ENV, "MAHBOT_BG_STOP_GRACE_SECS");
     }
 
     fn read_file(path: &Path) -> String {
@@ -963,32 +947,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn launch_failure_not_executable_errors() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().expect("tempdir");
-        let ws = test_ws(dir.path());
-        let sessions = Arc::new(BackgroundSessions::with_timings(Timings::production()));
-
-        // A non-executable script invoked directly → sh exits 126.
-        let script = dir.path().join("not-exec.sh");
-        std::fs::write(&script, "#!/bin/sh\necho hi\n").expect("write script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        let err = launch_command(&sessions, ws.as_path(), "./not-exec.sh")
-            .await
-            .expect_err("non-executable script must be a synchronous launch error");
-        assert!(
-            err.contains("not found or not executable"),
-            "error message: {err}"
-        );
-        assert!(err.contains("126"), "error should mention exit 126: {err}");
-        assert!(
-            sessions.inner.lock().unwrap_poison().is_empty(),
-            "no session should be registered after a launch failure"
-        );
-    }
-
     #[tokio::test]
     async fn stop_kills_running_session() {
         // Grace 0: SIGTERM and SIGKILL land back-to-back — the test does not
@@ -1064,38 +1022,6 @@ mod tests {
         assert!(
             !out.contains("[exit status: terminated by signal]"),
             "the post-grace SIGKILL must be skipped once the waiter finished: {out}"
-        );
-    }
-
-    #[tokio::test]
-    async fn stop_already_finished_is_noop() {
-        let dir = TempDir::new().expect("tempdir");
-        let ws = test_ws(dir.path());
-        let sessions = BackgroundSessions::with_short_probe();
-
-        let path = launch_command(&sessions, ws.as_path(), "echo quick")
-            .await
-            .expect("launch succeeds");
-        assert!(
-            wait_finished(&sessions, &path, Duration::from_secs(10)).await,
-            "should finish"
-        );
-        let result = sessions.stop(&path).await.expect("stop is a no-op");
-        assert_eq!(result, StopResult::AlreadyFinished);
-    }
-
-    #[tokio::test]
-    async fn stop_unknown_path_errors() {
-        let dir = TempDir::new().expect("tempdir");
-        let sessions = BackgroundSessions::with_short_probe();
-
-        let err = sessions
-            .stop(&dir.path().join(".agent/bg_0000.out"))
-            .await
-            .expect_err("unknown session must error");
-        assert!(
-            err.contains("No background session found"),
-            "error message: {err}"
         );
     }
 

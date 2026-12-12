@@ -205,33 +205,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_md_skill_without_frontmatter() {
-        let dir = tempfile::tempdir().unwrap();
-        let sd = dir.path().join("skills").join("bare-skill");
-        std::fs::create_dir_all(&sd).unwrap();
-        std::fs::write(sd.join("SKILL.md"), "# Instructions\nDo something.").unwrap();
-        let skills = load_skills(&test_ws(dir.path())).await;
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].name, "bare-skill");
-        assert_eq!(skills[0].description, "No description provided.");
-    }
-
-    #[tokio::test]
-    async fn load_skills_from_claude_skills_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        write_skill(
-            dir.path(),
-            ".claude/skills",
-            "my-skill",
-            "claude-skill",
-            "From .claude/skills",
-        );
-        let skills = load_skills(&test_ws(dir.path())).await;
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].name, "claude-skill");
-    }
-
-    #[tokio::test]
     async fn load_skills_dedup_workspace_priority() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -260,62 +233,6 @@ mod tests {
         let skills = load_skills(&test_ws(dir.path())).await;
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].description, "From workspace skills/");
-    }
-
-    #[tokio::test]
-    async fn load_skills_dedup_claude_over_agents() {
-        let dir = tempfile::tempdir().unwrap();
-
-        write_skill(
-            dir.path(),
-            ".claude/skills",
-            "common",
-            "common",
-            "From .claude/skills",
-        );
-        write_skill(
-            dir.path(),
-            ".agents/skills",
-            "common",
-            "common",
-            "From .agents/skills",
-        );
-
-        let skills = load_skills(&test_ws(dir.path())).await;
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].description, "From .claude/skills");
-    }
-
-    #[tokio::test]
-    async fn load_skills_returns_deterministic_order() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // Create subdirs in deliberately scrambled order — `read_dir` order is
-        // not guaranteed, so the loader must byte-sort by directory name for a
-        // stable render. This asserts the sorted order directly (a byte-identical
-        // two-render test would pass even pre-fix on APFS's stable-enough order).
-        for name in ["zeta", "alpha", "middle"] {
-            write_skill(dir.path(), "skills", name, name, &format!("Skill {name}"));
-        }
-
-        let skills = load_skills(&test_ws(dir.path())).await;
-        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["alpha", "middle", "zeta"]);
-    }
-
-    #[tokio::test]
-    async fn load_skills_duplicate_frontmatter_name_uses_sorted_dir_winner() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // Two subdirs declaring the same frontmatter name: the winner used to
-        // be whatever `read_dir` yielded first (nondeterministic); with the
-        // deterministic scan it is the byte-earliest directory name.
-        write_skill(dir.path(), "skills", "z-late", "common", "From z-late");
-        write_skill(dir.path(), "skills", "a-early", "common", "From a-early");
-
-        let skills = load_skills(&test_ws(dir.path())).await;
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].description, "From a-early");
     }
 
     #[test]

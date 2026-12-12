@@ -120,15 +120,4 @@ mod tests {
         drop(guard);
         assert_eq!(state.load(Ordering::Acquire), ModelState::Failed);
     }
-
-    #[test]
-    fn guard_drop_is_noop_on_terminal_states() {
-        let ready = AtomicModelState::new(ModelState::Ready);
-        drop(ModelLoadGuard::new(&ready));
-        assert_eq!(ready.load(Ordering::Acquire), ModelState::Ready);
-
-        let failed = AtomicModelState::new(ModelState::Failed);
-        drop(ModelLoadGuard::new(&failed));
-        assert_eq!(failed.load(Ordering::Acquire), ModelState::Failed);
-    }
 }

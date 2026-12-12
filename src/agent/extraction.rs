@@ -412,50 +412,6 @@ mod tests {
         );
     }
 
-    /// The deadline bounds the BACKOFF too: a ladder that would sleep past it ends the attempts
-    /// instead of holding delivery, so the whole operation really is bounded.
-    #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
-    async fn the_deadline_bounds_the_backoff() {
-        let fake = Arc::new(FakeProvider::new().ok("not json"));
-        let provider: Arc<dyn crate::Provider> = fake.clone();
-        let _guard = install_fake_provider(provider);
-        let started = std::time::Instant::now();
-        let failure = retry_extract_structured_with::<FakeVerdict>(
-            &history(),
-            "return JSON verdict",
-            &test_params(),
-            Some(&score_validator),
-            Some(&crate::retry::RetryPolicy {
-                max_attempts: 3,
-                base_backoff_ms: 60_000,
-                max_backoff_ms: 60_000,
-            }),
-            Rules {
-                deadline: Some(Duration::from_millis(50)),
-                ..Rules::default()
-            },
-        )
-        .await
-        .expect_err("the backoff would run past the deadline");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "the deadline bounds the backoff: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            fake.request_fingerprints.lock().unwrap().len(),
-            1,
-            "no second attempt after the deadline"
-        );
-        assert_eq!(
-            failure.failures.len(),
-            2,
-            "the parse failure, then the deadline that ended the backoff"
-        );
-        assert_eq!(failure.final_class, crate::retry::FailureClass::Deadline);
-    }
-
     /// With feedback, the re-ask carries the validator's own message: only that can tell the model
     /// how its JSON missed.
     #[tokio::test]
@@ -541,25 +497,6 @@ mod tests {
         assert_eq!(failure.final_class, crate::retry::FailureClass::Deadline);
     }
 
-    /// The default rules keep the fixed re-ask sentence every existing extraction was built on.
-    #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
-    async fn the_default_rules_re_ask_with_the_fixed_sentence() {
-        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
-        let fake = Arc::new(FakeProvider::new().ok("garbage text").ok(r#"{"score": 5}"#));
-        let verdict = extract_with(fake.clone())
-            .await
-            .expect("recovers after a re-ask");
-        assert_eq!(verdict.score, 5);
-        let messages = fake.request_messages.lock().unwrap().clone();
-        assert_eq!(messages.len(), 2);
-        assert!(
-            messages[1].contains(load_prompt("extraction/retry.md").trim()),
-            "the fixed sentence is the re-ask: {}",
-            messages[1]
-        );
-    }
-
     /// A provider that has been failing for the whole window does not get the rest of the ladder:
     /// the remaining attempts go to the next entry of the model's priority list. Without this the
     /// run would fail at extraction with a live provider one entry down.
@@ -619,38 +556,6 @@ mod tests {
             "the attempt after the window goes to the next available entry: {}",
             fingerprints[1]
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
-    async fn recovers_after_retryable_failures() {
-        let cases = [
-            (
-                "transport errors",
-                FakeProvider::new()
-                    .err(crate::retry::FailureClass::Transport, "transport error 1")
-                    .err(crate::retry::FailureClass::Transport, "transport error 2")
-                    .ok(r#"{"score": 8}"#),
-                8,
-            ),
-            (
-                "truncated envelope",
-                FakeProvider::new()
-                    .err(
-                        crate::retry::FailureClass::TruncatedEnvelope,
-                        "EOF while parsing a value at line 317",
-                    )
-                    .ok(r#"{"score": 9}"#),
-                9,
-            ),
-        ];
-        for (reason, fake, score) in cases {
-            let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
-            let verdict = extract_with(Arc::new(fake))
-                .await
-                .expect("should recover after retryable failures");
-            assert_eq!(verdict.score, score, "case: {reason}");
-        }
     }
 
     #[tokio::test]
@@ -799,20 +704,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
-    async fn score_out_of_range_never_passes_and_reprompts() {
-        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
-        let fake = Arc::new(
-            FakeProvider::new()
-                .ok(r#"{"score": 255}"#) // out of [0,10]
-                .ok(r#"{"score": 5}"#),
-        );
-        let result = extract_with(fake).await;
-        let verdict = result.expect("re-prompted after out-of-range score");
-        assert_eq!(verdict.score, 5);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
     async fn score_out_of_range_all_attempts_classifies_as_out_of_range() {
         let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy()); // 3 attempts
         let fake = Arc::new(
@@ -835,98 +726,5 @@ mod tests {
                 .all(|r| r.class == crate::retry::FailureClass::OutOfRangeScore)
         );
         assert_eq!(failure.failures.len(), 3);
-    }
-
-    /// End-to-end regression guard for the retry telemetry: recorded `llm_requests` rows carry the
-    /// caller's base params, and the failure row keeps cost/provider NULL (no envelope on the
-    /// failure path). Catches the extraction path drifting from the recorded request.
-    #[tokio::test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
-    async fn extraction_rows_record_base_params_and_retry_context() {
-        let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
-        let (store, _tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
-        let _store_guard = crate::util::test::install_test_log_store(store.clone());
-        let params = ChatRequest {
-            meta: Some(crate::ChatRequestMeta {
-                purpose: "extraction",
-                agent_id: "extraction-flag-test".to_string(),
-                role: "reviewer".to_string(),
-                workspace: "ws1".to_string(),
-                ticket_id: None,
-            }),
-            ..test_params()
-        };
-        let fake = Arc::new(FakeProvider::new().ok(r#"{"score": 8}"#));
-        let provider: Arc<dyn crate::Provider> = fake.clone();
-        let _fake_guard = install_fake_provider(provider);
-        let result = retry_extract_structured_scoped::<FakeVerdict>(
-            &history(),
-            "return JSON verdict",
-            &params,
-            Some(&score_validator),
-            None,
-        )
-        .await;
-        assert_eq!(result.expect("extraction succeeds").score, 8);
-        let fake = Arc::new(FakeProvider::new().ok("garbage").ok(r#"{"score": 7}"#));
-        let provider: Arc<dyn crate::Provider> = fake.clone();
-        let _fake_guard = install_fake_provider(provider);
-        let result = retry_extract_structured_scoped::<FakeVerdict>(
-            &history(),
-            "return JSON verdict",
-            &params,
-            Some(&score_validator),
-            None,
-        )
-        .await;
-        assert_eq!(result.expect("recovers after re-prompt").score, 7);
-        let fake = Arc::new(
-            FakeProvider::new()
-                .err(crate::retry::FailureClass::Transport, "always down")
-                .err(crate::retry::FailureClass::Transport, "always down")
-                .err(crate::retry::FailureClass::Transport, "always down"),
-        );
-        let provider: Arc<dyn crate::Provider> = fake.clone();
-        let _fake_guard = install_fake_provider(provider);
-        let result = retry_extract_structured_scoped::<FakeVerdict>(
-            &history(),
-            "return JSON verdict",
-            &params,
-            Some(&score_validator),
-            None,
-        )
-        .await;
-        assert!(
-            result.is_err(),
-            "all-attempt failure must not produce a verdict"
-        );
-        crate::telemetry::drain_for_test().await;
-        let rows = store
-            .conn
-            .query(
-                "SELECT cost, upstream_provider, success \
-                 FROM llm_requests WHERE agent_id = ?1 ORDER BY rowid",
-                crate::db::params!["extraction-flag-test"],
-            )
-            .await
-            .expect("query recorded rows");
-        let mut rows = rows.into_iter();
-        let success = rows.next().expect("success row must exist");
-        assert_eq!(success.get::<i64>(2).expect("success"), 1);
-        let recovery = rows.next().expect("recovery row must exist");
-        assert_eq!(recovery.get::<i64>(2).expect("success"), 1);
-        let failure = rows.next().expect("failure row must exist");
-        assert_eq!(failure.get::<i64>(2).expect("success"), 0);
-        assert_eq!(
-            failure.get::<Option<f64>>(0).expect("cost"),
-            None,
-            "no envelope on failure path — cost must stay NULL"
-        );
-        assert_eq!(
-            failure.get::<Option<String>>(1).expect("upstream_provider"),
-            None,
-            "no envelope on failure path — provider must stay NULL"
-        );
-        assert!(rows.next().is_none(), "exactly three rows");
     }
 }

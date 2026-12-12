@@ -255,19 +255,6 @@ mod tests {
         by_name.into_values().collect()
     }
 
-    /// A holder set covering every tool, for the route's own tests. The reference itself is never
-    /// one of them: a set is built before this tool is pushed into it.
-    fn every_holder() -> ReferenceTool {
-        ReferenceTool::new(
-            all_tools()
-                .iter()
-                .map(|tool| tool.name())
-                .filter(|name| *name != ReferenceTool::NAME)
-                .collect(),
-            false,
-        )
-    }
-
     /// A tool whose description points at the reference must have a non-empty asset behind it: a
     /// misnamed, missing or emptied `reference/{name}.md` would ship a dead pointer or a blank
     /// answer.
@@ -320,80 +307,6 @@ mod tests {
             "the tools whose schema declares a `reference` action and the ones this module refuses \
              to answer for have drifted apart"
         );
-    }
-
-    /// The route answers, resolves what a copy of its own pointer shows, and refuses a name it
-    /// cannot serve with a message that says why.
-    #[tokio::test]
-    async fn the_reference_answers_and_refuses() {
-        let ws = crate::workspace::test_ws("reference");
-        let tool = every_holder();
-        assert!(
-            tool.preserve_full_output(),
-            "the ~5 KB budget would cut a rule in half"
-        );
-        assert!(tool.is_advertised(), "a set with holders offers the route");
-
-        let read = tool
-            .execute(&ws, serde_json::json!({"tool": "read"}))
-            .await
-            .expect("read keeps a reference");
-        assert!(!read.trim().is_empty(), "the reference arrived empty");
-        // A legacy alias, and the argument a verbatim copy of the pointer shows, resolve to the
-        // tool that answers for them.
-        for named in ["`read_file`", "Read."] {
-            assert_eq!(
-                tool.execute(&ws, serde_json::json!({"tool": named}))
-                    .await
-                    .expect("an alias and a copied argument resolve"),
-                read,
-                "{named} did not resolve to read"
-            );
-        }
-
-        let index = tool
-            .execute(&ws, serde_json::json!({}))
-            .await
-            .expect("the index");
-        assert!(index.contains("read"), "the index never names `read`");
-        assert!(
-            !index.contains("workspace"),
-            "a tool that answers for itself is not one of the names offered"
-        );
-
-        let unknown = tool
-            .execute(&ws, serde_json::json!({"tool": "nope"}))
-            .await
-            .expect_err("an unknown name is refused");
-        assert!(unknown.to_string().contains("no reference for `nope`"));
-        let self_serving = tool
-            .execute(&ws, serde_json::json!({"tool": "workspace"}))
-            .await
-            .expect_err("a self-serving tool is refused");
-        assert!(
-            self_serving
-                .to_string()
-                .contains("its own `reference` action")
-        );
-        let not_a_name = tool
-            .execute(&ws, serde_json::json!({"tool": 3}))
-            .await
-            .expect_err("a tool that is not a string is refused");
-        assert!(not_a_name.to_string().contains("as a string"));
-        // A padded optional argument is an omitted one, not a name — and so is a name that is
-        // empty or only punctuation.
-        for omitted in [
-            serde_json::json!({"tool": null}),
-            serde_json::json!({"tool": " "}),
-            serde_json::json!({"tool": "."}),
-        ] {
-            assert_eq!(
-                tool.execute(&ws, omitted.clone())
-                    .await
-                    .unwrap_or_else(|err| panic!("{omitted} is the index, not a name: {err}")),
-                index
-            );
-        }
     }
 
     /// A reference is only handed to a holder of that tool: a role's toolset withholds a

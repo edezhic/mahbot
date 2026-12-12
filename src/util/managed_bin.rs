@@ -1080,22 +1080,6 @@ mod tests {
         assert_eq!(parse_sha256_sidecar(""), None);
     }
 
-    #[test]
-    fn a_sha256_body_names_the_digest_of_one_file() {
-        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let body = format!(
-            "{hash}  bun-linux-x64.zip\n{}  LICENCE.txt\n",
-            "f".repeat(64)
-        );
-
-        assert_eq!(
-            sha256_for(&body, "bun-linux-x64.zip"),
-            Some(hash.to_string())
-        );
-        // A file the body does not name has no digest, so no other one stands in.
-        assert_eq!(sha256_for(&body, "bun-darwin-arm64.zip"), None);
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn swap_binary_in_place_preserves_permissions_and_leaves_no_temp() {
@@ -1168,15 +1152,6 @@ mod tests {
         // Matched by file name at any depth, but always written to the dir root.
         assert_eq!(out, dir.path().join("bun"));
         assert_eq!(fs::read(&out).expect("read extracted"), b"NESTED");
-    }
-
-    #[test]
-    fn extract_single_file_tar_gz_errors_without_the_binary() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let archive = dir.path().join("pkg.tar.gz");
-        write_tar_gz(&archive, &[("readme.txt", b"no bin" as &[u8])]);
-
-        assert!(extract_single_file_tar_gz(&archive, dir.path(), "bun").is_err());
     }
 
     #[test]

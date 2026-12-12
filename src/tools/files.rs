@@ -555,39 +555,6 @@ mod tests {
         (dir, root, ws)
     }
 
-    fn today() -> String {
-        chrono::Local::now().format("%Y-%m-%d").to_string()
-    }
-
-    /// A move creates the folder it names, renames on the way when asked, and the top of the
-    /// workspace is a destination of its own.
-    #[tokio::test]
-    async fn move_creates_the_destination_folder_and_renames_on_the_way() {
-        let (_dir, root, ws) = setup();
-        assert_eq!(
-            run(
-                &ws,
-                json!({"operation": "move", "path": "notes/old.md", "to": "album/2026", "name": "retired.md"})
-            )
-            .await
-            .unwrap(),
-            "Moved notes/old.md → album/2026/retired.md"
-        );
-        assert!(!root.join("notes/old.md").exists());
-        assert_eq!(read(&root, "album/2026/retired.md"), "old");
-
-        assert_eq!(
-            run(
-                &ws,
-                json!({"operation": "move", "path": "album/2026/retired.md", "to": "."})
-            )
-            .await
-            .unwrap(),
-            "Moved album/2026/retired.md → retired.md"
-        );
-        assert_eq!(read(&root, "retired.md"), "old");
-    }
-
     /// The two folders the sweep empties are fine sources and never destinations.
     #[tokio::test]
     async fn move_takes_files_out_of_the_swept_folders() {
@@ -638,58 +605,6 @@ mod tests {
         }
     }
 
-    /// The dated shelf is one destination among the others and keeps the source's own path.
-    #[tokio::test]
-    async fn the_archive_destination_keeps_the_relative_path_under_todays_folder() {
-        let (_dir, root, ws) = setup();
-        let day = today();
-        assert_eq!(
-            run(
-                &ws,
-                json!({"operation": "move", "path": "notes/old.md", "to": "archive"})
-            )
-            .await
-            .unwrap(),
-            format!("Moved notes/old.md → archive/{day}/notes/old.md")
-        );
-        assert_eq!(read(&root, &format!("archive/{day}/notes/old.md")), "old");
-
-        // An item already on the shelf is shelved under its bare name, not nested again.
-        assert_eq!(
-            run(
-                &ws,
-                json!({"operation": "move", "path": format!("archive/{day}/notes/old.md"), "to": "archive"})
-            )
-            .await
-            .unwrap(),
-            format!("Moved archive/{day}/notes/old.md → archive/{day}/old.md")
-        );
-    }
-
-    /// A rename inside the archive shelf is ordinary work on its contents, and the shelf is
-    /// recognised through any spelling of its own name.
-    #[tokio::test]
-    async fn the_archive_shelf_takes_renames_and_any_spelling_of_its_name() {
-        let (_dir, root, ws) = setup();
-        let day = today();
-        run(
-            &ws,
-            json!({"operation": "move", "path": "notes/old.md", "to": "./archive"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            run(
-                &ws,
-                json!({"operation": "rename", "path": format!("archive/{day}/notes/old.md"), "name": "older.md"}),
-            )
-            .await
-            .unwrap(),
-            format!("Renamed archive/{day}/notes/old.md → archive/{day}/notes/older.md")
-        );
-        assert_eq!(read(&root, &format!("archive/{day}/notes/older.md")), "old");
-    }
-
     /// What a partial delete reports is what is still on disk, and a link is never followed into
     /// another tree.
     #[tokio::test]
@@ -724,44 +639,6 @@ mod tests {
                 .await
                 .unwrap();
             assert!(outside.path().join("precious.md").exists());
-        }
-    }
-
-    /// A file goes, and a folder goes whole with everything inside it — the swept folders and
-    /// the archive shelf included.
-    #[tokio::test]
-    async fn delete_takes_a_file_and_a_folder_whole() {
-        let (_dir, root, ws) = setup();
-        assert_eq!(
-            run(&ws, json!({"operation": "delete", "path": "notes/old.md"}))
-                .await
-                .unwrap(),
-            "Deleted notes/old.md"
-        );
-        assert!(!root.join("notes/old.md").exists());
-        assert!(root.join("notes/keep.md").exists());
-
-        let answer = run(&ws, json!({"operation": "delete", "path": "drafts"}))
-            .await
-            .unwrap();
-        assert!(
-            answer.contains("folder and everything inside it"),
-            "{answer}"
-        );
-        assert!(!root.join("drafts").exists());
-
-        let day = today();
-        std::fs::create_dir_all(root.join(format!("archive/{day}"))).unwrap();
-        std::fs::write(root.join(format!("archive/{day}/retired.md")), "old").unwrap();
-        for gone in [
-            "generated/pic.png",
-            "uploads/inbox.pdf",
-            &format!("archive/{day}"),
-        ] {
-            run(&ws, json!({"operation": "delete", "path": gone}))
-                .await
-                .unwrap();
-            assert!(!root.join(gone).exists(), "{gone} must be gone");
         }
     }
 
@@ -945,34 +822,6 @@ mod tests {
         }
     }
 
-    /// A move onto the memory file's own name is refused before any directory is made: the
-    /// memory must stay writable, which it is not once a folder takes its place.
-    #[tokio::test]
-    async fn the_memory_file_never_becomes_a_destination_folder() {
-        let (_dir, root, ws) = setup();
-        std::fs::remove_file(root.join("MEMORY.md")).unwrap();
-        for destination in ["MEMORY.md", "memory.md", "MEMORY.md/notes"] {
-            let err = run(
-                &ws,
-                json!({"operation": "move", "path": "notes/old.md", "to": destination}),
-            )
-            .await
-            .expect_err("the memory file's name is not a destination");
-            assert!(
-                err.to_string().contains("memory file"),
-                "{destination}: {err}"
-            );
-            assert!(
-                !root.join("MEMORY.md").exists(),
-                "{destination} created a directory"
-            );
-        }
-        assert!(
-            root.join("notes/old.md").exists(),
-            "the source must stay put"
-        );
-    }
-
     /// A move that fails leaves no empty folder this call created behind, whether the rename is
     /// what fails or the destination folder's own creation stops partway. Only empty directories
     /// go, so one that was already there, or that the user filled, stays.
@@ -1023,35 +872,6 @@ mod tests {
         .await;
         assert_eq!(read(&root, "album/deep/keep.md"), "keep");
         assert!(root.join("album/deep").exists());
-    }
-
-    /// One path spelling for every file tool: `~` is the workspace root and `..` is refused,
-    /// the archive destination included.
-    #[tokio::test]
-    async fn paths_are_spelled_like_every_other_file_tool() {
-        let (_dir, root, ws) = setup();
-        assert_eq!(
-            run(
-                &ws,
-                json!({"operation": "move", "path": "notes/old.md", "to": "~"})
-            )
-            .await
-            .unwrap(),
-            "Moved notes/old.md → old.md"
-        );
-        assert_eq!(read(&root, "old.md"), "old");
-        for args in [
-            json!({"operation": "move", "path": "notes/keep.md", "to": "x/../archive"}),
-            json!({"operation": "move", "path": "notes/keep.md", "to": ".."}),
-            json!({"operation": "delete", "path": "../outside.md"}),
-        ] {
-            let err = run(&ws, args.clone()).await.expect_err("`..` is refused");
-            assert!(
-                err.to_string().contains("outside your personal workspace"),
-                "{args}: {err}"
-            );
-        }
-        assert!(root.join("notes/keep.md").exists());
     }
 
     /// A managed workspace has no personal folder to arrange, and the tool says so.

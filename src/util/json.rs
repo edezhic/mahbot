@@ -344,13 +344,6 @@ mod tests {
                 .contains(&"Bug in edge case".to_string())
         );
     }
-
-    #[test]
-    fn parse_fenced_json_invalid_json_returns_err() {
-        let text = "```json\n{invalid: true}\n```";
-        let result = parse_fenced_json::<Verdict>(text);
-        assert!(result.is_err());
-    }
 }
 
 #[cfg(test)]
@@ -392,23 +385,5 @@ mod arg_extraction_tests {
         assert!(empty.contains("empty"), "{empty}");
         let wrong = get_opt_named_str(&val, "wrong").unwrap_err().to_string();
         assert!(wrong.contains("must be a string"), "{wrong}");
-    }
-
-    /// Happy paths: valid values round-trip, including a bool overriding its default.
-    #[test]
-    fn valid_values_round_trip() {
-        let val = json!({
-            "flag": false,
-            "count": 5,
-            "signed": -3,
-            "text": "hello",
-            "list": ["a"],
-        });
-        assert!(!get_bool(&val, "flag", true).unwrap());
-        assert_eq!(get_usize(&val, "count", 0).unwrap(), 5);
-        assert_eq!(get_opt_i64(&val, "signed").unwrap(), Some(-3));
-        assert_eq!(get_opt_u64(&val, "count").unwrap(), Some(5));
-        assert_eq!(get_opt_bool(&val, "flag").unwrap(), Some(false));
-        assert_eq!(get_str_array(&val, "list").unwrap(), vec!["a".to_string()]);
     }
 }

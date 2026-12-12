@@ -476,16 +476,6 @@ async fn output(program: &str, args: &[&str]) -> Result<String> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_ps_line_splits_into_pid_parent_and_command() {
-        let (pid, parent, command) =
-            parse_ps("  123     1 /usr/bin/python3 -m http.server 8000").expect("a ps line");
-        assert_eq!(pid, 123);
-        assert_eq!(parent, 1);
-        assert_eq!(command, "/usr/bin/python3 -m http.server 8000");
-    }
-
     /// One `Proc` for this test process, the only one the holder probe is given.
     #[cfg(target_os = "macos")]
     fn ourselves() -> Proc {

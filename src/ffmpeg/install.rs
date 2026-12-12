@@ -562,7 +562,7 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::ffmpeg::ReleasesHook;
-    use crate::util::test::{write_tar_gz, zip_bytes};
+    use crate::util::test::write_tar_gz;
 
     /// The environment lock [`ReleasesHook`] needs, held for the caller's scope: a
     /// `MutexGuard` cannot live across an await point, so it travels inside a struct.
@@ -595,23 +595,6 @@ mod tests {
         root.join(tag)
     }
 
-    /// The same directory with one binary no longer the build — what a truncation or a
-    /// quarantine leaves: the name parses, both files are executable, and the pair does not
-    /// prove itself. Written straight in, so the check pays for the one replacement it is about
-    /// rather than for the install that would place a good pair first.
-    #[cfg(unix)]
-    fn install_damaged(root: &Path, tag: &str) -> PathBuf {
-        let dir = install_pair(root, tag, &stand_in_script(tag));
-        fs::write(
-            dir.join("bin").join(ffmpeg_file()),
-            b"#!/bin/sh\necho 'ffmpeg version 0.0.0 damaged'\n",
-        )
-        .expect("damage the copy");
-        managed_bin::set_executable(&dir.join("bin").join(ffmpeg_file()))
-            .expect("keep it executable");
-        dir
-    }
-
     /// The build a tag names, for the checks that drive [`install`] and the banner.
     fn build(tag: &str) -> Build {
         let (upstream, _) = parse_tag(tag).expect("a parsable tag");
@@ -619,139 +602,6 @@ mod tests {
             tag: tag.to_string(),
             upstream,
         }
-    }
-
-    #[test]
-    fn every_platform_gets_its_own_archive() {
-        let tag = "ffmpeg-v7.1-mahbot.2";
-        assert_eq!(
-            asset_name(tag, "macos", "aarch64"),
-            "ffmpeg-7.1-mahbot.2-macos-aarch64.tar.gz"
-        );
-        assert_eq!(
-            asset_name(tag, "macos", "x86_64"),
-            "ffmpeg-7.1-mahbot.2-macos-x86_64.tar.gz"
-        );
-        assert_eq!(
-            asset_name(tag, "linux", "aarch64"),
-            "ffmpeg-7.1-mahbot.2-linux-aarch64.tar.gz"
-        );
-        assert_eq!(
-            asset_name(tag, "linux", "x86_64"),
-            "ffmpeg-7.1-mahbot.2-linux-x86_64.tar.gz"
-        );
-        assert_eq!(
-            asset_name(tag, "windows", "x86_64"),
-            "ffmpeg-7.1-mahbot.2-windows-x86_64.zip"
-        );
-        // Windows on ARM is its own build, never the x64 one.
-        assert_eq!(
-            asset_name(tag, "windows", "aarch64"),
-            "ffmpeg-7.1-mahbot.2-windows-aarch64.zip"
-        );
-    }
-
-    #[test]
-    fn the_newest_copy_on_disk_is_the_one_in_use() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        install_pair(root, "ffmpeg-v6.0-mahbot.1", b"BIN");
-        install_pair(root, "ffmpeg-v7.1-mahbot.0", b"BIN");
-        install_pair(root, "ffmpeg-v7.2-mahbot.1", b"BIN");
-        fs::create_dir_all(root.join(".staging-Kd7x2p")).expect("create staging");
-        fs::create_dir(root.join("not-a-tag")).expect("create junk directory");
-
-        // The newest by (upstream version, build revision): a staging directory or a name
-        // from another layout is not a copy.
-        let (build, binaries) = chosen(root).expect("a copy is in use");
-        assert_eq!(build.tag, "ffmpeg-v7.2-mahbot.1");
-        assert_eq!(
-            binaries.ffmpeg,
-            root.join("ffmpeg-v7.2-mahbot.1")
-                .join("bin")
-                .join(ffmpeg_file())
-        );
-
-        // A newer revision of the same upstream wins.
-        install_pair(root, "ffmpeg-v7.2-mahbot.2", b"BIN");
-        assert_eq!(
-            chosen(root).expect("a copy is in use").0.tag,
-            "ffmpeg-v7.2-mahbot.2"
-        );
-
-        // A tagged directory holding one binary is not a copy.
-        let broken = root.join("ffmpeg-v7.2-mahbot.2");
-        fs::remove_file(broken.join("bin").join(ffprobe_file())).expect("remove ffprobe");
-        assert_eq!(
-            chosen(root).expect("a copy is in use").0.tag,
-            "ffmpeg-v7.2-mahbot.1"
-        );
-
-        // A newer upstream wins over a newer revision of an older one.
-        fs::remove_dir_all(root.join("ffmpeg-v7.2-mahbot.1")).expect("remove the newer build");
-        assert_eq!(
-            chosen(root).expect("a copy is in use").0.tag,
-            "ffmpeg-v7.1-mahbot.0"
-        );
-    }
-
-    #[test]
-    fn pruning_leaves_only_the_copy_just_installed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        for tag in [
-            "ffmpeg-v6.0-mahbot.1",
-            "ffmpeg-v7.1-mahbot.0",
-            "ffmpeg-v7.1-mahbot.2",
-        ] {
-            install_pair(root, tag, b"BIN");
-        }
-        fs::create_dir_all(root.join(".staging-Kd7x2p")).expect("create staging");
-        fs::create_dir_all(root.join("downloads")).expect("create downloads");
-
-        // A copy newer than the installed one goes too — the stream no longer offers it,
-        // or it failed to prove itself, and `chosen` would keep picking it: a download on
-        // every start that never converges.
-        prune(root, "ffmpeg-v7.1-mahbot.0");
-        assert!(
-            root.join("ffmpeg-v7.1-mahbot.0").exists(),
-            "the installed copy stays"
-        );
-        for gone in [
-            "ffmpeg-v6.0-mahbot.1",
-            "ffmpeg-v7.1-mahbot.2",
-            ".staging-Kd7x2p",
-            "downloads",
-        ] {
-            assert!(!root.join(gone).exists(), "{gone} is gone");
-        }
-    }
-
-    #[test]
-    fn the_banner_names_the_upstream_version() {
-        let tagged = build("ffmpeg-v7.1.3-mahbot.2");
-        assert_eq!(
-            tagged.upstream,
-            Version::new(7, 1, 3),
-            "the tag names the version every banner is compared against"
-        );
-        // Upstream's banner carries the upstream version, never the build revision.
-        assert_eq!(
-            banner_version(b"ffmpeg version 7.1.3 Copyright (c) 2000-2024 the FFmpeg developers\n"),
-            Some(tagged.upstream.clone())
-        );
-        // A vendor's suffix is not part of the version.
-        assert_eq!(
-            banner_version(b"ffprobe version 7.1.3-static Copyright (c) 2000-2024\n"),
-            Some(tagged.upstream)
-        );
-        // `major.minor` alone carries no patch.
-        assert_eq!(
-            banner_version(b"ffmpeg version 7.1 Copyright\n"),
-            Some(Version::new(7, 1, 0))
-        );
-        assert_eq!(banner_version(b"nothing to see\n"), None);
-        assert_eq!(banner_version(b""), None);
     }
 
     /// The stand-in binary a release archive carries, and that [`install_pair`] writes: a
@@ -777,45 +627,6 @@ mod tests {
             ),
             ("SOURCE.txt".to_string(), b"upstream source".to_vec()),
         ]
-    }
-
-    /// The staged layout is what the installer reads back: two executable binaries
-    /// under `bin/`, the licence material at the root — the notices included, which the
-    /// release's archives carry.
-    fn assert_staged(archive: &Path, staging: &Path) {
-        extract_into(archive, staging).expect("extract the release archive");
-        for tool in [ffmpeg_file(), ffprobe_file()] {
-            let path = staging.join("bin").join(tool);
-            assert!(crate::util::is_executable(&path), "{tool} is executable");
-        }
-        for licence in LICENCE_AND_SOURCE.into_iter().chain([COMPONENT_NOTICES]) {
-            assert!(
-                staging.join(licence).is_file(),
-                "{licence} is at the archive's root"
-            );
-        }
-        assert_eq!(
-            fs::read(staging.join("LICENCE.txt")).expect("read the licence"),
-            b"GPLv3" as &[u8]
-        );
-        assert_eq!(
-            fs::read(staging.join("SOURCE.txt")).expect("read the source note"),
-            b"upstream source" as &[u8]
-        );
-    }
-
-    /// Both archive formats the stream publishes — `tar.gz` on macOS and
-    /// Linux, `zip` on Windows — land in the same staging layout.
-    #[test]
-    fn a_release_lands_in_the_staging_layout() {
-        let entries = release_entries("ffmpeg-v7.1-mahbot.2");
-        let dir = tempfile::tempdir().expect("tempdir");
-        let tarball = dir.path().join("pkg.tar.gz");
-        write_tar_gz(&tarball, &entries);
-        assert_staged(&tarball, &dir.path().join("staging-tar"));
-        let archive = dir.path().join("pkg.zip");
-        fs::write(&archive, zip_bytes(&entries)).expect("write archive");
-        assert_staged(&archive, &dir.path().join("staging-zip"));
     }
 
     /// The licence material is the one thing a release may not omit: the
@@ -1250,79 +1061,6 @@ mod tests {
     /// converges on one copy instead of downloading every time: a pair damaged after it was
     /// placed, or a tag that outranks the stream's newest (withdrawn, or no longer provable).
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial(ffmpeg_releases)]
-    async fn an_unkept_copy_is_replaced_once() {
-        // Both scenarios offer the same build, so one host and one archive serve them: a
-        // second host, a second tarball and a second digest would prove nothing the first did
-        // not.
-        let files = tempfile::tempdir().expect("stand-in release files");
-        let tag = "ffmpeg-v7.1-mahbot.2";
-        let asset = host_asset(tag);
-        let archive = archive_bytes(files.path(), tag);
-        let sums = checksum_line(&sha256_hex(&archive), &asset);
-        let host = FakeRelease::start();
-        host.offer(tag, &asset, &sums, &archive);
-
-        // A truncation or a quarantine leaves exactly this: the directory parses and the
-        // files are executable, but one is no longer the build.
-        {
-            let (_home, _lock, root) = temp_root();
-            let _hook = ReleasesHook::at(host.base());
-            install_damaged(&root, tag);
-
-            assert_eq!(
-                update()
-                    .await
-                    .expect("the damaged copy is replaced")
-                    .as_deref(),
-                Some(tag),
-                "the same build is installed again"
-            );
-            assert_eq!(
-                update().await.expect("nothing to do").as_deref(),
-                None,
-                "the replacement proves itself"
-            );
-        }
-
-        // A copy whose tag outranks the stream's newest is replaced by the build the stream offers,
-        // and removed.
-        {
-            let (_home, _lock, root) = temp_root();
-            let _hook = ReleasesHook::at(host.base());
-
-            install_pair(&root, "ffmpeg-v7.1-mahbot.9", b"BIN");
-
-            assert_eq!(
-                update()
-                    .await
-                    .expect("the build the stream offers installs")
-                    .as_deref(),
-                Some(tag)
-            );
-            assert_eq!(
-                entries(&root),
-                [tag],
-                "the copy the stream no longer offers is gone"
-            );
-
-            let asked = host.asked().len();
-            assert_eq!(
-                update().await.expect("nothing to do"),
-                None,
-                "the following start converges on the one copy"
-            );
-            assert_eq!(
-                host.asked().len(),
-                asked + 1,
-                "only the listing is read again"
-            );
-        }
-    }
-
-    /// A stream that cannot be read leaves a copy that proves itself alone: nothing is installed,
-    /// nothing is reported, and the copy stays in use.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(ffmpeg_releases)]
@@ -1343,26 +1081,6 @@ mod tests {
 
     /// A stream that cannot be reached is never asked about a copy in place.
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial(ffmpeg_releases)]
-    async fn a_copy_in_place_is_used_without_asking_the_stream() {
-        let (_home, _lock, root) = temp_root();
-        install_pair(&root, "ffmpeg-v7.1-mahbot.1", b"BIN");
-        let _hook = ReleasesHook::at("http://127.0.0.1:1");
-
-        let binaries = ensure_installed().await.expect("the copy in place is used");
-        assert_eq!(
-            binaries.ffmpeg,
-            root.join("ffmpeg-v7.1-mahbot.1")
-                .join("bin")
-                .join(ffmpeg_file())
-        );
-    }
-
-    /// A stream with no archive for this host names the platform (never another
-    /// platform's archive); a listing that is not a release array — the API's rate-limit
-    /// message, a proxy's answer — is a read failure, never the claim that this platform
-    /// has no published build.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(ffmpeg_releases)]

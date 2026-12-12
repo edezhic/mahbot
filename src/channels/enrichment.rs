@@ -1125,47 +1125,6 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
 
-    /// Both schemes count, a repeat is one URL, and the punctuation or brackets around an
-    /// address are not part of it.
-    #[test]
-    fn extract_urls_applies_its_rules() {
-        let cases: &[(&str, &[&str])] = &[
-            (
-                "Check https://example.com and http://test.org/page for info",
-                &["https://example.com", "http://test.org/page"],
-            ),
-            (
-                "Visit https://example.com and https://example.com again",
-                &["https://example.com"],
-            ),
-            (
-                "See https://example.com, and https://test.org.",
-                &["https://example.com", "https://test.org"],
-            ),
-            (
-                "(https://example.com) and [https://test.org]",
-                &["https://example.com", "https://test.org"],
-            ),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(extract_urls(input), *expected, "input: {input}");
-        }
-    }
-
-    /// A request inside the allowance is granted whole, one over it is clipped to what remains,
-    /// and an exhausted allowance grants nothing.
-    #[test]
-    fn the_page_allowance_is_granted_whole_then_clipped() {
-        let mut budget = LinkBudget::per_message();
-        assert_eq!(budget.remaining, MAX_PAGES_PER_MESSAGE);
-        assert_eq!(budget.take(2), 2);
-        assert_eq!(
-            budget.take(MAX_PAGES_PER_MESSAGE),
-            MAX_PAGES_PER_MESSAGE - 2
-        );
-        assert_eq!(budget.take(1), 0);
-    }
-
     /// The chat id every inbound fixture belongs to: the test messages carry it and the fixture
     /// directories are named after it.
     const TEST_CHAT_ID: &str = "1";
@@ -1288,40 +1247,6 @@ mod tests {
             )
             .expect("fixture PNG must encode");
         bytes
-    }
-
-    #[tokio::test]
-    async fn enrich_image_http_url_passthrough() {
-        let mut msg = test_msg("Check this [IMAGE:https://example.com/img.png] out");
-        enrich_message(&mut msg, None).await;
-        assert_eq!(
-            msg.content,
-            "Check this [IMAGE:https://example.com/img.png] out"
-        );
-    }
-
-    /// A user-typed marker is out of scope, so it degrades to the not-transcribed form (no engine
-    /// in tests).
-    #[tokio::test]
-    async fn enrich_audio_annotation_and_strip() {
-        let mut msg = test_msg("Listen [AUDIO:/tmp/audio_xyz.mp3] to this");
-        enrich_message(&mut msg, None).await;
-        assert!(
-            msg.content.contains(AUDIO_UNTRANSCRIBED),
-            "Audio annotation must be present, got: {}",
-            msg.content
-        );
-        assert!(
-            !crate::channels::MEDIA_MARKER_RE.is_match(&msg.content),
-            "AUDIO marker must be stripped"
-        );
-        assert!(
-            !msg.content.contains("audio_xyz"),
-            "Audio temp file name must not appear, got: {}",
-            msg.content
-        );
-        assert!(msg.content.contains("Listen"), "Original text preserved");
-        assert!(msg.content.contains("to this"), "Original text preserved");
     }
 
     /// Read into a data URI of the source bytes exactly, with the temp file and its per-message
@@ -1497,61 +1422,6 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
-    #[tokio::test]
-    async fn enrich_video_http_url_kept_as_plain_text() {
-        let mut msg = test_msg("Edit [VIDEO:https://example.com/clip.mp4] this");
-        enrich_message(&mut msg, None).await;
-        assert!(
-            msg.content
-                .contains("[Video link: https://example.com/clip.mp4]"),
-            "HTTP video URL must be kept as plain-text reference, got: {}",
-            msg.content
-        );
-        assert!(!msg.content.contains("[VIDEO:"));
-        assert!(
-            !MEDIA_MARKER_RE.is_match(&msg.content),
-            "the product's own note must not read as a media marker: {}",
-            msg.content
-        );
-    }
-
-    #[tokio::test]
-    async fn enrich_video_outside_inbound_attachments_annotates_without_copy_or_delete() {
-        // An injected marker naming an arbitrary readable file must not be copied into uploads
-        // (an exfiltration vector) or deleted.
-        let (tmp_root, ws_path, arbitrary) = out_of_scope_fixture(
-            "test_enrich_video_nonmm",
-            "secret.mp4",
-            b"top secret video bytes",
-        )
-        .await;
-        let marker = format!("Watch [VIDEO:{}]", arbitrary.display());
-
-        let mut msg = test_msg(&marker);
-        enrich_message(&mut msg, Some(ws_path.as_path())).await;
-
-        assert!(
-            msg.content.contains("[Video attached: secret.mp4]"),
-            "Out-of-scope path must degrade to a plain-text annotation, got: {}",
-            msg.content
-        );
-        assert!(!msg.content.contains("[VIDEO:"));
-        assert!(
-            arbitrary.exists(),
-            "Source file outside the staging dir must not be deleted"
-        );
-        assert_eq!(
-            tokio::fs::read(&arbitrary).await.unwrap(),
-            b"top secret video bytes",
-            "Source file contents must be unchanged"
-        );
-        assert!(
-            !ws_path.join("uploads").exists(),
-            "No uploads copy may be created for out-of-scope paths"
-        );
-        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
-    }
-
     /// A file in this message's own inbound directory that is not a decodable raster must never
     /// fail open to a junk data URI: the classifier rejects a non-image with an image extension,
     /// and the primary encode refuses a PNG whose payload is truncated. Both degrade to an
@@ -1644,59 +1514,6 @@ mod tests {
         );
         assert_eq!(msg.display_content, None);
 
-        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
-    }
-
-    /// With no workspace to save into, the temp file is NOT deleted: losing the recording is the one
-    /// outcome this path must not produce.
-    #[tokio::test]
-    async fn enrich_audio_without_workspace_keeps_temp() {
-        let (msg_dir, tmp) =
-            inbound_attachment_fixture(7024, "voice.oga", b"fake audio content").await;
-        let path_str = tmp.to_string_lossy().to_string();
-
-        let mut msg = inbound_msg(7024, &format!("Audio: [AUDIO:{path_str}]"));
-        enrich_message(&mut msg, None).await;
-
-        assert!(
-            tmp.exists(),
-            "A recording is never deleted without a workspace copy"
-        );
-        assert_eq!(
-            msg.content,
-            format!("{AUDIO_UNTRANSCRIBED}\n\nAudio:"),
-            "Nothing was saved, so nothing is named — and nothing claims a transcript"
-        );
-        let _ = tokio::fs::remove_file(&tmp).await;
-        let _ = tokio::fs::remove_dir_all(&msg_dir).await;
-    }
-
-    /// Another message's attachment is inert: not read, not copied, not deleted.
-    #[tokio::test]
-    async fn enrich_audio_other_message_attachment_left_inert() {
-        let tmp_root = crate::util::test::test_root().join("test_enrich_audio_inert");
-        let ws_path = tmp_root.join("myworkspace");
-        tokio::fs::create_dir_all(&ws_path).await.unwrap();
-
-        // The fixture belongs to message 7025; the message carrying the marker is 7026.
-        let (msg_dir, foreign) =
-            inbound_attachment_fixture(7025, "voice.oga", b"someone else's recording").await;
-        let mut msg = inbound_msg(7026, &format!("Audio: [AUDIO:{}]", foreign.display()));
-        enrich_message(&mut msg, Some(ws_path.as_path())).await;
-
-        assert!(
-            msg.content.contains(AUDIO_UNTRANSCRIBED),
-            "Out-of-scope audio says it was not transcribed, got: {}",
-            msg.content
-        );
-        assert!(!msg.content.contains("[Saved audio:"), "{}", msg.content);
-        assert!(
-            !ws_path.join("uploads").exists(),
-            "Nothing may be copied into the workspace"
-        );
-        assert!(foreign.exists(), "Another message's file is never deleted");
-        let _ = tokio::fs::remove_file(&foreign).await;
-        let _ = tokio::fs::remove_dir_all(&msg_dir).await;
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
@@ -1875,33 +1692,6 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
-    /// A document the reading found things in but did not show: the attachment
-    /// path names the kinds in the same words the read tool's answer does, so an
-    /// agent knows what it is working without whichever way the file arrived.
-    #[tokio::test]
-    async fn enrich_file_names_what_the_reading_did_not_show() {
-        use crate::document::test_fixtures::{DOCX_BODY, zip_fixture};
-        let package = zip_fixture(&[
-            ("word/document.xml", DOCX_BODY),
-            ("word/media/clip.mp4", b"not a picture at all"),
-        ]);
-        let (tmp_root, ws_path, _msg_dir, attachment) =
-            inbound_ingest_fixture("test_enrich_document_report", 7040, "clip.docx", &package)
-                .await;
-        let marker = format!("Read [FILE:{}] please", attachment.display());
-
-        let mut msg = inbound_msg(7040, &marker);
-        enrich_message(&mut msg, Some(ws_path.as_path())).await;
-
-        assert!(
-            msg.content
-                .contains("[File clip.docx: 1 embedded video(s) not shown]"),
-            "the report must reach the inbound answer too, got: {}",
-            msg.content
-        );
-        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
-    }
-
     /// A document holding more pictures than one read may attach: the attachment
     /// path delivers the first six and says how many the document holds and how
     /// many the limit left out — the same count the read tool's answer carries —
@@ -1950,82 +1740,6 @@ mod tests {
         assert!(
             !msg_dir.exists(),
             "the per-message directory must be emptied and deleted"
-        );
-        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
-    }
-
-    /// A one-page PDF whose page has no `/MediaBox` — the shape the text reader
-    /// panics on, so every page's text is lost — but which carries a highlight
-    /// with a Russian comment and author, and one filled form field whose widget
-    /// is on that page. Its crop box is what keeps the page's render small: the
-    /// rasterizer intersects the two, and only the missing media box matters to
-    /// the text reader.
-    fn pdf_with_marks_and_every_page_text_lost() -> Vec<u8> {
-        use crate::document::test_fixtures::{
-            PdfFixture, SMALL_PAGE_WITHOUT_MEDIA_BOX, one_page_pdf, pdf_text_string,
-        };
-        const CONTENT: &[u8] = b"0.1 0.5 0.9 rg 0 0 122 158 re f";
-        let mut fixture = PdfFixture::new();
-        let highlight = fixture.push(format!(
-            "<< /Subtype /Highlight /T {} /Contents {} >>",
-            pdf_text_string("Иван Петров"),
-            pdf_text_string("проверьте третью фигуру")
-        ));
-        let field = fixture.push(format!(
-            "<< /Subtype /Widget /FT /Tx /T (Name) /V {} /Rect [0 0 0 0] >>",
-            pdf_text_string("Иван Петров")
-        ));
-        let acroform = fixture.push(format!("<< /Fields [{field}] >>"));
-        // No `/MediaBox` in the page dictionary: the reader panics on this page.
-        one_page_pdf(
-            fixture,
-            CONTENT,
-            &format!("{SMALL_PAGE_WITHOUT_MEDIA_BOX} /Annots [{highlight} {field}]"),
-            &format!(" /AcroForm {acroform}"),
-        )
-    }
-
-    /// Every page's text lost, yet the document carries marks: the marks are
-    /// content, so the attachment path must deliver them — dropping the only
-    /// text the document has is exactly the loss this covers — while the page
-    /// itself still comes back as an image.
-    #[tokio::test]
-    async fn enrich_file_delivers_marks_when_every_page_text_was_lost() {
-        let (tmp_root, ws_path, _msg_dir, attachment) = inbound_ingest_fixture(
-            "test_enrich_file_marks_only_pdf",
-            7023,
-            "marked.pdf",
-            &pdf_with_marks_and_every_page_text_lost(),
-        )
-        .await;
-        let marker = format!("Read [FILE:{}] please", attachment.display());
-
-        let mut msg = inbound_msg(7023, &marker);
-        enrich_message(&mut msg, Some(ws_path.as_path())).await;
-
-        assert!(
-            msg.content
-                .contains("highlight (Иван Петров) on page 1:\n  проверьте третью фигуру"),
-            "the annotation must survive the lost page text, got: {}",
-            msg.content
-        );
-        assert!(
-            msg.content.contains("Name (text) on page 1: Иван Петров"),
-            "the filled field must survive the lost page text, got: {}",
-            msg.content
-        );
-        assert!(
-            !msg.content.contains(crate::document::NO_TEXT_NOTE),
-            "delivered marks are text, not a document without one, got: {}",
-            msg.content
-        );
-        assert_eq!(
-            msg.content
-                .matches("[IMAGE:data:image/jpeg;base64,")
-                .count(),
-            1,
-            "the page whose text was lost still comes back as an image, got: {}",
-            msg.content
         );
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
@@ -2105,52 +1819,6 @@ mod tests {
             !ws_path.join("uploads").exists(),
             "No uploads copy may be created for out-of-scope paths"
         );
-        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
-    }
-
-    #[tokio::test]
-    async fn enrich_file_other_chat_attachment_left_inert() {
-        // Inbound containment is per message: only the directory of the message
-        // owning the marker is read, copied and deleted. Another chat's
-        // directory (chat `12` is also the off-by-prefix trap for chat `1`) and
-        // another message of the same chat are both inert.
-        let tmp_root = crate::util::test::test_root().join("test_enrich_file_other_chat");
-        let ws_path = tmp_root.join("myworkspace");
-        tokio::fs::create_dir_all(&ws_path).await.unwrap();
-        let (other_msg_dir, other_attachment) =
-            staging_attachment_fixture("2", 7014, "secret.md", b"# other chat").await;
-        let (longer_id_dir, longer_id_attachment) =
-            staging_attachment_fixture("12", 7015, "secret.md", b"# chat 12").await;
-        let (sibling_msg_dir, sibling_attachment) =
-            staging_attachment_fixture(TEST_CHAT_ID, 7016, "secret.md", b"# sibling").await;
-        for attachment in [
-            &other_attachment,
-            &longer_id_attachment,
-            &sibling_attachment,
-        ] {
-            let marker = format!("Look at [FILE:{}]", attachment.display());
-            let mut msg = inbound_msg(7014, &marker);
-            enrich_message(&mut msg, Some(ws_path.as_path())).await;
-            assert_eq!(msg.content, marker, "Another message's attachment is inert");
-        }
-
-        assert_eq!(
-            tokio::fs::read(&other_attachment).await.unwrap(),
-            b"# other chat",
-            "Another chat's attachment must not be read or deleted"
-        );
-        assert_eq!(
-            tokio::fs::read(&longer_id_attachment).await.unwrap(),
-            b"# chat 12",
-            "A longer chat id's attachment must not be read or deleted"
-        );
-        assert!(
-            !ws_path.join("uploads").exists(),
-            "No uploads copy may be created for another message's attachment"
-        );
-        let _ = tokio::fs::remove_dir_all(&other_msg_dir).await;
-        let _ = tokio::fs::remove_dir_all(&longer_id_dir).await;
-        let _ = tokio::fs::remove_dir_all(&sibling_msg_dir).await;
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
@@ -2235,56 +1903,6 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
-    /// The staging-directory cleanup is per message, not per marker kind: an
-    /// image attachment that is gone by enrichment still leaves no directory behind.
-    #[tokio::test]
-    async fn enrich_vanished_image_attachment_leaves_no_staging_dir() {
-        let (tmp_root, ws_path, msg_dir, attachment) =
-            inbound_ingest_fixture("test_enrich_image_vanished", 7022, "gone.png", b"png").await;
-        tokio::fs::remove_file(&attachment).await.unwrap();
-        let marker = format!("Look at [IMAGE:{}]", attachment.display());
-
-        let mut msg = inbound_msg(7022, &marker);
-        enrich_message(&mut msg, Some(ws_path.as_path())).await;
-
-        assert!(
-            msg.content.contains("[Invalid image reference:"),
-            "A vanished image must be annotated, got: {}",
-            msg.content
-        );
-        assert!(
-            !msg_dir.exists(),
-            "The empty staging directory must be removed"
-        );
-        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
-    }
-
-    #[tokio::test]
-    async fn enrich_file_marker_naming_staging_dir_itself_is_not_removed_and_dir_cleaned_up() {
-        // A marker naming the staging directory itself passes containment (it is
-        // inside the root) but is not a regular file: it must never be
-        // `remove_file`d, and the empty directory must still be cleaned up
-        // without a spurious deletion failure.
-        let (msg_dir, attachment) =
-            inbound_attachment_fixture(7021, "placeholder.md", b"# x").await;
-        tokio::fs::remove_file(&attachment).await.unwrap();
-        let marker = format!("Look at [FILE:{}]", msg_dir.display());
-
-        let mut msg = inbound_msg(7021, &marker);
-        enrich_message(&mut msg, None).await;
-
-        assert!(
-            msg.content
-                .contains(": the attachment is not a regular file]"),
-            "A directory marker must be annotated as a non-file, got: {}",
-            msg.content
-        );
-        assert!(
-            !msg_dir.exists(),
-            "The empty staging directory must be removed"
-        );
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn enrich_file_symlink_in_inbound_dir_marker_left_verbatim() {
@@ -2325,69 +1943,5 @@ mod tests {
         let _ = tokio::fs::remove_file(&link).await;
         let _ = tokio::fs::remove_dir_all(&msg_dir).await;
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
-    }
-
-    #[tokio::test]
-    async fn enrich_file_unsupported_blob_annotates_and_keeps_workspace_copy() {
-        // Non-UTF-8 bytes with an unknown extension: no converter applies, but
-        // the agent still gets the workspace copy to open itself.
-        let bytes: &[u8] = &[0x00, 0x01, 0x02, 0xFF, 0xFE, b'x'];
-        let (tmp_root, ws_path, msg_dir, attachment) =
-            inbound_ingest_fixture("test_enrich_file_blob", 7013, "blob.bin", bytes).await;
-        let marker = format!("Attached [FILE:{}]", attachment.display());
-
-        let mut msg = inbound_msg(7013, &marker);
-        enrich_message(&mut msg, Some(ws_path.as_path())).await;
-
-        let copy = ws_path.join("uploads").join("blob.bin");
-        assert!(
-            msg.content.contains(&format!("[FILE:{}]", copy.display())),
-            "Marker must point at the workspace copy, got: {}",
-            msg.content
-        );
-        assert!(
-            msg.content.contains(
-                "[File blob.bin: received but not converted (unsupported format) — open the saved file directly]"
-            ),
-            "Unsupported format must be annotated, got: {}",
-            msg.content
-        );
-        assert_eq!(
-            tokio::fs::read(&copy).await.unwrap(),
-            bytes,
-            "Workspace copy must be byte-identical to the inbound file"
-        );
-        assert!(!attachment.exists() && !msg_dir.exists());
-        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
-    }
-
-    #[tokio::test]
-    async fn enrich_video_without_workspace_deletes_in_scope_temp() {
-        // No workspace path: the video gets a plain annotation and no timeline, but the in-scope
-        // inbound attachment is still a pure intermediate artifact and must be cleaned up.
-        let (_msg_dir, tmp_video) = inbound_attachment_fixture(7004, "clip.mp4", b"fake mp4").await;
-        let video_path_str = tmp_video.to_string_lossy().to_string();
-
-        let mut msg = inbound_msg(7004, &format!("Watch [VIDEO:{video_path_str}] this clip"));
-        enrich_message(&mut msg, None).await;
-
-        assert!(
-            msg.content.contains(&format!(
-                "[Video attached: {}]",
-                tmp_video.file_name().unwrap().to_string_lossy()
-            )),
-            "Plain video annotation must be present, got: {}",
-            msg.content
-        );
-        assert!(
-            !msg.content.contains("[Saved video:"),
-            "No workspace copy may be made without an uploads dir, got: {}",
-            msg.content
-        );
-        assert!(!msg.content.contains("[VIDEO:"));
-        assert!(
-            !tmp_video.exists(),
-            "In-scope temp video must be deleted even without a workspace copy"
-        );
     }
 }

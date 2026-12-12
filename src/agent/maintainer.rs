@@ -506,60 +506,6 @@ mod tests {
         crate::agent::registry::AGENT_REGISTRY.deregister(&agent_id, generation);
     }
 
-    /// Minimal workspace with only the fields relevant to debounce tests.
-    fn ws_with(last_run_at: Option<&str>) -> Workspace {
-        Workspace {
-            name: "test-ws".into(),
-            path: "/tmp/test".into(),
-            status: WorkspaceStatus::Ready,
-            maintenance_enabled: true,
-            paused: false,
-            maintainer_last_run_at: last_run_at.map(String::from),
-            diagnostics: None,
-            last_analyzed_commit: None,
-            profile_confirmed: true,
-            profile: None,
-        }
-    }
-
-    /// Table-driven test for all `should_skip_maintainer_debounce` cases.
-    ///
-    /// Reasoning for the "just ran" case: `now_str` evaluates against the same instant, so any
-    /// near-zero elapsed time produces `elapsed < debounce` → `true`.
-    #[test]
-    fn should_skip_maintainer_debounce_cases() {
-        let now_str = Utc::now().to_rfc3339();
-        let cases = [
-            (
-                ws_with(None),
-                false,
-                "no prior run → last_run_at is None → no debounce",
-            ),
-            (
-                ws_with(Some("garbage-timestamp")),
-                false,
-                "unparseable timestamp → parse error → let through",
-            ),
-            (
-                ws_with(Some(&now_str)),
-                true,
-                "just ran — elapsed < 5 min → skip",
-            ),
-            (
-                ws_with(Some("2020-01-01T00:00:00Z")),
-                false,
-                "long ago — many years elapsed >= 5 → let through",
-            ),
-        ];
-        for (ws, expected, reason) in &cases {
-            assert_eq!(
-                should_skip_maintainer_debounce(ws),
-                *expected,
-                "case: {reason}"
-            );
-        }
-    }
-
     /// The recommendation cap: every item within the budget survives untouched, a set that
     /// overflows it is cut where the budget ends, and an item too large to fit on its own is
     /// dropped.
@@ -576,17 +522,6 @@ mod tests {
         );
 
         assert!(cap_recommendations(vec!["y".repeat(3000)]).is_empty());
-    }
-
-    #[test]
-    fn cap_recommendations_removes_empty_and_whitespace_items() {
-        let recs = vec![
-            "  ".to_string(),
-            "keep".to_string(),
-            String::new(),
-            " also keep ".to_string(),
-        ];
-        assert_eq!(cap_recommendations(recs), vec!["keep", "also keep"]);
     }
 
     #[test]

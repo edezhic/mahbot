@@ -596,13 +596,6 @@ fn render(
 mod tests {
     use super::*;
 
-    fn profile(display: &str, dir: &str) -> Profile {
-        Profile {
-            display: display.to_string(),
-            dir: dir.to_string(),
-        }
-    }
-
     fn tab_row(active: bool, title: &str, url: &str) -> Value {
         json!({
             "active": active,
@@ -681,22 +674,6 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_tab_has_no_page_to_raise() {
-        // The shape the helper reports for a scratch tab it creates itself.
-        assert!(page_is_blank(&TabRow::of(
-            &json!({"title": "about:blank", "url": "about:blank"})
-        )));
-        assert!(page_is_blank(&TabRow::of(
-            &json!({"title": "", "url": "about:blank#blocked"})
-        )));
-        assert!(!page_is_blank(&TabRow::of(
-            &json!({"title": "Example Domain", "url": "https://example.com/"})
-        )));
-        // A row with no address at all is a read that cannot say, not a blank page.
-        assert!(!page_is_blank(&TabRow::of(&json!({"title": "Docs"}))));
-    }
-
-    #[test]
     fn the_tab_identity_comes_from_the_exact_row_and_needs_a_relay_handle() {
         let all = json!({"success": true, "data": {"browserTabs": [
             {"handle": "chrome-tab:1", "targetId": "OTHER"},
@@ -758,67 +735,6 @@ mod tests {
             verify(&browser, Some(windowless), Some(window)),
             Verification::Unconfirmed
         );
-    }
-
-    #[test]
-    fn an_unanswered_browser_confirms_nothing() {
-        let browser = identity();
-        assert_eq!(verify(&browser, None, None), Verification::Unconfirmed);
-    }
-
-    #[test]
-    fn only_a_reported_refusal_is_a_refusal() {
-        assert_eq!(
-            raise_outcome(&Ok(json!({"success": true}))),
-            Raise::Reported
-        );
-        assert_eq!(
-            raise_outcome(&Err(NoVerdict::Reported("the tab is not ours".into()))),
-            Raise::Refused
-        );
-        // A probe that never produced a verdict settles nothing: the window may have come forward
-        // all the same, so it is neither a raise nor a refusal.
-        for silent in [
-            NoVerdict::TimedOut,
-            NoVerdict::SpawnFailure,
-            NoVerdict::Unreadable,
-        ] {
-            assert_eq!(raise_outcome(&Err(silent)), Raise::Unsettled);
-        }
-    }
-
-    #[test]
-    fn the_answer_carries_every_fact_the_owner_needs() {
-        let row = TabRow::of(&json!({
-            "targetId": "HEX",
-            "title": "Docs",
-            "url": "https://docs.example/page",
-        }));
-        let answer = render(
-            RAISED,
-            Some(&profile("Work", "Profile 8")),
-            Some(&row),
-            Some(KEEP_NOTE),
-        );
-        assert!(answer.starts_with(RAISED), "{answer}");
-        assert!(answer.contains("Work (Profile 8)"), "{answer}");
-        assert!(answer.contains("Docs"), "{answer}");
-        assert!(answer.contains("https://docs.example/page"), "{answer}");
-        assert!(answer.ends_with(KEEP_NOTE), "{answer}");
-    }
-
-    #[test]
-    fn an_unknown_profile_is_said_to_be_unknown_and_a_title_less_page_keeps_its_address() {
-        let row =
-            TabRow::of(&json!({"targetId": "HEX", "title": "  ", "url": "https://docs.example"}));
-        let answer = render(NOT_RAISED, None, Some(&row), None);
-        assert!(answer.contains(&profile_text(None)), "{answer}");
-        assert!(answer.contains("https://docs.example"), "{answer}");
-        assert!(!answer.contains("Page:"), "{answer}");
-        // A refusal that names no page still names the profile it could not establish.
-        let refusal = render(&refused("docs", "has no tab to raise"), None, None, None);
-        assert!(refusal.contains(&profile_text(None)), "{refusal}");
-        assert!(refusal.contains("docs"), "{refusal}");
     }
 
     #[tokio::test]

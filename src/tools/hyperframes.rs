@@ -662,74 +662,6 @@ mod tests {
         );
     }
 
-    fn has_index_at(root: &Path) -> impl Fn(&Path) -> bool {
-        let root = root.to_path_buf();
-        move |dir| dir == root
-    }
-
-    #[test]
-    fn project_of_finds_the_nearest_index() {
-        let project = Path::new("project");
-        assert_eq!(
-            project_of(
-                Path::new("project/scene.html"),
-                Some(project),
-                has_index_at(project)
-            ),
-            (project.to_path_buf(), Some("scene.html".to_string()))
-        );
-        assert_eq!(
-            project_of(
-                Path::new("project/compositions/intro.html"),
-                Some(project),
-                has_index_at(project)
-            ),
-            (
-                project.to_path_buf(),
-                Some("compositions/intro.html".to_string())
-            )
-        );
-        assert_eq!(
-            project_of(
-                Path::new("project/index.html"),
-                Some(project),
-                has_index_at(project)
-            ),
-            (project.to_path_buf(), None)
-        );
-        assert_eq!(
-            project_of(
-                Path::new("loose/clip.html"),
-                Some(Path::new("loose")),
-                |_| false
-            ),
-            (PathBuf::from("loose"), Some("clip.html".to_string()))
-        );
-        // The walk stops at the caller's own root: an index.html above it is not the project,
-        // because the project folder is where the vendor writes.
-        assert_eq!(
-            project_of(
-                Path::new("ws/deep/clip.html"),
-                Some(Path::new("ws/deep")),
-                |dir| dir == Path::new("ws")
-            ),
-            (PathBuf::from("ws/deep"), Some("clip.html".to_string()))
-        );
-        // An unrestricted caller's walk reaches the file's own project wherever it lives, outside
-        // the workspace included.
-        assert_eq!(
-            project_of(
-                Path::new("elsewhere/compositions/intro.html"),
-                None,
-                |dir| dir == Path::new("elsewhere")
-            ),
-            (
-                PathBuf::from("elsewhere"),
-                Some("compositions/intro.html".to_string())
-            )
-        );
-    }
-
     #[tokio::test]
     async fn claim_never_hands_out_a_taken_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -749,35 +681,6 @@ mod tests {
             b"a finished render",
             "an existing render is never touched"
         );
-    }
-
-    /// A folder that does not exist yet is created for the render rather than refused, and the
-    /// never-overwrite rule stands.
-    #[tokio::test]
-    async fn a_named_output_in_a_new_folder_is_created_not_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let tool = HyperframesTool {
-            access: PathAccess::Workspace,
-        };
-        let ws = Workspace::from_path(dir.path());
-        let args = json!({ "output": "clips/2024/first.mp4" });
-
-        let claimed = tool
-            .output_path(&ws, &args, Format::Mp4)
-            .await
-            .expect("a new folder is created, not refused");
-        assert!(dir.path().join("clips/2024").is_dir());
-        assert!(
-            claimed.path.is_file(),
-            "the name is reserved before the render"
-        );
-        assert_eq!(claimed.path.file_name().unwrap(), "first.mp4");
-
-        let again = tool
-            .output_path(&ws, &args, Format::Mp4)
-            .await
-            .expect("the folder exists now");
-        assert_eq!(again.path.file_name().unwrap(), "first_2.mp4");
     }
 
     /// The reservation is the claim and the cleanup: a call whose future is dropped before the

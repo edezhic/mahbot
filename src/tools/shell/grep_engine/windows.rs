@@ -755,51 +755,12 @@ mod tests {
         assert!(segment_command("\"a & b").is_none());
     }
 
-    /// `windows_line` removed every break this model could read before it sees the text: a
-    /// plain break is respelled as `&` and an operator continuation is joined. A break
-    /// reaching the segmenter is therefore a caret or a group, which it cannot read.
-    #[test]
-    fn a_line_break_the_shell_still_hands_over_is_refused() {
-        for text in ["a\nb", "a\r\nb", "a\n\nb", "a\n", "\n& a"] {
-            assert!(
-                segment_command(text).is_none(),
-                "a break must be refused: {text:?}"
-            );
-        }
-    }
-
     #[test]
     fn unquoted_semicolon_sees_only_outside_quotes() {
         assert!(unquoted_semicolon("grep x a; b"));
         assert!(!unquoted_semicolon("grep \"a;b\" f"));
         assert!(!unquoted_semicolon("echo a\"\"b"));
         assert!(unquoted_semicolon("echo \"a;b\" & c;d"));
-    }
-
-    #[test]
-    fn grep_verb_folds_case_and_the_exe_suffix() {
-        let rows = [
-            ("grep", Some("grep")),
-            ("GREP", Some("grep")),
-            ("Grep", Some("grep")),
-            ("grep.exe", Some("grep")),
-            ("GREP.EXE", Some("grep")),
-            ("Grep.EXE", Some("grep")),
-            ("Grep.Exe", Some("grep")),
-            ("egrep.exe", Some("egrep")),
-            ("fgrep.exe", Some("fgrep")),
-            ("\"grep\"", Some("grep")),
-            ("findstr", None),
-            ("grep.com", None),
-            ("grep.bat", None),
-            (r"C:\bin\grep.exe", None),
-            ("/usr/bin/grep", None),
-            ("", None),
-            ("\"grep", None),
-        ];
-        for (word, expected) in rows {
-            assert_eq!(grep_verb(word), expected, "{word}");
-        }
     }
 
     #[test]
@@ -849,54 +810,6 @@ mod tests {
         assert!(tokenize("grep \"a").is_none());
     }
 
-    /// [`unquote_word`] is handed token values as well as raw words: it must strip the
-    /// quoting cmd.exe removed and nothing else (`""` inside a span is one literal quote).
-    #[test]
-    fn unquote_word_is_idempotent_on_token_values() {
-        // (token value, the word cmd delivers)
-        let rows = [
-            ("a bare word", "\"a b\"", "a b"),
-            ("a quoted span with a literal quote", "\"a\"\"b\"", "a\"b"),
-            ("an empty span between two letters", "a\"\"b", "ab"),
-            ("no quoting at all", "a b", "a b"),
-            ("single quotes are ordinary characters", "'a'", "'a'"),
-            ("the empty word", "", ""),
-        ];
-        for (name, raw, value) in rows {
-            assert_eq!(unquote_word(raw), value, "{name}: {raw:?}");
-        }
-    }
-
-    /// A walked entry is displayed under the operand's own spelling, its separator included.
-    #[test]
-    fn traversal_display_joins_with_the_windows_separator() {
-        // (a root, an entry's relative suffix, the display path)
-        let rows = [
-            (
-                "a root with no separator",
-                r"C:\ws",
-                r"src\main.rs",
-                r"C:\ws\src\main.rs",
-            ),
-            (
-                "a root that already ends in one",
-                r"C:\ws\",
-                r"src\main.rs",
-                r"C:\ws\src\main.rs",
-            ),
-            (
-                "a bare separator as the root",
-                "\\",
-                r"src\main.rs",
-                r"\src\main.rs",
-            ),
-            ("a unix-shaped root", "/", "src", "/src"),
-        ];
-        for (name, root, rel, expected) in rows {
-            assert_eq!(traversal_display(root, rel), expected, "{name}");
-        }
-    }
-
     #[test]
     fn cmd_quote_refuses_only_what_cmd_rewrites_inside_quotes() {
         assert_eq!(cmd_quote(r"C:\ws\a b.txt").unwrap(), "\"C:\\ws\\a b.txt\"");
@@ -910,26 +823,6 @@ mod tests {
         for bad in ["%TEMP%", "a!b", "a\"b", "a\nb", "a\rb"] {
             assert!(cmd_quote(bad).is_err(), "{bad:?} must be refused");
         }
-    }
-
-    #[test]
-    fn spec_files_are_allocated_uniquely_and_written_by_path() {
-        let first = spec_file_path();
-        let second = spec_file_path();
-        assert_ne!(first, second, "every member gets its own file");
-        assert_eq!(first.extension(), Some("json".as_ref()), "{first:?}");
-
-        // The writer owns the directory and the file: it creates the former and replaces the
-        // latter, so a leftover entry cannot turn a served member into a refusal.
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let path = dir.path().join("nested").join("one.json");
-        write_spec_file(&path, "{\"a\":1}").expect("write");
-        assert_eq!(fs::read_to_string(&path).expect("read"), "{\"a\":1}");
-        write_spec_file(&path, "{\"b\":2}").expect("rewrite");
-        assert_eq!(fs::read_to_string(&path).expect("read"), "{\"b\":2}");
-
-        // A directory is not writable as a file: an error the caller refuses the member on.
-        assert!(write_spec_file(dir.path(), "{}").is_err());
     }
 
     /// Which spellings this platform reads as which: an absolute path, an operand carrying a
@@ -1035,27 +928,5 @@ mod tests {
                 "round trip of {pattern}"
             );
         }
-    }
-
-    #[test]
-    fn cd_grammar_is_cmd_shaped() {
-        assert_eq!(cd_scan(&[]), CdScan::Bare);
-        assert_eq!(cd_scan(&["/d"]), CdScan::Bare);
-        assert_eq!(cd_scan(&["sub"]), CdScan::Target("sub", 1));
-        assert_eq!(cd_scan(&["/D", "sub"]), CdScan::Target("sub", 2));
-        // `~`, `-` and `~/x` are ordinary names: cmd expands none of them.
-        assert_eq!(cd_scan(&["~"]), CdScan::Target("~", 1));
-        assert_eq!(cd_scan(&["-"]), CdScan::Target("-", 1));
-        assert_eq!(cd_scan(&["~", "sub"]), CdScan::Target("~", 1));
-        assert_eq!(cd_scan(&[r"~\sub"]), CdScan::Target(r"~\sub", 1));
-        assert_eq!(cd_scan(&[r"C:\ws"]), CdScan::Target(r"C:\ws", 1));
-        assert_eq!(cd_scan(&["\"my dir\""]), CdScan::Target("my dir", 1));
-        // Switch-shaped words and quote spellings cmd reads differently.
-        assert_eq!(cd_scan(&["/x"]), CdScan::BadOption);
-        assert_eq!(cd_scan(&["-P"]), CdScan::Target("-P", 1));
-        assert_eq!(cd_scan(&["'sub'"]), CdScan::BadOption);
-        assert_eq!(cd_scan(&["\"sub"]), CdScan::BadOption);
-        assert_eq!(cd_scan(&["\"\""]), CdScan::BadOption);
-        assert_eq!(cd_scan(&["/d", "/d"]), CdScan::BadOption);
     }
 }

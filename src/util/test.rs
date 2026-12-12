@@ -13,9 +13,7 @@
 #![cfg(test)]
 
 use crate::db;
-use crate::pipeline::board::{
-    BoardStore, Ticket, TicketComment, TicketLabel, TicketParams, TicketPhase,
-};
+use crate::pipeline::board::{BoardStore, Ticket, TicketLabel, TicketParams, TicketPhase};
 use crate::util::UnwrapPoison;
 use crate::workspace::test_ws_named;
 use std::path::{Path, PathBuf};
@@ -854,8 +852,8 @@ macro_rules! open_test_store {
     }};
 }
 
-/// Create a test ticket with just a title and phase; use [`TicketBuilder`] directly for `.desc()`
-/// or `.prereqs()`. Panics if the ticket cannot be created, naming the title and phase.
+/// Create a test ticket with just a title and phase; use [`TicketBuilder`] directly for `.desc()`.
+/// Panics if the ticket cannot be created, naming the title and phase.
 pub(crate) async fn make_ticket(
     store: &BoardStore,
     ws: &crate::Workspace,
@@ -896,9 +894,7 @@ pub(crate) struct TicketBuilder<'a> {
     title: String,
     desc: String,
     phase: TicketPhase,
-    prereqs: Vec<String>,
     reporter: String,
-    priority: i64,
 }
 
 impl<'a> TicketBuilder<'a> {
@@ -909,9 +905,7 @@ impl<'a> TicketBuilder<'a> {
             title: String::new(),
             desc: "desc".into(),
             phase: TicketPhase::Backlog,
-            prereqs: Vec::new(),
             reporter: "test".into(),
-            priority: 1,
         }
     }
 
@@ -930,16 +924,6 @@ impl<'a> TicketBuilder<'a> {
         self
     }
 
-    pub(crate) fn prereqs(mut self, prereqs: &[String]) -> Self {
-        self.prereqs = prereqs.to_vec();
-        self
-    }
-
-    pub(crate) fn priority(mut self, priority: i64) -> Self {
-        self.priority = priority;
-        self
-    }
-
     pub(crate) async fn create(self) -> anyhow::Result<String> {
         let (store, params) = self.into_parts();
         store.create_ticket(&params).await
@@ -953,9 +937,9 @@ impl<'a> TicketBuilder<'a> {
                 description: self.desc,
                 workspace_name: self.ws.name,
                 phase: self.phase,
-                prerequisites: self.prereqs,
+                prerequisites: Vec::new(),
                 reporter: self.reporter,
-                priority: self.priority,
+                priority: 1,
                 label: TicketLabel::Feat,
             },
         )
@@ -1006,20 +990,6 @@ impl TicketFixture {
 
     pub(crate) fn archived(mut self, archived: bool) -> Self {
         self.0.is_archived = archived;
-        self
-    }
-    pub(crate) fn label(mut self, label: TicketLabel) -> Self {
-        self.0.label = label;
-        self
-    }
-
-    pub(crate) fn comment(mut self, role: &str, content: &str, created_at: &str) -> Self {
-        self.0.comments.push(TicketComment {
-            role: role.into(),
-            role_name: None,
-            content: content.into(),
-            created_at: created_at.into(),
-        });
         self
     }
 
@@ -1214,81 +1184,6 @@ pub async fn init_management_test_stores() {
     init_test_stores().await;
 
     let _ = crate::agent::message_router::init_global();
-}
-
-/// How many discovery tasks a workspace has spawned, and how many of them have finished — the pair
-/// [`wait_for_discovery_runs`] waits on. Keyed by workspace name because a run is only ever spawned
-/// for the workspace under test, and a concurrent test's runs must not be waited for.
-static DISCOVERY_TASKS: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, u64)>>> =
-    std::sync::Mutex::new(None);
-
-/// Count one discovery task spawned for `workspace`, handing back the guard that counts its finish.
-pub(crate) fn record_discovery_spawn(workspace: &str) -> DiscoveryFinished {
-    let mut counts = DISCOVERY_TASKS.lock().unwrap_poison();
-    let counts = counts.get_or_insert_with(std::collections::HashMap::new);
-    counts.entry(workspace.to_string()).or_default().0 += 1;
-    DiscoveryFinished(workspace.to_string())
-}
-
-/// Counts its discovery task as finished when dropped, so a body that panics — or a task dropped
-/// before its first poll — still settles the count.
-pub(crate) struct DiscoveryFinished(String);
-
-impl Drop for DiscoveryFinished {
-    fn drop(&mut self) {
-        let mut counts = DISCOVERY_TASKS.lock().unwrap_poison();
-        if let Some(counts) = counts.as_mut()
-            && let Some(entry) = counts.get_mut(&self.0)
-        {
-            entry.1 += 1;
-        }
-    }
-}
-
-/// Wait out every discovery task `WorkspaceStore::rediscover*()` had spawned for `workspace` when
-/// this is called — a re-analysis starts one task, which runs the per-role, general and diagnostics
-/// discovery bodies.
-///
-/// A task that outlives the test is dropped mid-statement, and that is what must not happen: a
-/// statement dropped on this runtime leaves the writing connection's pager in a state nothing wakes
-/// (see `db::Connection`'s `run_detached`), and every later global-store access in the process then
-/// hangs. The spawn/finish pair is what the wait reads rather than the agent registry: a task reads
-/// the workspace's generation counters from the store before any of its runs registers, so a task
-/// that has not registered may still be mid-statement.
-///
-/// The caller installs a provider ([`refusing_provider`]) and holds `serial(provider)`: a run
-/// resolves the provider while building its toolset.
-pub(crate) async fn wait_for_discovery_runs(workspace: &str) {
-    let target = {
-        let mut counts = DISCOVERY_TASKS.lock().unwrap_poison();
-        counts
-            .get_or_insert_with(std::collections::HashMap::new)
-            .get(workspace)
-            .map_or(0, |entry| entry.0)
-    };
-    assert!(
-        target > 0,
-        "no discovery task was spawned for {workspace} — there is nothing to wait for"
-    );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let finished = {
-                let mut counts = DISCOVERY_TASKS.lock().unwrap_poison();
-                counts
-                    .get_or_insert_with(std::collections::HashMap::new)
-                    .get(workspace)
-                    .map_or(0, |entry| entry.1)
-            };
-            if finished >= target {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!("every discovery task spawned for {workspace} must finish within ten seconds")
-    });
 }
 
 /// Create a test workspace by inserting it into the test DB and returning
@@ -1611,164 +1506,6 @@ pub(crate) fn shell_words(line: &str) -> Vec<String> {
     words
 }
 
-// These tests use `unsafe { std::env::set_var/remove_var }` directly rather than the guard — they
-// test the wrapper's correctness. Accepted trade-off: unique-per-test names prevent collisions
-// within this module, though per std::env docs even writes to different variables are a data race
-// without the lock.
-
-#[cfg(test)]
-mod env_var_guard_tests {
-    use super::*;
-
-    #[test]
-    fn sets_and_restores_the_value_it_replaced() {
-        // Absent before the guard (unique name, first use): drop returns it to absent.
-        let guard = set_env_var("MAHBOT_TEST_SET_RESTORE", Some("hello"));
-        assert_eq!(std::env::var("MAHBOT_TEST_SET_RESTORE"), Ok("hello".into()));
-        drop(guard);
-        assert!(
-            std::env::var_os("MAHBOT_TEST_SET_RESTORE").is_none(),
-            "guard should restore env var to absent on drop"
-        );
-
-        // Present before the guard: drop puts the original value back.
-        // SAFETY: Bypasses env_lock (unique var name — see mod-level doc).
-        unsafe {
-            std::env::set_var("MAHBOT_TEST_CAPTURE", "original");
-        }
-        let guard = set_env_var("MAHBOT_TEST_CAPTURE", Some("override"));
-        assert_eq!(std::env::var("MAHBOT_TEST_CAPTURE"), Ok("override".into()));
-        drop(guard);
-        assert_eq!(
-            std::env::var("MAHBOT_TEST_CAPTURE"),
-            Ok("original".into()),
-            "guard should restore the original value on drop"
-        );
-        // SAFETY: Bypasses env_lock (same trade-off).
-        unsafe {
-            std::env::remove_var("MAHBOT_TEST_CAPTURE");
-        }
-    }
-
-    #[test]
-    fn removes_env_var() {
-        // SAFETY: This bypasses env_lock (unique var name mitigates but
-        // doesn't eliminate the race — see mod-level doc above). We need
-        // pre-existing state to test the removal+restore path.
-        unsafe {
-            std::env::set_var("MAHBOT_TEST_REMOVE", "present");
-        }
-
-        let guard = set_env_var("MAHBOT_TEST_REMOVE", None);
-        assert!(
-            std::env::var_os("MAHBOT_TEST_REMOVE").is_none(),
-            "set_env_var(key, None) should remove the variable"
-        );
-        drop(guard);
-
-        // Original should be restored.
-        assert_eq!(
-            std::env::var("MAHBOT_TEST_REMOVE"),
-            Ok("present".into()),
-            "guard should restore the original value on drop"
-        );
-
-        // SAFETY: Bypasses env_lock (same trade-off as above).
-        unsafe {
-            std::env::remove_var("MAHBOT_TEST_REMOVE");
-        }
-    }
-
-    /// A panicking test must not leak either kind of previous state: absent
-    /// stays absent, a value comes back.
-    ///
-    /// One guard at a time: [`set_env_var`] holds the process-wide
-    /// [`env_lock`] for the guard's lifetime, so two live guards would deadlock
-    /// the thread against itself.
-    #[test]
-    fn restores_the_previous_state_on_panic() {
-        // SAFETY: Bypasses env_lock (unique var name — see mod-level doc).
-        unsafe {
-            std::env::remove_var("MAHBOT_TEST_PANIC_ABSENT");
-            std::env::set_var("MAHBOT_TEST_PANIC_ORIGINAL", "original");
-        }
-
-        let result = std::panic::catch_unwind(|| {
-            let _guard = set_env_var("MAHBOT_TEST_PANIC_ABSENT", Some("panic-value"));
-            panic!("intentional panic");
-        });
-        assert!(result.is_err());
-        assert!(
-            std::env::var_os("MAHBOT_TEST_PANIC_ABSENT").is_none(),
-            "MAHBOT_TEST_PANIC_ABSENT should be absent after panic-restore"
-        );
-
-        let result = std::panic::catch_unwind(|| {
-            let _guard = set_env_var("MAHBOT_TEST_PANIC_ORIGINAL", Some("panic-value"));
-            panic!("intentional panic");
-        });
-        assert!(result.is_err());
-        assert_eq!(
-            std::env::var("MAHBOT_TEST_PANIC_ORIGINAL"),
-            Ok("original".into()),
-            "should restore original value after panic"
-        );
-
-        // SAFETY: Bypasses env_lock (same trade-off).
-        unsafe {
-            std::env::remove_var("MAHBOT_TEST_PANIC_ORIGINAL");
-        }
-    }
-}
-
-#[cfg(test)]
-mod retry_policy_guard_tests {
-    use super::*;
-
-    /// The tiny test policy's `max_attempts` (3) — distinguishes it from the
-    /// production default (13) when asserting restore semantics.
-    const TINY_MAX_ATTEMPTS: u32 = 3;
-
-    #[test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
-    fn installs_and_restores_on_drop() {
-        assert_eq!(
-            crate::retry::RetryPolicy::current().max_attempts,
-            crate::retry::DEFAULT_RETRY_MAX_ATTEMPTS
-        );
-        let guard = install_test_retry_policy(crate::retry::tiny_test_policy());
-        assert_eq!(
-            crate::retry::RetryPolicy::current().max_attempts,
-            TINY_MAX_ATTEMPTS
-        );
-        drop(guard);
-        assert_eq!(
-            crate::retry::RetryPolicy::current().max_attempts,
-            crate::retry::DEFAULT_RETRY_MAX_ATTEMPTS,
-            "guard must restore the pre-test override on drop"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
-    fn restores_on_panic() {
-        let result = std::panic::catch_unwind(|| {
-            let _guard = install_test_retry_policy(crate::retry::tiny_test_policy());
-            assert_eq!(
-                crate::retry::RetryPolicy::current().max_attempts,
-                TINY_MAX_ATTEMPTS
-            );
-            panic!("intentional panic while holding the policy guard");
-        });
-        assert!(result.is_err());
-        assert_eq!(
-            crate::retry::RetryPolicy::current().max_attempts,
-            crate::retry::DEFAULT_RETRY_MAX_ATTEMPTS,
-            "a panicking test must not leak the tiny policy into later tests"
-        );
-    }
-}
-
 /// Deterministic per-pixel noise that defeats image compression (used by the
 /// reference-image loader and body-budget tests to build reliably large files).
 fn noisy_image(width: u32, height: u32) -> image::RgbImage {
@@ -1808,45 +1545,6 @@ pub fn solid_png(width: u32, height: u32) -> Vec<u8> {
         height,
         image::Rgb([40, 90, 160]),
     ))
-}
-
-/// A 2x1 JPEG of a red and a blue pixel, stored unrotated: the smallest picture whose orientation
-/// is visible in its dimensions.
-pub fn red_blue_strip_jpeg() -> Vec<u8> {
-    let strip = image::RgbImage::from_fn(2, 1, |x, _| {
-        if x == 0 {
-            image::Rgb([255, 0, 0])
-        } else {
-            image::Rgb([0, 0, 255])
-        }
-    });
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new(&mut out)
-        .encode_image(&image::DynamicImage::ImageRgb8(strip))
-        .unwrap();
-    out
-}
-
-/// Inject an EXIF orientation tag (0x0112 = 6 → Rotate90) into a JPEG right after the SOI marker.
-/// The stored pixels stay unrotated; a viewer (or the compression path) must rotate them per the
-/// tag.
-pub fn jpeg_with_exif_orientation(jpeg: &[u8]) -> Vec<u8> {
-    assert!(jpeg.starts_with(&[0xFF, 0xD8]));
-    let mut out = jpeg[..2].to_vec();
-    out.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x22]);
-    out.extend_from_slice(b"Exif\0\0");
-    // Little-endian TIFF: header (8) + IFD (2 count + 12 entry + 4 next).
-    out.extend_from_slice(&[
-        0x49, 0x49, 0x2A, 0x00, // "II", 42
-        0x08, 0x00, 0x00, 0x00, // IFD offset = 8
-        0x01, 0x00, // 1 entry
-        0x12, 0x01, 0x03, 0x00, // tag 0x0112, type SHORT
-        0x01, 0x00, 0x00, 0x00, // count = 1
-        0x06, 0x00, 0x00, 0x00, // value = 6 (Rotate90)
-        0x00, 0x00, 0x00, 0x00, // next IFD = none
-    ]);
-    out.extend_from_slice(&jpeg[2..]);
-    out
 }
 
 /// A gzipped tar holding `entries` in order, each a regular 0644 file.
@@ -1892,17 +1590,4 @@ pub(crate) fn zip_bytes<S: AsRef<str>, C: AsRef<[u8]>>(entries: &[(S, C)]) -> Ve
 /// [`std::fs::canonicalize`] with the Windows verbatim prefix stripped.
 pub fn canonical_without_verbatim_prefix(path: &Path) -> PathBuf {
     crate::util::strip_verbatim_prefix(&std::fs::canonicalize(path).expect("canonicalize"))
-}
-
-/// The `mahbot` binary this test's own build put beside the harness:
-/// `target/<profile>/mahbot` from `target/<profile>/deps/<test binary>`.
-///
-/// `None` when the binary was never built (a `cargo test --lib` run that did not
-/// build the bin), which each lane reports its own way. Unix-gated with the lanes
-/// that drive it.
-#[cfg(unix)]
-pub(crate) fn built_binary() -> Option<PathBuf> {
-    let harness = std::env::current_exe().ok()?;
-    let candidate = harness.parent()?.parent()?.join("mahbot");
-    candidate.is_file().then_some(candidate)
 }

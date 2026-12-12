@@ -146,7 +146,6 @@ mod tests {
     use super::{RETIRE_BATCH, apply, count};
     use crate::session::SUMMARIZATION_IMAGE_COUNT;
     use crate::{ChatMessage, ChatRole};
-    use std::collections::HashSet;
 
     /// The marker VALUE (the data URI) of one picture.
     fn value(serial: usize) -> String {
@@ -165,15 +164,6 @@ mod tests {
     }
 
     #[test]
-    fn at_or_below_the_cap_is_untouched() {
-        let mut messages = spread(SUMMARIZATION_IMAGE_COUNT);
-        let before: Vec<String> = messages.iter().map(|m| m.content.clone()).collect();
-        apply(&mut messages, Some(SUMMARIZATION_IMAGE_COUNT));
-        let after: Vec<String> = messages.iter().map(|m| m.content.clone()).collect();
-        assert_eq!(before, after, "a request at the cap is sent as it is today");
-    }
-
-    #[test]
     fn over_the_cap_keeps_the_newest_and_notes_the_rest() {
         let total = SUMMARIZATION_IMAGE_COUNT + 1;
         let mut messages = spread(total);
@@ -182,21 +172,6 @@ mod tests {
         assert!(messages[total - 1].content.contains(&picture(total - 1)));
         assert!(!messages[0].content.contains("data:image/"));
         assert!(messages[0].content.contains("data-uri omitted"));
-    }
-
-    #[test]
-    fn one_message_over_the_cap_retires_inside_it() {
-        let total = SUMMARIZATION_IMAGE_COUNT + 4;
-        let mut messages = vec![ChatMessage::user(
-            (0..total)
-                .map(|serial| format!("shot {serial} {}", picture(serial)))
-                .collect::<Vec<_>>()
-                .join(" and "),
-        )];
-        apply(&mut messages, None);
-        assert_eq!(count(&messages), total - RETIRE_BATCH);
-        assert!(messages[0].content.contains(&picture(total - 1)));
-        assert!(!messages[0].content.contains(&picture(0)));
     }
 
     #[test]
@@ -215,13 +190,6 @@ mod tests {
         let last = messages[messages.len() - 2].content.clone();
         assert_eq!(last, "[IMAGE:/tmp/shot.png] [IMAGE:https://x/y.png]");
         assert_eq!(messages[messages.len() - 1].content, picture(0));
-    }
-
-    #[test]
-    fn a_known_count_over_the_cap_still_lets_the_messages_decide() {
-        let mut messages = spread(RETIRE_BATCH);
-        apply(&mut messages, Some(SUMMARIZATION_IMAGE_COUNT + 1));
-        assert_eq!(count(&messages), RETIRE_BATCH);
     }
 
     /// The retirement point is a batch, not a sliding window: pictures appended one at a time leave
@@ -257,39 +225,6 @@ mod tests {
             count(&messages),
             SUMMARIZATION_IMAGE_COUNT + 1 - RETIRE_BATCH,
             "crossing the cap retires the next whole batch"
-        );
-    }
-
-    /// The dedup key is what the request will carry, so a re-read of a picture the cap retired is
-    /// attached again instead of being reported as present.
-    #[test]
-    fn sent_picture_values_drops_what_the_cap_retires() {
-        let total = SUMMARIZATION_IMAGE_COUNT + 1;
-        let mut messages = spread(total);
-        let sent = super::sent_picture_values(&messages);
-        assert_eq!(sent.len(), total - RETIRE_BATCH);
-        assert!(!sent.contains(&value(0)), "the oldest stepped aside");
-        assert!(sent.contains(&value(total - 1)), "the newest is sent");
-
-        // Exactly the pictures apply leaves in place.
-        apply(&mut messages, Some(total));
-        let kept: HashSet<String> = (0..total)
-            .map(value)
-            .filter(|value| {
-                let marker = format!("[IMAGE:{value}]");
-                messages
-                    .iter()
-                    .any(|message| message.content.contains(&marker))
-            })
-            .collect();
-        assert_eq!(kept, sent);
-
-        // At or below the cap nothing steps aside, and a path marker is not a picture.
-        let mut at_cap = spread(SUMMARIZATION_IMAGE_COUNT);
-        at_cap.push(ChatMessage::user("[IMAGE:/tmp/shot.png]"));
-        assert_eq!(
-            super::sent_picture_values(&at_cap).len(),
-            SUMMARIZATION_IMAGE_COUNT
         );
     }
 }

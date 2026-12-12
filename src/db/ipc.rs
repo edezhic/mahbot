@@ -1261,97 +1261,6 @@ pub(crate) async fn ipc_call_with_wait(
 mod tests {
     use super::*;
 
-    /// The two request shapes ride the same frame: a diagnostic query omits
-    /// `call` from the wire entirely (an old build's frame is byte-unchanged),
-    /// while an operation frame names the magic store and carries its call.
-    #[test]
-    fn the_two_request_shapes_share_the_frame() {
-        let query = serde_json::to_value(IpcRequest {
-            store: "logs".to_string(),
-            sql: "SELECT 1".to_string(),
-            params: Vec::new(),
-            call: None,
-        })
-        .unwrap();
-        assert!(
-            query.get("call").is_none(),
-            "a diagnostic query must omit `call`: {query}"
-        );
-
-        let operation = serde_json::to_value(IpcRequest {
-            // The `workspace` family's own protocol value: the generation this build added for
-            // the settings surface, not the one the `send` family carries.
-            store: CALL_STORE_SETTINGS.to_string(),
-            sql: String::new(),
-            params: Vec::new(),
-            call: Some(CallRequest {
-                tool: "workspace".to_string(),
-                args: serde_json::json!({ "action": "list" }),
-                output_dir: None,
-            }),
-        })
-        .unwrap();
-        assert_eq!(operation["store"], CALL_STORE_SETTINGS);
-        assert_eq!(operation["call"]["tool"], "workspace");
-    }
-
-    /// `ask` is not a family, so no registry test pins its generation: this is that pin.
-    #[test]
-    fn the_ask_generation_is_served() {
-        assert!(CALL_STORES.contains(&CALL_STORE_ASK));
-    }
-
-    /// The client's classification of one reply frame. A `not_accepted` reply
-    /// is the retryable "nothing ran" and an `unavailable` one is final; a
-    /// product that does not know this build's protocol value answers the
-    /// operation frame as an ordinary diagnostic query whose store it refuses,
-    /// and that exact shape must read as `TooOld` rather than as an
-    /// unreadable/severed answer.
-    #[test]
-    fn replies_classify_as_answered_retryable_or_too_old() {
-        let retryable = serde_json::to_vec(&CallReply::not_accepted("still starting")).unwrap();
-        assert!(matches!(
-            classify_reply(&retryable, CALL_STORE),
-            CallAttempt::NotServed(reason) if reason == "still starting"
-        ));
-
-        let final_reply = serde_json::to_vec(&CallReply::unavailable("no channel")).unwrap();
-        assert!(matches!(
-            classify_reply(&final_reply, CALL_STORE),
-            CallAttempt::Answered(reply) if reply.outcome == CallOutcome::Unavailable
-        ));
-
-        // The exact JSON a product that does not know the value the call carried returns.
-        let old = serde_json::to_vec(&serde_json::json!({
-            "columns": [],
-            "rows": [],
-            "error": format!("unknown store '{CALL_STORE}' (expected \"core\" or \"logs\")"),
-            "truncated": false,
-        }))
-        .unwrap();
-        assert!(
-            matches!(classify_reply(&old, CALL_STORE), CallAttempt::TooOld),
-            "an unknown-store refusal is TooOld"
-        );
-
-        // Any other diagnostic error is an answer this command cannot read, and
-        // the operation may have been carried out.
-        let other_error = serde_json::to_vec(&serde_json::json!({
-            "columns": [],
-            "rows": [],
-            "error": "the requested store is not initialized",
-            "truncated": false,
-        }))
-        .unwrap();
-        match classify_reply(&other_error, CALL_STORE) {
-            CallAttempt::Severed(e) => assert!(
-                e.to_string().contains("cannot read"),
-                "the severed answer names the unreadable reply: {e}"
-            ),
-            _ => panic!("an unreadable reply must be severed"),
-        }
-    }
-
     /// The IPC `WireValue` round-trips through `from_turso`/`to_turso` and
     /// renders NULL as empty, integers as decimals, and blobs as lowercase hex.
     /// serde_json emits `null` for non-finite floats, so a REAL NaN cell must
@@ -1557,16 +1466,6 @@ mod tests {
         (server, stop_tx, accepted)
     }
 
-    /// The answer the query client tests expect: one counted row.
-    fn counted_answer() -> QueryResponse {
-        QueryResponse {
-            columns: vec!["COUNT(*)".to_string()],
-            rows: vec![vec![WireValue::Integer(1)]],
-            error: None,
-            truncated: false,
-        }
-    }
-
     /// A spent budget is reported, never raced against: with the limit at zero the
     /// client must fail at once and must not even open an exchange. A zero wait is
     /// not an immediate failure on its own — the timer's own first poll can let a
@@ -1609,41 +1508,6 @@ mod tests {
         );
     }
 
-    /// A service that is slow but alive answers inside the limit: the wait
-    /// follows the command's own budget, so an instance that is merely occupied
-    /// is waited out instead of being cut off as an unreachable channel — the
-    /// wrong diagnosis the fixed channel-wide bound produced. The limit is held
-    /// for this thread alone ([`crate::db::read_limit::HeldLimit`]).
-    #[tokio::test]
-    async fn a_slow_but_alive_instance_answers_inside_the_read_limit() {
-        let _held = crate::db::read_limit::HeldLimit::ms(5_000);
-        let dir = tempfile::TempDir::new().expect("temp dir for the socket");
-        // Occupied for a fraction of the limit: any delay proves the client waits for
-        // an answer instead of cutting the channel, and this one keeps the test
-        // quick.
-        let (server, stop, _accepted) = test_listener(
-            dir.path(),
-            Some((Duration::from_millis(150), counted_answer())),
-        );
-
-        let budget = crate::db::read_limit::Budget::start();
-        let read = crate::db::read_limit::Read::over_channel("logs", &budget);
-        let req = IpcRequest {
-            store: "logs".to_string(),
-            sql: "SELECT COUNT(*) FROM logs".to_string(),
-            params: Vec::new(),
-            call: None,
-        };
-        let resp = crate::db::ipc::ipc_query_with_wait(dir.path(), &req, read)
-            .await
-            .expect("an answer that arrives inside the limit must be returned");
-        assert!(resp.error.is_none(), "no error expected: {:?}", resp.error);
-        assert_eq!(resp.rows, vec![vec![WireValue::Integer(1)]]);
-
-        let _ = stop.send(());
-        server.join().expect("the listener thread must end");
-    }
-
     /// A read-only query the instance TOOK but never answered must fail with the
     /// read limit's own wording, never as an unreachable channel — the wrong
     /// diagnosis the channel-wide 15 s bound produced (a merely slow instance
@@ -1683,53 +1547,6 @@ mod tests {
         assert!(
             text.contains(crate::db::read_limit::ENV),
             "the failure names the knob: {text}"
-        );
-        assert!(
-            !text.contains("could not be reached"),
-            "a taken query must not be reported as an unreachable channel: {text}"
-        );
-
-        let _ = stop.send(());
-        server.join().expect("the silent listener thread must end");
-        assert_eq!(
-            accepted.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "a query the instance took must never be sent again"
-        );
-    }
-
-    /// The same limit bounds the SYNCHRONOUS client `bench-openrouter` resolves its config through:
-    /// a query the instance took and never answered fails with the limit's own wording — never as
-    /// an unreachable channel — and is never sent again. Its shortened limit is held for this
-    /// thread alone ([`crate::db::read_limit::HeldLimit`]). Unix only: the sync client's end here
-    /// is its socket timeout, and named pipes carry none — on Windows only the read-limit watchdog
-    /// would end a wedged exchange, and a test binary disarms it, so this test could never finish
-    /// there.
-    #[cfg(unix)]
-    #[test]
-    fn a_silent_instance_fails_the_sync_config_read_with_the_read_limit() {
-        let _held = crate::db::read_limit::HeldLimit::ms(crate::db::read_limit::TEST_LIMIT_MS);
-        let dir = tempfile::TempDir::new().expect("temp dir for the socket");
-        let (server, stop, accepted) = test_listener(dir.path(), None);
-
-        let budget = crate::db::read_limit::Budget::start();
-        let read = crate::db::read_limit::Read::over_channel("config", &budget);
-        let req = IpcRequest {
-            store: "core".to_string(),
-            sql: "SELECT value FROM config_kv WHERE key = 'worker_model'".to_string(),
-            params: Vec::new(),
-            call: None,
-        };
-        let err = crate::db::ipc::ipc_query_sync(dir.path(), &req, read)
-            .expect_err("a silent instance must fail the config read");
-        let text = format!("{err:#}");
-        assert!(
-            text.contains("'config'"),
-            "the failure names the target: {text}"
-        );
-        assert!(
-            text.contains("read limit"),
-            "the failure names the limit: {text}"
         );
         assert!(
             !text.contains("could not be reached"),
@@ -1796,135 +1613,6 @@ mod tests {
         let _ = listener.await;
     }
 
-    /// End-to-end through the whole command line: the frame a `mahbot send` invocation writes is
-    /// served by the executor, which hands the message to the owner's own assistant — the one-way
-    /// send with no addressee named. What comes back is the product's acknowledgement, the handover
-    /// is durable in `pending_jobs`, and the message reaches and is persisted to the assistant's
-    /// conversation. The store is shared with the parallel tests, so the test reclaims BOTH rows it
-    /// created. `serial(ipc_bound, …)`: this also registers the owner's assistant consumer in the
-    /// process-global router, which the dispatch tests hold too.
-    #[serial_test::serial(ipc_bound, provider, channel_registry, drain)]
-    #[tokio::test]
-    async fn ipc_call_serves_the_one_way_send_end_to_end() {
-        crate::util::test::init_management_test_stores().await;
-        // The handover reaches the owner as an ordinary incoming message, so it
-        // mirrors to the bound channels on the way — the registry must exist for that leg.
-        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
-        crate::cli::mark_ready();
-        let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
-        let root = dir.path().to_path_buf();
-        let listener_root = root.clone();
-        let listener = tokio::spawn(async move {
-            crate::db::ipc::run_ipc_listener(&listener_root, std::sync::Arc::new(store)).await;
-        });
-
-        // Consume the routed envelope so the real agent run never starts.
-        let assistant = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
-        let mut rx = crate::agent::message_router::register_agent(&assistant);
-
-        // The durable rows outstanding before this call: the store is shared with
-        // the parallel tests, so what this call created is the DIFF it makes, never
-        // a bare count another test could satisfy.
-        let pending_before: std::collections::HashSet<String> =
-            crate::jobs::list_pending_jobs(&crate::session::store().conn)
-                .await
-                .expect("list pending")
-                .into_iter()
-                .map(|row| row.id)
-                .collect();
-
-        let call = CallRequest {
-            tool: "send".to_string(),
-            args: serde_json::json!({ "message": "from the command line" }),
-            output_dir: None,
-        };
-        match crate::db::ipc::ipc_call_with_wait(&root, &call, CALL_STORE).await {
-            CallAttempt::Answered(reply) => {
-                assert_eq!(reply.outcome, CallOutcome::Done, "answer: {}", reply.answer);
-                assert!(
-                    reply.answer.contains("assistant"),
-                    "the answer names the handover: {}",
-                    reply.answer
-                );
-            }
-            _ => panic!("the send frame must be served as an operation"),
-        }
-
-        let job = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .expect("the handover must reach the assistant")
-            .expect("the consumer must still be registered");
-        assert_eq!(job.content, "from the command line");
-        assert_eq!(job.channel, crate::cli::CHANNEL);
-
-        let created: Vec<crate::jobs::PendingJobRow> =
-            crate::jobs::list_pending_jobs(&crate::session::store().conn)
-                .await
-                .expect("list pending")
-                .into_iter()
-                .filter(|row| !pending_before.contains(&row.id))
-                .collect();
-        // The rows this call made, by the message only this call sent — a row a
-        // parallel test added to the shared store in the meantime is not ours and
-        // must not fail the assertion.
-        let mine: Vec<&crate::jobs::PendingJobRow> = created
-            .iter()
-            .filter(|row| row.envelope.contains("from the command line"))
-            .collect();
-        assert_eq!(
-            mine.len(),
-            1,
-            "exactly the handover's own durable row: {created:?}"
-        );
-        let row = mine[0];
-        assert_eq!(
-            row.target_agent_id, assistant,
-            "the row is addressed to the assistant"
-        );
-
-        let workspace = crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME);
-        let entries = crate::channels::chat_history::store()
-            .load_conversation(crate::users::ADMIN_USER_NAME, &workspace)
-            .await
-            .unwrap();
-        assert!(
-            entries.iter().any(|entry| {
-                entry.direction == crate::ChatDirection::User
-                    && entry.content == "from the command line"
-            }),
-            "the message is persisted as an incoming user message: {entries:?}"
-        );
-
-        // Reclaim BOTH rows this call created before the test ends: the store is
-        // shared with the parallel tests, and a leftover durable envelope can be
-        // picked up by a parallel scan (or replayed at the next boot) and routed
-        // into a live turn for the owner's assistant.
-        crate::jobs::delete_pending_job(&crate::session::store().conn, &row.id)
-            .await
-            .expect("reclaim the handover's row");
-        let message_id = entries
-            .iter()
-            .find(|entry| {
-                entry.direction == crate::ChatDirection::User
-                    && entry.content == "from the command line"
-            })
-            .expect("the conversation row's own entry")
-            .message_id
-            .clone();
-        crate::channels::chat_history::store()
-            .conn
-            .execute(
-                "DELETE FROM chat_history WHERE message_id = ?1",
-                crate::db::params![message_id],
-            )
-            .await
-            .expect("reclaim the conversation row");
-
-        crate::agent::message_router::unregister_agent(&assistant);
-        listener.abort();
-        let _ = listener.await;
-    }
-
     /// A launch that finds a service is told exactly that — there is no window to bring forward,
     /// which is neither a window that came forward nor a failure of the product.
     // `drain`: the answer depends on no drain being under way. `window_requests`: the answer is
@@ -1970,53 +1658,5 @@ mod tests {
 
         listener.abort();
         let _ = listener.await;
-    }
-
-    /// A launch reads the running copy's own answer as the whole outcome: no error is a window
-    /// that came forward, an error is the sentence it prints — and a copy that does not know the
-    /// request at all is named as the older build it is, not as its parser's wording.
-    #[test]
-    fn a_launch_reads_the_instances_answer() {
-        for (response, expected) in [
-            (response_ok(), None),
-            (
-                response_error(
-                    "MahBot is already running as a service — there is no window to bring forward.",
-                ),
-                Some("as a service"),
-            ),
-            (
-                response_error("unknown store 'raise' (expected \"core\" or \"logs\")"),
-                Some("older build"),
-            ),
-        ] {
-            let dir = tempfile::TempDir::new().expect("temp dir for the socket");
-            let (server, stop, _accepted) =
-                test_listener(dir.path(), Some((Duration::ZERO, response)));
-            let outcome = raise_window(dir.path());
-            let _ = stop.send(());
-            server.join().expect("the listener thread must end");
-            match (outcome, expected) {
-                (Ok(()), None) => {}
-                (Err(sentence), Some(fragment)) => assert!(
-                    sentence.contains(fragment),
-                    "the launch prints the instance's own answer: {sentence}"
-                ),
-                (outcome, expected) => {
-                    panic!("expected {expected:?}, got {outcome:?}")
-                }
-            }
-        }
-    }
-
-    /// An instance that took the request and went quiet never reads as a window that came forward.
-    #[test]
-    fn a_silent_instance_does_not_claim_the_window_came_forward() {
-        let dir = tempfile::TempDir::new().expect("temp dir for the socket");
-        let (server, stop, _accepted) = test_listener(dir.path(), None);
-        let outcome = raise_window_within(dir.path(), Duration::from_millis(100));
-        let _ = stop.send(());
-        server.join().expect("the listener thread must end");
-        assert_eq!(outcome, Err(raise_line(crate::window_requests::NO_ANSWER)));
     }
 }

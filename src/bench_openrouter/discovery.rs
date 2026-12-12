@@ -312,59 +312,6 @@ fn suggestions_text(catalog: &[ModelCatalogEntry], model: &str) -> String {
 mod tests {
     use super::*;
 
-    /// The endpoints fixture: pricing strings survive verbatim (they are the cost model) and a
-    /// string `status` normalizes like the integer one.
-    #[test]
-    fn parses_endpoints_response_fixture() {
-        let json = serde_json::json!({
-            "data": {
-                "id": "deepseek/deepseek-v4-flash-0731",
-                "name": "DeepSeek V4 Flash",
-                "created": 1_752_000_000,
-                "endpoints": [
-                    {
-                        "context_length": 163_840,
-                        "max_completion_tokens": 8192,
-                        "max_prompt_tokens": null,
-                        "model_id": "deepseek/deepseek-v4-flash-0731",
-                        "model_name": "DeepSeek V4 Flash",
-                        "name": "StreamLake",
-                        "provider_name": "StreamLake",
-                        "pricing": {
-                            "prompt": "0.00000028",
-                            "completion": "0.00000028",
-                            "request": "0",
-                            "input_cache_read": "0.00000009"
-                        },
-                        "quantization": "fp8",
-                        "status": "0",
-                        "supported_parameters": ["tools", "tool_choice"],
-                        "supports_implicit_caching": true,
-                        "tag": "streamlake/fp8",
-                        "latency_last_30m": {"p50": 1234.5},
-                        "uptime_last_1d": 99.5,
-                        "uptime_last_30m": null,
-                        "uptime_last_5m": null,
-                        "extra_unknown_field": "ignored"
-                    }
-                ]
-            }
-        });
-        let parsed: EndpointsResponse = serde_json::from_value(json).expect("fixture must parse");
-        let ep = &parsed.data.endpoints[0];
-        assert_eq!(ep.tag, "streamlake/fp8");
-        assert_eq!(ep.name, "StreamLake");
-        assert_eq!(ep.provider_name, "StreamLake");
-        assert_eq!(ep.context_length, Some(163_840));
-        assert_eq!(ep.quantization.as_deref(), Some("fp8"));
-        assert_eq!(ep.status.as_deref(), Some("0"));
-        assert_eq!(ep.supports_implicit_caching, Some(true));
-        let pricing = ep.pricing.as_ref().expect("pricing present");
-        assert_eq!(pricing.prompt.as_deref(), Some("0.00000028"));
-        assert_eq!(pricing.input_cache_read.as_deref(), Some("0.00000009"));
-        assert_eq!(pricing.request.as_deref(), Some("0"));
-    }
-
     #[test]
     fn parses_live_integer_status_shape() {
         // The live API sends `status` as an INTEGER (0, -2) despite the

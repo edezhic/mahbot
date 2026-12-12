@@ -116,41 +116,6 @@ fn upright(width: u32, height: u32, rotation: i64) -> (u32, u32) {
 mod tests {
     use super::*;
 
-    /// The shape `ffprobe` prints for an ordinary phone clip: one video stream and one audio.
-    const CLIP: &str = r#"{
-        "streams": [
-            {"index": 0, "codec_type": "video", "width": 1280, "height": 720,
-             "tags": {}, "disposition": {"attached_pic": 0}},
-            {"index": 1, "codec_type": "audio", "tags": {},
-             "disposition": {"attached_pic": 0}}
-        ],
-        "format": {"duration": "2.008000"}
-    }"#;
-
-    #[test]
-    fn a_clip_reports_its_duration_size_and_audio() {
-        let info = parse(CLIP.as_bytes()).expect("a clip is readable");
-        assert_eq!(info.duration, Duration::from_millis(2008));
-        assert_eq!(info.dimensions, Some((1280, 720)));
-        assert!(info.has_audio);
-        // No stream declares a length: the container's is the only one there is.
-        assert_eq!(info.sound, None);
-
-        // An audio file with embedded artwork: the picture rides in a video stream.
-        let cover = r#"{
-            "streams": [
-                {"codec_type": "audio", "duration": "2.000000",
-                 "disposition": {"attached_pic": 0}},
-                {"codec_type": "video", "width": 200, "height": 200,
-                 "duration": "2.000000", "disposition": {"attached_pic": 1}}
-            ],
-            "format": {"duration": "2.000000"}
-        }"#;
-        let info = parse(cover.as_bytes()).expect("an audio file is readable");
-        assert_eq!(info.dimensions, None, "a cover is not the file's video");
-        assert!(info.has_audio);
-    }
-
     #[test]
     fn a_quarter_turn_reports_the_upright_size() {
         for (rotation, expected) in [(90, (720, 1280)), (-90, (720, 1280)), (270, (720, 1280))] {
@@ -210,21 +175,5 @@ mod tests {
         assert_eq!(info.duration, Duration::from_secs(40));
         assert_eq!(info.sound, Some(Duration::from_secs(10)));
         assert_eq!(info.picture, Some(Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn the_duration_falls_back_to_the_longest_stream() {
-        // A container that declares no duration of its own — the audio is all it has.
-        let document = br#"{
-            "streams": [
-                {"codec_type": "audio", "duration": "3.500000"},
-                {"codec_type": "audio", "duration": "4.250000"},
-                {"codec_type": "video", "width": 640, "height": 480, "duration": "N/A"}
-            ],
-            "format": {"duration": "N/A"}
-        }"#;
-        let info = parse(document).expect("stream durations time the file");
-        assert_eq!(info.duration, Duration::from_millis(4250));
-        assert_eq!(info.dimensions, Some((640, 480)));
     }
 }

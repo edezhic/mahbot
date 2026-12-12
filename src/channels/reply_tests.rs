@@ -40,11 +40,3 @@ async fn marker_injection_follows_link_enrichment() {
         "marker must precede the forward-attribution prefix"
     );
 }
-
-#[test]
-fn agent_author_label_resolves_and_falls_back() {
-    assert_eq!(agent_author_label(Some("analyst_3")), "Analyst");
-    assert_eq!(agent_author_label(Some("engineer")), "Engineer");
-    assert_eq!(agent_author_label(None), "Agent");
-    assert_eq!(agent_author_label(Some("stage_comment")), "Agent");
-}

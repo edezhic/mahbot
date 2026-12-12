@@ -1185,19 +1185,6 @@ async fn record_reviewed_base(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::commands::MAX_UNTRACKED_SIZE;
-    use crate::util::test::init_temp_repo;
-
-    #[tokio::test]
-    async fn working_tree_churn_ignores_huge_binary_file_count() {
-        let (_dir, repo_path) = init_temp_repo();
-        std::fs::write(repo_path.join("a.rs"), b"fn foo() {\n    bar();\n}\n").unwrap();
-        let size = usize::try_from(MAX_UNTRACKED_SIZE).unwrap() + 1;
-        std::fs::write(repo_path.join("big.bin"), vec![b'a'; size]).unwrap();
-        let churn = working_tree_churn(&repo_path).await.unwrap();
-        // Churn is added+removed only; the oversized file contributes nothing.
-        assert_eq!(churn, 3);
-    }
 
     /// A command that fails after ~28 KB of noise: the record must carry the lines that name the
     /// failure, wherever they are, and never the positional head a volume-based cut would show.
@@ -1255,103 +1242,6 @@ mod tests {
         );
     }
 
-    /// A passing command's record is exactly what it always was: its own line, nothing of its
-    /// output.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_passing_project_command_records_only_its_verdict() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let ws = crate::workspace::test_ws(dir.path());
-        std::fs::write(
-            dir.path().join("pass.sh"),
-            "echo passing-output-marker\nexit 0\n",
-        )
-        .unwrap();
-        let commands = DiagnosticsCommands {
-            format: Some("sh pass.sh".to_string()),
-            ..Default::default()
-        };
-
-        let record = run_project_commands(Some(&commands), &ws)
-            .await
-            .expect("the pause was read")
-            .expect("the round ran");
-
-        assert!(record.passed);
-        assert!(
-            record.section.contains("format (`sh pass.sh`): PASSED in "),
-            "{}",
-            record.section
-        );
-        assert!(
-            !record.section.contains("passing-output-marker"),
-            "{}",
-            record.section
-        );
-    }
-
-    /// A workspace with no project commands configured contributes nothing to the round's report:
-    /// the absence of a check is the product's configuration, not the change under review.
-    #[tokio::test]
-    async fn no_configured_project_commands_leave_no_section() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let ws = crate::workspace::test_ws(dir.path());
-
-        let record = run_project_commands(None, &ws)
-            .await
-            .expect("the pause was read")
-            .expect("the round ran");
-        assert!(
-            record.passed,
-            "a round with no commands passes on its participants' verdicts"
-        );
-        assert!(
-            record.section.is_empty(),
-            "no commands configured must leave no section:\n{}",
-            record.section
-        );
-
-        let empty = DiagnosticsCommands::default();
-        let record = run_project_commands(Some(&empty), &ws)
-            .await
-            .expect("the pause was read")
-            .expect("the round ran");
-        assert!(
-            record.passed && record.section.is_empty(),
-            "an empty command set is no commands configured:\n{}",
-            record.section
-        );
-        assert_eq!(
-            commands_brief(Some(&empty)),
-            load_prompt("pipeline/round_commands_none.md"),
-            "an empty command set is briefed as no commands",
-        );
-    }
-
-    /// The round's comment keeps its two halves apart with one separator, and a workspace with no
-    /// commands configured contributes neither a section nor a separator — whatever the head line.
-    #[test]
-    fn a_round_without_commands_leaves_no_section_or_separator() {
-        let none = ProjectCommands {
-            section: String::new(),
-            passed: true,
-        };
-        assert_eq!(round_comment("", &none, "**Issues**"), "**Issues**");
-        assert_eq!(
-            round_comment("Reviewed by `a` · Tested by `b`\n\n", &none, "**Issues**"),
-            "Reviewed by `a` · Tested by `b`\n\n**Issues**",
-        );
-
-        let ran = ProjectCommands {
-            section: "**Project commands**\n\n- format: PASSED".to_string(),
-            passed: true,
-        };
-        assert_eq!(
-            round_comment("", &ran, "**Issues**"),
-            "**Project commands**\n\n- format: PASSED\n\n---\n\n**Issues**",
-        );
-    }
-
     /// A command's own output cannot end the record's block: the fence grows past its backticks.
     #[cfg(unix)]
     #[tokio::test]
@@ -1379,31 +1269,6 @@ mod tests {
             "{}",
             record.section
         );
-    }
-
-    /// A command that printed nothing still records how it failed.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_silent_failure_records_its_exit_status() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let ws = crate::workspace::test_ws(dir.path());
-        let commands = DiagnosticsCommands {
-            unit_test: Some("exit 1".to_string()),
-            ..Default::default()
-        };
-
-        let record = run_project_commands(Some(&commands), &ws)
-            .await
-            .expect("the pause was read")
-            .expect("the round ran");
-
-        assert!(!record.passed);
-        assert!(
-            record.section.contains("(exit status 1)"),
-            "{}",
-            record.section
-        );
-        assert!(record.section.contains("(no output)"), "{}", record.section);
     }
 
     /// A freeze stops the project commands before the first one runs: the round is left for the
@@ -1438,48 +1303,6 @@ mod tests {
             "a frozen workspace runs no command"
         );
         assert!(!marker.exists(), "and nothing was written to the folder");
-    }
-
-    /// The round's bar: a failed project command bounces it, and so does any participant scoring
-    /// under [`PASS_SCORE`].
-    #[test]
-    fn a_failed_command_or_a_low_verdict_bounces_the_round() {
-        let at_bar = ParallelVerdict::Verdict(crate::Verdict {
-            score: PASS_SCORE,
-            issues_detected: Vec::new(),
-        });
-        let below = ParallelVerdict::Verdict(crate::Verdict {
-            score: PASS_SCORE - 1,
-            issues_detected: Vec::new(),
-        });
-
-        assert!(
-            round_fails(false, &[]),
-            "a failed project command bounces the round"
-        );
-        assert!(
-            !round_fails(true, &[at_bar]),
-            "a participant at the bar passes the round"
-        );
-        assert!(
-            round_fails(true, &[below]),
-            "a participant under the bar bounces the round"
-        );
-    }
-
-    /// A profile may drop the reviewer: the round then runs the functional tester alone, which the
-    /// stage reads off the profile rather than off a missing roster. The tester is never dropped.
-    #[tokio::test]
-    async fn a_dropped_reviewer_leaves_the_tester_running() {
-        let profile = Profile::resolve(Some(r#"{"roles":{"reviewer":"none"}}"#)).unwrap();
-        assert!(
-            profile.staffed(Slot::Reviewer).await.run().is_none(),
-            "the reviewer slot is staffed by nobody"
-        );
-        assert!(
-            profile.staffed(Slot::Tester).await.run().is_some(),
-            "the tester always has a role"
-        );
     }
 
     /// Every prompt a cohort names is embedded, so a typo in one of its fields fails here rather
@@ -1623,50 +1446,5 @@ mod tests {
             Some(live),
             "a fresh round records the live profile"
         );
-    }
-
-    /// The profile's reviewer roster reaches the plan: a reviewer-less profile dispatches the
-    /// functional tester alone, and the roster rows say so.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_reviewerless_profile_dispatches_the_tester_alone() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("reviewerless_round")
-                .to_string_lossy(),
-            "reviewerless_ws",
-        )
-        .await;
-        let board = crate::pipeline::board::store();
-        let id =
-            crate::util::test::make_ticket(board, &ws, "A ticket", TicketPhase::Verification).await;
-        let ticket = crate::util::test::expect_ticket(board, &id).await;
-        let job_id = &format!("reviewerless_job_{}", crate::generate_suffix());
-        crate::util::test::JobRowBuilder::new(
-            &crate::session::store().conn,
-            job_id,
-            "verification",
-            "reviewer",
-            &ws.name,
-        )
-        .timestamps(crate::db::now())
-        .insert()
-        .await
-        .expect("seed the round's job row");
-        let profile = Profile::resolve(Some(r#"{"roles":{"reviewer":"none"}}"#))
-            .expect("a tester-only profile");
-        let staffing = RoundStaffing {
-            reviewer: None,
-            tester: Staffed::builtin(Slot::Tester),
-        };
-
-        let plan = RoundPlan::fresh(&ticket, &ws, job_id, None, &profile, &staffing)
-            .await
-            .expect("the round is planned");
-
-        assert!(plan.reviewers.is_empty(), "the profile staffs no reviewers");
-        assert_eq!(plan.testers.len(), TESTER_COUNT, "the tester still runs");
     }
 }

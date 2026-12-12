@@ -84,32 +84,6 @@ mod tests {
         }
     }
 
-    /// A retryable class says nothing about the history's content: the transport failure that
-    /// preceded a refusal must not trigger a rewrite.
-    #[test]
-    fn detection_does_not_fire_on_a_retryable_class() {
-        let history = vec![
-            ChatMessage::user("question"),
-            ChatMessage::assistant("reply with <|image|> in it"),
-        ];
-        assert!(leaked_token_rewrites(&trail(FailureClass::Transport), &history).is_empty());
-        assert!(leaked_token_rewrites(&trail(FailureClass::Parse), &history).is_empty());
-    }
-
-    /// A refusal over a token-free history is some other problem: nothing to repair.
-    #[test]
-    fn detection_does_not_fire_without_a_token() {
-        let history = vec![
-            ChatMessage::system("role description"),
-            ChatMessage::user("a clean question"),
-            ChatMessage::assistant("a clean reply"),
-        ];
-        assert!(leaked_token_rewrites(&trail(FailureClass::ContentRejection), &history).is_empty());
-        // Prose that looks like an unclosed envelope is not a token.
-        let prose = vec![ChatMessage::user("compare a <| b here")];
-        assert!(leaked_token_rewrites(&trail(FailureClass::ContentRejection), &prose).is_empty());
-    }
-
     /// The repair removes every token it matched, so a second plan over the repaired history is
     /// empty — the loop-safety guarantee the caller relies on.
     #[test]

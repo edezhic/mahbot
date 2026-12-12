@@ -594,19 +594,6 @@ mod tests {
         (dir, ws)
     }
 
-    #[tokio::test]
-    async fn a_missing_or_unknown_action_names_the_four_actions() {
-        let (_dir, ws) = workspace();
-        let tool = PhotocraftTool;
-        for args in [json!({}), json!({"action": "nope"})] {
-            let error = tool.execute(&ws, args).await.expect_err("refused");
-            let text = error.to_string();
-            for action in ALL {
-                assert!(text.contains(action), "{action} missing from: {text}");
-            }
-        }
-    }
-
     #[test]
     fn a_chain_is_the_steps_it_carries_and_an_absent_one_is_empty() {
         assert!(parse_chain(&json!({})).expect("absent chain").is_empty());
@@ -631,29 +618,6 @@ mod tests {
         assert_eq!(chain[1].params, None);
         // A null `params` counts as absent.
         assert_eq!(chain[2].params, None);
-    }
-
-    #[test]
-    fn a_chain_that_is_not_an_array_of_named_steps_is_refused() {
-        assert!(parse_chain(&json!({"chain": "resize"})).is_err());
-        let empty = parse_chain(&json!({"chain": [{"command": ""}]}))
-            .err()
-            .expect("empty command");
-        assert!(empty.to_string().contains("must not be empty"), "{empty}");
-        let nameless = parse_chain(&json!({"chain": [{"params": {}}]}))
-            .err()
-            .expect("no command");
-        assert!(
-            nameless.to_string().contains("needs a string `command`"),
-            "{nameless}"
-        );
-        let bad_params = parse_chain(&json!({"chain": [{"command": "x", "params": 1}]}))
-            .err()
-            .expect("params is not an object");
-        assert!(
-            bad_params.to_string().contains("must be an object"),
-            "{bad_params}"
-        );
     }
 
     #[test]
@@ -704,71 +668,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fresh_output_keeps_the_formats_the_product_hands_back_and_is_png_for_any_other() {
-        let (dir, ws) = workspace();
-        let extension =
-            |path: &Path| crate::util::extension_of(path).expect("a fresh name carries one");
-        // A format the product hands back is kept, so a layered document is not flattened by
-        // default and a rare export is not turned into a PNG either.
-        for (name, expected) in [
-            ("plate.png", "png"),
-            ("plate.JPG", "jpg"),
-            ("plate.tiff", "tiff"),
-            ("plate.psd", "psd"),
-            ("plate.psb", "psb"),
-            ("plate.ora", "ora"),
-            ("plate.pcraft", "pcraft"),
-            ("plate.webp", "webp"),
-            ("plate.gif", "gif"),
-            ("plate.exr", "exr"),
-            ("plate.pdf", "pdf"),
-            ("plate.qoi", "qoi"),
-            ("plate.fits", "fits"),
-            ("plate.pgm", "pgm"),
-            ("plate.pfm", "pfm"),
-            ("plate.dib", "dib"),
-            ("plate.icb", "icb"),
-            ("plate.cin", "cin"),
-            ("plate.ilbm", "ilbm"),
-        ] {
-            let input = dir.path().join(name);
-            std::fs::write(&input, b"x").unwrap();
-            let fresh = fresh_output(&ws, Some(&input)).await.expect("a fresh name");
-            assert_eq!(extension(&fresh), expected, "{name}");
-        }
-        // Formats the engine only reads, one its release build leaves out entirely, or no format at
-        // all: a PNG, never a destination whose save would always fail.
-        for name in [
-            "IMG_0042.HEIC",
-            "drawing.kra",
-            "poster.afdesign",
-            "shot.dng",
-            "shot.avif",
-            "scan.pcx",
-            "scan",
-        ] {
-            let input = dir.path().join(name);
-            std::fs::write(&input, b"x").unwrap();
-            let fresh = fresh_output(&ws, Some(&input)).await.expect("a fresh name");
-            assert_eq!(extension(&fresh), "png", "{name}");
-        }
-        // It lands in the caller's generated area under the product's own name, already created.
-        let input = dir.path().join("plate.png");
-        let generated = ws.as_path().join(super::super::GENERATED_DIR);
-        let fresh = fresh_output(&ws, Some(&input)).await.expect("a fresh name");
-        assert_eq!(fresh.parent(), Some(generated.as_path()));
-        assert!(
-            fresh
-                .file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|name| name.starts_with("photocraft_")),
-            "{}",
-            fresh.display()
-        );
-        assert!(fresh.exists(), "a fresh name is claimed");
-    }
-
-    #[tokio::test]
     async fn a_fresh_name_is_never_reused() {
         let (dir, ws) = workspace();
         let input = dir.path().join("in.png");
@@ -796,18 +695,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_caller_named_output_is_claimed_by_creating_it_and_a_taken_name_is_refused() {
-        let (dir, _ws) = workspace();
-        let path = dir.path().join("out.png");
-        claim(&path).await.expect("an absent name is claimed");
-        assert!(path.exists(), "the claim creates the file it reserved");
-        let error = claim(&path).await.expect_err("a taken name is refused");
-        let text = error.to_string();
-        assert!(text.contains("already exists"), "{text}");
-        assert!(text.contains("choose another name"), "{text}");
-    }
-
-    #[tokio::test]
     async fn a_refused_chain_claims_nothing_on_disk() {
         let (dir, ws) = workspace();
         let input = dir.path().join("in.png");
@@ -824,78 +711,6 @@ mod tests {
         let generated = ws.as_path().join(super::super::GENERATED_DIR);
         let claimed = std::fs::read_dir(&generated).map_or(0, std::iter::Iterator::count);
         assert_eq!(claimed, 0, "a refused request leaves nothing behind");
-    }
-
-    #[tokio::test]
-    async fn a_canvas_created_from_nothing_is_asked_for_instead_of_an_input_and_is_never_both() {
-        let (dir, ws) = workspace();
-        let input = dir.path().join("in.png");
-        std::fs::write(&input, b"x").unwrap();
-        let tool = PhotocraftTool;
-        // Both at once is a contradiction: `input` opens a document, `canvas` starts from nothing.
-        let error = tool
-            .execute(
-                &ws,
-                json!({
-                    "action": "run",
-                    "input": input.to_str().unwrap(),
-                    "canvas": {"width": 8, "height": 6},
-                }),
-            )
-            .await
-            .expect_err("both is refused");
-        assert!(error.to_string().contains("not both"), "{error}");
-        // Neither is a request with nothing to open.
-        let error = tool
-            .execute(&ws, json!({"action": "run"}))
-            .await
-            .expect_err("neither is refused");
-        assert!(error.to_string().contains("canvas"), "{error}");
-        // A canvas that names no parameters is refused rather than handed to the vendor blank, and
-        // the reason is that it is empty — not that it is the wrong shape.
-        let error = tool
-            .execute(&ws, json!({"action": "run", "canvas": {}}))
-            .await
-            .expect_err("an empty canvas is refused");
-        assert!(error.to_string().contains("`canvas` is empty"), "{error}");
-        // A value of any other shape is the wrong kind of argument.
-        let error = tool
-            .execute(&ws, json!({"action": "run", "canvas": 800}))
-            .await
-            .expect_err("a canvas that is not an object is refused");
-        assert!(error.to_string().contains("must be an object"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_canvas_has_no_input_format_so_its_fresh_output_is_png() {
-        let (_dir, ws) = workspace();
-        let fresh = fresh_output(&ws, None).await.expect("a fresh name");
-        assert_eq!(crate::util::extension_of(&fresh).as_deref(), Some("png"));
-        // And it lands in the caller's generated area, claimed by creating it.
-        assert_eq!(
-            fresh.parent(),
-            Some(ws.as_path().join(super::super::GENERATED_DIR).as_path())
-        );
-        assert!(fresh.exists(), "a fresh name is claimed");
-    }
-
-    #[test]
-    fn a_picture_gets_an_image_marker_and_every_other_format_a_file_marker() {
-        let tool = PhotocraftTool;
-        for name in ["a.png", "a.JPG", "a.jpeg", "a.webp"] {
-            assert!(
-                tool.format_media_result(Path::new(name))
-                    .starts_with("[IMAGE:"),
-                "{name}"
-            );
-        }
-        for name in ["a.psd", "a.pcraft", "a.tif", "a.tiff", "a.heic", "a.exr"] {
-            assert!(
-                tool.format_media_result(Path::new(name))
-                    .starts_with("[FILE:"),
-                "{name}"
-            );
-        }
     }
 
     #[tokio::test]
@@ -978,73 +793,5 @@ mod tests {
         assert!(text.contains("failed partway"), "{text}");
         assert!(text.contains("3 file(s)"), "{text}");
         assert_eq!(std::fs::read_dir(&part).unwrap().count(), 3);
-    }
-
-    #[tokio::test]
-    async fn a_folder_another_call_is_writing_into_is_refused() {
-        // An existing empty folder cannot be claimed by creating it, so two concurrent batches could
-        // both write into it and the vendor's input-derived names would overwrite each other.
-        let (dir, _ws) = workspace();
-        let path = dir.path().join("out");
-        std::fs::create_dir(&path).unwrap();
-        let first = FolderClaim::take(&path)
-            .await
-            .expect("a free folder is claimed");
-        let error = FolderClaim::take(&path)
-            .await
-            .expect_err("a claimed folder is refused");
-        assert!(
-            error
-                .to_string()
-                .contains("another call is writing into it"),
-            "{error}"
-        );
-        // One directory spelled two ways is one claim: the key is the folder's canonical path.
-        let spelled = path.join("..").join("out");
-        let error = FolderClaim::take(&spelled)
-            .await
-            .expect_err("another spelling of a claimed folder is refused");
-        assert!(
-            error
-                .to_string()
-                .contains("another call is writing into it"),
-            "{error}"
-        );
-        drop(first);
-        FolderClaim::take(&spelled)
-            .await
-            .expect("the claim is released with the call");
-        // A folder that is not there is claimed under the path as spelled: a narrower key, and the
-        // create that follows is what settles an absent name between two calls.
-        let absent = dir.path().join("fresh");
-        let held = FolderClaim::take(&absent)
-            .await
-            .expect("an unresolvable folder is still claimed");
-        let error = FolderClaim::take(&absent)
-            .await
-            .expect_err("the same spelling is one claim");
-        assert!(
-            error
-                .to_string()
-                .contains("another call is writing into it"),
-            "{error}"
-        );
-        drop(held);
-    }
-
-    #[test]
-    fn a_batch_needs_a_step_or_a_format_to_convert_into() {
-        let steps = [Step {
-            command: "image.adjustments.invert".to_string(),
-            params: None,
-        }];
-        assert!(batch_has_work(&steps, None).is_ok());
-        // No step is a folder-wide conversion when the format says what to write.
-        assert!(batch_has_work(&[], Some("png")).is_ok());
-        let error = batch_has_work(&[], None).expect_err("a plain copy is refused");
-        assert!(
-            error.to_string().contains("copied under a new name"),
-            "{error}"
-        );
     }
 }

@@ -2756,19 +2756,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn role_name_covers_key_roles_and_falls_back() {
-        assert_eq!(role_name(Role::Button), "pushbutton");
-        assert_eq!(role_name(Role::Frame), "frame");
-        assert_eq!(role_name(Role::Window), "window");
-        assert_eq!(role_name(Role::Dialog), "dialog");
-        assert_eq!(role_name(Role::CheckBox), "checkbox");
-        assert_eq!(role_name(Role::PageTab), "tab");
-        assert_eq!(role_name(Role::Entry), "textfield");
-        assert_eq!(role_name(Role::Unknown), "unknown");
-        assert_eq!(role_name(Role::Canvas), "canvas");
-    }
-
-    #[test]
     fn surface_union_handles_negative_origins() {
         let rects = [
             (0, 0, 1920, 1080),

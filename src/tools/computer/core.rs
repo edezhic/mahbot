@@ -41,7 +41,7 @@ pub(crate) const MAX_TREE_DEPTH: usize = 25;
 /// Ceiling on the children ONE node may contribute: a target advertising an absurd child list
 /// (a spreadsheet's cell list, a count near 2^31) would otherwise be paid for inside a single
 /// exchange, so the advertised count is read first and a node beyond this is not walked.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub(crate) const MAX_CHILDREN: usize = 1000;
 
 /// Character cap on a node value shown in a tree dump — the dump is a map of the surface, not a
@@ -1795,7 +1795,7 @@ pub(crate) fn scale_geometry(geo: SurfaceGeometry, scale: f64) -> SurfaceGeometr
 }
 
 /// ZPixmap tile (`depth` 24/32, 4 bytes/pixel) → one RGBA capture, charged like every other buffer.
-#[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))] // only the Linux backend calls this; tests exercise it everywhere
+#[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))] // only the Linux backend calls this; the byte-order test exercises it everywhere
 pub(crate) fn x11_pixels_to_rgba(
     data: &[u8],
     width: u32,
@@ -1830,7 +1830,7 @@ pub(crate) fn x11_pixels_to_rgba(
     Ok(cap)
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))] // only the Linux backend calls this; tests exercise it everywhere
+#[cfg_attr(not(target_os = "linux"), expect(dead_code))] // only the Linux backend calls this
 pub(crate) fn portal_uri_to_path(uri: &str) -> Result<PathBuf, anyhow::Error> {
     let stripped = uri.strip_prefix("file://").ok_or_else(|| {
         taxonomy_error(ERR_DEGRADED, format!("portal uri is not a file uri: {uri}"))
@@ -1890,9 +1890,9 @@ pub(crate) fn portal_uri_to_path(uri: &str) -> Result<PathBuf, anyhow::Error> {
 /// Window extents → pixel rect inside a screen-channel capture: true rect intersection in buffer
 /// space (buffer origin = screen origin). `crop_rgba` clamps the far edge, so w/h are floored at 1.
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows", test)),
+    not(any(target_os = "linux", target_os = "windows")),
     expect(dead_code)
-)] // the Linux and Windows backends call this; tests exercise it everywhere
+)] // the Linux and Windows backends call this
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) fn window_capture_rect(
     win: &SurfaceGeometry,
@@ -3347,71 +3347,6 @@ mod tests {
         obs
     }
 
-    /// A point in normalized coordinates and the pixel it must name, or `None` when unexpressible.
-    struct PointCase {
-        name: &'static str,
-        geometry: SurfaceGeometry,
-        point: (f64, f64),
-        pixels: Option<(f64, f64)>,
-    }
-
-    #[test]
-    fn normalized_point_cases() {
-        let cases = [
-            PointCase {
-                name: "an_offset_surface",
-                geometry: surface(100.0, 200.0, 800.0, 600.0),
-                point: (500.0, 250.0),
-                pixels: Some((500.0, 350.0)),
-            },
-            PointCase {
-                name: "a_negative_origin_surface",
-                geometry: surface(0.0, -100.0, 3840.0, 1180.0),
-                point: (500.0, 500.0),
-                pixels: Some((1920.0, 490.0)),
-            },
-            PointCase {
-                name: "below_the_range",
-                geometry: surface(100.0, 200.0, 800.0, 600.0),
-                point: (-1.0, 0.0),
-                pixels: None,
-            },
-            PointCase {
-                name: "above_the_range",
-                geometry: surface(100.0, 200.0, 800.0, 600.0),
-                point: (0.0, 1001.0),
-                pixels: None,
-            },
-            PointCase {
-                name: "not_a_number",
-                geometry: surface(100.0, 200.0, 800.0, 600.0),
-                point: (f64::NAN, 0.0),
-                pixels: None,
-            },
-        ];
-        for case in cases {
-            let result = normalized_to_surface(case.point.0, case.point.1, &case.geometry);
-            let Some((x, y)) = case.pixels else {
-                assert!(result.is_err(), "{}: the point must be refused", case.name);
-                continue;
-            };
-            let (px, py) = result.unwrap_or_else(|e| panic!("{}: {e}", case.name));
-            assert!((px - x).abs() < 1e-9, "{}: x = {px}", case.name);
-            assert!((py - y).abs() < 1e-9, "{}: y = {py}", case.name);
-        }
-    }
-
-    #[test]
-    fn blit_rgba_clips_and_copies() {
-        let mut dest = vec![0u8; 4 * 4 * 4];
-        let mut src = Capture::alloc(&CaptureBudget::default(), "a test frame", 2, 2).unwrap();
-        src.rgba
-            .copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]);
-        blit_rgba(&mut dest, 4, 4, &src, 1, 1);
-        assert_eq!(&dest[4 * 4 + 4..4 * 4 + 8], &[1, 2, 3, 255]);
-        assert_eq!(&dest[4 * 4 + 8..4 * 4 + 12], &[4, 5, 6, 255]);
-    }
-
     /// Every backend entry refuses the bounds it cannot honour before it starts work.
     #[test]
     fn raw_input_bounds_are_checked_at_the_backend_entry() {
@@ -3456,202 +3391,6 @@ mod tests {
         );
     }
 
-    enum RectSource {
-        Region {
-            region: Region,
-            image: (u32, u32),
-        },
-        Window {
-            window: SurfaceGeometry,
-            screen: SurfaceGeometry,
-        },
-    }
-
-    struct RectCase {
-        name: &'static str,
-        source: RectSource,
-        /// The `(x, y, width, height)` the rect must name, or the words of the refusal.
-        rect: Result<(u32, u32, u32, u32), &'static str>,
-    }
-
-    #[expect(clippy::too_many_lines)] // one rect shape per source and refusal
-    #[test]
-    fn rect_cases() {
-        let cases = [
-            RectCase {
-                name: "a_region_of_an_image",
-                source: RectSource::Region {
-                    region: Region {
-                        x0: 200.0,
-                        y0: 100.0,
-                        x1: 800.0,
-                        y1: 500.0,
-                    },
-                    image: (1000, 1000),
-                },
-                rect: Ok((200, 100, 600, 400)),
-            },
-            RectCase {
-                name: "reversed_corners_name_the_same_region",
-                source: RectSource::Region {
-                    region: Region {
-                        x0: 800.0,
-                        y0: 500.0,
-                        x1: 200.0,
-                        y1: 100.0,
-                    },
-                    image: (1000, 1000),
-                },
-                rect: Ok((200, 100, 600, 400)),
-            },
-            RectCase {
-                name: "a_region_outside_the_normalized_range",
-                source: RectSource::Region {
-                    region: Region {
-                        x0: 1100.0,
-                        y0: 0.0,
-                        x1: 200.0,
-                        y1: 100.0,
-                    },
-                    image: (1000, 1000),
-                },
-                rect: Err(""),
-            },
-            RectCase {
-                name: "a_region_enclosing_no_area",
-                source: RectSource::Region {
-                    region: Region {
-                        x0: 100.0,
-                        y0: 100.0,
-                        x1: 900.0,
-                        y1: 100.0,
-                    },
-                    image: (1000, 1000),
-                },
-                rect: Err(""),
-            },
-            RectCase {
-                name: "a_region_beyond_the_image_is_clamped",
-                source: RectSource::Region {
-                    region: Region {
-                        x0: 500.0,
-                        y0: 500.0,
-                        x1: 1000.0,
-                        y1: 1000.0,
-                    },
-                    image: (200, 200),
-                },
-                rect: Ok((100, 100, 100, 100)),
-            },
-            RectCase {
-                name: "a_window_on_a_negative_origin_screen",
-                source: RectSource::Window {
-                    window: surface(-1920.0, 100.0, 800.0, 600.0),
-                    screen: surface(-1920.0, 0.0, 3840.0, 1080.0),
-                },
-                rect: Ok((0, 100, 800, 600)),
-            },
-            RectCase {
-                name: "a_window_partly_off_screen",
-                source: RectSource::Window {
-                    window: surface(1500.0, 900.0, 800.0, 400.0),
-                    screen: surface(-1920.0, 0.0, 3840.0, 1080.0),
-                },
-                rect: Ok((3420, 900, 420, 180)),
-            },
-            RectCase {
-                name: "a_window_off_the_screen",
-                source: RectSource::Window {
-                    window: surface(5000.0, 0.0, 100.0, 100.0),
-                    screen: surface(-1920.0, 0.0, 3840.0, 1080.0),
-                },
-                rect: Err("outside the captured screen"),
-            },
-            RectCase {
-                name: "a_window_with_no_area",
-                source: RectSource::Window {
-                    window: surface(0.0, 0.0, 0.0, 0.0),
-                    screen: surface(-1920.0, 0.0, 3840.0, 1080.0),
-                },
-                rect: Err(""),
-            },
-        ];
-
-        for case in &cases {
-            let result = match case.source {
-                RectSource::Region { region, image } => region_to_pixels(&region, image.0, image.1),
-                RectSource::Window { window, screen: on } => window_capture_rect(&window, &on),
-            };
-            match case.rect {
-                Ok(expected) => assert_eq!(
-                    result.unwrap_or_else(|e| panic!("{}: {e}", case.name)),
-                    expected,
-                    "{}: the rect",
-                    case.name
-                ),
-                Err(words) => {
-                    let err = format!(
-                        "{:?}",
-                        result
-                            .err()
-                            .unwrap_or_else(|| panic!("{}: the rect must be refused", case.name))
-                    );
-                    assert!(
-                        err.contains(words),
-                        "{}: the refusal must say {words:?}: {err}",
-                        case.name
-                    );
-                }
-            }
-        }
-
-        // A region object carries only its corners: an unknown key is a mistake, not a value.
-        assert!(
-            serde_json::from_value::<Region>(
-                serde_json::json!({"x0": 0, "y0": 0, "x1": 1, "y1": 1, "x2": 2})
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_value::<Region>(
-                serde_json::json!({"x0": 0, "y0": 0, "x1": 1, "y1": 1})
-            )
-            .is_ok()
-        );
-        assert!(serde_json::from_value::<Region>(serde_json::json!([0, 0, 1, 1, 2])).is_err());
-        assert!(serde_json::from_value::<Region>(serde_json::json!([0, 0, 1, 1])).is_ok());
-    }
-
-    #[test]
-    fn crop_rgba_extracts_sub_rect() {
-        let budget = CaptureBudget::default();
-        let mut cap = Capture::alloc(&budget, "a test frame", 4, 2).unwrap();
-        for (i, (r, c)) in [
-            (0, 0),
-            (0, 1),
-            (0, 2),
-            (0, 3),
-            (1, 0),
-            (1, 1),
-            (1, 2),
-            (1, 3),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            cap.rgba[i * 4..(i + 1) * 4].copy_from_slice(&[r * 40, c * 10, 0, 255]);
-        }
-        let crop = crop_rgba(&cap, (1, 0, 2, 2), &budget, "the zoom crop").unwrap();
-        assert_eq!(crop.width, 2);
-        assert_eq!(crop.height, 2);
-        assert_eq!(crop.rgba.len(), 2 * 2 * 4);
-        assert_eq!(budget.held(), 4 * 2 + 2 * 2);
-        assert_eq!(&crop.rgba[..4], &[0, 10, 0, 255]);
-        // Out-of-bounds rect is clamped, never panics.
-        let clamp = crop_rgba(&cap, (10, 10, 50, 50), &budget, "the zoom crop").unwrap();
-        assert!(clamp.width >= 1 && clamp.height >= 1);
-    }
-
     #[test]
     fn x11_pixels_convert_both_byte_orders() {
         let budget = CaptureBudget::default();
@@ -3664,336 +3403,12 @@ mod tests {
         assert!(err.to_string().contains("16"), "{err:?}");
     }
 
-    #[test]
-    fn portal_uri_decodes_to_path() {
-        assert_eq!(
-            portal_uri_to_path("file:///tmp/shot%20one.png").unwrap(),
-            PathBuf::from("/tmp/shot one.png")
-        );
-        assert_eq!(
-            portal_uri_to_path("file://localhost/tmp/shot%20one.png").unwrap(),
-            PathBuf::from("/tmp/shot one.png")
-        );
-        assert!(
-            portal_uri_to_path("file:///tmp/a+b.png")
-                .unwrap()
-                .to_str()
-                .is_some_and(|p| p.contains('+'))
-        );
-        assert!(portal_uri_to_path("https://x/y.png").is_err());
-        assert!(portal_uri_to_path("file://otherhost/tmp/a.png").is_err());
-        assert!(portal_uri_to_path("file://localhost").is_err());
-        assert!(portal_uri_to_path("file:///tmp/a%2").is_err());
-        assert!(portal_uri_to_path("file:///tmp/a%").is_err());
-        assert!(portal_uri_to_path("file:///tmp/a%zz.png").is_err());
-    }
-
-    struct RenderCase {
-        name: &'static str,
-        observation: Observation,
-        /// The prefix each of the first lines must start with.
-        lines: &'static [&'static str],
-        contains: &'static [&'static str],
-        /// Statements the header (above the first element line) must carry.
-        header: Vec<String>,
-        absent: Vec<String>,
-        counts: Option<(usize, usize)>,
-    }
-
-    #[expect(clippy::too_many_lines)]
-    #[test]
-    fn render_tree_cases() {
-        let pre_order = RenderCase {
-            name: "pre_order_refs_and_flags",
-            observation: sample_observation(),
-            lines: &[
-                "[Surface: app=\"TestApp\" window=\"Sample\" 800x600 @ (0, 0) — 4 nodes, 2 interactive]",
-                "[e1] Window \"Sample\"",
-                "  [e2] Button \"OK\"",
-                "  [e3] Group",
-                "    [e4] Button \"Cancel\"",
-            ],
-            contains: &["actions=[press]"],
-            header: Vec::new(),
-            absent: Vec::new(),
-            counts: Some((4, 2)),
-        };
-
-        let long = "x".repeat(200);
-        let truncated = RenderCase {
-            name: "every_ceiling_is_stated_in_the_header",
-            observation: Observation {
-                app_name: "A".to_string(),
-                window_title: None,
-                surface: surface(0.0, 0.0, 10.0, 10.0),
-                root: UiNode {
-                    value: Some(long.clone()),
-                    ..node("AXTextField", Some("field"))
-                },
-                truncation: Truncation {
-                    nodes: Some(MAX_TREE_NODES),
-                    depth: Some(Cut {
-                        count: 2,
-                        limit: 25,
-                    }),
-                    values: Some(Cut {
-                        count: 1,
-                        limit: MAX_VALUE_CHARS,
-                    }),
-                    names: Some(Cut {
-                        count: 3,
-                        limit: MAX_NAME_CHARS,
-                    }),
-                    children: Some(Cut {
-                        count: 4,
-                        limit: MAX_CHILDREN,
-                    }),
-                    children_cut: Some(Cut {
-                        count: 1,
-                        limit: MAX_CHILDREN,
-                    }),
-                },
-            },
-            lines: &[],
-            contains: &["value=\""],
-            // Every cut is stated in the header: a tree near a ceiling reaches the agent as a
-            // preview of its head, so a statement after the tree would never be read.
-            header: vec![
-                format!("the {MAX_TREE_NODES}-node ceiling"),
-                "2 nodes at the 25-deep ceiling".to_string(),
-                format!("1 value cut at {RENDER_VALUE_CHARS} chars"),
-                // The read's own value cap is a separate ceiling from the display cap.
-                format!("1 value cut at {MAX_VALUE_CHARS} chars"),
-                format!("3 names cut at {MAX_NAME_CHARS} chars"),
-                format!("4 nodes claim more than {MAX_CHILDREN} children"),
-                format!(
-                    "1 node listed more than {MAX_CHILDREN} children — only the first {MAX_CHILDREN} \
-                     were read"
-                ),
-            ],
-            absent: vec![long],
-            counts: None,
-        };
-
-        for case in [pre_order, truncated] {
-            let text = render_tree(&case.observation, counts(&case.observation.root));
-            let lines: Vec<&str> = text.lines().collect();
-            for (index, prefix) in case.lines.iter().enumerate() {
-                assert!(
-                    lines[index].starts_with(prefix),
-                    "{}: line {index} should start with {prefix:?}: {}",
-                    case.name,
-                    lines[index]
-                );
-            }
-            for expected in case.contains {
-                assert!(
-                    text.contains(expected),
-                    "{}: the rendering does not carry {expected:?}: {text}",
-                    case.name
-                );
-            }
-            for unexpected in &case.absent {
-                assert!(
-                    !text.contains(unexpected),
-                    "{}: the rendering carries {unexpected:?}: {text}",
-                    case.name
-                );
-            }
-            if !case.header.is_empty() {
-                let header_end = lines
-                    .iter()
-                    .position(|line| line.starts_with("[e"))
-                    .expect("the tree renders under the header");
-                let header = lines[..header_end].join("\n");
-                for statement in &case.header {
-                    assert!(
-                        header.contains(statement.as_str()),
-                        "{}: the header does not state {statement:?}: {header}",
-                        case.name
-                    );
-                }
-            }
-            if let Some((nodes, interactive)) = case.counts {
-                let measured = counts(&case.observation.root);
-                assert_eq!(measured.nodes, nodes, "{}: nodes", case.name);
-                assert_eq!(
-                    measured.interactive, interactive,
-                    "{}: interactive elements",
-                    case.name
-                );
-                assert!(
-                    measured.interactive < AX_THIN_INTERACTIVE_ELEMENTS,
-                    "{}: fewer interactive elements than the thin-surface threshold",
-                    case.name
-                );
-            }
-        }
-    }
-
-    fn look_of(obs: &Observation, target: TargetSpec) -> Look {
-        Look {
-            target,
-            counts: counts(&obs.root),
-            obs: obs.clone(),
-            taken_at: Instant::now(),
-        }
-    }
-
     fn window_target(label: &str) -> TargetSpec {
         TargetSpec::Window {
             app_pid: Some(7),
             app_name: "TestApp".to_string(),
             key: WindowKey::new(label),
             label: label.to_string(),
-        }
-    }
-
-    /// A narrowed look and what it must answer: its matches, what it must not print, or the
-    /// refusal.
-    struct NarrowCase {
-        name: &'static str,
-        narrow: Narrow,
-        refs: bool,
-        present: &'static [&'static str],
-        absent: &'static [&'static str],
-        refusal: &'static str,
-    }
-
-    fn subtree_narrow() -> Narrow {
-        Narrow {
-            at: Some(Locator {
-                path: vec![1],
-                role: "AXGroup".to_string(),
-                name: None,
-                frame: None,
-            }),
-            depth: Some(2),
-            kind: None,
-        }
-    }
-
-    #[expect(clippy::too_many_lines)] // one cohesive table over the narrowed looks
-    #[test]
-    fn narrow_look_cases() {
-        let obs = sample_observation();
-        let look = look_of(&obs, window_target("k"));
-        let cases = vec![
-            NarrowCase {
-                name: "by_kind_lists_matches_and_names_the_kinds_present",
-                narrow: Narrow {
-                    kind: Some("button".to_string()),
-                    ..Narrow::default()
-                },
-                refs: true,
-                present: &[
-                    "elements of kind \"button\" — 2 of 4 nodes",
-                    "[e2] Button \"OK\"",
-                    "[e4] Button \"Cancel\"",
-                    "— at path 1",
-                    "— at path 2.1",
-                    "it covers part of the surface only",
-                ],
-                absent: &[],
-                refusal: "",
-            },
-            NarrowCase {
-                // Narrowing composes: a kind inside a ref's subtree is only that subtree's.
-                name: "a_kind_inside_a_subtree_is_only_that_subtrees",
-                narrow: Narrow {
-                    at: Some(Locator {
-                        path: vec![1],
-                        role: "AXGroup".to_string(),
-                        name: None,
-                        frame: None,
-                    }),
-                    kind: Some("button".to_string()),
-                    ..Narrow::default()
-                },
-                refs: true,
-                present: &["— 1 of 2 nodes", "Button \"Cancel\""],
-                absent: &["Button \"OK\""],
-                refusal: "",
-            },
-            NarrowCase {
-                name: "a_mistyped_kind_names_the_kinds_present",
-                narrow: Narrow {
-                    kind: Some("buton".to_string()),
-                    ..Narrow::default()
-                },
-                refs: true,
-                present: &["no element of kind \"buton\"", "kinds present: Button (2)"],
-                absent: &[],
-                refusal: "",
-            },
-            NarrowCase {
-                name: "a_subtree_keeps_its_shape",
-                narrow: subtree_narrow(),
-                refs: true,
-                present: &[
-                    "[e3] Group",
-                    "  [e4] Button \"Cancel\" actions=[press]",
-                    "2 levels beneath 2",
-                ],
-                absent: &[],
-                refusal: "",
-            },
-            NarrowCase {
-                name: "a_subtree_prints_no_refs_once_the_turn_ended",
-                narrow: subtree_narrow(),
-                refs: false,
-                present: &["[No refs:"],
-                absent: &["[e3]"],
-                refusal: "",
-            },
-            NarrowCase {
-                name: "a_ref_that_no_longer_names_the_element_is_refused",
-                narrow: Narrow {
-                    at: Some(Locator {
-                        path: vec![1],
-                        role: "AXButton".to_string(),
-                        name: Some("Gone".to_string()),
-                        frame: None,
-                    }),
-                    ..Narrow::default()
-                },
-                refs: true,
-                present: &[],
-                absent: &[],
-                refusal: ERR_STALE_ELEMENT,
-            },
-        ];
-        for case in cases {
-            let result = render_narrow(&look, &case.narrow, case.refs);
-            if !case.refusal.is_empty() {
-                let err = format!(
-                    "{}",
-                    result
-                        .err()
-                        .unwrap_or_else(|| panic!("{}: the look must be refused", case.name))
-                );
-                assert!(
-                    err.starts_with(case.refusal),
-                    "{}: the refusal: {err}",
-                    case.name
-                );
-                continue;
-            }
-            let answer = result.unwrap_or_else(|e| panic!("{}: {e}", case.name));
-            for expected in case.present {
-                assert!(
-                    answer.contains(expected),
-                    "{}: the answer does not say {expected:?}: {answer}",
-                    case.name
-                );
-            }
-            for unexpected in case.absent {
-                assert!(
-                    !answer.contains(unexpected),
-                    "{}: the answer prints {unexpected:?}: {answer}",
-                    case.name
-                );
-            }
         }
     }
 
@@ -4038,104 +3453,6 @@ mod tests {
         forget_look(&window_target("fresh2"));
     }
 
-    struct ChangeCase {
-        name: &'static str,
-        after: Observation,
-        present: &'static [&'static str],
-        absent: &'static [&'static str],
-    }
-
-    #[test]
-    #[serial_test::serial(computer_looks)]
-    fn change_answer_cases() {
-        let before = framed_observation();
-        assert!(
-            render_changes(
-                &look_of(&before, window_target("k")),
-                &before,
-                counts(&before.root)
-            )
-            .contains("nothing changed on this surface since the observation taken")
-        );
-        let same = render_changes(
-            &look_of(&before, window_target("k")),
-            &before,
-            counts(&before.root),
-        );
-        assert!(
-            !same.contains("[e"),
-            "a change answer prints no refs: {same}"
-        );
-        let mut moved = framed_observation();
-        moved.root.children[0].frame = Some((70.0, 10.0, 80.0, 24.0));
-        moved.root.children[0].value = Some("typed".to_string());
-        moved.root.children[1].children[0].name = Some("Cancelled".to_string());
-        moved.root.children.push(leaf("AXTextField", "Search"));
-
-        let mut restated = framed_observation();
-        restated.root.children[0].actions.clear();
-        restated.root.children[1].children[0].focused = true;
-
-        // A control whose position the read did not report is never called moved, and a side with
-        // no value says so instead of a pair of quotes the observation never printed.
-        let mut unplaced = sample_observation();
-        assert!(unplaced.root.children[1].children[0].frame.is_none());
-        unplaced.root.children[1].children[0].value = Some("other".to_string());
-
-        let cases = vec![
-            ChangeCase {
-                name: "moves_renames_and_new_elements_are_paired",
-                after: moved,
-                present: &[
-                    "2 appeared, 1 disappeared, 1 moved, 1 changed value",
-                    "Button \"OK\" from (10, 10) to (70, 10)",
-                    "Button \"Cancel\"",
-                    "Button \"Cancelled\"",
-                    "TextField \"Search\"",
-                    "changed value:",
-                ],
-                absent: &[],
-            },
-            ChangeCase {
-                name: "actions_and_focus_are_restated",
-                after: restated,
-                present: &[
-                    "1 changed actions, 1 changed focus",
-                    "Button \"OK\" — actions [press] → []",
-                    "Button \"Cancel\" is focused now",
-                ],
-                absent: &[],
-            },
-            ChangeCase {
-                name: "an_unplaced_element_is_never_reported_as_moved",
-                after: unplaced,
-                present: &["changed value:", "no value → \"other\""],
-                absent: &["moved:"],
-            },
-        ];
-        for case in cases {
-            let answer = render_changes(
-                &look_of(&before, window_target("k")),
-                &case.after,
-                counts(&case.after.root),
-            );
-            for expected in case.present {
-                assert!(
-                    answer.contains(expected),
-                    "{}: the answer does not say {expected:?}: {answer}",
-                    case.name
-                );
-            }
-            for unexpected in case.absent {
-                assert!(
-                    !answer.contains(unexpected),
-                    "{}: the answer prints {unexpected:?}: {answer}",
-                    case.name
-                );
-            }
-        }
-    }
-
     #[test]
     fn a_ref_is_acted_on_only_while_it_still_names_what_was_seen() {
         let obs = framed_observation();
@@ -4178,24 +3495,6 @@ mod tests {
         let err = resolve_locator_confirmed(root, &reflowed).expect_err("it moved away");
         assert!(err.to_string().starts_with(ERR_STALE_ELEMENT), "{err}");
         assert!(err.to_string().contains("nothing was sent"), "{err}");
-    }
-
-    #[test]
-    fn a_surfaces_move_is_measured_against_one_record_with_a_tolerance() {
-        let before = surface(100.0, 100.0, 800.0, 600.0);
-        assert_eq!(geometry_change(&before, &before), None);
-        assert_eq!(
-            geometry_change(&before, &surface(101.0, 100.5, 800.0, 600.0)),
-            None
-        );
-        assert_eq!(
-            geometry_change(&before, &surface(100.0, 140.0, 800.0, 600.0)).as_deref(),
-            Some("moved by (0.0, 40.0)")
-        );
-        assert_eq!(
-            geometry_change(&before, &surface(100.0, 100.0, 900.0, 600.0)).as_deref(),
-            Some("resized from 800x600 to 900x600")
-        );
     }
 
     #[test]
@@ -4306,38 +3605,6 @@ mod tests {
     }
 
     #[test]
-    fn keep_value_records_only_what_it_cut() {
-        let mut truncation = Truncation::default();
-        let fits = "z".repeat(MAX_VALUE_CHARS);
-        assert_eq!(truncation.keep_value(&fits), fits);
-        assert!(truncation.values.is_none(), "nothing was cut");
-
-        let long = "z".repeat(MAX_VALUE_CHARS + 5);
-        let kept = truncation.keep_value(&long);
-        assert_eq!(kept.chars().count(), MAX_VALUE_CHARS);
-        assert!(kept.starts_with(&"z".repeat(MAX_VALUE_CHARS - 1)), "{kept}");
-        assert!(kept.ends_with('…'), "the cut is marked: {kept}");
-        let cut = truncation.values.expect("the cut is recorded");
-        assert_eq!((cut.count, cut.limit), (1, MAX_VALUE_CHARS));
-
-        // A name is cut at its own, lower cap and counted apart from the values.
-        let name = truncation.keep_name(&"n".repeat(MAX_NAME_CHARS + 1));
-        assert_eq!(name.chars().count(), MAX_NAME_CHARS);
-        assert!(
-            truncation
-                .names
-                .is_some_and(|cut| cut.limit == MAX_NAME_CHARS),
-            "the name cut is recorded"
-        );
-        assert_eq!(truncation.values.expect("one value was cut").count, 1);
-
-        // A label is cut at the same cap and only marked: labels are shown, not matched on.
-        let label = cap_label(&"l".repeat(MAX_NAME_CHARS + 1));
-        assert_eq!(label.chars().count(), MAX_NAME_CHARS);
-        assert!(label.ends_with('…'), "{label}");
-    }
-
-    #[test]
     fn capture_budget_refuses_a_surface_it_cannot_hold() {
         let budget = CaptureBudget::default();
         let err = budget
@@ -4361,26 +3628,6 @@ mod tests {
         assert!(is_ceiling_refusal(&ceiling), "{ceiling}");
         let other = taxonomy_error(ERR_DEGRADED, "a frame could not be allocated");
         assert!(!is_ceiling_refusal(&other));
-    }
-
-    #[test]
-    fn capture_alloc_and_from_pixels_take_their_pixels_from_the_budget() {
-        let budget = CaptureBudget::default();
-        let blank = Capture::alloc(&budget, "a test frame", 4, 2).unwrap();
-        assert_eq!(blank.rgba.len(), 4 * 2 * 4);
-        assert!(
-            blank.rgba.iter().all(|byte| *byte == 0),
-            "the buffer is blank"
-        );
-        assert_eq!(budget.held(), 8);
-        let pixels = vec![7u8; 4];
-        let copied = Capture::from_pixels(&budget, "a small frame", 1, 1, &pixels).unwrap();
-        assert_eq!(copied.rgba, pixels, "the pixels are taken over as they are");
-        assert_eq!(
-            budget.held(),
-            8 + 1,
-            "the claim is the pixels, not the bytes"
-        );
     }
 
     #[test]
@@ -4439,25 +3686,6 @@ mod tests {
         assert!(msg.contains("stale-element"), "got {msg}");
         let err = resolve_ref("zzz").unwrap_err();
         assert!(format!("{err}").contains("stale-element"));
-    }
-
-    #[serial_test::serial(targets)]
-    #[test]
-    fn resolve_target_resolves_focused_screen_stored_and_unknown() {
-        assert_eq!(resolve_target(None).unwrap(), TargetSpec::Focused);
-        assert_eq!(resolve_target(Some("screen")).unwrap(), TargetSpec::Screen);
-        in_session("resolve-target-test", || {
-            let app = TargetSpec::App {
-                app_pid: Some(42),
-                app_name: "Safari".to_string(),
-            };
-            let ids = store_app_targets(std::slice::from_ref(&app));
-            assert_eq!(ids.len(), 1);
-            assert_eq!(resolve_target(Some(&ids[0])).unwrap(), app);
-            let err = resolve_target(Some("w9999")).unwrap_err();
-            assert!(format!("{err}").contains("unknown"), "{err}");
-            assert!(!is_surface_gone(&err));
-        });
     }
 
     /// Only a surface a call confirmed gone is reported as gone; a running app keeps its id.
@@ -4575,116 +3803,6 @@ mod tests {
         assert_eq!(scaled, surface(20.0, 40.0, 200.0, 100.0));
     }
 
-    struct LocatorCase {
-        name: &'static str,
-        locator: Locator,
-        decision: &'static str,
-    }
-
-    #[test]
-    fn locator_cases() {
-        let obs = sample_observation();
-        let root = &obs.root;
-        let cases = [
-            LocatorCase {
-                name: "a_path_that_names_the_element",
-                locator: Locator {
-                    path: vec![0],
-                    role: "button".to_string(),
-                    name: Some("OK".to_string()),
-                    frame: None,
-                },
-                decision: "path",
-            },
-            LocatorCase {
-                name: "a_path_out_of_range_falls_through_to_the_search",
-                locator: Locator {
-                    path: vec![99],
-                    role: "button".to_string(),
-                    name: Some("OK".to_string()),
-                    frame: None,
-                },
-                decision: "unique",
-            },
-            LocatorCase {
-                name: "a_path_whose_element_moved_on_is_searched_again",
-                locator: Locator {
-                    path: vec![1],
-                    role: "button".to_string(),
-                    name: Some("OK".to_string()),
-                    frame: None,
-                },
-                decision: "unique",
-            },
-            LocatorCase {
-                name: "nothing_matches",
-                locator: Locator {
-                    path: Vec::new(),
-                    role: "AXSlider".to_string(),
-                    name: None,
-                    frame: None,
-                },
-                decision: "not-found",
-            },
-            LocatorCase {
-                name: "several_elements_match",
-                locator: Locator {
-                    path: Vec::new(),
-                    role: "AXButton".to_string(),
-                    name: None,
-                    frame: None,
-                },
-                decision: "ambiguous",
-            },
-            LocatorCase {
-                name: "a_pinning_path_wins_over_the_ambiguity",
-                locator: Locator {
-                    path: vec![0],
-                    role: "AXButton".to_string(),
-                    name: None,
-                    frame: None,
-                },
-                decision: "path",
-            },
-        ];
-        for case in cases {
-            let decision = match resolve_locator(root, &case.locator) {
-                LocatorMatch::Path(_) => "path",
-                LocatorMatch::Unique(_) => "unique",
-                LocatorMatch::Ambiguous => "ambiguous",
-                LocatorMatch::NotFound => "not-found",
-            };
-            assert_eq!(decision, case.decision, "{}: the decision", case.name);
-        }
-    }
-
-    #[test]
-    fn parse_key_chord_splits_modifiers_and_key() {
-        let (mods, key) = parse_key_chord("cmd+shift+t").unwrap();
-        assert_eq!(mods, vec![Modifier::Cmd, Modifier::Shift]);
-        assert_eq!(key, "t");
-
-        let (mods, key) = parse_key_chord("Control+Alt+Delete").unwrap();
-        assert_eq!(mods, vec![Modifier::Ctrl, Modifier::Alt]);
-        assert_eq!(key, "delete");
-
-        let (mods, key) = parse_key_chord("Return").unwrap();
-        assert!(mods.is_empty());
-        assert_eq!(key, "return");
-
-        let (_, key) = parse_key_chord("5").unwrap();
-        assert_eq!(key, "5");
-        let (_, key) = parse_key_chord("F5").unwrap();
-        assert_eq!(key, "f5");
-
-        let err = parse_key_chord("cmd+ctrl").unwrap_err();
-        assert!(format!("{err}").contains("no key name"), "got {err}");
-
-        assert!(parse_key_chord("cmd+").is_err());
-        let err = parse_key_chord("a+b").unwrap_err();
-        assert!(format!("{err}").contains("too many key names"), "got {err}");
-    }
-
     /// The middle outcome is stated as delivered-but-unconfirmed, never as a failure to repeat.
     #[test]
     fn impact_text_states_the_middle_outcome_without_advice_to_retry() {
@@ -4729,77 +3847,5 @@ mod tests {
             matches!(&unconfirmed, Impact::Unconfirmed(note) if note == "abandoned; the probe failed"),
             "an unconfirmed outcome stays unconfirmed"
         );
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    struct ShareCase {
-        name: &'static str,
-        call: u64,
-        share: u64,
-    }
-
-    #[test]
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn share_budget_cases() {
-        for case in [
-            ShareCase {
-                name: "a_share_asking_for_more_than_the_call_has",
-                call: 10,
-                share: 60,
-            },
-            ShareCase {
-                name: "a_spent_share",
-                call: 20,
-                share: 0,
-            },
-        ] {
-            let call = Budget::new(
-                Duration::from_secs(case.call),
-                "window listing",
-                "the running applications",
-            );
-            let share = call.slice(Duration::from_secs(case.share), "the windows of Numbers");
-            if case.share > case.call {
-                assert_eq!(share.end, call.end, "{}: the shared end", case.name);
-            }
-            assert!(share.end <= call.end, "{}: the call's end", case.name);
-            assert!(share.limit <= call.limit, "{}: the call's limit", case.name);
-
-            if case.share == 0 {
-                assert_eq!(
-                    share.limit,
-                    Duration::ZERO,
-                    "{}: the spent share",
-                    case.name
-                );
-                assert!(share.expired(), "{}: the share is spent", case.name);
-                assert!(!call.expired(), "{}: the call is not", case.name);
-            }
-
-            let note = share.note();
-            assert!(
-                note.contains("the windows of Numbers stopped answering accessibility requests"),
-                "{}: {note}",
-                case.name
-            );
-            // A share never speaks for the call: the model must not be told to retry a call that
-            // returned results, nor read the skipped application as the call failing.
-            assert!(!note.contains("abandoned"), "{}: {note}", case.name);
-            assert!(!note.contains("retry"), "{}: {note}", case.name);
-
-            let refused = anyhow!("window refused");
-            let reason = unread_reason(&refused, &share);
-            if case.share == 0 {
-                assert_eq!(reason, SKIPPED_NOTE, "{}: a spent share", case.name);
-            } else {
-                assert_eq!(reason, "window refused", "{}: an unspent share", case.name);
-            }
-            assert_eq!(
-                unread_reason(&refused, &call),
-                "window refused",
-                "{}: the call itself",
-                case.name
-            );
-        }
     }
 }

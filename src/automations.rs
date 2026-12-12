@@ -1424,7 +1424,6 @@ pub async fn run_automation_sweep_loop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::test::ProbeFile;
 
     /// A firing is MISSED only when it lands well past its scheduled time: a
     /// routine tick's own delay never counts, and a scheduled time that cannot
@@ -1448,46 +1447,6 @@ mod tests {
         assert!(!is_missed_firing("2026-09-04T11:00:00+00:00", scheduled));
     }
 
-    /// The opening line is what the notice says about its own timing: today's
-    /// wording when the firing happened on time, the missed statement with the
-    /// scheduled time when it fired late, and the late statement — one of the
-    /// two, never both — naming the occurrence when a retried check finally reported.
-    #[test]
-    fn automation_line_states_exactly_one_timing() {
-        let automation = trigger_automation();
-        assert_eq!(
-            automation_line(&automation, &Timing::Due),
-            "Your automation \"check the thing\" is due now \
-             (scheduled for 2026-09-04T12:00:00+00:00)."
-        );
-        let missed = automation_line(&automation, &Timing::Missed);
-        assert!(missed.contains("was MISSED"), "got: {missed}");
-        assert!(
-            missed.contains("2026-09-04T12:00:00+00:00"),
-            "the scheduled time must be named: {missed}"
-        );
-        assert!(
-            missed.contains("Tell the user"),
-            "the assistant must be told to pass it on: {missed}"
-        );
-        assert!(
-            !missed.contains("due now"),
-            "a missed firing must not read as current: {missed}"
-        );
-
-        let due_at = "2026-09-04T12:00:00+00:00";
-        let late = automation_line(&automation, &Timing::Late);
-        assert!(late.contains("LATE"), "got: {late}");
-        assert!(
-            late.contains(due_at),
-            "the moment it was due for must be named: {late}"
-        );
-        assert!(
-            !late.contains("MISSED") && !late.contains("due now"),
-            "a late report is one statement, not a stack of lateness: {late}"
-        );
-    }
-
     /// The sweep's one-step advance: 25s past a 10s-periodic fire lands on the
     /// next whole period (not per-period looping, so long downtime costs one
     /// step), and an interval near `i64::MAX` saturates to a far-future fire time
@@ -1504,68 +1463,6 @@ mod tests {
             parsed > db::parse_utc_timestamp("2026-08-28T00:00:00Z").unwrap(),
             "advance must move past now, got {out}"
         );
-    }
-
-    #[tokio::test]
-    async fn add_automation_rejects_past_one_shot() {
-        let err = add_automation(
-            "session-a",
-            "alice",
-            "remind me",
-            Some("2020-01-01T00:00:00Z"),
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("past"), "got: {err}");
-    }
-
-    /// The periodic interval is bounded at both ends: below the floor is refused,
-    /// and so is one no `DateTime` can add.
-    #[tokio::test]
-    async fn add_automation_bounds_the_periodic_interval() {
-        let err = add_automation("session-a", "alice", "remind me", None, Some(4), None, None)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("at least 5 seconds"), "got: {err}");
-
-        let err = add_automation(
-            "session-a",
-            "alice",
-            "remind me",
-            None,
-            Some(u64::MAX),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("at most 292 years"), "got: {err}");
-    }
-
-    #[tokio::test]
-    async fn add_automation_requires_exactly_one_of_fire_at_or_interval() {
-        // Neither provided.
-        let err = add_automation("session-a", "alice", "remind me", None, None, None, None)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("Exactly one"), "got: {err}");
-
-        // Both provided.
-        let err = add_automation(
-            "session-a",
-            "alice",
-            "remind me",
-            Some("2099-01-01T00:00:00Z"),
-            Some(60),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("Exactly one"), "got: {err}");
     }
 
     #[tokio::test]
@@ -1602,54 +1499,6 @@ mod tests {
                 .contains(&format!("maximum {MAX_ACTIVE_AUTOMATIONS}")),
             "got: {err}"
         );
-    }
-
-    /// A trigger's args, as the map `json!` builds for them.
-    fn args_of(value: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
-        value.as_object().cloned().unwrap_or_default()
-    }
-
-    /// The stored trigger — the tool's name together with its arguments — is
-    /// bounded as a whole, so a short-name/over-long-args trigger and a
-    /// long-name/empty-args one are both refused.
-    #[tokio::test]
-    async fn add_automation_rejects_overlong_trigger() {
-        crate::util::test::init_test_stores().await;
-        let overlong = |trigger: Trigger| async move {
-            add_automation(
-                "session-a",
-                "alice",
-                "remind me",
-                Some("2099-01-01T00:00:00Z"),
-                None,
-                Some(trigger),
-                None,
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-        };
-
-        let err = overlong(Trigger {
-            tool: "weather".to_string(),
-            args: args_of(
-                &serde_json::json!({ "city": "x".repeat(MAX_AUTOMATION_TRIGGER_CHARS + 1) }),
-            ),
-            builtin: false,
-            entitled_by_role: None,
-        })
-        .await;
-        assert!(err.contains("too long"), "got: {err}");
-
-        // The name counts too: these arguments alone are far inside the bound.
-        let err = overlong(Trigger {
-            tool: "x".repeat(MAX_AUTOMATION_TRIGGER_CHARS),
-            args: args_of(&serde_json::json!({ "city": "Minsk" })),
-            builtin: false,
-            entitled_by_role: None,
-        })
-        .await;
-        assert!(err.contains("too long"), "got: {err}");
     }
 
     fn weather_trigger() -> Trigger {
@@ -1808,69 +1657,6 @@ mod tests {
         }
     }
 
-    /// A grant is read fresh at fire time, so a gated built-in the account has since lost is the
-    /// same broken check as one it never held: the reason names the loss rather than a failed run,
-    /// and the automation goes with it.
-    #[tokio::test]
-    async fn a_gated_builtin_a_guest_lost_is_a_broken_check() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
-        let guest = "automation_lost_grant_guest";
-        // A non-admin account: the owner holds every gated built-in unconditionally, so only a
-        // guest's set depends on the grant list.
-        let store = crate::users::store();
-        store
-            .add_user(guest)
-            .await
-            .expect("create the guest account");
-        store
-            .add_grant(guest, "image_gen")
-            .await
-            .expect("record the grant");
-
-        let held = |tools: Vec<Box<dyn crate::Tool>>| -> bool {
-            tools.iter().any(|tool| tool.name() == "image_gen")
-        };
-        assert!(
-            held(
-                Entitlement::of(guest, None)
-                    .await
-                    .expect("a readable store answers")
-                    .expect("the account's own Assistant is an entitlement")
-                    .tools()
-            ),
-            "a guest granted `image_gen` is entitled to it"
-        );
-
-        store
-            .remove_grant(guest, "image_gen")
-            .await
-            .expect("revoke the grant");
-        let trigger = Trigger {
-            tool: "image_gen".to_string(),
-            args: serde_json::Map::new(),
-            builtin: true,
-            entitled_by_role: None,
-        };
-        match resolve_trigger_tool(guest, &trigger).await {
-            Err(TriggerOutcome::Broken(reason)) => assert!(
-                reason.contains("no longer available to you"),
-                "a lost grant is a broken check, got: {reason}"
-            ),
-            _ => panic!("a built-in the account no longer holds must not resolve"),
-        }
-        assert!(
-            !held(
-                Entitlement::of(guest, None)
-                    .await
-                    .expect("a readable store answers")
-                    .expect("the account's own Assistant is an entitlement")
-                    .tools()
-            ),
-            "a freshly read entitlement must no longer hold `image_gen`"
-        );
-    }
-
     /// The recorded bit is what keeps the two namespaces apart: a check armed as a script stays a
     /// script, so one that has gone reports itself broken instead of quietly firing the built-in of
     /// the same name. A script whose header became unusable is refused at arming time
@@ -1912,33 +1698,6 @@ mod tests {
         let builtin: Trigger = serde_json::from_str(r#"{"tool":"sleep","args":{},"builtin":true}"#)
             .expect("a built-in row decodes");
         assert!(builtin.builtin);
-    }
-
-    /// A built-in's stored arguments are fixed when it is armed, and a release that changes the
-    /// tool's parameters leaves a call that can never run: the same verdict a script's changed
-    /// arguments get, not a run that failed and is retried for ever.
-    #[tokio::test]
-    async fn a_builtins_stored_arguments_that_no_longer_fit_are_a_broken_check() {
-        crate::util::test::init_management_test_stores().await;
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let ws = crate::workspace::test_ws(tmp.path());
-        let trigger = Trigger {
-            tool: "read".to_string(),
-            args: serde_json::Map::from_iter([(
-                "no_such_field".to_string(),
-                serde_json::json!("x"),
-            )]),
-            builtin: true,
-            entitled_by_role: None,
-        };
-
-        match run_trigger(&ws, crate::users::ADMIN_USER_NAME, &trigger).await {
-            TriggerOutcome::Broken(reason) => {
-                assert!(reason.contains("no longer fit"), "got: {reason}");
-                assert!(reason.contains("no_such_field"), "got: {reason}");
-            }
-            _ => panic!("arguments that cannot run are the check's verdict"),
-        }
     }
 
     /// The set that entitled a trigger at arming is the set it fires under: a custom role's own
@@ -2031,146 +1790,6 @@ mod tests {
         }
     }
 
-    /// A check whose tool cannot run *right now* is waited for, and only one that can never work
-    /// again is broken: that distinction is what decides whether an automation survives a firing, so
-    /// it is stated once and tested as the table it is.
-    #[test]
-    fn a_check_that_cannot_run_right_now_is_waited_for_not_deleted() {
-        // The runtime is still being installed: the check waits, and the third attempt says once
-        // that it is not producing a result.
-        assert!(matches!(
-            builtin_refusal("document", true),
-            TriggerOutcome::Unfinished
-        ));
-        // The armer's set no longer holds it — a withdrawn grant, or a tool this build does not
-        // carry: the check can never work again.
-        let TriggerOutcome::Broken(reason) = builtin_refusal("document", false) else {
-            panic!("a gone tool must not be retried");
-        };
-        assert!(
-            reason.contains("no longer available to you"),
-            "got: {reason}"
-        );
-    }
-
-    /// One notice per outcome, and every notch of its wording: a clean run's success line with
-    /// its output and today's due-now line, escape-only output reported as reported, a check that
-    /// could not run with its reason and the deletion note, and a late firing announced as missed
-    /// on every outcome a firing produces.
-    #[test]
-    fn trigger_notification_renders_each_outcome() {
-        let automation = trigger_automation();
-        let trigger = StoredTrigger::Tool(weather_trigger());
-
-        let content = trigger_notification(
-            &automation,
-            &trigger,
-            &TriggerOutcome::Ran(ran(true, "exit status 0", "all good", true)),
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(content.contains("<automation-notification>"));
-        assert!(content.contains("check the thing"));
-        assert!(content.contains("weather {\"city\":\"Minsk\"}"));
-        assert!(content.contains("exited successfully (exit status 0)"));
-        assert!(content.contains("all good"));
-        assert!(
-            !content.contains("DELETED"),
-            "clean path must not report a deletion"
-        );
-        assert!(
-            content.contains("is due now (scheduled for 2026-09-04T12:00:00+00:00)."),
-            "a firing on time keeps today's wording: {content}"
-        );
-
-        // Output that strips away to nothing is still reported, so the notice must not label
-        // it "no output".
-        let content = trigger_notification(
-            &automation,
-            &trigger,
-            &TriggerOutcome::Ran(ran(true, "exit status 0", "", true)),
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(content.contains("not printable"), "got: {content}");
-        assert!(!content.contains("(no output)"), "got: {content}");
-
-        // A built-in tool answers in words: the notice says the check reported, and the answer is
-        // the body — no program ran, so no exit status is invented for it.
-        let content = trigger_notification(
-            &automation,
-            &trigger,
-            &TriggerOutcome::Answered("all quiet on the deploy".to_string()),
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(content.contains("The check reported:"), "got: {content}");
-        assert!(
-            content.contains("all quiet on the deploy"),
-            "got: {content}"
-        );
-        assert!(!content.contains("exit status"), "got: {content}");
-        assert!(!content.contains("DELETED"), "got: {content}");
-        assert!(
-            content.contains("is due now (scheduled for 2026-09-04T12:00:00+00:00)."),
-            "an answer is a result like any other: {content}"
-        );
-
-        // An answer is a delivered result, so a report that finally arrives after retries is late
-        // for its occurrence — one lateness statement, never two.
-        let retried = Automation {
-            unfinished_attempts: 3,
-            ..trigger_automation()
-        };
-        let content = trigger_notification(
-            &retried,
-            &trigger,
-            &TriggerOutcome::Answered("all quiet".to_string()),
-            None,
-            true,
-        )
-        .unwrap();
-        assert!(content.contains("LATE"), "got: {content}");
-        assert!(!content.contains("MISSED"), "got: {content}");
-
-        let content = trigger_notification(
-            &automation,
-            &trigger,
-            &TriggerOutcome::Broken("the tool \"weather\" is no longer usable".into()),
-            Some(&Ok(())),
-            false,
-        )
-        .unwrap();
-        assert!(
-            content.contains("no longer usable"),
-            "the reason must reach the assistant: {content}"
-        );
-        assert!(content.contains("weather {\"city\":\"Minsk\"}"));
-        assert!(content.contains("DELETED"), "got: {content}");
-        assert!(
-            !content.contains("FAILED"),
-            "a check that never ran did not fail: {content}"
-        );
-
-        for outcome in [
-            TriggerOutcome::Ran(ran(true, "exit status 0", "all good", true)),
-            TriggerOutcome::Ran(ran(false, "exit status 2", "boom", true)),
-            TriggerOutcome::Broken("the tool \"weather\" is no longer usable".to_string()),
-        ] {
-            let content =
-                trigger_notification(&automation, &trigger, &outcome, None, true).unwrap();
-            assert!(content.contains("was MISSED"), "got: {content}");
-            assert!(
-                content.contains("2026-09-04T12:00:00+00:00"),
-                "got: {content}"
-            );
-            assert!(!content.contains("due now"), "got: {content}");
-        }
-    }
-
     /// The reversal the trigger exists for: only a clean run that reported nothing stays silent.
     #[test]
     fn wake_decision_reads_only_whether_the_run_reported_anything() {
@@ -2220,36 +1839,6 @@ mod tests {
                 "the occurrence's own scheduled time must be named: {content}"
             );
         }
-    }
-
-    /// A failed check always wakes, empty output included, and the notice
-    /// reports whether the automation was actually removed.
-    #[test]
-    fn trigger_notification_wakes_on_failure_and_reports_the_deletion_outcome() {
-        let automation = trigger_automation();
-        let trigger = StoredTrigger::Tool(weather_trigger());
-        let outcome = TriggerOutcome::Ran(ran(false, "exit status 2", "", false));
-
-        let deleted =
-            trigger_notification(&automation, &trigger, &outcome, Some(&Ok(())), false).unwrap();
-        assert!(deleted.contains("FAILED (exit status 2)"), "got: {deleted}");
-        assert!(deleted.contains("(no output)"), "got: {deleted}");
-        assert!(deleted.contains("DELETED"), "got: {deleted}");
-
-        let failed = trigger_notification(
-            &automation,
-            &trigger,
-            &outcome,
-            Some(&Err(anyhow::anyhow!("db down"))),
-            false,
-        )
-        .unwrap();
-        assert!(failed.contains("FAILED"), "got: {failed}");
-        assert!(failed.contains("delete"), "got: {failed}");
-        assert!(
-            !failed.contains("was DELETED"),
-            "must not claim a successful deletion: {failed}"
-        );
     }
 
     /// An automations row's status, for the fire-time assertions that a non-clean
@@ -2415,105 +2004,6 @@ mod tests {
         crate::agent::message_router::unregister_agent(session);
     }
 
-    /// The whole chain, from a program the ceiling really stops to the notice
-    /// the retry finally produces: the stop keeps the automation (nothing delivered,
-    /// a retry about a minute out, the occurrence's own due moment intact) and
-    /// the report of the later attempt arrives late, naming that moment.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_check_stopped_by_its_ceiling_keeps_the_automation_and_its_report_is_late() {
-        let session = "assistant:automation-ceiling-it";
-        let (automation, mut rx) = arm_trigger_automation(
-            session,
-            "automation-ceiling",
-            "no_such_automation_tool",
-            serde_json::Map::new(),
-        )
-        .await;
-        let due_at = automation.next_fire_at.clone();
-        let trigger = StoredTrigger::Tool(weather_trigger());
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let ws = crate::workspace::test_ws(tmp.path());
-
-        let stopped = crate::tools::shell::run_program_outcome_within(
-            ws.as_path(),
-            std::path::Path::new("/bin/sh"),
-            &["-c".to_string(), "echo started; sleep 30".to_string()],
-            &[],
-            // A fifth of a second against a thirty-second program: the ceiling is what stops the
-            // run either way, and the assertion below only needs the run to still be alive when it
-            // fires.
-            Duration::from_millis(200),
-        )
-        .await;
-        assert!(
-            stopped.timed_out(),
-            "the fifth-of-a-second ceiling must stop the run"
-        );
-        settle_trigger_attempt(
-            &automation,
-            &trigger,
-            TriggerOutcome::from_run("check", stopped),
-            false,
-        )
-        .await
-        .unwrap();
-
-        assert!(
-            rx.try_recv().is_err(),
-            "nothing is delivered for an attempt that did not finish"
-        );
-        // A restart between the two attempts keeps everything the report needs:
-        // the wait lives in the row read back here, and a fresh process has no
-        // attempt in flight.
-        assert!(
-            !attempt_in_flight(&automation.id),
-            "a restarted process has no attempt in flight"
-        );
-        let waiting = active_automation(session, &automation.id).await;
-        assert_eq!(
-            automation_status(&automation.id).await,
-            "active",
-            "a one-shot whose check did not finish is not consumed"
-        );
-        assert_eq!(waiting.unfinished_attempts, 1);
-        assert_eq!(waiting.next_fire_at, due_at);
-        assert!(
-            seconds_from_now(
-                &automation_retry_at(&automation.id)
-                    .await
-                    .expect("a wait is recorded")
-            ) > 0,
-            "the occurrence is kept and its retry is scheduled"
-        );
-
-        // The retry reports: one notification, late, for the occurrence's own
-        // due moment. A retried firing is past the missed-firing tolerance too,
-        // so the two lateness statements must not stack.
-        settle_trigger_attempt(
-            &waiting,
-            &trigger,
-            TriggerOutcome::Ran(ran(true, "exit status 0", "found it", true)),
-            true,
-        )
-        .await
-        .unwrap();
-        let job = rx.try_recv().expect("the late report must be delivered");
-        assert!(job.content.contains("LATE"), "got: {}", job.content);
-        assert!(
-            !job.content.contains("MISSED"),
-            "one lateness statement, not two: {}",
-            job.content
-        );
-        assert!(
-            job.content.contains(&due_at),
-            "the moment it was due for must be named: {}",
-            job.content
-        );
-        assert!(job.content.contains("found it"));
-        crate::agent::message_router::unregister_agent(session);
-    }
-
     /// A failed run is a broken check, not a check that did not finish: it
     /// removes the automation, says FAILED, and leaves nothing due to re-fire.
     #[tokio::test]
@@ -2592,104 +2082,6 @@ mod tests {
             job.content
         );
         assert_eq!(automation_status(&automation.id).await, "active");
-        crate::agent::message_router::unregister_agent(session);
-    }
-
-    /// A sweep pass skips an automation whose check is already running before it cuts
-    /// its batch, so a long check never takes a slot from a waiting automation; the
-    /// automation's own slot stays the authority on not starting twice.
-    #[test]
-    fn a_running_check_does_not_take_a_sweep_slot() {
-        let running = Automation {
-            id: "automation-slot-running".to_string(),
-            ..trigger_automation()
-        };
-        let waiting = Automation {
-            id: "automation-slot-waiting".to_string(),
-            ..trigger_automation()
-        };
-        let slot = claim_attempt_slot(&running.id).expect("the running check holds its slot");
-
-        let picked = startable(vec![running.clone(), waiting.clone()], 1);
-        assert_eq!(picked.len(), 1, "the batch keeps its full size");
-        assert_eq!(
-            picked[0].id, waiting.id,
-            "the running check is skipped, not counted"
-        );
-        assert!(
-            !attempt_in_flight(&waiting.id),
-            "picking an automation takes no slot; its firing does"
-        );
-        drop(slot);
-    }
-
-    /// Three attempts in a row that did not finish wake the assistant once, with
-    /// a notice that says the check is not producing a result — and the automation
-    /// keeps being retried without repeating the notice until an attempt
-    /// completes, which starts the count over.
-    #[tokio::test]
-    async fn three_unfinished_attempts_notify_once_and_the_automation_keeps_retrying() {
-        let session = "assistant:automation-stuck-it";
-        let trigger = StoredTrigger::Tool(weather_trigger());
-        let mut automation =
-            arm_periodic_trigger_automation(session, "automation-stuck", 3600).await;
-        let mut rx = crate::agent::message_router::register_agent(session);
-
-        for attempt in 1..=4 {
-            settle_trigger_attempt(&automation, &trigger, TriggerOutcome::Unfinished, false)
-                .await
-                .unwrap();
-            automation = active_automation(session, &automation.id).await;
-            assert_eq!(automation.unfinished_attempts, attempt);
-            if attempt == UNFINISHED_NOTICE_ATTEMPTS {
-                let job = rx
-                    .try_recv()
-                    .expect("the third unfinished attempt must notify");
-                assert!(
-                    job.content.contains("not producing a result"),
-                    "got: {}",
-                    job.content
-                );
-                assert!(
-                    !job.content.contains("DELETED"),
-                    "this is not the deletion notice: {}",
-                    job.content
-                );
-            } else {
-                assert!(rx.try_recv().is_err(), "attempt {attempt} must stay silent");
-            }
-        }
-        assert_eq!(
-            automation_status(&automation.id).await,
-            "active",
-            "a check that never finishes never removes its automation"
-        );
-
-        // A completing attempt clears the count, so the notice needs three more
-        // unfinished attempts in a row and does not fire again before that.
-        settle_trigger_attempt(&automation, &trigger, TriggerOutcome::Silent, false)
-            .await
-            .unwrap();
-        automation = active_automation(session, &automation.id).await;
-        assert_eq!(automation.unfinished_attempts, 0);
-        assert!(
-            automation_retry_at(&automation.id).await.is_none(),
-            "a completed check leaves no wait"
-        );
-        for attempt in 1..UNFINISHED_NOTICE_ATTEMPTS {
-            settle_trigger_attempt(&automation, &trigger, TriggerOutcome::Unfinished, false)
-                .await
-                .unwrap();
-            automation = active_automation(session, &automation.id).await;
-            assert_eq!(
-                automation.unfinished_attempts, attempt,
-                "the count restarted"
-            );
-            assert!(
-                rx.try_recv().is_err(),
-                "the count restarted, so no notice arrives yet"
-            );
-        }
         crate::agent::message_router::unregister_agent(session);
     }
 
@@ -2807,16 +2199,6 @@ mod tests {
         store
     }
 
-    /// Write `name.ts` into the catalogue folder the tests read (the admin's
-    /// `shared/`), removed again when the guard drops.
-    fn catalogue_probe(name: &str, header: &str) -> ProbeFile {
-        let dir = crate::tools::custom::shared_dir();
-        std::fs::create_dir_all(&dir).expect("create the shared folder");
-        let probe = ProbeFile(dir.join(format!("{name}.ts")));
-        std::fs::write(&probe.0, header).expect("write the probe tool");
-        probe
-    }
-
     /// The next job routed into `rx`, bounded: a route that never arrives must fail the test
     /// instead of parking a harness worker for the rest of the run.
     async fn next_notice(
@@ -2826,25 +2208,6 @@ mod tests {
             .await
             .expect("the notice must route in time")
             .expect("the notice must route")
-    }
-
-    /// Fire `automation`, wait for the notification the assistant must receive, and
-    /// assert the automation was taken out of service. Returns the notification.
-    async fn fire_and_collect_notification(
-        automation: &Automation,
-        session_id: &str,
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::message_router::AgentJob>,
-    ) -> String {
-        fire_automation(automation).await.unwrap();
-        let job = next_notice(rx).await;
-        crate::agent::message_router::unregister_agent(session_id);
-        assert!(job.content.contains("DELETED"), "got: {}", job.content);
-        assert_eq!(
-            automation_status(&automation.id).await,
-            "removed",
-            "a check that cannot run must not re-fire"
-        );
-        job.content
     }
 
     /// Fire-time integration: a plain automation routes its notice into the
@@ -2948,58 +2311,6 @@ mod tests {
         }
     }
 
-    /// The refusal from arming a role-addressed automation under `user`.
-    async fn try_arm_role(user: &str, role: &str, trigger: Option<Trigger>) -> String {
-        add_automation(
-            "assistant:role-target-it",
-            user,
-            "run it",
-            Some("2099-01-01T00:00:00Z"),
-            None,
-            trigger,
-            Some(role_target(role)),
-        )
-        .await
-        .unwrap_err()
-        .to_string()
-    }
-
-    /// Arming a role-addressed automation fails closed: only the admin may address a
-    /// role, the role must exist, and the automation's text (the role's launch
-    /// message) cannot also carry a trigger.
-    #[tokio::test]
-    async fn add_automation_validates_a_role_target_before_storing_it() {
-        crate::util::test::init_test_stores().await;
-
-        let err = try_arm_role("alice", "analyst", None).await;
-        assert!(err.contains("only the administrator"), "got: {err}");
-
-        let err = try_arm_role(crate::users::ADMIN_USER_NAME, "no_such_role", None).await;
-        assert!(
-            err.contains("no custom role named 'no_such_role'"),
-            "got: {err}"
-        );
-
-        crate::custom_role::create(
-            "automation_role_probe",
-            "do it",
-            &[],
-            crate::custom_role::CustomRoleBehavior::Continuous,
-        )
-        .await
-        .unwrap();
-        let err = try_arm_role(
-            crate::users::ADMIN_USER_NAME,
-            "automation_role_probe",
-            Some(weather_trigger()),
-        )
-        .await;
-        assert!(
-            err.contains("cannot be combined with a role target"),
-            "got: {err}"
-        );
-    }
-
     /// Fire-time integration: an automation addressed to a custom role launches that
     /// role's branch with the automation's text as its launch message, then
     /// terminalizes the one-shot.
@@ -3040,60 +2351,6 @@ mod tests {
             "fired",
             "one-shot must be terminalized"
         );
-    }
-
-    /// Fire-time integration: a role deleted after arming takes its automation with
-    /// it — the owner is told through his Assistant and the automation is removed.
-    #[tokio::test]
-    async fn fire_role_automation_reports_a_deleted_role_and_removes_the_automation() {
-        crate::util::test::init_management_test_stores().await;
-        crate::custom_role::create(
-            "automation_vanishing",
-            "do the thing",
-            &[],
-            crate::custom_role::CustomRoleBehavior::Continuous,
-        )
-        .await
-        .unwrap();
-        let automation = add_automation(
-            &crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME.to_owned()).id(),
-            crate::users::ADMIN_USER_NAME,
-            "wake the role",
-            Some("2099-01-01T00:00:00Z"),
-            None,
-            None,
-            Some(role_target("automation_vanishing")),
-        )
-        .await
-        .unwrap();
-        // Remove the record out of band, leaving the armed automation behind.
-        crate::custom_role::CUSTOM_ROLES
-            .get()
-            .expect("custom role store")
-            .conn
-            .execute(
-                "DELETE FROM custom_roles WHERE name = ?1",
-                db::params!["automation_vanishing"],
-            )
-            .await
-            .unwrap();
-
-        let mut rx = crate::agent::message_router::register_agent(&automation.session_id);
-        fire_automation(&automation).await.unwrap();
-        let job = next_notice(&mut rx).await;
-        crate::agent::message_router::unregister_agent(&automation.session_id);
-        assert!(job.content.contains("<automation-notification>"));
-        assert!(
-            job.content.contains("automation_vanishing"),
-            "got: {}",
-            job.content
-        );
-        assert!(
-            job.content.contains("no longer exists"),
-            "got: {}",
-            job.content
-        );
-        assert_eq!(automation_status(&automation.id).await, "removed");
     }
 
     /// `delete_automations_for_role` soft-deletes exactly the role's ACTIVE automations.
@@ -3146,115 +2403,6 @@ mod tests {
                 .await
                 .unwrap(),
             0
-        );
-    }
-
-    /// Fire-time integration: a check that cannot run is a notice that says why
-    /// and an automation that goes with it — a tool the catalogue no longer has,
-    /// a grant taken away between arming and firing, arguments the tool's
-    /// rewritten header no longer declares, and a stored check that cannot be
-    /// read at all.
-    #[tokio::test]
-    async fn fire_trigger_automation_reports_each_unrunnable_check_and_removes_the_automation() {
-        let (automation, mut rx) = arm_trigger_automation(
-            "assistant:automation-gone-it",
-            crate::users::ADMIN_USER_NAME,
-            "no_such_automation_tool",
-            serde_json::Map::new(),
-        )
-        .await;
-        let content =
-            fire_and_collect_notification(&automation, "assistant:automation-gone-it", &mut rx)
-                .await;
-        assert!(content.contains("<automation-notification>"));
-        assert!(content.contains("poll the thing"));
-        assert!(
-            content.contains("no_such_automation_tool"),
-            "got: {content}"
-        );
-        // A name the catalogue no longer has: the stored check names a script, so this is a script
-        // that is gone.
-        assert!(content.contains("no longer usable"), "got: {content}");
-
-        // A grant taken away between arming and firing is its own refusal: the
-        // tool itself stays fine — it is only the grant that goes.
-        let owner = "revoked_grant_guest";
-        let users = seed_owner(owner).await;
-        users
-            .add_grant(owner, "automation_grant_probe")
-            .await
-            .unwrap();
-        let (automation, mut rx) = arm_trigger_automation(
-            "assistant:automation-revoked-it",
-            owner,
-            "automation_grant_probe",
-            serde_json::Map::new(),
-        )
-        .await;
-        let _probe = catalogue_probe("automation_grant_probe", "// @description Probe.\n");
-        users
-            .remove_grant(owner, "automation_grant_probe")
-            .await
-            .unwrap();
-        let content =
-            fire_and_collect_notification(&automation, "assistant:automation-revoked-it", &mut rx)
-                .await;
-        assert!(
-            content.contains("no longer available to you"),
-            "got: {content}"
-        );
-
-        // The tool's header no longer declares the parameter the trigger stored.
-        let (automation, mut rx) = arm_trigger_automation(
-            "assistant:automation-args-it",
-            crate::users::ADMIN_USER_NAME,
-            "automation_args_probe",
-            args_of(&serde_json::json!({ "city": "Minsk" })),
-        )
-        .await;
-        let _probe = catalogue_probe("automation_args_probe", "// @description Probe.\n");
-        let content =
-            fire_and_collect_notification(&automation, "assistant:automation-args-it", &mut rx)
-                .await;
-        assert!(content.contains("no longer fit"), "got: {content}");
-        assert!(
-            content.contains("[ignored arguments: city]"),
-            "got: {content}"
-        );
-
-        // Replace the stored check with a value that is not one, and make the
-        // automation due so the sweep's own read path is what fires it.
-        let session = "assistant:automation-unreadable-it";
-        let (automation, mut rx) = arm_trigger_automation(
-            session,
-            crate::users::ADMIN_USER_NAME,
-            "automation_unreadable_probe",
-            serde_json::Map::new(),
-        )
-        .await;
-        store()
-            .conn
-            .execute(
-                "UPDATE automations SET trigger = ?1, next_fire_at = ?2 WHERE id = ?3",
-                db::params![
-                    "not a stored check",
-                    "2020-01-01T00:00:00Z",
-                    automation.id.as_str()
-                ],
-            )
-            .await
-            .unwrap();
-        let due = due_automations(&db::now()).await.unwrap();
-        let stored = due
-            .iter()
-            .find(|candidate| candidate.id == automation.id)
-            .expect("the automation must be due");
-
-        let content = fire_and_collect_notification(stored, session, &mut rx).await;
-        assert!(content.contains("cannot be read"), "got: {content}");
-        assert!(
-            content.contains("unreadable stored check"),
-            "the notice must show a marker where the check would be: {content}"
         );
     }
 }

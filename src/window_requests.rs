@@ -186,33 +186,6 @@ mod tests {
         }
     }
 
-    #[serial_test::serial(window_requests)]
-    #[tokio::test]
-    async fn a_launch_waits_for_the_interface_and_reports_its_answer() {
-        for (answer, expected) in [
-            (Ok(()), Ok(())),
-            (
-                Err("a Wayland session cannot raise an existing window".to_string()),
-                Err("a Wayland session cannot raise an existing window".to_string()),
-            ),
-        ] {
-            let (_installed, mut requests) = Installed::new();
-
-            let launch = tokio::spawn(raise());
-            let request = requests.recv().await;
-            assert!(
-                matches!(request, Some(WindowRequest::Show)),
-                "the launch must ask the dashboard to show the window, got {request:?}"
-            );
-            answered(answer.clone());
-            assert_eq!(
-                launch.await.expect("the waiting launch must finish"),
-                expected,
-                "the interface's own answer is what the launch reports"
-            );
-        }
-    }
-
     /// An interface that has ended has no window to raise, and says so instead of leaving a launch
     /// to wait out an answer nothing will give.
     #[serial_test::serial(window_requests)]

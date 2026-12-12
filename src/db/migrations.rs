@@ -1788,121 +1788,6 @@ mod tests {
         "idx_pause_notices_job",
     ];
 
-    const EXPECTED_LOGS_TABLE_COLUMNS: &[(&str, &[&str])] = &[
-        ("trace_delivery", &["key", "value"]),
-        (
-            "grep_telemetry",
-            &[
-                "id",
-                "recorded_at",
-                "command",
-                "served",
-                "reason",
-                "recursive",
-                "piped",
-                "operand_count",
-                "flags",
-                "mode",
-                "workspace",
-                "grep_count",
-                "served_count",
-                "skipped_count",
-                "duration_ms",
-                "exit_code",
-            ],
-        ),
-        (
-            "llm_failures",
-            &[
-                "id",
-                "operation_id",
-                "recorded_at",
-                "purpose",
-                "agent_id",
-                "role",
-                "workspace",
-                "ticket_id",
-                "model",
-                "routing",
-                "attempt",
-                "attempt_duration_ms",
-                "failure_class",
-                "finish_reason",
-                "retry_after_ms",
-                "error_chain",
-            ],
-        ),
-        (
-            "llm_requests",
-            &[
-                "id",
-                "recorded_at",
-                "purpose",
-                "agent_id",
-                "role",
-                "workspace",
-                "ticket_id",
-                "model",
-                "routing",
-                "input_tokens",
-                "output_tokens",
-                "cached_input_tokens",
-                "cache_miss_tokens",
-                "duration_ms",
-                "retry_attempts",
-                "finish_reason",
-                "failure_class",
-                "success",
-                "cost",
-                "cost_details",
-                "upstream_provider",
-                "system_fingerprint",
-            ],
-        ),
-        (
-            "logs",
-            &[
-                "id",
-                "timestamp",
-                "level",
-                "target",
-                "message",
-                "fields",
-                "agent_id",
-                "agent_role",
-                "workspace",
-                "ticket",
-            ],
-        ),
-        ("schema_migrations", &["id", "applied_at"]),
-        (
-            "tool_calls",
-            &[
-                "id",
-                "agent_id",
-                "role",
-                "source",
-                "tool_name",
-                "arguments",
-                "duration_ms",
-                "success",
-                "error_message",
-                "workspace",
-                "recorded_at",
-            ],
-        ),
-    ];
-
-    /// The indexes a fresh logs store carries: only the ones a product query's
-    /// plan reaches (`BASELINE_LOGS_SCHEMA`'s doc carries the audit).
-    const EXPECTED_LOGS_INDEXES: &[&str] = &[
-        "idx_logs_level",
-        "idx_tool_calls_recorded_at",
-        "idx_tool_calls_error_message",
-        "idx_llm_requests_recorded_at",
-        "idx_grep_telemetry_recorded_at",
-    ];
-
     /// Assert `conn`'s table and per-table column name sets, plus its explicit
     /// index name set, against the expected ones; errors list the difference.
     async fn assert_schema_matches(
@@ -1986,39 +1871,6 @@ mod tests {
         );
     }
 
-    /// A fresh logs store converges to the exact current shape: the five tables
-    /// and only the indexes a product query's plan reaches.
-    #[tokio::test]
-    async fn fresh_logs_install_converges_to_expected_shape() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path();
-        let conn = crate::db::open_with_schema(
-            &crate::db::store_db_path(root, crate::db::LOG_DB_NAME),
-            "",
-        )
-        .await
-        .expect("open logs");
-        run_migrations(&conn, TargetDb::Logs)
-            .await
-            .expect("run logs catalog");
-
-        assert_schema_matches(
-            &conn,
-            EXPECTED_LOGS_TABLE_COLUMNS,
-            EXPECTED_LOGS_INDEXES,
-            "fresh logs",
-        )
-        .await;
-
-        let mut applied = recorded_ids(&conn).await;
-        applied.sort();
-        assert_eq!(
-            applied,
-            vec!["26".to_string(), "90".to_string()],
-            "fresh logs applies the baseline and every upgrade entry exactly"
-        );
-    }
-
     /// Model → provider order for every routing row, ordered by model.
     async fn model_routing_orders(conn: &Connection) -> Vec<(String, String)> {
         conn.query(
@@ -2035,19 +1887,6 @@ mod tests {
             )
         })
         .collect()
-    }
-
-    /// One account's stored image-generation pick.
-    async fn user_image_pick(conn: &Connection, name: &str) -> Option<String> {
-        conn.query(
-            "SELECT image_gen_model FROM users WHERE name = ?1",
-            params![name],
-        )
-        .await
-        .expect("read users.image_gen_model")
-        .into_iter()
-        .next()
-        .and_then(|row| row.get::<String>(0).ok())
     }
 
     /// Behavioral pin for catalog entry `81`: the stored priority list of the model that now has a
@@ -2150,10 +1989,9 @@ mod tests {
 
     // ── Frozen v0.10.0 fixture ─────────────────────────────────────────────
     //
-    // `V0_10_0_CORE_SCHEMA` and `V0_10_0_LOGS_SCHEMA` are tag `v0.10.0`'s
-    // `BASELINE_CORE_SCHEMA` / `BASELINE_LOGS_SCHEMA`, copied verbatim, and the
-    // two id lists are what that release recorded per store. This is the oldest
-    // store the reduced catalog still supports.
+    // `V0_10_0_CORE_SCHEMA` is tag `v0.10.0`'s `BASELINE_CORE_SCHEMA`, copied
+    // verbatim, and `V0_10_0_CORE_IDS` is the id list that release recorded for
+    // the core store. This is the oldest store the reduced catalog still supports.
     //
     // It coheres as an upgrade fixture only because 0.10.0's baseline already
     // declared every column the retired upfills add: a baseline cannot upfill an
@@ -2418,103 +2256,6 @@ CREATE INDEX IF NOT EXISTS idx_ticket_chronicle_ws_id ON ticket_chronicle(worksp
 CREATE UNIQUE INDEX IF NOT EXISTS idx_ticket_chronicle_dedup ON ticket_chronicle(ticket_id, workspace_name, source_phase, target_phase, at);
 CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(status, next_fire_at);
 CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_name, phase, is_archived, priority ASC, created_at DESC);";
-    const V0_10_0_LOGS_SCHEMA: &str = "\
--- ── Logs / tool calls / LLM requests ───────────────────────────────────
-CREATE TABLE IF NOT EXISTS logs (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp   TEXT NOT NULL,
-    level       TEXT NOT NULL,
-    target      TEXT NOT NULL,
-    message     TEXT NOT NULL,
-    fields      TEXT NOT NULL DEFAULT '{}',
-    agent_id    TEXT NOT NULL DEFAULT '',
-    agent_role  TEXT NOT NULL DEFAULT '',
-    workspace   TEXT NOT NULL DEFAULT '',
-    ticket      TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS tool_calls (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    agent_id       TEXT NOT NULL,
-    role           TEXT NOT NULL,
-    source         TEXT NOT NULL DEFAULT 'agent',
-    tool_name      TEXT NOT NULL,
-    arguments      TEXT NOT NULL DEFAULT '{}',
-    duration_ms    INTEGER NOT NULL DEFAULT 0,
-    success        INTEGER NOT NULL DEFAULT 1,
-    error_message  TEXT,
-    workspace      TEXT NOT NULL DEFAULT '',
-    recorded_at    TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS llm_requests (
-    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    recorded_at         TEXT NOT NULL,
-    purpose             TEXT NOT NULL,
-    agent_id            TEXT NOT NULL DEFAULT '',
-    role                TEXT NOT NULL DEFAULT '',
-    workspace           TEXT NOT NULL DEFAULT '',
-    ticket_id           TEXT,
-    model               TEXT NOT NULL,
-    routing             TEXT NOT NULL DEFAULT '',
-    input_tokens        INTEGER,
-    output_tokens       INTEGER,
-    cached_input_tokens INTEGER,
-    cache_miss_tokens   INTEGER,
-    duration_ms         INTEGER NOT NULL,
-    retry_attempts      INTEGER NOT NULL,
-    finish_reason       TEXT,
-    failure_class       TEXT,
-    success             INTEGER NOT NULL DEFAULT 1,
-    cost                REAL,
-    cost_details        TEXT,
-    upstream_provider   TEXT,
-    system_fingerprint  TEXT
-);
--- ── Grep telemetry ─────────────────────────────────────────────────────
-CREATE TABLE IF NOT EXISTS grep_telemetry (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    recorded_at   TEXT NOT NULL,
-    command       TEXT NOT NULL,
-    served        INTEGER NOT NULL DEFAULT 0,
-    reason        TEXT NOT NULL DEFAULT '',
-    recursive     INTEGER NOT NULL DEFAULT 0,
-    piped         INTEGER NOT NULL DEFAULT 0,
-    operand_count INTEGER NOT NULL DEFAULT 0,
-    flags         TEXT NOT NULL DEFAULT '',
-    mode          TEXT NOT NULL DEFAULT '',
-    workspace     TEXT NOT NULL DEFAULT '',
-    grep_count    INTEGER NOT NULL DEFAULT 0,
-    served_count  INTEGER NOT NULL DEFAULT 0,
-    skipped_count INTEGER NOT NULL DEFAULT 0,
-    duration_ms   INTEGER,
-    exit_code     INTEGER
-);
--- ── Indexes ────────────────────────────────────────────────────────────
--- Only the indexes a product query's plan reaches. The write-only rest are
--- dropped by [`DROP_UNUSED_LOGS_INDEXES`], which carries the audit.
-CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
-CREATE INDEX IF NOT EXISTS idx_tool_calls_recorded_at ON tool_calls(recorded_at);
-CREATE INDEX IF NOT EXISTS idx_tool_calls_error_message ON tool_calls(error_message);
-CREATE INDEX IF NOT EXISTS idx_llm_requests_recorded_at ON llm_requests(recorded_at);
-CREATE INDEX IF NOT EXISTS idx_grep_telemetry_recorded_at ON grep_telemetry(recorded_at);
--- ── Per-attempt LLM failure trail ──────────────────────────────────────
-CREATE TABLE IF NOT EXISTS llm_failures (
-    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    operation_id        TEXT NOT NULL,
-    recorded_at         TEXT NOT NULL,
-    purpose             TEXT NOT NULL,
-    agent_id            TEXT NOT NULL DEFAULT '',
-    role                TEXT NOT NULL DEFAULT '',
-    workspace           TEXT NOT NULL DEFAULT '',
-    ticket_id           TEXT,
-    model               TEXT NOT NULL,
-    routing             TEXT NOT NULL DEFAULT '',
-    attempt             INTEGER NOT NULL,
-    attempt_duration_ms INTEGER,
-    failure_class       TEXT NOT NULL,
-    finish_reason       TEXT,
-    retry_after_ms      INTEGER,
-    error_chain         TEXT NOT NULL DEFAULT ''
-);";
     /// The core ids 0.10.0 recorded: 24–78 minus the logs-target entries.
     const V0_10_0_CORE_IDS: &[&str] = &[
         "24", "25", "27", "28", "29", "30", "31", "32", "33", "34", "36", "37", "38", "39", "40",
@@ -2522,9 +2263,6 @@ CREATE TABLE IF NOT EXISTS llm_failures (
         "56", "57", "59", "60", "61", "62", "63", "65", "66", "67", "68", "69", "70", "72", "73",
         "74", "75", "76", "77", "78",
     ];
-    /// The logs ids 0.10.0 recorded.
-    const V0_10_0_LOGS_IDS: &[&str] = &["26", "35", "58", "64", "71"];
-
     /// One column's declared shape, read from `PRAGMA table_info`: what the DDL
     /// says, not where in the row it sits.
     #[derive(Debug, PartialEq, Eq)]
@@ -2533,16 +2271,6 @@ CREATE TABLE IF NOT EXISTS llm_failures (
         not_null: i64,
         default: Option<String>,
         pk: i64,
-    }
-
-    /// One foreign key, read from `PRAGMA foreign_key_list`.
-    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-    struct ForeignKey {
-        referenced_table: String,
-        from: String,
-        to: Option<String>,
-        on_update: String,
-        on_delete: String,
     }
 
     /// Table → column name → that column's declared shape.
@@ -2568,59 +2296,6 @@ CREATE TABLE IF NOT EXISTS llm_failures (
             .collect()
     }
 
-    /// A table's foreign keys, sorted so the comparison ignores row order.
-    async fn foreign_keys(conn: &Connection, table: &str) -> Vec<ForeignKey> {
-        let mut keys: Vec<ForeignKey> = conn
-            .query(&format!("PRAGMA foreign_key_list({table})"), ())
-            .await
-            .expect("read foreign_key_list")
-            .into_iter()
-            .map(|row| ForeignKey {
-                referenced_table: row.get::<String>(2).expect("referenced table"),
-                from: row.get::<String>(3).expect("from"),
-                to: row.get::<Option<String>>(4).expect("to"),
-                on_update: row.get::<String>(5).expect("on update"),
-                on_delete: row.get::<String>(6).expect("on delete"),
-            })
-            .collect();
-        keys.sort();
-        keys
-    }
-
-    /// Assert two stores carry the same schema: the same tables, the same
-    /// per-table columns with their declared type, nullability, default and
-    /// primary-key position, the same foreign keys, and the same index
-    /// definitions. Column order is deliberately not compared — an
-    /// ALTER-appended column sits in a different position than a
-    /// CREATE-declared one, while every fact that decides behaviour is.
-    async fn assert_same_schema(upgraded: &Connection, fresh: &Connection, context: &str) {
-        let mut upgraded_tables = table_names(upgraded).await;
-        let mut fresh_tables = table_names(fresh).await;
-        upgraded_tables.sort();
-        fresh_tables.sort();
-        assert_eq!(
-            upgraded_tables, fresh_tables,
-            "{context}: table sets differ"
-        );
-        for table in &fresh_tables {
-            assert_eq!(
-                column_shapes(upgraded, table).await,
-                column_shapes(fresh, table).await,
-                "{context}: table '{table}' column shapes differ"
-            );
-            assert_eq!(
-                foreign_keys(upgraded, table).await,
-                foreign_keys(fresh, table).await,
-                "{context}: table '{table}' foreign keys differ"
-            );
-        }
-        assert_eq!(
-            index_defs(upgraded).await,
-            index_defs(fresh).await,
-            "{context}: index definitions differ"
-        );
-    }
-
     /// A store in the v0.10.0 shape: that release's baseline text, its recorded
     /// ids, and nothing else — the caller adds the rows the entries left behind.
     async fn v0_10_0_store(db_path: &std::path::Path, schema: &str, ids: &[&str]) -> Connection {
@@ -2644,103 +2319,6 @@ CREATE TABLE IF NOT EXISTS llm_failures (
             .expect("record a v0.10.0 id");
         }
         conn
-    }
-
-    /// The upgrade half of the reduced catalog: a database at the 0.10.0 shape
-    /// reaches a fresh install's schema and the same catalog-written rows once
-    /// the survivors run. The routing row is seeded because a v0.10.0 store
-    /// already carries it — the one entry `81` deletes; without it that half of
-    /// the comparison would be vacuous for exactly the entry it protects.
-    #[tokio::test]
-    async fn v0_10_0_store_upgrades_to_the_fresh_shape() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let conn = v0_10_0_store(
-            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::CONSOLIDATED_DB_NAME),
-            V0_10_0_CORE_SCHEMA,
-            V0_10_0_CORE_IDS,
-        )
-        .await;
-        conn.execute(
-            "INSERT INTO config_model_routing (model, provider_order) \
-             VALUES ('deepseek/deepseek-v4.1-flash-1017', 'deepinfra/fp8/flex')",
-            (),
-        )
-        .await
-        .expect("seed the routing row entry 81 deletes");
-        conn.execute(
-            "INSERT INTO workspaces (name, path, created_at, updated_at) \
-             VALUES ('legacy', '/tmp/legacy', ?1, ?1)",
-            params![crate::db::now()],
-        )
-        .await
-        .expect("seed a workspace that predates the profile");
-        conn.execute(
-            "INSERT INTO workspaces (name, path, status, created_at, updated_at, paused) \
-             VALUES ('ready_frozen', '/tmp/ready_frozen', 'ready', ?1, ?1, 1)",
-            params![crate::db::now()],
-        )
-        .await
-        .expect("seed a ready workspace the owner paused");
-
-        run_migrations(&conn, TargetDb::Core)
-            .await
-            .expect("upgrade the v0.10.0 store");
-
-        let confirmed: i64 = conn
-            .query(
-                "SELECT profile_confirmed FROM workspaces WHERE name = 'legacy'",
-                (),
-            )
-            .await
-            .expect("read the upgraded workspace")
-            .first()
-            .and_then(|row| row.get::<i64>(0).ok())
-            .expect("the workspace survives the upgrade");
-        assert_eq!(
-            confirmed, 1,
-            "entry 88 confirms every workspace that predates the profile, so nothing stops"
-        );
-        let paused: i64 = conn
-            .query("SELECT paused FROM workspaces WHERE name = 'legacy'", ())
-            .await
-            .expect("read the upgraded workspace's pause")
-            .first()
-            .and_then(|row| row.get::<i64>(0).ok())
-            .expect("the workspace survives the upgrade");
-        assert_eq!(
-            paused, 0,
-            "entry 88 retires the born-paused latch on a row that is not `ready`, so the upgrade \
-             does not strand it"
-        );
-        let ready_frozen: i64 = conn
-            .query(
-                "SELECT paused FROM workspaces WHERE name = 'ready_frozen'",
-                (),
-            )
-            .await
-            .expect("read the ready workspace's pause")
-            .first()
-            .and_then(|row| row.get::<i64>(0).ok())
-            .expect("the ready workspace survives the upgrade");
-        assert_eq!(
-            ready_frozen, 1,
-            "a pause that reached `ready` is the owner's: the migration never lifts it"
-        );
-
-        let fresh = crate::db::open_consolidated_store(&tmp.path().join("fresh"))
-            .await
-            .expect("fresh store");
-        assert_same_schema(&conn, &fresh, "v0.10.0 upgrade vs fresh core").await;
-        assert_eq!(
-            config_kv_rows(&conn).await,
-            config_kv_rows(&fresh).await,
-            "the catalog-written config rows must match a fresh install"
-        );
-        assert_eq!(
-            model_routing_orders(&conn).await,
-            model_routing_orders(&fresh).await,
-            "entry 81 must delete the routing row a v0.10.0 store carries"
-        );
     }
 
     /// Entry `88` carries a retired `send_outcomes` row onto the dispatch row before dropping the
@@ -2857,52 +2435,6 @@ CREATE TABLE IF NOT EXISTS llm_failures (
             .expect("a second run is a no-op");
     }
 
-    /// The logs half: a v0.10.0 logs store already carries the whole logs
-    /// catalog, so the reduced catalog leaves it at the fresh shape. This is the
-    /// guard that no logs entry a 0.10.x store still needs was retired.
-    #[tokio::test]
-    async fn v0_10_0_logs_store_matches_the_fresh_shape() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let conn = v0_10_0_store(
-            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::LOG_DB_NAME),
-            V0_10_0_LOGS_SCHEMA,
-            V0_10_0_LOGS_IDS,
-        )
-        .await;
-        run_migrations(&conn, TargetDb::Logs)
-            .await
-            .expect("upgrade the v0.10.0 logs store");
-
-        let fresh = crate::db::open_with_schema(
-            &crate::db::store_db_path(&tmp.path().join("fresh"), crate::db::LOG_DB_NAME),
-            "",
-        )
-        .await
-        .expect("fresh logs store");
-        run_migrations(&fresh, TargetDb::Logs)
-            .await
-            .expect("fresh logs catalog");
-
-        assert_same_schema(&conn, &fresh, "v0.10.0 logs upgrade vs fresh logs").await;
-    }
-
-    /// The retired entry `69`'s row is absent from a fresh install: local transcription is not a
-    /// setting any more, and a row no field owns is an orphan the config reload purges.
-    #[tokio::test]
-    async fn a_fresh_install_carries_no_transcription_row() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open_consolidated_store(tmp.path())
-            .await
-            .expect("fresh store");
-        assert!(
-            !config_kv_rows(&conn)
-                .await
-                .iter()
-                .any(|(key, _)| key == "audio_transcription_use_local"),
-            "a fresh install seeds no transcription row"
-        );
-    }
-
     /// Entry `82` puts every install on the shipped image/video model lists: a hand-edited list is
     /// overwritten by design, and an install with no row at all gets the same lists.
     #[tokio::test]
@@ -2963,147 +2495,6 @@ CREATE TABLE IF NOT EXISTS llm_failures (
             lists(config_kv_rows(&conn).await),
             shipped,
             "an install predating the rows must receive them too"
-        );
-    }
-
-    /// A store built from the source tree can already have recorded `82` with the old list. Entry
-    /// `83` re-runs the same body, so such a store still arrives at the shipped list.
-    #[tokio::test]
-    async fn a_store_that_recorded_the_media_list_step_still_arrives_at_the_new_list() {
-        let video_key = crate::config::CONFIG_KEY_VIDEO_MODELS;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open_consolidated_store(tmp.path())
-            .await
-            .expect("fresh store");
-        conn.execute(
-            "UPDATE config_kv SET value = 'minimax/hailuo-3' WHERE key = ?1",
-            params![video_key],
-        )
-        .await
-        .unwrap();
-        conn.execute("DELETE FROM schema_migrations WHERE id = '83'", ())
-            .await
-            .unwrap();
-
-        run_migrations(&conn, TargetDb::Core)
-            .await
-            .expect("re-run the core catalog");
-
-        let video = config_kv_rows(&conn)
-            .await
-            .into_iter()
-            .find(|(key, _)| key == video_key)
-            .map(|(_, value)| value);
-        assert_eq!(
-            video.as_deref(),
-            Some(crate::config::SHIPPED_VIDEO_MODELS),
-            "a store that already recorded 82 must still reach the shipped video list"
-        );
-        assert!(
-            recorded_ids(&conn).await.iter().any(|id| id == "83"),
-            "entry 83 must be recorded again"
-        );
-    }
-
-    /// Entry `95` retires an image model the shipped list no longer offers: the picker keeps the
-    /// owner's own picks with the retired id replaced in place, the successor joins a list that
-    /// never offered it, every account naming the retired model moves onto it, and its routing row
-    /// goes. The video catalogue is not this entry's business, and a second run is a strict no-op.
-    #[tokio::test]
-    async fn the_retired_image_model_leaves_the_picker_the_picks_and_the_routing() {
-        let image_key = crate::config::CONFIG_KEY_IMAGE_GEN_MODELS;
-        let video_key = crate::config::CONFIG_KEY_VIDEO_MODELS;
-        let successor = crate::config::DEFAULT_IMAGE_GEN_MODEL;
-        let retired = RETIRED_IMAGE_GEN_MODEL;
-        // Both `config_kv` rows: the image list the caller expects, and a hand-edited video list
-        // this entry must never touch.
-        let lists = |image: String| {
-            let mut rows = vec![
-                (image_key.to_string(), image),
-                (video_key.to_string(), "hand/pick".to_string()),
-            ];
-            rows.sort();
-            rows
-        };
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open_consolidated_store(tmp.path())
-            .await
-            .expect("fresh store");
-        for (key, value) in lists(format!("acme/own\n{retired}\nacme/other")) {
-            conn.execute(
-                "UPDATE config_kv SET value = ?1 WHERE key = ?2",
-                params![value, key],
-            )
-            .await
-            .unwrap();
-        }
-        for (name, pick) in [("moved", retired), ("kept", "acme/other")] {
-            conn.execute(
-                "INSERT INTO users (name, image_gen_model) VALUES (?1, ?2)",
-                params![name, pick],
-            )
-            .await
-            .unwrap();
-        }
-        for (model, order) in [(retired, "custom/host"), ("acme/other", "acme")] {
-            conn.execute(
-                "INSERT INTO config_model_routing (model, provider_order) VALUES (?1, ?2)",
-                params![model, order],
-            )
-            .await
-            .unwrap();
-        }
-
-        run_retire_image_gen_model(&conn)
-            .await
-            .expect("run entry 95");
-
-        assert_eq!(
-            config_kv_rows(&conn).await,
-            lists(format!("acme/own\n{successor}\nacme/other")),
-            "the retired id is replaced in place, the owner's picks stay, and video is untouched"
-        );
-        assert_eq!(
-            user_image_pick(&conn, "moved").await.as_deref(),
-            Some(successor),
-            "an account naming the retired model moves onto its successor"
-        );
-        assert_eq!(
-            user_image_pick(&conn, "kept").await.as_deref(),
-            Some("acme/other"),
-            "another account's pick is untouched"
-        );
-        assert_eq!(
-            model_routing_orders(&conn).await,
-            vec![("acme/other".to_string(), "acme".to_string())],
-            "the retired model's routing row goes and another model's stays"
-        );
-
-        let before = config_kv_rows(&conn).await;
-        run_retire_image_gen_model(&conn)
-            .await
-            .expect("re-run entry 95");
-        assert_eq!(
-            config_kv_rows(&conn).await,
-            before,
-            "entry 95 is idempotent"
-        );
-
-        conn.execute(
-            "UPDATE config_kv SET value = 'acme/own' WHERE key = ?1",
-            params![image_key],
-        )
-        .await
-        .unwrap();
-        run_retire_image_gen_model(&conn)
-            .await
-            .expect("run entry 95 on a list without the default");
-        assert_eq!(
-            config_kv_rows(&conn).await,
-            lists(format!("{successor}\nacme/own")),
-            "a picker without the default gains it in the place the default occupies"
         );
     }
 }

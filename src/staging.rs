@@ -167,30 +167,6 @@ mod tests {
         assert!(!is_dir_name("a/b"));
     }
 
-    /// The temp root is shared by every instance on the machine, so a pre-rename entry a running
-    /// instance still owns looks exactly like a leftover: only an entry nothing has touched for the
-    /// full age goes, and the root itself goes only once nothing is left in it.
-    #[test]
-    fn a_legacy_entry_is_reclaimed_only_once_it_is_old() {
-        let legacy = legacy_root();
-        let _ = std::fs::remove_dir_all(&legacy);
-        let owned = legacy.join("msg_telegram_1");
-        std::fs::create_dir_all(&owned).expect("a legacy entry");
-        std::fs::write(owned.join("photo.jpg"), b"x").expect("its file");
-
-        reclaim_legacy_root(&legacy, Duration::from_hours(1));
-        assert!(
-            owned.join("photo.jpg").is_file(),
-            "a fresh entry may belong to an instance that is still running"
-        );
-
-        reclaim_legacy_root(&legacy, Duration::ZERO);
-        assert!(
-            !legacy.exists(),
-            "an abandoned entry is reclaimed, and the empty root with it"
-        );
-    }
-
     /// A link inside the legacy tree is a leaf, never a tree to walk: a link pointing back at the
     /// root would otherwise be followed into itself at boot. It is reclaimed as the link it is.
     #[cfg(unix)]

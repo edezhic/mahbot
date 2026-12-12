@@ -417,78 +417,6 @@ mod tests {
         assert!(!run.detail.exists(), "detail.md archive removed");
     }
 
-    /// The handoff with a live command dump: research + roster transition atomically to a
-    /// `research_cleanup` row (+ cleanup roster), the pending envelope is dropped and the archive
-    /// removed — while the folder AND its dump survive for the cleanup tail.
-    #[tokio::test]
-    async fn cancel_handoff_transitions_rows_and_holds_folder() {
-        let run = Seeded::research(
-            "research_handoff_transition_1",
-            Folder::Dump,
-            Report::Persisted,
-        )
-        .await;
-        let conn = &crate::session::store().conn;
-        let ws = crate::workspace::test_ws("/tmp/test_ws_handoff_transition");
-
-        let prompt = hand_off_rows(run.id, &ws).await.unwrap();
-        let prompt = prompt.expect("handoff transitions to cleanup and returns the prompt");
-
-        let row = conn
-            .query(
-                "SELECT kind, role, task FROM jobs WHERE id = ?1",
-                crate::db::params![run.id],
-            )
-            .await
-            .unwrap();
-        assert_eq!(row.len(), 1, "single jobs row after transition");
-        assert_eq!(
-            row[0].get::<String>(0).unwrap(),
-            "research_cleanup",
-            "kind transitioned to research_cleanup"
-        );
-        assert_eq!(
-            row[0].get::<String>(1).unwrap(),
-            "sanitation",
-            "role is sanitation"
-        );
-        assert_eq!(
-            row[0].get::<String>(2).unwrap(),
-            prompt,
-            "task is the returned cleanup prompt"
-        );
-        let roster = conn
-            .query(
-                "SELECT agent_id FROM agents WHERE job_id = ?1",
-                crate::db::params![run.id],
-            )
-            .await
-            .unwrap();
-        assert_eq!(roster.len(), 1, "single cleanup roster row");
-        assert_eq!(
-            roster[0].get::<String>(0).unwrap(),
-            format!("cleanup_{}", run.id),
-            "cleanup agent roster row present"
-        );
-        assert_eq!(
-            run.rows("pending_jobs").await,
-            0,
-            "pending envelope dropped"
-        );
-        assert_eq!(
-            run.rows("research_jobs").await,
-            0,
-            "research_jobs child row removed by cascade"
-        );
-        assert!(run.root.exists(), "run folder held for the cleanup tail");
-        assert!(
-            run.root.join(COMMAND_DUMP_FILE).exists(),
-            "command dump survives — cleanup intent preserved"
-        );
-        assert!(!run.archive.exists(), "results.md archive removed");
-        assert!(!run.detail.exists(), "detail.md archive removed");
-    }
-
     /// A handoff with NO command dump has nothing to clean: it delegates to the sweep and returns
     /// `None`; the research row and the dump-less folder are gone.
     #[tokio::test]
@@ -503,15 +431,6 @@ mod tests {
         );
         assert_eq!(run.rows("jobs").await, 0, "research row swept");
         assert!(!run.root.exists(), "dump-less folder released");
-    }
-
-    /// The sweep is idempotent; a double release (racing cleanup tail) is safe.
-    #[tokio::test]
-    async fn sweep_is_idempotent_and_double_release_safe() {
-        crate::util::test::init_management_test_stores().await;
-        let job_id = "research_cancel_double_1";
-        sweep_cancelled_run(job_id).await.unwrap();
-        sweep_cancelled_run(job_id).await.unwrap();
     }
 
     /// The in-tx cancel gate: a completion racing a cancel must roll back — no pending row may

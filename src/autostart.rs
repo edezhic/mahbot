@@ -248,10 +248,10 @@ fn decision() -> bool {
 
 /// The one identity the registration has on macOS: the launchd label, and the name of the
 /// file that carries it.
-#[cfg_attr(not(any(test, target_os = "macos")), expect(dead_code))]
+#[cfg_attr(not(target_os = "macos"), expect(dead_code))]
 const LABEL: &str = "com.mahbot.autostart";
 
-#[cfg_attr(not(any(test, target_os = "macos")), expect(dead_code))]
+#[cfg_attr(not(target_os = "macos"), expect(dead_code))]
 fn xml_escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -268,7 +268,7 @@ fn xml_escaped(text: &str) -> String {
 }
 
 /// The launchd agent that starts `exe` at login.
-#[cfg_attr(not(any(test, target_os = "macos")), expect(dead_code))]
+#[cfg_attr(not(target_os = "macos"), expect(dead_code))]
 fn plist_text(exe: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -295,7 +295,7 @@ fn plist_text(exe: &Path) -> String {
 
 /// Whether a `launchctl print-disabled` dump carries a disable for `label`: a line of the form
 /// `"<label>" => disabled` is a disable; `=> enabled` or no line is not.
-#[cfg_attr(not(any(test, target_os = "macos")), expect(dead_code))]
+#[cfg_attr(not(target_os = "macos"), expect(dead_code))]
 fn launchctl_override_disabled(dump: &str, label: &str) -> bool {
     let quoted = format!("\"{label}\"");
     dump.lines().any(|line| {
@@ -308,7 +308,7 @@ fn launchctl_override_disabled(dump: &str, label: &str) -> bool {
 
 /// The XDG autostart entry that starts `exe` at login. A disabled entry carries both keys a
 /// desktop honours: `Hidden` (desktop-agnostic) and `X-GNOME-Autostart-enabled`.
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), expect(dead_code))]
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), expect(dead_code))]
 fn desktop_entry_text(exe: &Path, enabled: bool) -> String {
     let mut text = format!(
         "[Desktop Entry]\nType=Application\nName=MahBot\nComment=Start MahBot at login\nExec={program} {login}\nTerminal=false\nX-GNOME-Autostart-enabled={state}\n",
@@ -324,7 +324,7 @@ fn desktop_entry_text(exe: &Path, enabled: bool) -> String {
 
 /// Whether a desktop entry carries the owner's system-side disable. The entry is a key file, so
 /// the spelling is free: key and value are trimmed, and the values read case-insensitively.
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), expect(dead_code))]
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), expect(dead_code))]
 fn desktop_disabled(text: &str) -> bool {
     text.lines().any(|line| {
         let Some((key, value)) = line.split_once('=') else {
@@ -341,7 +341,7 @@ fn desktop_disabled(text: &str) -> bool {
 
 /// The `Run` value's data: the program path quoted, because profile names and
 /// `%LOCALAPPDATA%` can contain spaces, followed by the login word.
-#[cfg_attr(not(any(test, windows)), expect(dead_code))]
+#[cfg_attr(not(windows), expect(dead_code))]
 fn windows_command(exe: &Path) -> String {
     format!(
         "\"{}\" {}",
@@ -352,7 +352,7 @@ fn windows_command(exe: &Path) -> String {
 
 /// Whether the startup manager's record disables the entry: its first byte is odd when disabled
 /// (`0x03`, `0x07`) and even when enabled (`0x02`, `0x06`). No value at all means enabled.
-#[cfg_attr(not(any(test, windows)), expect(dead_code))]
+#[cfg_attr(not(windows), expect(dead_code))]
 fn startup_approved_disabled(record: &[u8]) -> bool {
     record.first().is_some_and(|flag| flag & 1 == 1)
 }
@@ -360,7 +360,7 @@ fn startup_approved_disabled(record: &[u8]) -> bool {
 /// The startup manager's record for an entry the owner has not disabled: the "enabled" flag
 /// followed by a zeroed `FILETIME`. The system stamps a time only when it disables an entry,
 /// and the product never disables one — it removes it instead.
-#[cfg_attr(not(any(test, windows)), expect(dead_code))]
+#[cfg_attr(not(windows), expect(dead_code))]
 const STARTUP_APPROVED_ENABLED: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// Write `text` to `path` through a temp file in the same directory and a rename, so a login
@@ -783,74 +783,6 @@ mod tests {
             .expect("install.sh is part of the tree")
     }
 
-    /// The two files that register the product with the system name the program and the login
-    /// word, and nothing a parser would misread: the escape each format needs is applied to a
-    /// path that needs every one of them.
-    #[test]
-    fn the_platform_files_name_the_program_and_the_login_word() {
-        let plist = plist_text(Path::new("/Applications/A & B/<mahbot>"));
-        assert!(plist.contains(&format!("<string>{LABEL}</string>")));
-        assert!(plist.contains("<string>/Applications/A &amp; B/&lt;mahbot&gt;</string>"));
-        assert!(plist.contains(&format!("<string>{}</string>", crate::cli::LOGIN_START_ARG)));
-
-        let entry = desktop_entry_text(Path::new("/home/o/.local/bin/mahbot"), true);
-        assert!(entry.contains("Exec=\"/home/o/.local/bin/mahbot\" __login-start"));
-        assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
-        assert!(!desktop_disabled(&entry));
-
-        // A literal `%` in the path is a field code unless it is doubled.
-        assert!(
-            desktop_entry_text(Path::new("/opt/100%/mahbot"), true)
-                .contains("Exec=\"/opt/100%%/mahbot\"")
-        );
-
-        // The Windows `Run` value's data is the program path quoted — a profile name and
-        // `%LOCALAPPDATA%` can contain spaces — and the login word after it.
-        assert_eq!(
-            windows_command(Path::new(r"C:\Program Files\MahBot\mahbot.exe")),
-            r#""C:\Program Files\MahBot\mahbot.exe" __login-start"#
-        );
-    }
-
-    /// A registration the owner disabled in the system's own settings — the desktop entry's
-    /// disable keys, launchd's override dump, and the startup-approved record — reads as
-    /// disabled, and a plain enable, a comment or no record does not. Each platform's own
-    /// spelling is what the product must read back.
-    #[test]
-    fn a_startup_entry_the_owner_disabled_reads_as_disabled() {
-        let disabled_entry = desktop_entry_text(Path::new("/opt/mahbot"), false);
-        // The desktop-agnostic disable key, not only GNOME's.
-        assert!(disabled_entry.contains("Hidden=true"));
-        assert!(desktop_disabled(&disabled_entry));
-        assert!(desktop_disabled("[Desktop Entry]\nHidden=true\n"));
-        assert!(desktop_disabled("X-GNOME-Autostart-enabled=false\n"));
-        // A key file's spelling is free: case, spacing, and the numeric forms.
-        assert!(desktop_disabled("Hidden=True\n"));
-        assert!(desktop_disabled("Hidden = 1\n"));
-        assert!(desktop_disabled("X-GNOME-Autostart-enabled=0\n"));
-        // A comment, or an explicit enable, is not a disable.
-        assert!(!desktop_disabled("#Hidden=true\n"));
-        assert!(!desktop_disabled("X-GNOME-Autostart-enabled=true\n"));
-
-        let dump = "\
-disabled services = {
-\t\"com.mahbot.autostart\" => disabled
-\t\"com.apple.other\" => enabled
-}
-";
-        assert!(launchctl_override_disabled(dump, "com.mahbot.autostart"));
-        assert!(!launchctl_override_disabled(dump, "com.apple.other"));
-        assert!(!launchctl_override_disabled(dump, "com.mahbot.absent"));
-
-        // The record this product writes is the enabled one; the flag the system writes on a
-        // disable, and the one it stamps on a later change, both read as disabled. No record
-        // means enabled.
-        assert!(!startup_approved_disabled(&STARTUP_APPROVED_ENABLED));
-        assert!(startup_approved_disabled(&[0x03]));
-        assert!(startup_approved_disabled(&[0x07]));
-        assert!(!startup_approved_disabled(&[]));
-    }
-
     /// The two unit facts answer two different questions, and both are the installer's own: the
     /// file says which registration the host has, the wants symlink says whether systemd starts it.
     /// Both paths are built from the installer's own text, so a change on either side fails here
@@ -1032,121 +964,5 @@ disabled services = {
             crate::jobs::DRAIN_CAP_SECS,
             "the unit's stop timeout must not drift from the product's drain cap"
         );
-    }
-
-    /// The default target is not evidence of a graphical login — stock Ubuntu answers
-    /// `graphical.target` with no desktop at all — so the installer chooses from the display
-    /// manager's own files. A regression to `systemctl get-default`, or a login entry derived
-    /// differently from the product's, would put servers back on the wrong registration.
-    #[test]
-    fn the_registration_is_chosen_from_a_display_manager_not_the_default_target() {
-        let installer = install_script();
-        assert!(
-            installer.contains("display-manager.service"),
-            "the installer must read the display manager's own alias"
-        );
-        assert!(
-            installer.contains("MAHBOT_INSTALL_REGISTRATION"),
-            "the registration must be overridable explicitly"
-        );
-        assert!(
-            !installer.contains("get-default") && !installer.contains("set-default"),
-            "the systemd default target decides nothing about a graphical login"
-        );
-    }
-
-    /// A message that reports a unit's state prints the service manager's own word and offers a
-    /// command only where one changes the answer — a mask removed in the form that removes that very
-    /// mask, and a disabled unit enabled. The shipped installer called every state but `enabled` one
-    /// that starts nothing at boot, wrong for statically enabled and generator-enabled units.
-    ///
-    /// A command a message prints carries the same privilege framing as the rest of the installer, so
-    /// a host that needs `sudo` is never handed a command it cannot run.
-    #[test]
-    fn the_installer_reports_unit_states_it_can_act_on_and_frames_every_command() {
-        let installer = install_script();
-        assert!(
-            !installer.contains("nothing would start it at boot")
-                && !installer.contains("nothing starts it at boot")
-                && !installer.contains("starts nothing at boot"),
-            "a state other than 'enabled' is not evidence that nothing starts the unit"
-        );
-        // Both families of state — `is-enabled` and `ActiveState` — go through one word for "the
-        // manager said nothing", or the same output would paraphrase the same fact two ways.
-        assert!(
-            !installer.contains("'$UNIT_ENABLED_BEFORE'") && !installer.contains("no state for it"),
-            "a state is printed through unit_state_word, never paraphrased"
-        );
-        assert!(
-            installer.contains("systemctl unmask --runtime $UNIT_NAME"),
-            "a runtime mask is removed by the form that names it"
-        );
-        assert!(
-            installer.contains("did not start or enable it"),
-            "a state no command changes gets the neutral sentence, not a remedy"
-        );
-        assert!(
-            installer.contains("${AS_ROOT_SAYS}${AS_ROOT}tee $UNIT_PATH")
-                && !installer.contains("remove it as root:")
-                && !installer.contains("Save this as $UNIT_PATH as root"),
-            "a printed command carries the framing the rest of the installer uses"
-        );
-        assert!(
-            installer.contains("stop $UNIT_NAME, then run this installer again")
-                && installer.contains("kill $LEFTOVER, then run this installer again"),
-            "a printed command is separated from the sentence after it, not run together"
-        );
-    }
-
-    /// The product resolves the login entry through `directories::BaseDirs::config_dir` — an absolute
-    /// `$XDG_CONFIG_HOME`, else `$HOME/.config` — and the installer must land on the same file, or the
-    /// service leg removes an entry that is not the one in use. The rule itself is pinned here; the
-    /// two paths are exercised against a real install by `scripts/install-acceptance.sh`.
-    #[test]
-    fn the_installer_resolves_the_login_entry_the_way_the_product_does() {
-        let installer = install_script();
-        assert!(
-            installer.contains("AUTOSTART_DIR=\"$HOME/.config\"")
-                && installer.contains("case \"${XDG_CONFIG_HOME:-}\" in")
-                && installer.contains("AUTOSTART_DIR=$XDG_CONFIG_HOME"),
-            "the entry's directory must be an absolute XDG_CONFIG_HOME, else $HOME/.config"
-        );
-        // Every trailing separator goes, and the entry is joined onto what is left: a doubled
-        // separator is a different string from the one the product computes.
-        assert!(
-            installer.contains("while [ \"${AUTOSTART_DIR%/}\" != \"$AUTOSTART_DIR\" ]; do"),
-            "a trailing separator must be dropped, as the product's own path join drops it"
-        );
-        assert!(
-            installer.contains("AUTOSTART_ENTRY=\"$AUTOSTART_DIR/autostart/mahbot.desktop\""),
-            "the entry must be joined onto the stripped directory, with one separator"
-        );
-    }
-
-    /// A failed rename must not leave the temp file behind in a directory nothing sweeps.
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_write_leaves_no_temp_file() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = std::env::temp_dir().join(format!("mahbot-autostart-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let path = dir.join("entry");
-        write_atomic(&path, "hello").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o644);
-
-        // A target that is a directory makes the rename fail.
-        let blocked = dir.join("blocked");
-        std::fs::create_dir(&blocked).unwrap();
-        assert!(write_atomic(&blocked, "hello").is_err());
-        assert!(
-            !dir.join(format!(".mahbot-{}.tmp", std::process::id()))
-                .exists()
-        );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

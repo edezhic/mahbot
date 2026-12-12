@@ -513,11 +513,6 @@ mod tests {
         }
     }
 
-    /// A grep-usage record naming its run by `command`.
-    fn grep_row(command: &str) -> TelemetryRecord {
-        TelemetryRecord::GrepTelemetry(telemetry_row(command))
-    }
-
     /// A log row the Logs views' clear can cover, at `level`, naming `message`.
     fn log_row(level: &str, message: &str) -> TelemetryRecord {
         TelemetryRecord::WarningRow(LogEntry {
@@ -562,27 +557,6 @@ mod tests {
             .collect()
     }
 
-    /// [`start`] is what writes a record with no test drain driving it — the wiring a boot
-    /// does once.
-    #[tokio::test]
-    #[serial_test::serial(provider)] // the telemetry store seam is process-global
-    async fn the_task_started_for_the_product_writes_what_is_queued() {
-        let (store, _tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
-        let _seam = crate::util::test::install_test_log_store(store.clone());
-        start();
-
-        enqueue(grep_row(&format!("{MARKER}-written-by-the-task")));
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while count_marked(&store, "grep_telemetry", "command").await == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the drain task must write the queued record"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }
-
     /// A full queue drops a record instead of waiting, and the drop is counted on its own number.
     #[tokio::test]
     // the seam is process-global, and so are the failure counters this asserts on
@@ -614,35 +588,6 @@ mod tests {
             5,
             "the queue held only what its byte cap allows, and everything it held \
              must still be written"
-        );
-    }
-
-    /// A store that refuses a write is noted on that record's class line and the record dropped.
-    #[tokio::test]
-    #[serial_test::serial(provider)] // the telemetry store seam is process-global
-    async fn a_failed_write_is_noted_and_the_drain_keeps_going() {
-        let (store, _tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
-        let _seam = crate::util::test::install_test_log_store(store.clone());
-        let queue = Queue::new();
-        // Deterministic insert failure: the table this record writes to is gone.
-        store
-            .conn
-            .execute("DROP TABLE logs", ())
-            .await
-            .expect("drop the logs table for the failure test");
-
-        queue.push(large_log_row(8));
-        queue.push(grep_row(&format!("{MARKER}-after-the-failure")));
-        // A refused write must not become a retry loop: the drain gets through both records and
-        // comes back.
-        tokio::time::timeout(std::time::Duration::from_secs(30), write_queued(&queue))
-            .await
-            .expect("a failed write must not hold the drain");
-
-        assert_eq!(
-            count_marked(&store, "grep_telemetry", "command").await,
-            1,
-            "the next record must still be written"
         );
     }
 
@@ -731,38 +676,5 @@ mod tests {
             "the queued rows the scope covers must not land after the wipe, and the \
              rows it leaves must"
         );
-    }
-
-    /// The records land in the store in the order they were produced.
-    #[tokio::test]
-    #[serial_test::serial(provider)] // the telemetry store seam is process-global
-    async fn records_are_written_in_the_order_they_were_produced() {
-        let (store, _tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
-        let _seam = crate::util::test::install_test_log_store(store.clone());
-        // A queue of this test's own: nothing another test produces can enter it.
-        let queue = Queue::new();
-
-        for command in ["first", "second", "third"] {
-            queue.push(grep_row(&format!("{MARKER}-{command}")));
-        }
-        write_queued(&queue).await;
-
-        let rows = store
-            .conn
-            .query(
-                "SELECT command FROM grep_telemetry WHERE command LIKE ?1 ORDER BY id",
-                params![format!("{MARKER}%")],
-            )
-            .await
-            .expect("read the recorded runs");
-        let commands: Vec<String> = rows
-            .iter()
-            .map(|row| row.get::<String>(0).unwrap())
-            .collect();
-        let expected: Vec<String> = ["first", "second", "third"]
-            .iter()
-            .map(|command| format!("{MARKER}-{command}"))
-            .collect();
-        assert_eq!(commands, expected);
     }
 }

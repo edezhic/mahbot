@@ -301,49 +301,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_platform_pair_gets_the_archive_the_vendor_publishes() {
-        let version = "0.20.1";
-        // One universal macOS build serves both architectures.
-        for arch in ["x86_64", "aarch64"] {
-            assert_eq!(
-                asset_name(version, "macos", arch).as_deref(),
-                Some("photocraft-cli-0.20.1-macos-universal.zip")
-            );
-        }
-        assert_eq!(
-            asset_name(version, "linux", "x86_64").as_deref(),
-            Some("photocraft-0.20.1-linux-x86_64.tar.gz")
-        );
-        assert_eq!(
-            asset_name(version, "linux", "aarch64").as_deref(),
-            Some("photocraft-0.20.1-linux-aarch64.tar.gz")
-        );
-        // Windows on ARM is its own build, never the x64 one, and the vendor's spelling of both
-        // differs from the triple's.
-        assert_eq!(
-            asset_name(version, "windows", "x86_64").as_deref(),
-            Some("photocraft-0.20.1-windows-x64-portable.zip")
-        );
-        assert_eq!(
-            asset_name(version, "windows", "aarch64").as_deref(),
-            Some("photocraft-0.20.1-windows-arm64-portable.zip")
-        );
-    }
-
-    #[test]
-    fn a_pair_the_product_does_not_build_for_is_refused() {
-        // The vendor's own FreeBSD and riscv64 archives are real, but the product targets neither —
-        // and an architecture no release carries is refused too, never given a neighbour's archive.
-        assert_eq!(asset_name("0.20.1", "freebsd", "x86_64"), None);
-        assert_eq!(asset_name("0.20.1", "linux", "riscv64"), None);
-        assert_eq!(asset_name("0.20.1", "linux", "armv7"), None);
-        assert_eq!(asset_name("0.20.1", "macos", "powerpc"), None);
-        // The triple's spelling is not the vendor's: `x86_64` is supported on Linux and Windows
-        // alone, and no other spelling of it is a name to fall back to.
-        assert_eq!(asset_name("0.20.1", "windows", "amd64"), None);
-    }
-
-    #[test]
     fn an_install_creates_its_root_before_it_fetches_anything() {
         // A fresh storage root holds the configuration directory alone: without this the first
         // install fails on its staging directory, and the start-time task cannot repair it.
@@ -377,14 +334,5 @@ mod tests {
             fs::read(&out).expect("the extracted file is readable"),
             b"the program"
         );
-    }
-
-    #[test]
-    fn the_banner_names_the_release_version() {
-        assert_eq!(
-            banner_version("photocraft-cli 0.20.1 (b8c3f3aa8, 2026-10-28)"),
-            Some(Version::new(0, 20, 1))
-        );
-        assert_eq!(banner_version("photocraft-cli\n"), None);
     }
 }

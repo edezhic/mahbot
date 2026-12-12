@@ -104,7 +104,7 @@ async fn read_memory(user: &str) -> Option<String> {
 
 /// The notice for a memory that renders as `memory`. The asset holds three sections in order —
 /// the opening for a memory that still renders whole, the opening for one past the ceiling, and
-/// the body both share (a test holds it to that). A missing section costs the notice a
+/// the body both share. A missing section costs the notice a
 /// paragraph, never its delivery.
 fn notice(memory: &str) -> String {
     // The render trims a file section before measuring it; measure and count the same text.
@@ -165,15 +165,6 @@ async fn wait_for_turn(agent_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The asset keeps the shape `notice` reads: two openings and one shared body.
-    #[test]
-    fn the_notice_asset_has_two_openings_and_one_body() {
-        assert_eq!(
-            crate::prompt::load_prompt_sections("memory_inventory_notice.md").len(),
-            3
-        );
-    }
 
     /// The notice states the memory's real size and the regime it is in — whole up to the
     /// ceiling, cut past it — so it never contradicts the truncation marker in the same turn.

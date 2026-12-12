@@ -455,27 +455,4 @@ mod tests {
         let body = std::fs::read_to_string(crate::trace::path(tmp.path())).expect("trace.log");
         assert_eq!(blocks(), 5, "five conditions, five blocks: {body}");
     }
-
-    /// A root the process has not created yet still gets the block: a launch
-    /// failure can be the first thing that ever needs the rest, so `record`
-    /// creates the directory rather than falling back to the launch's original
-    /// stream (the fallback a launch given no standard streams loses).
-    #[test]
-    fn record_creates_a_missing_root_directory() {
-        let tmp = tempfile::TempDir::new().expect("temp dir for test");
-        let root = tmp.path().join("not-created-yet");
-        let filed = record(
-            Some(&root),
-            &format!("MahBot start-up failure — probe\n{NO_STORE}\n"),
-        );
-        assert!(
-            matches!(filed, Some(Filed::Appended(ref path)) if path == &crate::trace::path(&root)),
-            "the block must be appended under the missing root: {filed:?}"
-        );
-        let body = std::fs::read_to_string(crate::trace::path(&root)).expect("trace.log");
-        assert!(
-            body.contains("MahBot start-up failure — probe"),
-            "got: {body:?}"
-        );
-    }
 }

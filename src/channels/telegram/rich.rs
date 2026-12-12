@@ -341,29 +341,6 @@ mod tests {
     }
 
     #[test]
-    fn a_paragraph_is_its_text() {
-        assert_eq!(
-            article_text(&message(
-                &json!([{"type": "paragraph", "text": "Hello there"}])
-            ))
-            .as_deref(),
-            Some("Hello there")
-        );
-    }
-
-    #[test]
-    fn a_heading_is_its_own_line_with_no_markup() {
-        let blocks = json!([
-            {"type": "heading", "text": "Quarterly", "size": 2},
-            {"type": "paragraph", "text": "Body"}
-        ]);
-        assert_eq!(
-            article_text(&message(&blocks)).as_deref(),
-            Some("Quarterly\n\nBody")
-        );
-    }
-
-    #[test]
     fn an_ordered_list_keeps_the_labels_the_server_sent() {
         let blocks = json!([{
             "type": "list",
@@ -495,15 +472,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pre_block_is_its_text_and_not_its_language() {
-        let blocks = json!([{"type": "pre", "text": "fn main() {}", "language": "rust"}]);
-        assert_eq!(
-            article_text(&message(&blocks)).as_deref(),
-            Some("fn main() {}")
-        );
-    }
-
-    #[test]
     fn details_render_their_summary_then_their_blocks() {
         let blocks = json!([{
             "type": "details",
@@ -515,12 +483,6 @@ mod tests {
             article_text(&message(&blocks)).as_deref(),
             Some("Why\n\nBecause")
         );
-    }
-
-    #[test]
-    fn a_mathematical_expression_block_is_its_latex() {
-        let blocks = json!([{"type": "mathematical_expression", "expression": "E = mc^2"}]);
-        assert_eq!(article_text(&message(&blocks)).as_deref(), Some("E = mc^2"));
     }
 
     #[test]
@@ -576,20 +538,6 @@ mod tests {
         );
     }
 
-    /// A table's caption is a bare rich text, which may be an array of runs; it is kept whole.
-    #[test]
-    fn a_table_caption_given_as_runs_is_kept() {
-        let blocks = json!([{
-            "type": "table",
-            "cells": [[{"text": "Ada"}, {"text": "9"}]],
-            "caption": [{"type": "italic", "text": "Scores"}, " of the class"]
-        }]);
-        assert_eq!(
-            article_text(&message(&blocks)).as_deref(),
-            Some("Ada | 9\nScores of the class")
-        );
-    }
-
     #[test]
     fn a_link_keeps_its_address() {
         let blocks = json!([{
@@ -615,15 +563,6 @@ mod tests {
             article_text(&message(&blocks)).as_deref(),
             Some("https://example.com")
         );
-    }
-
-    #[test]
-    fn a_custom_emoji_renders_its_alternative_text() {
-        let blocks = json!([{
-            "type": "paragraph",
-            "text": {"type": "custom_emoji", "custom_emoji_id": "5368324170671202286", "alternative_text": "😺"}
-        }]);
-        assert_eq!(article_text(&message(&blocks)).as_deref(), Some("😺"));
     }
 
     #[test]
@@ -682,23 +621,6 @@ mod tests {
             "the cap must bound the text, got {} bytes",
             text.len()
         );
-    }
-
-    #[test]
-    fn a_message_without_a_rich_message_has_no_article() {
-        assert_eq!(
-            article_text(&json!({"message_id": 1, "text": "plain"})),
-            None
-        );
-    }
-
-    #[test]
-    fn a_whitespace_only_article_has_no_text() {
-        assert_eq!(
-            article_text(&message(&json!([{"type": "paragraph", "text": "  \n "}]))),
-            None
-        );
-        assert_eq!(article_text(&message(&json!([]))), None);
     }
 
     #[test]

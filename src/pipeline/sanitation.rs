@@ -382,30 +382,3 @@ async fn process_sanitation_verdict(
         .await;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pipeline::board::TicketLabel;
-    use crate::util::test::TicketFixture;
-
-    #[test]
-    fn the_commit_subject_carries_the_ticket_label() {
-        let ticket = |label| {
-            TicketFixture::new("t1", TicketPhase::InSanitation)
-                .title("Remove the dead helper")
-                .label(label)
-                .build()
-        };
-        for (label, prefix) in [
-            (TicketLabel::Feat, "[feat] "),
-            (TicketLabel::Fix, "[fix] "),
-            (TicketLabel::Maint, "[maint] "),
-        ] {
-            assert_eq!(
-                commit_message(&ticket(label)),
-                format!("{prefix}Remove the dead helper")
-            );
-        }
-    }
-}

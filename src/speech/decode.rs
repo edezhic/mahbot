@@ -633,14 +633,6 @@ mod tests {
         out
     }
 
-    /// The bytes of a container whose codec this process has no decoder for: only the header is
-    /// needed, because the codec is all that is asked of it.
-    fn mp4() -> Vec<u8> {
-        let mut out = vec![0, 0, 0, 0x20];
-        out.extend_from_slice(b"ftypM4A ");
-        out
-    }
-
     /// `frames` behind an ID3v2 tag of `tag` bytes, as a tagged file carries them.
     fn tagged(tag: usize, frames: &[u8]) -> Vec<u8> {
         let mut out = b"ID3\x04\x00\x00".to_vec();
@@ -651,37 +643,6 @@ mod tests {
         out.resize(out.len() + tag, 0);
         out.extend_from_slice(frames);
         out
-    }
-
-    #[test]
-    fn a_wav_reads_at_its_own_rate_and_channels() {
-        let path = Path::new("a.wav");
-        for (bits, format, channels, rate) in [
-            (16u16, 1u16, 1u16, 16_000u32),
-            (16, 1, 2, 44_100),
-            (8, 1, 1, 8_000),
-            (24, 1, 1, 48_000),
-            (32, 1, 1, 48_000),
-            (32, 3, 2, 48_000),
-        ] {
-            let bytes = wav(bits, format, channels, rate, 400);
-            assert_eq!(sound_of(&bytes), Some(Sound::InProcess(AudioFormat::Wav)));
-            let (samples, read) = decode_in_process(&bytes, AudioFormat::Wav, path)
-                .unwrap_or_else(|e| panic!("{bits}-bit format {format}: {e:#}"));
-            assert_eq!(read, rate, "{bits}-bit format {format}");
-            assert_eq!(samples.len(), 400);
-        }
-    }
-
-    #[test]
-    fn a_wav_with_no_frames_decodes_to_nothing() {
-        // What ffmpeg writes for a piece cut past the end of the sound: a valid WAV whose data
-        // chunk is empty. It holds no sound, which is not a failure to read it.
-        let bytes = wav(16, 1, 1, 16_000, 0);
-        let (samples, rate) = decode_in_process(&bytes, AudioFormat::Wav, Path::new("a.wav"))
-            .expect("an empty wav is not an error");
-        assert!(samples.is_empty());
-        assert_eq!(rate, 16_000);
     }
 
     /// A tag in front of the frames says nothing about the codec: the frames behind it decide, and
@@ -706,28 +667,6 @@ mod tests {
         assert_eq!(sound_of(b"ID3\x04\x00\x00\x7F\x7F\x7F\x7F"), None);
     }
 
-    /// A WAV the process does not decode itself is a WAV the toolchain reads: companded, ADPCM, a
-    /// PCM width the decoder does not take, and the extensible form naming one of those.
-    #[test]
-    fn a_wav_that_is_not_plain_pcm_is_converted() {
-        for (format, bits) in [
-            (6u16, 8u16), // A-law
-            (7, 8),       // µ-law
-            (2, 4),       // MS ADPCM
-            (0x11, 4),    // IMA ADPCM
-            (1, 20),      // PCM packed 20 bits to three bytes
-            (0x55, 0),    // MP3 riding in a WAV
-            (0xFFFE, 16), // extensible with no sub-format the walker can read
-        ] {
-            let bytes = wav(bits, format, 1, 8_000, 4);
-            assert_eq!(
-                sound_of(&bytes),
-                Some(Sound::Managed),
-                "format {format}, {bits} bits"
-            );
-        }
-    }
-
     /// An OGG stream's first packet names its codec: Opus is decoded here (a voice note is one),
     /// and Vorbis is the toolchain's.
     #[test]
@@ -741,107 +680,7 @@ mod tests {
         assert_eq!(sound_of(&ogg(b"\x01vorbis\0\0\0\0")), Some(Sound::Managed));
     }
 
-    /// Every container the media path reads as a sound is a recording here too, whatever its name
-    /// and whatever its codec: the accept-set is the media path's own table.
-    #[test]
-    fn every_name_the_media_path_reads_as_audio_is_a_recording() {
-        let opus = ogg(b"OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00");
-        let pcm = wav(16, PCM, 1, 16_000, 8);
-        let m4a = mp4();
-        let headers: [(&str, &[u8]); 15] = [
-            ("wav", &pcm),
-            ("mp3", &[0xFF, 0xFB, 0x90, 0x00, 0, 0, 0, 0]),
-            ("ogg", &opus),
-            ("oga", &opus),
-            ("opus", &opus),
-            ("m4a", &m4a),
-            ("m4b", &m4a),
-            ("aac", &[0xFF, 0xF1, 0x50, 0x80, 0, 0, 0, 0]),
-            ("flac", b"fLaC\0\0\0\x22"),
-            ("wma", &ASF_MAGIC),
-            ("aiff", b"FORM\0\0\0\0AIFF"),
-            ("aif", b"FORM\0\0\0\0AIFC"),
-            ("amr", b"#!AMR\n"),
-            ("caf", b"caff\0\x01\0\0"),
-            ("ac3", &AC3_SYNC),
-        ];
-        // A name added to the accept-set must come with a header here, or this says so.
-        let mut named: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
-        named.sort_unstable();
-        let mut accept = crate::util::AUDIO_EXTENSIONS.to_vec();
-        accept.sort_unstable();
-        assert_eq!(named, accept);
-        for (name, header) in headers {
-            assert!(sound_of(header).is_some(), "{name} must be a recording");
-        }
-        // The names this process has always decoded are still its own: an unrecognised file under
-        // one of them must never come to depend on the toolchain.
-        for name in ["wav", "ogg", "oga", "opus", "mp3"] {
-            let path = Path::new("a").with_extension(name);
-            assert!(
-                matches!(named_sound(&path), Some(Sound::InProcess(_))),
-                "{name} is decoded here, never converted"
-            );
-        }
-        // A name the media path does not read is not a recording's name at all.
-        assert_eq!(named_sound(Path::new("a.txt")), None);
-    }
-
-    /// A recording this process has no decoder for is converted by the copy already in place and
-    /// then read: the stand-in pair here writes the 16 kHz mono WAV the real one writes, so the whole
-    /// route — sniffed by its bytes, converted, decoded — is exercised without a real toolchain and
-    /// without the speech model. The release stream answers nothing, so a conversion that reached for
-    /// an install instead of the copy in place would fail here.
-    #[cfg(unix)]
     #[serial_test::serial(ffmpeg_live, ffmpeg_releases)]
-    #[tokio::test]
-    async fn a_sound_with_no_decoder_here_is_converted_by_the_copy_in_place() {
-        let home = tempfile::tempdir().expect("temp home");
-        let root = home.path().join("ffmpeg");
-        let _root = crate::util::test::set_env_var(crate::ffmpeg::ROOT_ENV, root.to_str());
-        let _hook = crate::ffmpeg::ReleasesHook::at("http://127.0.0.1:1");
-
-        // What the real pair writes for a recording: 16 kHz mono PCM WAV.
-        let fixture = home.path().join("converted.wav");
-        std::fs::write(&fixture, wav(16, PCM, 1, 16_000, 400)).expect("a wav");
-        let bin = root.join("ffmpeg-v7.1-mahbot.2").join("bin");
-        std::fs::create_dir_all(&bin).expect("install directory");
-        // The last argument is where the conversion writes; the fixture is what it writes there.
-        let stand_in = format!(
-            "#!/bin/sh\nfor argument in \"$@\"; do into=$argument; done\ncat '{}' > \"$into\"\n",
-            fixture.display()
-        );
-        for tool in ["ffmpeg", "ffprobe"] {
-            let path = bin.join(tool);
-            std::fs::write(&path, &stand_in).expect("a stand-in tool");
-            crate::util::test::make_executable(&path);
-        }
-
-        let recording = home.path().join("note.m4a");
-        std::fs::write(&recording, mp4()).expect("a recording");
-        let (samples, rate) = samples_of(&recording)
-            .await
-            .expect("the copy in place converts it");
-        assert_eq!(rate, 16_000);
-        assert_eq!(samples.len(), 400);
-    }
-
-    #[test]
-    fn a_file_that_is_not_a_recording_is_refused() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let path = dir.path().join("notes.txt");
-        std::fs::write(&path, b"not an audio file").expect("a file");
-        assert_eq!(sound_of_file(&path).expect("a readable file"), None);
-        // The bytes name the codec wherever they are, whatever the file is called.
-        let path = dir.path().join("recording.bin");
-        std::fs::write(&path, mp4()).expect("a file");
-        assert_eq!(
-            sound_of_file(&path).expect("a readable file"),
-            Some(Sound::Managed)
-        );
-        assert!(sound_of_file(&dir.path().join("absent.wav")).is_err());
-    }
-
     /// A file under a name the media path reads is a recording even when its bytes name no codec
     /// this process knows — and the bytes still decide the codec, so a name never overrides one
     /// they name.

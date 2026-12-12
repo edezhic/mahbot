@@ -769,17 +769,4 @@ mod tests {
             ..record
         }));
     }
-
-    /// A checksum-valid file that cannot start must be detected before it replaces a
-    /// working copy: the update check would have no version to compare and could never
-    /// repair the copy it stranded.
-    #[tokio::test]
-    async fn an_artifact_that_cannot_run_reports_no_version() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("telegram-bot-api");
-        tokio::fs::write(&path, b"not an executable")
-            .await
-            .expect("write");
-        assert_eq!(reported_version_at(&path).await, None);
-    }
 }

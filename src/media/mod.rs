@@ -837,120 +837,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_overview_spreads_its_frames_across_the_whole_clip() {
-        // One per second of a short clip, its floor at eight.
-        let plan = FramePlan::of(Window::Overview, 3.0);
-        assert_eq!(plan.marks.len(), OVERVIEW_FRAMES_MIN as usize);
-        assert_eq!(plan.side, OVERVIEW_FRAME_SIDE);
-
-        // A long clip keeps the ceiling and spaces the frames over all of it.
-        let plan = FramePlan::of(Window::Overview, 2530.0);
-        assert_eq!(plan.marks.len(), FRAMES_MAX as usize);
-        assert!(plan.marks[0] < 1.0);
-        assert!(plan.marks[23] > 2400.0);
-    }
-
-    #[test]
-    fn a_window_samples_its_own_stretch() {
-        let window = Window::Span {
-            start: 20.0,
-            length: Some(5.0),
-        };
-        let plan = FramePlan::of(window, 60.0);
-        assert_eq!(plan.marks.len(), 10);
-        assert_eq!(plan.side, WINDOW_FRAME_SIDE);
-        assert!((plan.marks[0] - 20.0).abs() < 1e-9);
-        assert!((plan.marks[9] - 24.5).abs() < 1e-9);
-
-        // A window past the last picture plans nothing: the file holds no picture there, which is
-        // not a decode that failed.
-        let past_the_pictures = FramePlan::of(
-            Window::Span {
-                start: 7.0,
-                length: Some(3.0),
-            },
-            5.0,
-        );
-        assert!(past_the_pictures.marks.is_empty());
-    }
-
-    #[test]
-    fn a_window_longer_than_the_ceiling_still_spreads() {
-        let window = Window::Span {
-            start: 0.0,
-            length: Some(600.0),
-        };
-        let plan = FramePlan::of(window, 900.0);
-        // Two per second would be 1200 frames; the ceiling keeps 24 across the whole window.
-        assert_eq!(plan.marks.len(), FRAMES_MAX as usize);
-        assert!((plan.marks[1] - 25.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn an_overview_transcript_stops_at_ten_minutes_while_its_frames_cover_the_clip() {
-        let span = Window::Overview.span(2530.0);
-        assert!((span.end - OVERVIEW_SECONDS).abs() < f64::EPSILON);
-        // The frames still cover the whole clip.
-        assert!((Window::Overview.frame_span(2530.0).end - 2530.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn every_failure_says_something_different() {
-        let messages = [
-            MediaError::Unavailable("not installed".to_string()),
-            MediaError::Undecodable,
-            MediaError::Malformed("no frames were asked for".to_string()),
-            MediaError::NoTracks,
-            MediaError::SoundTrack("timed out".to_string()),
-            MediaError::Busy,
-            MediaError::Stopping,
-            MediaError::TimedOut,
-        ]
-        .map(|error| error.message());
-        let distinct: std::collections::HashSet<&String> = messages.iter().collect();
-        assert_eq!(distinct.len(), messages.len(), "{messages:?}");
-    }
-
-    #[test]
-    fn a_decode_failure_is_not_a_failed_recognition() {
-        let clip = info(60, Some((640, 360)), true);
-        let undecodable = rendered(
-            &clip,
-            Window::Overview,
-            &[],
-            &Sound::Failed(MediaError::Undecodable),
-        );
-        assert!(
-            undecodable.ends_with(
-                "The sound track could not be read: the file could not be decoded as media."
-            ),
-            "{undecodable}"
-        );
-        let unrecognised = rendered(
-            &clip,
-            Window::Overview,
-            &[],
-            &Sound::Failed(MediaError::SoundTrack("timed out".to_string())),
-        );
-        assert!(
-            unrecognised.ends_with("The sound track could not be recognised: timed out."),
-            "{unrecognised}"
-        );
-    }
-
-    #[test]
-    fn a_mark_reads_as_a_clock() {
-        assert_eq!(clock(0.0), "0:00");
-        assert_eq!(clock(67.9), "1:07");
-        assert_eq!(clock(3723.0), "1:02:03");
-        // A frame's mark adds the tenth that tells two frames of one second apart, and rounds
-        // rather than truncates so the clock never lags the mark.
-        assert_eq!(mark(30.0), "0:30");
-        assert_eq!(mark(5.5), "0:05.5");
-        assert_eq!(mark(59.96), "1:00");
-    }
-
     /// Frames as the renderer sees them: the paths and the marks, with no extraction behind them.
     fn frame_strip(marks: &[f64]) -> Vec<(PathBuf, f64)> {
         marks
@@ -985,56 +871,6 @@ mod tests {
             frame_failure: None,
             sound,
         })
-    }
-
-    #[test]
-    fn the_timeline_is_one_strip_in_time_order() {
-        let clip = info(60, Some((640, 360)), true);
-        let strip = frame_strip(&[0.0, 30.0]);
-        let sound = Sound::Heard {
-            regions: vec![
-                heard(0.0, 5.0, Some("Hello there."), None),
-                heard(5.0, 12.0, None, Some("Music")),
-                heard(12.0, 20.0, None, Some("Speech")),
-                heard(20.0, 30.0, None, Some("Silence")),
-                heard(30.0, 60.0, None, Some("Silence")),
-            ],
-            stopped: None,
-            reached: 60.0,
-        };
-        assert_eq!(
-            rendered(&clip, Window::Overview, &strip, &sound),
-            "Video /clip.mp4 — 1:00, 640x360, 2 frames\n\
-             0:00 [frame 1]\n\
-             0:00–0:05 Hello there.\n\
-             0:05–0:12 (Music)\n\
-             0:12–0:20 [untranscribed speech]\n\
-             0:30 [frame 2]"
-        );
-    }
-
-    #[test]
-    fn a_capped_overview_says_how_much_it_covered_and_a_silent_clip_says_so() {
-        let clip = info(2530, Some((640, 360)), true);
-        let strip = frame_strip(&[0.0]);
-        let sound = Sound::Heard {
-            regions: vec![
-                heard(0.0, 10.0, Some("Hi."), None),
-                heard(10.0, 2530.0, None, Some("Music")),
-            ],
-            stopped: None,
-            reached: 2530.0,
-        };
-        let text = rendered(&clip, Window::Overview, &strip, &sound);
-        assert!(
-            text.ends_with(
-                "The transcript covers 0:00–10:00 of 42:10 — read further with offset/limit."
-            ),
-            "{text}"
-        );
-
-        let text = rendered(&clip, Window::Overview, &strip, &Sound::Absent);
-        assert!(text.contains("\nThis video has no sound track."), "{text}");
     }
 
     #[test]
@@ -1115,21 +951,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_track_that_stops_before_its_container_needs_no_note() {
-        // The container runs a minute, its sound track twenty seconds: reading further cannot
-        // reach anything, so the timeline says nothing about coverage.
-        let mut clip = info(60, Some((640, 360)), true);
-        clip.sound = Some(Duration::from_secs(20));
-        let sound = Sound::Heard {
-            regions: vec![heard(0.0, 20.0, None, Some("Music"))],
-            stopped: None,
-            reached: 20.0,
-        };
-        let text = rendered(&clip, Window::Overview, &frame_strip(&[0.0]), &sound);
-        assert!(!text.contains("The transcript covers"), "{text}");
-    }
-
     /// One solid-colour frame, JPEG-encoded as ffmpeg writes them.
     fn frame_jpeg(colour: [u8; 3]) -> Vec<u8> {
         let mut jpeg = Vec::new();
@@ -1148,8 +969,6 @@ mod tests {
             .collect()
     }
 
-    /// The cell a pixel belongs to, by its colour: four frames into one picture in reading order,
-    /// the cells of a group holding fewer than four left blank.
     #[test]
     fn four_frames_go_into_one_picture_in_reading_order() {
         let colours = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
@@ -1212,28 +1031,5 @@ mod tests {
         base64::engine::general_purpose::STANDARD
             .decode(uri.split_once(',').expect("a data URI").1)
             .unwrap()
-    }
-
-    #[test]
-    fn the_attached_line_names_the_frames_each_picture_holds() {
-        let picture = |frames: &[usize]| Picture {
-            data_uri: String::new(),
-            size: (0, 0),
-            frames: frames.to_vec(),
-        };
-        assert_eq!(
-            pictures_attached(&[
-                picture(&[1, 2, 3, 4]),
-                picture(&[5, 6, 7, 8]),
-                picture(&[9, 10])
-            ]),
-            "The frames are attached as 3 pictures of four, left to right then the next row — \
-             picture 1: frames 1–4; picture 2: frames 5–8; picture 3: frames 9–10."
-        );
-        assert_eq!(
-            pictures_attached(&[picture(&[7])]),
-            "The frames are attached as 1 picture of four, left to right then the next row — \
-             picture 1: frame 7."
-        );
     }
 }

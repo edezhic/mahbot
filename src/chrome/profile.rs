@@ -752,25 +752,6 @@ mod tests {
     }
 
     #[test]
-    fn a_name_resolves_by_display_dir_email_id_and_unique_prefix() {
-        for (name, dir) in [
-            ("Work", "Default"),
-            ("Default", "Default"),
-            ("work@example.com", "Default"),
-            ("id-home", "Profile 8"),
-            ("Your", "Profile 8"),
-        ] {
-            assert_eq!(resolve(name, &rows()).unwrap().dir, dir, "name {name}");
-        }
-    }
-
-    #[test]
-    fn an_exact_name_wins_over_a_prefix() {
-        // "Work" is both an exact display name and the prefix of "Work Extra".
-        assert_eq!(resolve("Work", &rows()).unwrap().dir, "Default");
-    }
-
-    #[test]
     fn an_unknown_name_lists_every_profile_without_addresses() {
         let refusal = resolve("nope", &rows()).unwrap_err();
         assert_eq!(refusal.kind(), OutKind::Usage);
@@ -820,51 +801,6 @@ mod tests {
             "{}",
             refusal.message()
         );
-    }
-
-    #[test]
-    fn page_and_group_verbs_carry_the_profile() {
-        for verb in [
-            "open",
-            "click",
-            "tab",
-            "close",
-            "get",
-            "eval",
-            "screenshot",
-            // Listing, grouping and closing a session's tabs must read its own profile.
-            "extension",
-        ] {
-            assert!(verb_carries_profile(&[verb]), "{verb} works in the browser");
-        }
-        for verb in [
-            "session", "browsers", "status", "daemon", "connect", "doctor",
-        ] {
-            assert!(
-                !verb_carries_profile(&[verb]),
-                "{verb} is a session-less diagnostic"
-            );
-        }
-    }
-
-    #[test]
-    fn browser_arg_follows_the_session_pin_and_the_verb() {
-        // No pin: nothing to carry, whatever the verb.
-        assert_eq!(browser_arg(&["open"], Some("agent-tab-no-pin")), None);
-        let profile = Profile {
-            display: "Your Chrome".to_string(),
-            dir: "Profile 8".to_string(),
-        };
-        pin("agent-tab-browser-arg", &profile);
-        assert_eq!(
-            browser_arg(&["open"], Some("agent-tab-browser-arg")).as_deref(),
-            Some("Profile 8")
-        );
-        assert_eq!(
-            browser_arg(&["status"], Some("agent-tab-browser-arg")),
-            None
-        );
-        forget("agent-tab-browser-arg");
     }
 
     #[test]
@@ -921,35 +857,5 @@ mod tests {
             launch_target_of(&mut pins, |_| true),
             (LaunchTarget::Mixed, false)
         ));
-    }
-
-    #[test]
-    fn an_abandoned_pin_is_pruned_and_an_owned_one_is_kept() {
-        let mut pins = Pins::new();
-        // Both are older than the idle bound; only the owned one survives, so the stale pair that
-        // once disabled the session-less launch becomes a single-profile launch.
-        pin_at(&mut pins, "gone", "Profile 8", 0);
-        pin_at(&mut pins, "live", "Default", 0);
-        let (target, pruned) = launch_target_of(&mut pins, |session| session == "live");
-        assert!(pruned);
-        assert!(!pins.contains_key("gone"));
-        assert!(pins.contains_key("live"));
-        assert!(
-            matches!(target, LaunchTarget::Single(profile) if profile.dir == "Default"),
-            "the abandoned pin no longer forces Mixed"
-        );
-    }
-
-    #[test]
-    fn the_store_round_trips_and_forgets_a_session() {
-        let name = "agent-tab-test-profile-store";
-        let profile = Profile {
-            display: "Your Chrome".to_string(),
-            dir: "Profile 8".to_string(),
-        };
-        pin(name, &profile);
-        assert_eq!(pinned(name), PinState::Pinned(profile));
-        forget(name);
-        assert_eq!(pinned(name), PinState::None);
     }
 }

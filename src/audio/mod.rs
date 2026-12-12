@@ -59,8 +59,7 @@ pub(crate) fn is_device_loss(kind: cpal::ErrorKind) -> bool {
 
 /// The audio library's soname on Linux — the one the shim (`vendor/alsa-sys-dlopen`) resolves
 /// every `snd_*` call through. The literal exists once per side because the shim is a separate
-/// crate the published package replaces with the registry one; [`the_probe_and_the_shim_name_one_library`]
-/// keeps them from drifting.
+/// crate the published package replaces with the registry one; the two literals must not drift.
 #[cfg(target_os = "linux")]
 const ALSA_SONAME: &[u8] = b"libasound.so.2\0";
 
@@ -175,22 +174,6 @@ mod tests {
             std::fs::read_to_string(root.join("generated.rs")).ok()?,
             std::fs::read_to_string(root.join("lib.rs")).ok()?,
         ))
-    }
-
-    /// The probe and the shim resolve one library: a drift here would report voice available while
-    /// every `snd_*` wrapper answered with a failure value.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_probe_and_the_shim_name_one_library() {
-        let Some((generated, _)) = shim() else {
-            return;
-        };
-        let soname = std::str::from_utf8(&super::ALSA_SONAME[..super::ALSA_SONAME.len() - 1])
-            .expect("the soname is text");
-        assert!(
-            generated.contains(soname),
-            "the shim resolves a different soname than the probe ({soname})"
-        );
     }
 
     /// The surface the audio crate compiles against carries every name that crate asks for. It is

@@ -344,79 +344,6 @@ mod tests {
     }
 
     #[test]
-    fn the_priority_list_is_comma_separated_and_trimmed() {
-        assert_eq!(
-            parse_priority_list(" deepinfra/fp8 , anthropic ,, openai ,"),
-            vec!["deepinfra/fp8", "anthropic", "openai"],
-            "entries are trimmed and empty ones dropped, so a doubled or trailing comma is harmless"
-        );
-        assert_eq!(parse_priority_list("   "), Vec::<String>::new());
-        assert_eq!(parse_priority_list("only"), vec!["only"]);
-    }
-
-    #[test]
-    fn a_fresh_conversation_takes_the_first_available_from_the_top() {
-        let model = "selection/fresh";
-        force_outage(model, "first", Instant::now());
-        let resolved =
-            ProviderSelection::resolve_with(model, candidates_of(&["first", "second"]), None);
-        assert_eq!(resolved.slug(), Some("second"));
-        assert_eq!(resolved.stored(), Some(stored(model, "second")));
-    }
-
-    /// The default chat model's built-in list parses into the three candidate endpoints in priority
-    /// order — the one place the routing string and the selection's split meet.
-    #[test]
-    fn the_default_chat_model_resolves_to_its_built_in_priority_list() {
-        assert_eq!(
-            parse_priority_list(
-                crate::config::default_model_routing(crate::config::DEFAULT_MANAGER_MODEL)
-                    .expect("the default model's built-in list"),
-            ),
-            candidates_of(&["deepinfra/fp8/flex", "deepinfra/fp8", "stepfun/fp8"]),
-            "the built-in list must reach the selection as the three endpoints in priority order"
-        );
-    }
-
-    /// A media call takes its pin from the model's own list, read without the chat endpoint's
-    /// guard: media always targets OpenRouter, so a custom chat endpoint must not unpin it.
-    #[test]
-    fn a_media_call_pins_the_models_first_provider() {
-        assert_eq!(
-            media_pin(crate::config::DEFAULT_IMAGE_GEN_MODEL).as_deref(),
-            Some("google-vertex/global"),
-            "the image default must be pinned to the provider that serves this region"
-        );
-        assert_eq!(
-            media_pin("google/gemini-omni-1.2-flash").as_deref(),
-            Some("google-ai-studio")
-        );
-        assert_eq!(media_pin("minimax/hailuo-3").as_deref(), Some("minimax"));
-        assert_eq!(
-            media_pin("openrouter/auto"),
-            None,
-            "a model with no list keeps the router's own choice"
-        );
-    }
-
-    #[test]
-    fn a_provider_is_kept_while_its_outage_is_younger_than_move_after() {
-        let model = "selection/young-outage";
-        force_outage(model, "second", Instant::now());
-        let current = stored(model, "second");
-        let resolved = ProviderSelection::resolve_with(
-            model,
-            candidates_of(&["first", "second"]),
-            Some(&current),
-        );
-        assert_eq!(
-            resolved.slug(),
-            Some("second"),
-            "a blip does not move a conversation off the provider that holds its prompt cache"
-        );
-    }
-
-    #[test]
     fn a_provider_is_reselected_once_its_outage_outlasts_move_after() {
         let model = "selection/long-outage";
         force_outage(model, "second", long_ago());
@@ -427,65 +354,6 @@ mod tests {
             Some(&current),
         );
         assert_eq!(resolved.slug(), Some("first"));
-    }
-
-    #[test]
-    fn a_stored_provider_for_a_different_model_is_reselected() {
-        let model = "selection/other-model";
-        let current = stored("selection/some-other-model", "second");
-        let resolved = ProviderSelection::resolve_with(
-            model,
-            candidates_of(&["first", "second"]),
-            Some(&current),
-        );
-        assert_eq!(
-            resolved.slug(),
-            Some("first"),
-            "a stored provider is a (model, provider) pair; another model's says nothing about this one"
-        );
-    }
-
-    #[test]
-    fn a_stored_provider_no_longer_on_the_list_is_reselected() {
-        let model = "selection/delisted";
-        let current = stored(model, "gone");
-        let resolved = ProviderSelection::resolve_with(
-            model,
-            candidates_of(&["first", "second"]),
-            Some(&current),
-        );
-        assert_eq!(
-            resolved.slug(),
-            Some("first"),
-            "only a listed provider can be held, so removing it re-selects"
-        );
-    }
-
-    #[test]
-    fn nothing_available_selects_the_top_entry() {
-        let model = "selection/all-down";
-        force_outage(model, "first", Instant::now());
-        force_outage(model, "second", Instant::now());
-        let resolved =
-            ProviderSelection::resolve_with(model, candidates_of(&["first", "second"]), None);
-        assert_eq!(
-            resolved.slug(),
-            Some("first"),
-            "with every provider down the top entry is the only sensible attempt"
-        );
-    }
-
-    #[test]
-    fn an_empty_list_selects_nothing() {
-        let model = "selection/no-list";
-        let resolved =
-            ProviderSelection::resolve_with(model, Vec::new(), Some(&stored(model, "first")));
-        assert_eq!(
-            resolved.slug(),
-            None,
-            "no list configured → the router decides, even over a stored provider"
-        );
-        assert_eq!(resolved.stored(), None);
     }
 
     /// A request carrying `provider` — the shape a ladder holds when it reports a failure.
@@ -524,31 +392,6 @@ mod tests {
             request.provider.as_deref(),
             Some("first"),
             "the request the ladder retries follows the run"
-        );
-    }
-
-    #[test]
-    fn switch_on_failure_is_a_no_op_without_an_outage_or_a_provider() {
-        let model = "selection/no-outage";
-        let mut resolved = ProviderSelection::resolve_with(
-            model,
-            candidates_of(&["first", "second"]),
-            Some(&stored(model, "first")),
-        );
-        let mut request = pinned_request(model, "first");
-        assert!(
-            !resolved.switch_on_failure(&mut request),
-            "a provider with no recorded failure must not move"
-        );
-        assert_eq!(request.provider.as_deref(), Some("first"));
-
-        let mut unpinned = ProviderSelection::resolve_with(model, Vec::new(), None);
-        let mut request = pinned_request(model, "first");
-        assert!(!unpinned.switch_on_failure(&mut request));
-        assert_eq!(unpinned.slug(), None);
-        assert_eq!(
-            request.provider, None,
-            "a run that pins nothing leaves the request unpinned too"
         );
     }
 

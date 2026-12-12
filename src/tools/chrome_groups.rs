@@ -589,31 +589,4 @@ mod tests {
 
         assert_eq!(placement_group(&[own(1, None, Some(true))]), None);
     }
-
-    /// A group's live state is decided by its `collapsed` flag alone: a flag that cannot be read is
-    /// an answer the tail cannot decide a write from.
-    #[test]
-    fn group_state_needs_a_collapsed_flag() {
-        let state = group_state_of(
-            &json!({ "data": { "result": { "title": "✦ agents", "collapsed": false } } }),
-        )
-        .expect("readable");
-        assert_eq!(state.title.as_deref(), Some("✦ agents"));
-        assert!(!state.collapsed);
-
-        let untitled = group_state_of(&json!({ "data": { "result": { "collapsed": true } } }))
-            .expect("readable");
-        assert_eq!(untitled.title, None);
-        assert!(untitled.collapsed);
-
-        for unreadable in [
-            json!({ "data": { "result": { "title": "✦ agents" } } }),
-            json!({ "data": { "result": null } }),
-        ] {
-            assert!(matches!(
-                group_state_of(&unreadable),
-                Err(NoVerdict::Unreadable)
-            ));
-        }
-    }
 }

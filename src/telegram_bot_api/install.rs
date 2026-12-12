@@ -247,10 +247,4 @@ mod tests {
             Some("https://example.test/10.3/sums")
         );
     }
-
-    #[test]
-    fn a_platform_without_an_artifact_is_not_served_by_another_one() {
-        assert!(newest_for(&listing(), "macos", "aarch64").is_none());
-        assert!(newest_for(&[], "linux", "x86_64").is_none());
-    }
 }

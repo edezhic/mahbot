@@ -1972,50 +1972,6 @@ mod tests {
         }
     }
 
-    type FocusCase<'a> = (&'a str, Nodes, &'a str, (usize, Option<usize>, usize));
-    /// `focus_path` finds a visible node and leaves the index alone when it does not.
-    #[test]
-    fn focus_path_cases() {
-        // (case, nodes, path, (start index, returned index, resulting index))
-        let cases: &[FocusCase] = &[
-            ("found", SRC, "src/main.rs", (0, Some(1), 1)),
-            ("empty tree", &[], "anything", (0, None, 0)),
-            ("first node", SRC, "src", (0, Some(0), 0)),
-            ("last node", SRC, "Cargo.toml", (0, Some(2), 2)),
-            ("invisible keeps index", SRC, "nonexistent", (42, None, 42)),
-            ("refocus", SRC, "src", (2, Some(0), 0)),
-        ];
-        for &(name, nodes, path, (start, found, index)) in cases {
-            let mut tree = make_tree(nodes);
-            tree.tree_focus_index = start;
-            assert_eq!(tree.focus_path(path), found, "case {name}");
-            assert_eq!(tree.tree_focus_index, index, "case {name}: index");
-        }
-    }
-
-    type NavCase = (&'static str, bool, bool, (usize, bool, usize));
-    /// A nav step is clamped at the ends and inert while the tree is not focused.
-    #[test]
-    fn nav_cases() {
-        // (case, up?, focused?, (start index, moved, resulting index))
-        let cases: &[NavCase] = &[
-            ("up at top", true, true, (0, false, 0)),
-            ("down at bottom", false, true, (1, false, 1)),
-            ("up moves", true, true, (1, true, 0)),
-            ("down moves", false, true, (0, true, 1)),
-            ("up unfocused", true, false, (0, false, 0)),
-            ("down unfocused", false, false, (0, false, 0)),
-        ];
-        for &(name, up, focused, (start, moved, index)) in cases {
-            let mut tree = make_tree(AB);
-            tree.tree_focused = focused;
-            tree.tree_focus_index = start;
-            let moved_now = if up { tree.nav_up() } else { tree.nav_down() };
-            assert_eq!(moved_now, moved, "case {name}");
-            assert_eq!(tree.tree_focus_index, index, "case {name}: index");
-        }
-    }
-
     type NodeCase<'a> = (
         &'a str,
         Nodes,

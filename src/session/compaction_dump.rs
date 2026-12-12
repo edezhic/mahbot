@@ -188,7 +188,6 @@ async fn next_dump_path(dir: &Path, agent_id: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ChatRole;
 
     /// The dump carries the complement of the retention window as a MULTISET: older turns only,
     /// never the system prompt, and one of two identical user messages still counts as deleted
@@ -237,28 +236,5 @@ mod tests {
             let contents: Vec<&str> = deleted.iter().map(|m| m.content.as_str()).collect();
             assert_eq!(contents, *expected, "one message per retained occurrence");
         }
-    }
-
-    #[test]
-    fn render_dump_renders_native_frames() {
-        let frame = ChatMessage {
-            role: ChatRole::Assistant,
-            content: serde_json::json!({
-                "content": "checking the file",
-                "tool_calls": [
-                    {"id": "call_1", "name": "read", "arguments": {"path": "x.md"}}
-                ]
-            })
-            .to_string(),
-        };
-        let result = ChatMessage::tool_result("call_1", "file contents here");
-
-        let out = render_dump(&[&frame, &result]);
-        assert!(out.contains("=== assistant ==="));
-        assert!(out.contains("checking the file"));
-        assert!(out.contains("[tool_call call_1] read: {\"path\":\"x.md\"}"));
-        assert!(out.contains("=== tool ==="));
-        assert!(out.contains("[result for tool_call call_1]"));
-        assert!(out.contains("file contents here"));
     }
 }

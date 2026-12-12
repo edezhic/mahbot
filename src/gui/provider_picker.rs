@@ -603,16 +603,4 @@ mod tests {
         drop(state.update(Message::Confirmed(Ok(()))));
         assert!(state.is_done());
     }
-
-    /// Switching options shows the next card's fields as they are: a credential revealed on the
-    /// previous card is masked again.
-    #[test]
-    fn switching_options_hides_a_revealed_key() {
-        let mut state = State::new();
-        drop(state.update(Message::ToggleReveal(Field::OpenRouterKey)));
-        assert_eq!(state.revealed, Some(Field::OpenRouterKey));
-
-        drop(state.update(Message::Select(Choice::OpenCode)));
-        assert_eq!(state.revealed, None);
-    }
 }

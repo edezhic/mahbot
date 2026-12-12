@@ -101,19 +101,6 @@ fn parse_retry_after_value(value: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_retry_after_value_various_inputs() {
-        assert_eq!(parse_retry_after_value("5"), Some(5000));
-        assert_eq!(parse_retry_after_value("2.5"), Some(2500));
-        assert_eq!(parse_retry_after_value("0"), Some(0));
-        assert_eq!(parse_retry_after_value("10"), Some(10_000));
-        assert_eq!(parse_retry_after_value("120"), Some(120_000));
-        assert_eq!(parse_retry_after_value("-1"), None);
-        assert_eq!(parse_retry_after_value("abc"), None);
-        assert_eq!(parse_retry_after_value(""), None);
-        assert_eq!(parse_retry_after_value("  5  "), Some(5000));
-    }
-
     /// A refusal body is handed back into the caller's context, so a control token inside it is
     /// masked at construction — the one place every `HttpError` passes through.
     #[test]

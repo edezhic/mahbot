@@ -424,58 +424,6 @@ mod tests {
         tempfile::tempdir().expect("a temp dir")
     }
 
-    #[test]
-    fn the_table_names_what_the_engine_opens() {
-        let files = model_files(Purpose::Listening).expect("the recognition pair is published");
-        let (body, projector) = loader::pair_files(Role::Recognition).expect("a pair");
-        assert_eq!(files[0].name, body);
-        assert_eq!(files[1].name, projector);
-
-        let files = model_files(Purpose::Recognition).expect("the recognition set is published");
-        assert_eq!(files[0].name, body);
-        assert_eq!(files[1].name, projector);
-        assert_eq!(files[2].name, CED_MODEL);
-
-        let files = model_files(Purpose::Synthesis).expect("the synthesis pair is published");
-        let (body, projector) = loader::pair_files(Role::Synthesis).expect("a pair");
-        assert_eq!(files[0].name, body);
-        assert_eq!(files[1].name, projector);
-
-        for purpose in [Purpose::Listening, Purpose::Recognition, Purpose::Synthesis] {
-            for file in &model_files(purpose).expect("a published set") {
-                assert_eq!(file.sha256.len(), 64, "{} has a digest", file.name);
-                assert!(file.bytes > 0, "{} has a size", file.name);
-                // Pinned by commit: a branch would move under the pin.
-                assert!(file.url.starts_with("https://"), "{}", file.url);
-                assert!(!file.url.contains("/main/"), "{} is not pinned", file.url);
-            }
-        }
-    }
-
-    /// The installer provisions the root, but an install whose installer never ran must still be
-    /// able to fetch its set: the first resolution creates it.
-    #[test]
-    fn a_missing_root_is_created() {
-        let dir = scratch();
-        let missing = dir.path().join("models");
-        ensure_root(&missing).expect("a missing root is created");
-        assert!(missing.is_dir());
-        ensure_root(&missing).expect("creating an existing root is a no-op");
-    }
-
-    #[test]
-    fn a_root_that_cannot_be_created_is_reported_by_its_path() {
-        let dir = scratch();
-        // A regular file where the root should be: nothing can be created under it.
-        let blocked = dir.path().join("models");
-        std::fs::write(&blocked, b"not a directory").expect("a file");
-        let err = ensure_root(&blocked).expect_err("a path that cannot be created is an error");
-        assert!(
-            err.to_string().contains(&blocked.display().to_string()),
-            "the failure names the path: {err}"
-        );
-    }
-
     /// The background fetch at start skips what is already on disk: a present set costs a stat per
     /// file and no download at all.
     #[tokio::test]

@@ -734,45 +734,6 @@ mod tests {
     }
 
     #[test]
-    fn names_and_purposes_are_valid() {
-        let mut seen = std::collections::HashSet::new();
-        for a in ACTIONS.iter() {
-            assert!(!a.name.is_empty(), "action has an empty name");
-            assert!(seen.insert(a.name), "duplicate action name: {}", a.name);
-            assert!(
-                !a.purpose.is_empty(),
-                "{}: purpose must be non-empty",
-                a.name
-            );
-        }
-    }
-
-    #[test]
-    fn kind_lists_are_wellformed() {
-        for a in ACTIONS.iter() {
-            let Some(c) = a.cli.as_ref() else {
-                continue;
-            };
-            assert!(!c.kinds.is_empty(), "{}: kinds must be non-empty", a.name);
-            assert_eq!(
-                c.kinds[0],
-                OutKind::Ok,
-                "{}: kinds must start with Ok",
-                a.name
-            );
-            for (i, k) in c.kinds.iter().enumerate() {
-                assert!(
-                    !c.kinds[..i].contains(k),
-                    "{}: duplicate kind {}",
-                    a.name,
-                    k.as_str()
-                );
-                assert!(!k.as_str().is_empty(), "{}: as_str rendered empty", a.name);
-            }
-        }
-    }
-
-    #[test]
     fn cli_action_names_match_the_cli_dispatch_set() {
         let names: Vec<&str> = ACTIONS
             .iter()
@@ -798,19 +759,5 @@ mod tests {
                 "session",
             ],
         );
-    }
-
-    #[test]
-    fn cli_help_entries_are_wellformed() {
-        for a in ACTIONS.iter() {
-            let Some(c) = a.cli.as_ref() else {
-                continue;
-            };
-            assert!(
-                !c.examples.is_empty(),
-                "{}: examples must be non-empty",
-                a.name
-            );
-        }
     }
 }

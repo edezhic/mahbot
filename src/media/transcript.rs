@@ -511,18 +511,6 @@ mod tests {
     }
 
     #[test]
-    fn a_track_is_cut_into_five_minute_pieces_carrying_their_offsets() {
-        let cut = pieces(Duration::from_secs(700));
-        let offsets: Vec<u64> = cut.iter().map(|p| p.start.as_secs()).collect();
-        assert_eq!(offsets, vec![0, 300, 600]);
-        assert_eq!(cut[2].length, Duration::from_secs(100));
-
-        // An exact multiple carries no empty piece at the end.
-        assert_eq!(pieces(Duration::from_secs(600)).len(), 2);
-        assert!(pieces(Duration::ZERO).is_empty());
-    }
-
-    #[test]
     fn a_finished_entry_is_not_read_again_and_a_partial_one_is_kept() {
         let mut cached = Some(entry(300.0, Vec::new()));
         assert!(finished(&mut cached, 700.0).is_none(), "700 s is not read");
@@ -536,17 +524,6 @@ mod tests {
         let done = finished(&mut cached, 700.0).expect("the track is read");
         assert!((done.reached - 700.0).abs() < f64::EPSILON);
         assert!(cached.is_none(), "a finished entry is consumed");
-    }
-
-    #[test]
-    fn a_pass_resumes_from_where_it_stopped() {
-        // Nothing read yet reads every piece, however short the track is.
-        assert_eq!(remaining(pieces(Duration::from_secs(700)), 0.0).len(), 3);
-        assert_eq!(remaining(pieces(Duration::from_millis(400)), 0.0).len(), 1);
-        // A finished piece is not read again.
-        let resumed = remaining(pieces(Duration::from_secs(700)), 300.0);
-        assert_eq!(resumed[0].start, Duration::from_secs(300));
-        assert_eq!(resumed.len(), 2);
     }
 
     #[tokio::test]

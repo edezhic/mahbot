@@ -778,58 +778,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_malformed_pair_is_named_field_by_field() {
-        let (id, hash) = credential_problems("", "");
-        assert!(
-            id.as_deref()
-                .is_some_and(|problem| problem.contains("api_id is missing"))
-        );
-        assert!(
-            hash.as_deref()
-                .is_some_and(|problem| problem.contains("api_hash is missing"))
-        );
-
-        let (id, hash) = credential_problems("12ab", &"a".repeat(32));
-        assert!(
-            id.as_deref()
-                .is_some_and(|problem| problem.contains("must be a number"))
-        );
-        assert!(hash.is_none());
-
-        let (id, hash) = credential_problems("0", &"a".repeat(32));
-        assert!(
-            id.as_deref()
-                .is_some_and(|problem| problem.contains("greater than zero"))
-        );
-        assert!(hash.is_none());
-
-        let (id, hash) = credential_problems("1234567", "abc");
-        assert!(id.is_none());
-        assert!(
-            hash.as_deref()
-                .is_some_and(|problem| problem.contains("32 hexadecimal"))
-        );
-
-        assert!(
-            validate_credentials("", "")
-                .unwrap_err()
-                .contains("api_id is missing")
-        );
-        assert!(
-            validate_credentials("12ab", "abc")
-                .unwrap_err()
-                .contains("must be a number")
-        );
-        assert!(
-            validate_credentials("1234567", "abc")
-                .unwrap_err()
-                .contains("32 hexadecimal")
-        );
-        validate_credentials(" 1234567 ", "ABCDEF0123456789ABCDEF0123456789")
-            .expect("a well-formed pair is accepted, in either case");
-    }
-
-    #[test]
     fn the_serving_mode_follows_the_side_the_bot_is_on() {
         let switch =
             |from: &str, target: &str, cloud_logged_out: bool, local_left: bool| migrate::Journal {

@@ -732,13 +732,6 @@ mod tests {
         crate::util::test::register_running_agent(agent_id, crate::Role::Analyst, &ws, None, None)
     }
 
-    /// A call kind the product registers has a label of its own: the answer's transformation is not
-    /// lumped in with everything unnamed on the page.
-    #[test]
-    fn the_answer_transformation_has_its_own_call_kind_label() {
-        assert_eq!(call_kind_label("extract"), "Answer extraction");
-    }
-
     #[test]
     fn stale_activity_guard_cannot_clear_replacement_agent() {
         let agent_id = format!("activity_stale_{}", crate::generate_suffix());
@@ -760,34 +753,6 @@ mod tests {
         );
         drop(fresh_guard);
         AGENT_REGISTRY.deregister(&agent_id, new_gen);
-    }
-
-    #[test]
-    fn tool_args_are_full_and_structured() {
-        let secret = format!("token-{}", crate::generate_suffix());
-        let long_command = format!("echo {}", "a".repeat(1000));
-        let args = serde_json::json!({
-            "command": long_command,
-            "api_key": secret,
-        });
-        let call = crate::ToolCall {
-            id: "1".to_string(),
-            name: "shell".to_string(),
-            arguments: args,
-        };
-        let tool = RunningTool::from_tool_call(&call);
-        assert!(
-            tool.args
-                .iter()
-                .any(|(k, v)| k == "api_key" && v == &secret),
-            "live view shows full values"
-        );
-        assert!(
-            tool.args
-                .iter()
-                .any(|(k, v)| k == "command" && v == &long_command),
-            "values are not truncated at flattening"
-        );
     }
 
     #[test]

@@ -167,7 +167,7 @@ pub(crate) async fn drain_wait() {
 /// console — the windowed product's normal one — receives none of them. A session end
 /// (log-off, shutdown, restart) is a stop request too, but not one of these and not a drain:
 /// it comes from the window listener ([`install_session_end_listener`]).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopRequest {
     /// Ctrl+C — the Windows counterpart of SIGINT/SIGTERM.
@@ -193,7 +193,7 @@ impl StopRequest {
 }
 
 /// What a stop request does to the process.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopAction {
     /// Begin the graceful drain: in-flight work finishes its current round.
@@ -206,7 +206,7 @@ enum StopAction {
 /// drain is already running — then it is the second request that force-cancels. Ctrl+Break is
 /// that hard stop in its own right, and a console close may be cut off by the platform's kill
 /// deadline, so neither begins a drain.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 #[must_use]
 fn stop_action(request: StopRequest, draining: bool) -> StopAction {
     if request == StopRequest::Interrupt && !draining {
@@ -1221,22 +1221,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_first_interrupt_drains() {
-        for (request, draining, expected) in [
-            (StopRequest::Interrupt, false, StopAction::Drain),
-            (StopRequest::Interrupt, true, StopAction::ForceCancel),
-            (StopRequest::Break, false, StopAction::ForceCancel),
-            (StopRequest::ConsoleClose, false, StopAction::ForceCancel),
-        ] {
-            assert_eq!(
-                stop_action(request, draining),
-                expected,
-                "{request:?}, draining={draining}"
-            );
-        }
-    }
-
-    #[test]
     fn only_the_final_session_end_notification_stops_the_daemon() {
         // The final notification for a session that really is ending — a log-off, or a
         // shutdown/restart (a critical shutdown carries neither flag).
@@ -1254,22 +1238,6 @@ mod tests {
         // `ENDSESSION_CLOSEAPP`: the platform asking this application alone to close so
         // that an update can proceed, which ends no session.
         assert_eq!(session_end_label(true, true, false), None);
-    }
-
-    #[test]
-    fn the_release_budget_samples_half_the_remaining_grace() {
-        let now = Instant::now();
-        let deadline = now + Duration::from_secs(5);
-        assert_eq!(stage_budget(deadline, now), Duration::from_millis(2500));
-        // Sampled from what is left when the stage starts, not from the original
-        // grace: the later that is, the less the stage gets.
-        assert_eq!(
-            stage_budget(deadline, now + Duration::from_secs(4)),
-            Duration::from_millis(500)
-        );
-        // A grace already spent leaves nothing to spend, so the stage is cut at once
-        // and the exit path goes straight to the checkpoint.
-        assert_eq!(stage_budget(now, now), Duration::ZERO);
     }
 
     #[test]

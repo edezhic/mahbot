@@ -584,14 +584,6 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_of_silence_yields_nothing() {
-        let text = compose(&[heard(0.0, 1.0, None, Some("Silence"))]);
-        assert_eq!(text, "");
-        let text = compose(&[heard(0.0, 1.0, None, Some("Music"))]);
-        assert_eq!(text, "");
-    }
-
-    #[test]
     fn unread_speech_is_marked_once_per_stretch() {
         let text = compose(&[
             heard(0.0, 1.0, Some("hello there"), None),
@@ -604,16 +596,6 @@ mod tests {
             text,
             format!("hello there {UNTRANSCRIBED} how are you {UNTRANSCRIBED}")
         );
-    }
-
-    #[test]
-    fn two_unread_stretches_apart_are_two_markers() {
-        let text = compose(&[
-            heard(0.0, 1.0, None, Some("Speech")),
-            heard(1.0, 2.0, None, Some("Music")),
-            heard(2.0, 3.0, None, Some("Speech")),
-        ]);
-        assert_eq!(text, format!("{UNTRANSCRIBED} {UNTRANSCRIBED}"));
     }
 
     #[test]

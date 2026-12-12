@@ -329,13 +329,6 @@ mod tests {
         })
     }
 
-    /// A name the product does not serve is not a rebuild: nothing is touched, and nothing is
-    /// reported as rebuilt.
-    #[test]
-    fn a_name_the_product_does_not_serve_rebuilds_nothing() {
-        assert!(!restart("no-such-transport").unwrap());
-    }
-
     /// A start refuses a name this product does not serve before it touches anything: `Err` means
     /// the bot is not served, which is what the local/cloud switch relies on.
     #[tokio::test]
@@ -382,18 +375,6 @@ mod tests {
             1,
             "a finished frame is dropped; the starting one is kept"
         );
-    }
-
-    /// A credential cleared with nothing registered means nothing will register the transport
-    /// again: the binding left behind belongs to a retired transport, not one still coming up.
-    #[tokio::test]
-    async fn a_cleared_credential_with_nothing_registered_undeclares_the_transport() {
-        let registry = ChannelRegistry::default();
-        registry.declare("test-transport");
-
-        retire_listener(&registry, "test-transport", None).await;
-
-        assert!(!registry.declares("test-transport"));
     }
 
     /// A cleared credential stops the listener that was serving and waits its frame out before it

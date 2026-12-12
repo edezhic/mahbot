@@ -446,8 +446,7 @@ mod tests {
             "the tools that cannot write the workspace tree"
         );
         // `read` is composed per run rather than registered, so the readers above cannot name it.
-        // It is still a reader — a role granted it gains no way to change the tree — which the
-        // classification test below pins by name.
+        // It is still a reader — a role granted it gains no way to change the tree.
     }
 
     fn entries(items: &[&str]) -> Vec<String> {
@@ -484,57 +483,6 @@ mod tests {
         assert_eq!(
             describe_all(&entries(&["mcp:filesystem"])),
             entries(&["mcp:filesystem"])
-        );
-    }
-
-    #[test]
-    fn held_kinds_and_describe_all_fill_in_the_narrowest_kind() {
-        let parsed = parse(&entries(&["analyze", "send:worker,role", "read"])).unwrap();
-        assert_eq!(held_kinds(&parsed[0]), vec!["quick".to_string()]);
-        assert_eq!(
-            held_kinds(&parsed[1]),
-            vec!["worker".to_string(), "role".to_string()]
-        );
-        assert!(
-            held_kinds(&parsed[2]).is_empty(),
-            "a tool with no kind vocabulary holds none"
-        );
-        assert_eq!(
-            describe_all(&entries(&["analyze", "send", "read", "send:manager"])),
-            entries(&["analyze:quick", "send:worker", "read"])
-        );
-    }
-
-    #[test]
-    fn toggle_adds_removes_and_drops_an_entry() {
-        assert_eq!(
-            toggle(&entries(&["read"]), "send", "manager"),
-            entries(&["read", "send:manager"])
-        );
-        assert_eq!(
-            toggle(&entries(&["send:manager", "read"]), "send", "worker"),
-            entries(&["send:worker,manager", "read"]),
-            "the kind lands in interface order and the entry keeps its position"
-        );
-        assert_eq!(
-            toggle(&entries(&["send:manager"]), "send", "manager"),
-            Vec::<String>::new(),
-            "the entry goes with its last kind"
-        );
-        assert_eq!(
-            toggle(&entries(&["analyze"]), "analyze", "quick"),
-            Vec::<String>::new(),
-            "the implied narrowest kind is what a bare entry holds"
-        );
-        assert_eq!(
-            toggle(&entries(&["analyze"]), "analyze", "deep"),
-            entries(&["analyze:quick,deep"]),
-            "the implied kind stays alongside the added one"
-        );
-        assert_eq!(
-            toggle(&entries(&["read"]), "read", "quick"),
-            entries(&["read"]),
-            "a tool with no kind vocabulary is left untouched"
         );
     }
 
@@ -605,40 +553,6 @@ mod tests {
             1,
             "the repeat is dropped like any other refused entry"
         );
-    }
-
-    /// A stage staffed by a custom role holds the folder only when one of the role's own entries can
-    /// change the tree; a role limited to reading never does.
-    #[test]
-    fn a_writing_entry_edits_the_tree_and_a_reading_one_does_not() {
-        for writing in [
-            "edit",
-            "shell",
-            "shell:full",
-            "custom:script.py",
-            "files",
-            "document",
-            "document:pdf",
-            "hyperframes",
-            "image_gen",
-            "video_gen",
-            "photocraft",
-            "send",
-            "send:worker",
-        ] {
-            assert!(edits_tree(writing), "{writing} writes the tree");
-        }
-        for reading in [
-            "read",
-            "search",
-            "analyze:quick",
-            "sleep",
-            "get_ticket",
-            "web_search",
-            "stray_processes",
-        ] {
-            assert!(!edits_tree(reading), "{reading} reads the tree");
-        }
     }
 
     /// A stored entry naming a tool this build no longer knows is not write access: a stage

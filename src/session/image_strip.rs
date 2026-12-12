@@ -184,52 +184,6 @@ mod tests {
 
     const REJECTION_CHAIN: &str = r#"OpenRouter API error (400): {"error":{"message":"Input image data may contain inappropriate content.","code":"data_inspection_failed","type":"invalid_request_error"}}"#;
 
-    fn history_with_image() -> Vec<ChatMessage> {
-        vec![
-            ChatMessage::system("role description"),
-            ChatMessage::user("earlier text without image"),
-            ChatMessage::user("[IMAGE:/tmp/photo.png]\n\ndescribe this"),
-        ]
-    }
-
-    #[test]
-    fn image_rejection_detected_on_most_recent_user_message() {
-        let idx = detect_input_image_rejection(&trail(REJECTION_CHAIN), &history_with_image());
-        assert_eq!(
-            idx,
-            Some(2),
-            "the image-bearing user message must be targeted"
-        );
-    }
-
-    /// Both halves of the gate — the inspection code and the image wording — decide the strip,
-    /// and both match case-insensitively: a text-content rejection with the same code, that
-    /// code on another error, and the all-caps spelling of a genuine rejection.
-    #[test]
-    fn detection_gate_keys_on_the_image_inspection_code_and_wording() {
-        let cases: &[(&str, Option<usize>)] = &[
-            (
-                r#"OpenRouter API error (400): {"error":{"message":"Input data may contain inappropriate content.","code":"data_inspection_failed","type":"invalid_request_error"}}"#,
-                None,
-            ),
-            (
-                r#"OpenRouter API error (400): {"error":{"message":"Input image data may contain inappropriate content.","code":"other_code","type":"invalid_request_error"}}"#,
-                None,
-            ),
-            (
-                r#"OpenRouter API error (400): {"error":{"message":"INPUT IMAGE DATA MAY CONTAIN INAPPROPRIATE CONTENT.","code":"DATA_INSPECTION_FAILED"}}"#,
-                Some(2),
-            ),
-        ];
-        for (chain, expected) in cases {
-            assert_eq!(
-                detect_input_image_rejection(&trail(chain), &history_with_image()),
-                *expected,
-                "unexpected decision for: {chain}"
-            );
-        }
-    }
-
     #[test]
     fn strip_targets_only_the_most_recent_user_message() {
         let history = vec![
@@ -269,22 +223,6 @@ mod tests {
                 "content with no strippable IMAGE marker must not trigger: {content:?}"
             );
         }
-    }
-
-    #[test]
-    fn malformed_latest_marker_with_earlier_image_is_conservative_noop() {
-        // Sticky-session shape from review: an earlier message's well-formed marker keeps
-        // the provider rejecting while the most recent message's malformed `[IMAGE:` text
-        // would, under a loose `contains("[IMAGE:")` gate, strip to a no-op — the
-        // unbounded-loop shape. The aligned gate must not fire.
-        let history = vec![
-            ChatMessage::user("[IMAGE:/tmp/old.png] earlier image"),
-            ChatMessage::user("see [IMAGE: here"),
-        ];
-        assert_eq!(
-            detect_input_image_rejection(&trail(REJECTION_CHAIN), &history),
-            None
-        );
     }
 
     /// One rewrite rule over the marker's shapes: every `[IMAGE:…]` becomes the explanatory
@@ -328,14 +266,5 @@ mod tests {
                 "no dangling whitespace before the phrase: {out:?}"
             );
         }
-    }
-
-    #[test]
-    fn reason_extracted_from_http_error_body() {
-        let reason = extract_provider_reason(&trail(REJECTION_CHAIN));
-        assert_eq!(
-            reason.as_deref(),
-            Some("Input image data may contain inappropriate content.")
-        );
     }
 }

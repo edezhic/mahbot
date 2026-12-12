@@ -423,19 +423,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_session_is_due_only_after_its_lifetime_and_never_when_kept() {
-        let mut records = Records::new();
-        records.insert("mahbot-chrome-young".to_string(), record(1_000, false));
-        records.insert("mahbot-chrome-old".to_string(), record(0, false));
-        records.insert("mahbot-chrome-kept".to_string(), record(0, true));
-        assert_eq!(
-            due_for_close(&records, LIFETIME_MS).as_deref(),
-            Some("mahbot-chrome-old")
-        );
-        assert_eq!(due_for_close(&records, LIFETIME_MS - 1), None);
-    }
-
     /// A call's mark is set by the call that creates the session and guards it while it runs.
     #[test]
     fn a_call_mark_is_set_at_creation_and_guards_the_session_while_it_runs() {

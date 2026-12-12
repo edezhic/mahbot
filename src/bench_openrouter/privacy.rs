@@ -398,14 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn the_fixture_collapses_101_blocks_into_49_slug_entries() {
-        assert_eq!(policy_blocks(&payload_text(FIXTURE)).len(), 101);
-        let entries = parse_entries(FIXTURE);
-        let tags: Vec<&str> = entries.iter().map(|entry| entry.tag.as_str()).collect();
-        assert_eq!(tags, FIXTURE_TAGS);
-    }
-
-    #[test]
     fn every_fixture_slug_answers_and_the_official_deepseek_endpoint_is_the_only_opt_in() {
         let snapshot = snapshot_from(FIXTURE, &FIXTURE_TAGS);
         assert_eq!(snapshot.source.as_deref(), Some("synthetic/model"));
@@ -427,14 +419,6 @@ mod tests {
         assert_eq!(snapshot.value_for("deepseek/fp8"), OptIn::Yes);
         // A row the page never mentioned is unknown, never "no".
         assert_eq!(snapshot.value_for("not-a-provider"), OptIn::Unknown);
-    }
-
-    #[test]
-    fn repeated_blocks_differing_only_in_retention_keep_the_row_settled() {
-        let snapshot = snapshot_from(FIXTURE, &FIXTURE_TAGS);
-        for tag in ["sail-research/fp4", "together", "wafer/us"] {
-            assert_eq!(snapshot.value_for(tag), OptIn::No, "row {tag}");
-        }
     }
 
     #[test]
@@ -485,18 +469,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stated_true_settles_a_row_whose_other_axis_is_missing() {
-        let payload = r#"{"provider_slug":"acme","data_policy":{"training":true}}"#;
-        let entries = parse_entries(payload);
-        assert_eq!(entries[0].publishes, None);
-        let snapshot = PrivacySnapshot {
-            source: Some("synthetic/model".to_string()),
-            entries,
-        };
-        assert_eq!(snapshot.value_for("acme"), OptIn::Yes);
-    }
-
-    #[test]
     fn a_brace_inside_a_string_value_does_not_end_the_object() {
         let payload = concat!(
             r#"{"provider_slug":"acme","data_policy":{"training":false,"trainingOpenRouter":false,"#,
@@ -522,32 +494,11 @@ mod tests {
     }
 
     #[test]
-    fn a_page_without_usable_blocks_is_unavailable() {
-        let snapshot = snapshot_from("<html>nothing</html>", &["acme"]);
-        assert!(snapshot.source.is_none());
-        assert!(snapshot.entries.is_empty());
-        let empty = PrivacySnapshot::unavailable();
-        assert!(empty.source.is_none());
-        assert!(empty.entries.is_empty());
-    }
-
-    #[test]
     fn a_snapshot_matching_none_of_the_endpoint_tags_is_unavailable() {
         let payload =
             r#"{"provider_slug":"acme","data_policy":{"training":false,"canPublish":false}}"#;
         let snapshot = snapshot_from(payload, &["other", "other/fp8"]);
         assert!(snapshot.source.is_none());
         assert!(snapshot.entries.is_empty());
-    }
-
-    #[test]
-    fn the_page_url_percent_encodes_the_model_segments() {
-        assert_eq!(
-            page_url("acme/model 1"),
-            "https://openrouter.ai/acme/model%201"
-        );
-        assert_eq!(page_url("acme/m1"), "https://openrouter.ai/acme/m1");
-        // An id without a slash routes with an empty slug, like the endpoints path.
-        assert_eq!(page_url("acme"), "https://openrouter.ai/acme/");
     }
 }

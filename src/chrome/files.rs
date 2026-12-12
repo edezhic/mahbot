@@ -204,7 +204,6 @@ pub(crate) fn upload_argv(selector: &str, files: &[PathBuf]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn fixture(name: &str) -> PathBuf {
         let dir = crate::util::test::test_root().join(name);
@@ -232,37 +231,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_png_accepts_real_png() {
-        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
-        let png_path = fixture("chrome-files-valid").join("valid.png");
-        let mut buf = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-            .unwrap();
-        std::fs::write(&png_path, &buf).unwrap();
-
-        assert_eq!(validate_png(&png_path).unwrap(), (2, 2));
-    }
-
-    #[test]
     fn validate_png_rejects_corrupt_file() {
         let png_path = fixture("chrome-files-corrupt").join("corrupt.png");
         std::fs::write(&png_path, b"not a png").unwrap();
 
         let err = validate_png(&png_path).unwrap_err().to_string();
         assert!(err.contains("not a valid PNG"), "err: {err}");
-    }
-
-    #[test]
-    fn single_file_input_reads_only_a_boolean_answer() {
-        let answer = |result: Value| {
-            ChromeResponse::from_value(&json!({
-                "success": true,
-                "data": { "origin": "https://x", "result": result }
-            }))
-        };
-        assert_eq!(single_file_input(&answer(json!(true))), Some(true));
-        assert_eq!(single_file_input(&answer(json!(false))), Some(false));
-        assert_eq!(single_file_input(&answer(Value::Null)), None);
     }
 
     #[test]

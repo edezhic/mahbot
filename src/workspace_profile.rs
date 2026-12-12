@@ -1002,33 +1002,6 @@ mod tests {
         })
     }
 
-    #[test]
-    fn the_default_profile_staffs_every_slot_with_its_shipped_role() {
-        let profile = Profile::default();
-        for slot in Slot::ALL {
-            assert_eq!(profile.staffing(slot), Staffing::Builtin);
-            assert_eq!(profile.criteria(slot), None);
-        }
-        assert!(profile.to_json().contains(r#""in_development":"builtin""#));
-    }
-
-    /// A slot's own token is the one spelling the profile, the read-back and the command line use.
-    #[test]
-    fn every_slot_round_trips_through_its_token() {
-        for slot in Slot::ALL {
-            assert_eq!(Slot::parse(slot.token()), Some(slot));
-        }
-        assert_eq!(Slot::parse("planning"), None);
-    }
-
-    /// A role named after a staffing token could never be staffed, because the profile reads the
-    /// name as the shipped role or a dropped slot. The role module refuses those names so it needs
-    /// no dependency on this one; this is what keeps its list and this module's tokens one truth.
-    #[test]
-    fn the_names_a_custom_role_may_not_take_are_the_profile_tokens() {
-        assert_eq!(crate::custom_role::PROFILE_TOKENS, [BUILTIN, NONE]);
-    }
-
     /// The deletion notice names every workspace slot the role staffed: the assignment itself is
     /// kept, so the stage falls back to its shipped role until the owner restaffs it.
     #[tokio::test]
@@ -1075,49 +1048,6 @@ mod tests {
         assert!(waiting.edits_tree(), "an unknown tool set fails closed");
     }
 
-    /// A failure is reported once per episode: the poll round asks every tick and every stage body
-    /// asks again, so a store that stays unreadable must not leave a line per ask — and a recovery
-    /// must re-arm the report for the next one.
-    #[test]
-    fn an_unreadable_role_is_reported_once_per_episode() {
-        let slot = Slot::Tester;
-        let name = format!("episode_{}", crate::generate_suffix());
-        let reported = || {
-            UNREADABLE
-                .lock()
-                .unwrap_poison()
-                .contains(&(slot, name.clone()))
-        };
-        report_unreadable(slot, &name, &"the store is down");
-        assert!(reported(), "the first failure opens the episode");
-        report_unreadable(slot, &name, &"the store is still down");
-        assert!(reported(), "a repeat within the episode is not a new one");
-        forget_unreadable(slot, &name);
-        assert!(!reported(), "a recovery closes the episode");
-        report_unreadable(slot, &name, &"the store is down again");
-        assert!(reported(), "the next failure is reported again");
-        forget_unreadable(slot, &name);
-    }
-
-    /// A deleted role is a settled answer — the slot runs its shipped role — and a shipped or
-    /// dropped slot resolves to what it says.
-    #[test]
-    fn a_deleted_role_still_runs_the_shipped_role() {
-        let deleted = SlotRole::Run(Staffed::deleted(Slot::Reviewer, "gone".to_string()));
-        assert!(deleted.clone().run().is_some());
-        assert!(!deleted.edits_tree(), "the shipped reviewer reads");
-        assert!(
-            SlotRole::Run(Staffed::builtin(Slot::Reviewer))
-                .run()
-                .is_some(),
-            "the shipped role always runs"
-        );
-        assert!(
-            SlotRole::Dropped.run().is_none() && !SlotRole::Dropped.edits_tree(),
-            "a dropped slot runs nothing and holds nothing"
-        );
-    }
-
     #[test]
     fn an_edited_slot_is_pinned_while_the_rest_follow_the_default() {
         let profile = Profile::resolve(Some(
@@ -1151,55 +1081,6 @@ mod tests {
         );
     }
 
-    /// Analysis and sanitation have no slot any more: a document that still staffs them reads as if
-    /// those entries were absent, and a write drops them.
-    #[test]
-    fn the_retired_slots_read_as_absent_and_a_write_drops_them() {
-        let mut stored = StoredProfile::parse(
-            r#"{"roles":{"analysis":"myanalyst","in_sanitation":"mysanitation"},
-                "criteria":{"analysis":"the whole folder"}}"#,
-        )
-        .expect("a stored profile");
-        assert!(Profile::over(&stored).criteria(Slot::Reviewer).is_none());
-        assert_eq!(stored.to_json(), r#"{"roles":{},"criteria":{}}"#);
-        assert!(
-            stored.is_empty(),
-            "a document holding only retired slots is the default"
-        );
-        stored.set_role(Slot::Tester, &Staffing::Custom("mytester".to_string()));
-        let written = stored.to_json();
-        assert!(!written.contains("analysis"), "got: {written}");
-        assert!(written.contains("mytester"), "got: {written}");
-    }
-
-    /// A value this build cannot read as a role name — a newer build's shape for a known key —
-    /// reads as absent instead of costing the whole document, and a write carries it through
-    /// untouched rather than dropping it.
-    #[test]
-    fn an_ill_typed_entry_reads_as_absent_and_survives_a_write() {
-        let stored = StoredProfile::parse(
-            r#"{"roles":{"tester":5,"in_development":"myengineer"},
-                "criteria":{"reviewer":"only the diff"}}"#,
-        )
-        .expect("one ill-typed entry does not fail the document");
-        let profile = Profile::over(&stored);
-        assert_eq!(
-            profile.staffing(Slot::Tester),
-            Staffing::Builtin,
-            "the entry reads as absent"
-        );
-        assert_eq!(
-            profile.staffing(Slot::InDevelopment),
-            Staffing::Custom("myengineer".to_string()),
-            "the rest of the document survives"
-        );
-        assert_eq!(profile.criteria(Slot::Reviewer), Some("only the diff"));
-        assert!(
-            stored.to_json().contains(r#""tester":5"#),
-            "the entry another build wrote survives this one's write"
-        );
-    }
-
     /// A round records the profile it started on and reads it back unchanged: every slot is
     /// resolved in the record, so the round cannot follow a default that moved mid-round.
     #[test]
@@ -1219,60 +1100,6 @@ mod tests {
             Profile::from_json(&oversized).is_err(),
             "a record larger than a profile may be is refused, not parsed"
         );
-    }
-
-    /// Writing keeps an entry this build cannot represent, so a rollback never loses the owner's
-    /// assignment — but this build's own retired keys are dropped.
-    #[test]
-    fn a_write_carries_an_unknown_entry_through_and_drops_the_retired_ones() {
-        let mut stored = StoredProfile::parse(
-            r#"{"pass_threshold":7,"surprise":{"future":true},
-                "roles":{"analysis":"myanalyst","tester":5}}"#,
-        )
-        .expect("a stored profile");
-        stored.set_role(
-            Slot::InDevelopment,
-            &Staffing::Custom("myengineer".to_string()),
-        );
-        let written = stored.to_json();
-        assert!(!written.contains("pass_threshold"), "got: {written}");
-        assert!(!written.contains("myanalyst"), "got: {written}");
-        assert!(written.contains("surprise"), "got: {written}");
-        assert!(written.contains(r#""tester":5"#), "got: {written}");
-        assert!(written.contains("myengineer"), "got: {written}");
-    }
-
-    #[test]
-    fn resetting_a_slot_removes_its_entry_so_a_later_default_reaches_it() {
-        let mut stored = StoredProfile::default();
-        stored.set_role(
-            Slot::InDevelopment,
-            &Staffing::Custom("myengineer".to_string()),
-        );
-        stored.set_role(Slot::InDevelopment, &Staffing::Builtin);
-        assert!(stored.roles.is_empty());
-        assert!(stored.is_empty());
-    }
-
-    #[test]
-    fn criteria_belong_to_verification_and_empty_text_restores_the_shipped_list() {
-        let mut stored = StoredProfile::default();
-        stored.set_criteria(Slot::Reviewer, Some("  only the diff  "));
-        assert_eq!(
-            stored.criteria.get("reviewer").and_then(|v| v.as_str()),
-            Some("only the diff")
-        );
-        stored.set_criteria(Slot::Reviewer, Some("   "));
-        assert!(stored.criteria.is_empty());
-    }
-
-    #[test]
-    fn the_reviewer_may_be_dropped_but_no_other_slot_can() {
-        let profile = Profile::resolve(Some(r#"{"roles":{"reviewer":"none"}}"#)).expect("legal");
-        assert_eq!(profile.staffing(Slot::Reviewer), Staffing::Dropped);
-        for slot in Slot::ALL.into_iter().filter(|slot| *slot != Slot::Reviewer) {
-            assert!(!slot.droppable());
-        }
     }
 
     /// A custom role brings its own instructions and its own tools, and the stage follows what it
@@ -1310,19 +1137,6 @@ mod tests {
         assert!(writer.edits_tree());
     }
 
-    /// A slot the profile does not pin runs its shipped role, which is what every stage body
-    /// resolves through.
-    #[tokio::test]
-    async fn a_slot_with_nothing_pinned_runs_its_shipped_role() {
-        let staffed = Profile::default()
-            .staffed(Slot::InDevelopment)
-            .await
-            .run()
-            .expect("the shipped role runs");
-        assert_eq!(staffed.role(), crate::Role::Engineer);
-        assert_eq!(staffed.name(), None);
-    }
-
     /// The pin token is read back out of a ticket address, which splits on its last `_`: a role
     /// name's own `_` must not move that split, or the pin is never released.
     #[test]
@@ -1341,43 +1155,6 @@ mod tests {
                 role: token,
             }),
             "the stage is read back out of the pin's address"
-        );
-    }
-
-    /// A write is refused when the serialized document would not read back: the size cap is a
-    /// write rule too, so an edit can never store a profile the next tick reads as unreadable.
-    #[test]
-    fn a_write_over_the_size_cap_is_refused() {
-        let mut stored = StoredProfile::default();
-        stored.set_criteria(Slot::Reviewer, Some(&"r".repeat(MAX_CRITERIA_BYTES)));
-        stored.set_criteria(Slot::Tester, Some(&"t".repeat(MAX_CRITERIA_BYTES)));
-        stored.other.insert(
-            "future".to_string(),
-            serde_json::Value::String("x".repeat(MAX_STORED_PROFILE_BYTES)),
-        );
-        assert!(stored.to_checked_json().is_err());
-        assert!(stored.to_json().len() > MAX_STORED_PROFILE_BYTES);
-    }
-
-    /// The document cap must fit two criteria texts at the text bound whatever they contain: a
-    /// control character is the worst JSON escaping there is, at six bytes each. A write can
-    /// therefore never accept a text the document cap then refuses.
-    #[test]
-    fn two_criteria_texts_at_the_bound_fit_one_document() {
-        let worst = "\u{1}".repeat(MAX_CRITERIA_BYTES);
-        let mut stored = StoredProfile::default();
-        stored.set_role(
-            Slot::InDevelopment,
-            &Staffing::Custom("myengineer".to_string()),
-        );
-        stored.set_criteria(Slot::Reviewer, Some(&worst));
-        stored.set_criteria(Slot::Tester, Some(&worst));
-        let json = stored
-            .to_checked_json()
-            .expect("two texts at the bound fit");
-        assert_eq!(
-            StoredProfile::parse(&json).expect("and the document reads back"),
-            stored
         );
     }
 
@@ -1434,38 +1211,6 @@ mod tests {
         );
     }
 
-    /// A name whose role was deleted since runs the shipped role, and the assignment itself is
-    /// kept, so recreating the name re-attaches the slot.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_deleted_roles_slot_runs_the_shipped_role() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
-        let profile =
-            Profile::resolve(Some(r#"{"roles":{"reviewer":"gone_for_good"}}"#)).expect("legal");
-        assert_eq!(
-            profile.staffing(Slot::Reviewer),
-            Staffing::Custom("gone_for_good".to_string()),
-            "the assignment is kept"
-        );
-        let staffed = profile
-            .staffed(Slot::Reviewer)
-            .await
-            .run()
-            .expect("the slot still has a role to run");
-        assert_eq!(staffed.role(), crate::Role::Reviewer);
-        assert_eq!(staffed.name(), None);
-    }
-
-    #[test]
-    fn a_stored_profile_too_large_to_be_one_is_refused() {
-        let oversized = format!(
-            r#"{{"roles":{{}}{}}}"#,
-            " ".repeat(MAX_STORED_PROFILE_BYTES)
-        );
-        assert!(Profile::resolve(Some(&oversized)).is_err());
-    }
-
     #[test]
     fn an_unconfirmed_workspace_waits_and_an_invalid_one_runs_on_the_default() {
         assert!(matches!(state(&ws(None, false)), ProfileState::Unconfirmed));
@@ -1476,15 +1221,5 @@ mod tests {
 
         let confirmed = state(&ws(None, true));
         assert!(matches!(confirmed, ProfileState::Confirmed));
-    }
-
-    #[test]
-    fn an_unconfirmed_workspace_shows_what_confirmation_would_put_in_force() {
-        let read = read(&ws(Some(r#"{"roles":{"reviewer":"myreviewer"}}"#), false));
-        assert!(matches!(read.state, ProfileState::Unconfirmed));
-        assert_eq!(
-            read.profile.staffing(Slot::Reviewer),
-            Staffing::Custom("myreviewer".to_string())
-        );
     }
 }

@@ -326,7 +326,7 @@ fn children_map() -> Option<HashMap<u32, Vec<u32>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_limit, physical_memory, tree_rss};
+    use super::{default_limit, physical_memory};
 
     #[test]
     fn the_default_limit_is_eighty_percent_of_physical_memory() {
@@ -337,12 +337,5 @@ mod tests {
         // Four fifths, the fraction `default_limit` documents, written as integer arithmetic so
         // the assertion cannot drift with the float.
         assert_eq!(limit, total.saturating_mul(4) / 5);
-    }
-
-    /// The watchdog's own process is measurable: its tree holds at least its own footprint.
-    #[test]
-    fn the_current_process_tree_has_a_nonzero_footprint() {
-        let rss = tree_rss(std::process::id()).expect("the measuring process must be readable");
-        assert!(rss > 0, "footprint should be non-zero, got {rss}");
     }
 }

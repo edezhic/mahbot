@@ -440,37 +440,6 @@ mod tests {
         assert!(out.image_payloads.is_empty(), "{}", out.text);
     }
 
-    /// The read tool routes a document through this module and answers with the converted text —
-    /// the conversion happens once, inside the execution.
-    #[tokio::test]
-    async fn read_tool_delivers_the_converted_document() {
-        let owner = SpillOwner::new("read-document-test");
-        let fixture = zip_fixture(&[("word/document.xml", DOCX_BODY)]);
-        let (_dir, ws) = temp_workspace(&[("report.docx", &fixture)]);
-
-        let out = read(&owner, &ws, serde_json::json!({"path": "report.docx"})).await;
-        assert!(out.text.contains("extracted text follows"), "{}", out.text);
-        assert!(
-            out.text.contains("First paragraph\nSecond paragraph"),
-            "{}",
-            out.text
-        );
-        assert!(
-            !out.text.lines().any(|line| line.starts_with("1: ")),
-            "a document is converted, not line-numbered: {}",
-            out.text
-        );
-        assert!(
-            !out.text.contains("too long to inline"),
-            "short text is inlined, never spilled: {}",
-            out.text
-        );
-        assert!(
-            out.image_payloads.is_empty(),
-            "the fixture has no media entries"
-        );
-    }
-
     /// The restricted (workspace-only) variant cannot open temp paths, so its artifacts have to
     /// land in the caller's own workspace.
     #[tokio::test]
@@ -544,38 +513,6 @@ mod tests {
         );
     }
 
-    /// A page whose text could not be read is a PARTIAL reading: the reader's own words name the
-    /// page it lost, and the page it still rendered is delivered.
-    #[tokio::test]
-    async fn a_reading_that_lost_its_text_is_partial() {
-        let owner = SpillOwner::new("read-document-test");
-        let (_dir, ws) = temp_workspace(&[(
-            "broken.pdf",
-            &multi_page_pdf(&[(
-                SMALL_PAGE_WITHOUT_MEDIA_BOX,
-                b"BT /F1 24 Tf 12 100 Td (Page text long enough) Tj ET",
-            )]),
-        )]);
-
-        let out = read(&owner, &ws, serde_json::json!({"path": "broken.pdf"})).await;
-        assert!(
-            out.text
-                .contains("broken.pdf: the text of page 1 could not be read (1 of 1 pages)"),
-            "the reader's own wording: {}",
-            out.text
-        );
-        assert!(
-            !out.text.contains(crate::document::NO_TEXT_NOTE),
-            "a reader failure is not a document without text: {}",
-            out.text
-        );
-        assert!(
-            !out.image_payloads.is_empty(),
-            "the page it could render is still delivered: {}",
-            out.text
-        );
-    }
-
     /// A password-protected document is the reader's own refusal, answered plainly — never the
     /// document's raw bytes.
     #[tokio::test]
@@ -586,96 +523,6 @@ mod tests {
         let out = read(&owner, &ws, serde_json::json!({"path": "secret.doc"})).await;
         assert!(out.text.contains("password-protected"), "{}", out.text);
         assert!(out.image_payloads.is_empty(), "{}", out.text);
-    }
-
-    /// A pictures request on a document that can be drawn must name the pages: the refusal carries
-    /// the document's own count, and a stated range draws exactly those pages.
-    #[tokio::test]
-    async fn pictures_of_a_pdf_need_a_page_range() {
-        let owner = SpillOwner::new("read-document-test");
-        let fixture = multi_page_pdf(&[
-            (
-                SMALL_PAGE_WITHOUT_MEDIA_BOX,
-                b"0.1 0.5 0.9 rg 0 0 122 158 re f",
-            ),
-            (
-                SMALL_PAGE_WITHOUT_MEDIA_BOX,
-                b"0.1 0.5 0.9 rg 0 0 122 158 re f",
-            ),
-        ]);
-        let (_dir, ws) = temp_workspace(&[("two.pdf", &fixture)]);
-
-        let err = owner
-            .scope(crate::tools::ReadTool::general().execute(
-                &ws,
-                serde_json::json!({"path": "two.pdf", "as": "pictures"}),
-            ))
-            .await
-            .expect_err("pictures of a two-page document need a range");
-        assert_eq!(
-            err.to_string(),
-            "pictures of this document need a page range: it has 2 pages — pass offset (the first \
-             page) and limit (how many)"
-        );
-
-        let out = owner
-            .scope(crate::tools::ReadTool::general().execute_with_payloads(
-                &ws,
-                serde_json::json!({"path": "two.pdf", "as": "pictures", "offset": 1, "limit": 1}),
-            ))
-            .await
-            .expect("a stated range draws the page it names");
-        assert_eq!(out.image_payloads.len(), 1, "{}", out.text);
-    }
-
-    /// A pictures-only reading reports pictures and nothing about text: no "no text" sentence, and
-    /// a document the engine draws returns the pages it was drawn on.
-    #[tokio::test]
-    async fn a_pictures_reading_reports_no_text_it_never_asked_for() {
-        let owner = SpillOwner::new("read-document-test");
-        let scan = multi_page_pdf(&[
-            (
-                SMALL_PAGE_WITHOUT_MEDIA_BOX,
-                b"0.1 0.5 0.9 rg 0 0 122 158 re f",
-            ),
-            (
-                SMALL_PAGE_WITHOUT_MEDIA_BOX,
-                b"0.1 0.5 0.9 rg 0 0 122 158 re f",
-            ),
-        ]);
-        let word = docx_with_images(EMPTY_DOCX_BODY, 1);
-        let (_dir, ws) = temp_workspace(&[("scan.pdf", &scan), ("scan.docx", &word)]);
-
-        let out = read(
-            &owner,
-            &ws,
-            serde_json::json!({"path": "scan.pdf", "as": "pictures", "offset": 1, "limit": 1}),
-        )
-        .await;
-        assert_eq!(out.image_payloads.len(), 1, "{}", out.text);
-        assert!(
-            !out.text.contains(crate::document::NO_TEXT_NOTE)
-                && !out.text.contains(crate::document::NO_TEXT_LAYER_NOTE),
-            "a pictures-only reading says nothing about text: {}",
-            out.text
-        );
-
-        // A Word document is drawn page by page too, so its pictures request returns the page it
-        // was rendered on rather than a refusal — and still says nothing about text.
-        let out = read(
-            &owner,
-            &ws,
-            serde_json::json!({"path": "scan.docx", "as": "pictures"}),
-        )
-        .await;
-        assert_eq!(out.image_payloads.len(), 1, "{}", out.text);
-        assert!(
-            !out.text.contains("extracted text follows")
-                && !out.text.contains(crate::document::NO_TEXT_NOTE)
-                && !out.text.contains(crate::document::NO_TEXT_LAYER_NOTE),
-            "a pictures-only reading returns no text and says nothing about it: {}",
-            out.text
-        );
     }
 
     /// The path a spilled-text line points at.

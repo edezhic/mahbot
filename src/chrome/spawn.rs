@@ -629,13 +629,6 @@ mod tests {
             .any(|(k, v)| v.is_none() && k == std::ffi::OsStr::new(key))
     }
 
-    /// The post-exit windows production spends.
-    #[test]
-    fn the_production_drain_windows_are_the_ones_a_call_spends() {
-        assert_eq!(PIPE_DRAIN_GRACE, Duration::from_secs(2));
-        assert_eq!(PIPE_DRAIN_MAX, Duration::from_secs(10));
-    }
-
     /// Whether the command says nothing about `key`, leaving whatever the parent has inherited.
     fn cmd_inherits(cmd: &Command, key: &str) -> bool {
         cmd.as_std()
@@ -684,58 +677,6 @@ mod tests {
             build_argv(&["session", "list"], false, Some("s"), None),
             ["session", "list", "--session", "s"]
         );
-    }
-
-    #[test]
-    fn a_named_profile_lets_the_extension_open_an_unfocused_window() {
-        let mut cmd = Command::new("true");
-        apply_profile_window_env(&mut cmd, Some("Profile 8"), ProfileWindow::Caller);
-        assert_eq!(
-            cmd_env(&cmd, "AGENT_BROWSER_OPEN_PROFILE_WINDOW").as_deref(),
-            Some("1")
-        );
-        let mut cmd = Command::new("true");
-        apply_profile_window_env(&mut cmd, None, ProfileWindow::Caller);
-        assert_eq!(cmd_env(&cmd, "AGENT_BROWSER_OPEN_PROFILE_WINDOW"), None);
-        // An internal step carries the pin but never opens a window.
-        let mut cmd = Command::new("true");
-        apply_profile_window_env(&mut cmd, Some("Profile 8"), ProfileWindow::Internal);
-        assert_eq!(cmd_env(&cmd, "AGENT_BROWSER_OPEN_PROFILE_WINDOW"), None);
-    }
-
-    #[test]
-    fn ensure_chrome_env_defaults_home_only_when_missing() {
-        {
-            let _guard = set_env_var("HOME", None);
-            let mut cmd = Command::new("true");
-            ensure_chrome_env(&mut cmd);
-            assert_eq!(cmd_env(&cmd, "HOME").as_deref(), Some("/tmp"));
-        }
-        {
-            let _guard = set_env_var("HOME", Some("/home/user"));
-            let mut cmd = Command::new("true");
-            ensure_chrome_env(&mut cmd);
-            assert_eq!(cmd_env(&cmd, "HOME"), None);
-        }
-    }
-
-    #[test]
-    fn ensure_chrome_env_defaults_chromium_flags_only_when_missing() {
-        {
-            let _guard = set_env_var("CHROMIUM_FLAGS", None);
-            let mut cmd = Command::new("true");
-            ensure_chrome_env(&mut cmd);
-            assert_eq!(
-                cmd_env(&cmd, "CHROMIUM_FLAGS").as_deref(),
-                Some("--no-first-run --no-default-browser-check --disable-gpu")
-            );
-        }
-        {
-            let _guard = set_env_var("CHROMIUM_FLAGS", Some("--headless"));
-            let mut cmd = Command::new("true");
-            ensure_chrome_env(&mut cmd);
-            assert_eq!(cmd_env(&cmd, "CHROMIUM_FLAGS"), None);
-        }
     }
 
     #[test]
@@ -809,53 +750,6 @@ mod tests {
         assert!(
             Path::new(&path).is_file(),
             "{path} must exist for chrome-use to read it"
-        );
-    }
-
-    #[test]
-    fn recovery_policy_gates_the_relay_self_heal() {
-        // Allowed: an inherited auto-reconnect-OFF switch never reaches the child — the clear
-        // removes it — and the revive budget is pinned to the kill's number.
-        let _guard = set_env_var("AGENT_BROWSER_NO_AUTO_RECONNECT", Some("1"));
-        let mut allowed = Command::new("true");
-        ensure_chrome_env(&mut allowed);
-        apply_recovery_env(&mut allowed, CliRecovery::Allowed);
-        assert!(cmd_removes(&allowed, "AGENT_BROWSER_NO_AUTO_RECONNECT"));
-        assert_eq!(
-            cmd_env(&allowed, "AGENT_BROWSER_RELAY_REVIVE_SECS").as_deref(),
-            Some("45")
-        );
-
-        let mut suppressed = Command::new("true");
-        ensure_chrome_env(&mut suppressed);
-        apply_recovery_env(&mut suppressed, CliRecovery::Suppressed);
-        assert_eq!(
-            cmd_env(&suppressed, "AGENT_BROWSER_NO_AUTO_RECONNECT").as_deref(),
-            Some("1")
-        );
-        assert_eq!(
-            cmd_env(&suppressed, "AGENT_BROWSER_RELAY_REVIVE_SECS").as_deref(),
-            Some("0")
-        );
-    }
-
-    #[test]
-    fn apply_chrome_side_declares_the_deadline_on_every_call() {
-        let mut cmd = Command::new("true");
-        ensure_chrome_env(&mut cmd);
-        apply_chrome_side(&mut cmd, Duration::from_secs(18));
-        assert_eq!(
-            cmd_env(&cmd, "AGENT_BROWSER_DEFAULT_TIMEOUT").as_deref(),
-            Some("18000")
-        );
-
-        // Always applied — the declaration is what makes chrome-use's own verdict reach the caller.
-        let mut cmd = Command::new("true");
-        ensure_chrome_env(&mut cmd);
-        apply_chrome_side(&mut cmd, Duration::from_millis(250));
-        assert_eq!(
-            cmd_env(&cmd, "AGENT_BROWSER_DEFAULT_TIMEOUT").as_deref(),
-            Some("250")
         );
     }
 

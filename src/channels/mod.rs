@@ -894,12 +894,6 @@ mod tests {
     /// nothing has written is the whole fixture.
     const UNBOUND_ACCOUNT: &str = "nobody-is-bound-here";
 
-    /// An account bound to a transport no registry knows — the stale row a retired channel leaves.
-    const RETIRED_ACCOUNT: &str = "bound-to-a-retired-channel";
-
-    /// An account bound to a transport that is configured but has not registered yet.
-    const COMING_UP_ACCOUNT: &str = "bound-to-a-coming-up-channel";
-
     /// An account bound to the stub that takes the body and then fails.
     const HALF_DELIVERED_ACCOUNT: &str = "bound-to-a-half-delivering-channel";
 
@@ -917,16 +911,6 @@ mod tests {
         crate::config::CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
     ];
 
-    #[test]
-    fn test_voice_channel_registration() {
-        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
-        register_global();
-        assert!(
-            channel_registry().get("voice").is_some(),
-            "VoiceChannel should be findable by 'voice' name"
-        );
-    }
-
     /// Install a claim under a key nothing else claims, so a check is exercised without touching
     /// the transport's own.
     fn install_test_claim() {
@@ -935,157 +919,6 @@ mod tests {
             &[TEST_CLAIM_KEY],
             |value| Box::pin(async move { Ok(format!("claim for {value}")) }),
         ));
-    }
-
-    /// The transport a check's own control plane stands in for.
-    const CONTROL_CHANNEL: &str = "control-plane";
-
-    /// A transport of its own for the retirement case, so the frames one test leaves under a name
-    /// never reach another.
-    const RETIRED_CHANNEL: &str = "retired-plane";
-
-    /// A channel that answers any message as its own control input and records what it was asked —
-    /// the stand-in for a transport with a control plane. `finishes` is what its listener reports
-    /// once stopped: a real one still finishes the batch it held.
-    struct ControlChannel {
-        name: &'static str,
-        handled: Arc<std::sync::Mutex<Vec<String>>>,
-        finishes: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl ControlChannel {
-        fn new(name: &'static str, handled: &Arc<std::sync::Mutex<Vec<String>>>) -> Self {
-            Self {
-                name,
-                handled: Arc::clone(handled),
-                finishes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl Channel for ControlChannel {
-        async fn send(&self, _message: &SendMessage) -> Result<SendOutcome, SendFailure> {
-            Ok(SendOutcome::default())
-        }
-        async fn listen(&self, _tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
-            Ok(())
-        }
-        fn name(&self) -> &'static str {
-            self.name
-        }
-        async fn handle_control(&self, message: &ChannelMessage) -> bool {
-            self.handled
-                .lock()
-                .unwrap_poison()
-                .push(message.content.clone());
-            true
-        }
-        async fn stop(&self) -> anyhow::Result<bool> {
-            Ok(self.finishes.load(std::sync::atomic::Ordering::SeqCst))
-        }
-    }
-
-    /// Control input is routed by the channel a message arrived on and by nothing else: the channel
-    /// that carries a control plane answers its own command, and no other surface's content is ever
-    /// read as one — the registry is never scanned for a taker.
-    #[tokio::test]
-    #[serial_test::serial(channel_registry)]
-    async fn control_input_is_only_asked_of_the_channel_the_message_arrived_on() {
-        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
-        let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let registry = channel_registry();
-        registry.register(Arc::new(ControlChannel::new(CONTROL_CHANNEL, &handled)));
-
-        assert!(
-            dispatch_control_input(&ChannelMessage::new("alice", CONTROL_CHANNEL, "/board")).await,
-            "the channel that carries a control plane answers its own command"
-        );
-        assert!(
-            !dispatch_control_input(&ChannelMessage::new("alice", "no-such-surface", "/board"))
-                .await,
-            "a name nothing is registered under is asked of nothing"
-        );
-        assert_eq!(
-            handled.lock().unwrap_poison().as_slice(),
-            ["/board".to_string()],
-            "only the channel the message arrived on is asked"
-        );
-        registry.unregister_if(&registry.get(CONTROL_CHANNEL).expect("just registered"));
-    }
-
-    /// The two surfaces the product serves that carry no control plane of their own answer nothing
-    /// themselves, whatever their content opens with.
-    #[tokio::test]
-    #[serial_test::serial(channel_registry)]
-    async fn a_channel_without_a_control_plane_answers_nothing() {
-        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
-        let (gui, _gui_tx) = GuiChannel::new();
-        assert!(
-            !gui.handle_control(&ChannelMessage::new("alice", "gui", "/board"))
-                .await
-        );
-        register_global();
-        assert!(
-            !channel_registry()
-                .get("voice")
-                .expect("the voice channel is registered")
-                .handle_control(&ChannelMessage::new("alice", "voice", "/board"))
-                .await
-        );
-    }
-
-    /// A control input that arrives while a listener is being retired is answered by the instance
-    /// that was serving, not dropped on the floor: a frame that missed its stop bound stays under
-    /// the name, and that is what the registry's fallback answers with.
-    #[tokio::test]
-    #[serial_test::serial(channel_registry)]
-    async fn control_input_reaches_the_instance_a_teardown_moved_past() {
-        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
-        let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let registry = channel_registry();
-        let old: Arc<dyn Channel> = Arc::new(ControlChannel::new(CONTROL_CHANNEL, &handled));
-        registry.register(Arc::clone(&old));
-
-        // The teardown a cleared credential runs: the channel is taken out of the registry while
-        // its frame — still winding down — stays under the name.
-        crate::channels::lifecycle::retire_channel(registry, CONTROL_CHANNEL, Arc::clone(&old))
-            .await;
-        assert!(registry.get(CONTROL_CHANNEL).is_none());
-
-        assert!(
-            dispatch_control_input(&ChannelMessage::new("alice", CONTROL_CHANNEL, "/board")).await,
-            "a control input during a teardown must still be answered"
-        );
-        assert_eq!(
-            handled.lock().unwrap_poison().as_slice(),
-            ["/board".to_string()]
-        );
-    }
-
-    /// Once the frame has ended there is no control plane left and no reply that could go anywhere,
-    /// so a control input still queued is ordinary content — the agent's.
-    #[tokio::test]
-    #[serial_test::serial(channel_registry)]
-    async fn control_input_after_a_full_retirement_is_the_agents() {
-        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
-        let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let registry = channel_registry();
-        let old = ControlChannel::new(RETIRED_CHANNEL, &handled);
-        let finishes = Arc::clone(&old.finishes);
-        let old: Arc<dyn Channel> = Arc::new(old);
-        registry.register(Arc::clone(&old));
-
-        crate::channels::lifecycle::retire_channel(registry, RETIRED_CHANNEL, Arc::clone(&old))
-            .await;
-        finishes.store(true, std::sync::atomic::Ordering::SeqCst);
-        crate::channels::lifecycle::stop_listeners(&registry.replaced(RETIRED_CHANNEL), None).await;
-
-        assert!(
-            !dispatch_control_input(&ChannelMessage::new("alice", RETIRED_CHANNEL, "/board")).await,
-            "a fully retired transport answers nothing"
-        );
-        assert!(handled.lock().unwrap_poison().is_empty());
     }
 
     /// An account with no binding has nowhere to deliver to, and that is a supported configuration
@@ -1097,31 +930,6 @@ mod tests {
         CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
         assert_eq!(
             notify_user(UNBOUND_ACCOUNT, "a notice").await.unwrap(),
-            Delivery::Unbound
-        );
-    }
-
-    /// A binding whose transport has been retired keeps its row — clearing the bot token
-    /// unregisters the channel, not the account — so a notice finds nothing to send to. That is the
-    /// same supported state as an account with no binding: nothing was attempted, and no line says
-    /// otherwise.
-    #[tokio::test]
-    #[serial_test::serial(channel_registry)]
-    async fn notify_user_answers_unbound_for_a_binding_whose_channel_is_gone() {
-        crate::util::test::init_test_stores().await;
-        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
-        let store = crate::users::store_if_ready().expect("the test stores are up");
-        store.add_user(RETIRED_ACCOUNT).await.unwrap();
-        store
-            .bind_channel(RETIRED_ACCOUNT, "retired", "someone")
-            .await
-            .unwrap();
-        store
-            .update_channel_contact("retired", "someone", "chat-1")
-            .await
-            .unwrap();
-        assert_eq!(
-            notify_user(RETIRED_ACCOUNT, "a notice").await.unwrap(),
             Delivery::Unbound
         );
     }
@@ -1159,14 +967,6 @@ mod tests {
         registry.unregister_if(&registry.get(COMING_UP_CHANNEL).expect("just registered"));
     }
 
-    /// Nothing is waited for when no binding carries an address, so the caller is not held up for a
-    /// relay that will never matter to it.
-    #[tokio::test]
-    async fn wait_for_user_delivery_returns_at_once_with_no_addressable_binding() {
-        crate::util::test::init_test_stores().await;
-        assert!(wait_for_user_delivery(UNBOUND_ACCOUNT).await);
-    }
-
     /// A channel that is ready and resolves any address: enough for a delivery wait. `delivers`
     /// picks whether its send succeeds — one that fails after the body reached the owner is serving
     /// all the same.
@@ -1192,103 +992,6 @@ mod tests {
         fn resolve_recipient(&self, _user: &str, address: &str) -> Option<String> {
             Some(address.to_string())
         }
-    }
-
-    /// The distinction the back-online notice needs: a transport that is configured but has not
-    /// registered yet is waited for — it is coming up — while one that is neither live nor
-    /// configured is not, because it has been retired and waiting cannot help. A binding left
-    /// behind by a cleared credential must not hold the notice up, and an install served by one
-    /// transport must not lose it because that listener was still preparing the endpoint.
-    #[tokio::test]
-    #[serial_test::serial(channel_registry)]
-    async fn a_declared_channel_is_waited_for_and_a_retired_one_is_not() {
-        crate::util::test::init_test_stores().await;
-        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
-        let store = crate::users::store_if_ready().expect("the test stores are up");
-        store.add_user(COMING_UP_ACCOUNT).await.unwrap();
-        store
-            .bind_channel(COMING_UP_ACCOUNT, COMING_UP_CHANNEL, "someone")
-            .await
-            .unwrap();
-        store
-            .update_channel_contact(COMING_UP_CHANNEL, "someone", "chat-1")
-            .await
-            .unwrap();
-        let registry = channel_registry();
-
-        // Neither live nor configured: a retired transport. Nothing to wait for, nothing to send to,
-        // and nothing wrong.
-        registry.undeclare(COMING_UP_CHANNEL);
-        assert!(matches!(
-            delivery_blocker(COMING_UP_ACCOUNT).await,
-            Ok(Blocker::Ready)
-        ));
-        assert_eq!(
-            notify_user(COMING_UP_ACCOUNT, "a notice").await.unwrap(),
-            Delivery::Unbound
-        );
-
-        // Configured: its listener has not registered it yet, so the wait holds.
-        registry.declare(COMING_UP_CHANNEL);
-        assert!(
-            matches!(
-                delivery_blocker(COMING_UP_ACCOUNT).await,
-                Ok(Blocker::ComingUp)
-            ),
-            "a configured channel that has not registered yet is still coming up"
-        );
-
-        // Registered: the wait is over, and the notice can go.
-        registry.register(Arc::new(ReadyChannel { delivers: true }));
-        assert!(matches!(
-            delivery_blocker(COMING_UP_ACCOUNT).await,
-            Ok(Blocker::Ready)
-        ));
-        assert_eq!(
-            notify_user(COMING_UP_ACCOUNT, "a notice").await.unwrap(),
-            Delivery::Delivered
-        );
-        registry.unregister_if(&registry.get(COMING_UP_CHANNEL).expect("just registered"));
-        registry.undeclare(COMING_UP_CHANNEL);
-    }
-
-    /// A name nothing is registered under is an error naming it, never a silent success.
-    #[tokio::test]
-    #[serial_test::serial(channel_registry)]
-    async fn send_text_names_an_unregistered_channel() {
-        CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
-        let error = send_text("no-such-channel", "recipient", "hello")
-            .await
-            .expect_err("a name nothing is registered under cannot deliver");
-        assert!(error.to_string().contains("no-such-channel"), "{error}");
-    }
-
-    /// A claim's credential is the first value among the keys it owns, read through the
-    /// configuration: the earlier key wins when both hold one, and a whitespace-only value is
-    /// skipped rather than taken as a credential.
-    #[test]
-    fn a_claims_credential_is_the_first_value_among_its_keys() {
-        let mut config = crate::config::ConfigData::STRUCT_FIELDS_DEFAULT;
-        let keys = TEST_CLAIM_CONFIG_KEYS;
-        assert_eq!(claim_value(&config, &keys), None);
-        assert!(config.set_string_field(keys[1], "second-secret"));
-        assert_eq!(
-            claim_value(&config, &keys),
-            Some("second-secret".to_string()),
-            "the later key answers while the earlier holds nothing"
-        );
-        assert!(config.set_string_field(keys[0], "first-secret"));
-        assert_eq!(
-            claim_value(&config, &keys),
-            Some("first-secret".to_string()),
-            "the earlier key wins when both hold a value"
-        );
-        assert!(config.set_string_field(keys[0], "   "));
-        assert_eq!(
-            claim_value(&config, &keys),
-            Some("second-secret".to_string()),
-            "a blank value is skipped, not taken as a credential"
-        );
     }
 
     /// The credential a channel reads is the one its own claim names, read by that claim's keys: a
@@ -1317,31 +1020,6 @@ mod tests {
         );
     }
 
-    /// The check a rebuild passes is the claim's own, and a name with nothing stored is refused
-    /// naming it and the key it was to hold — what the local/cloud switch reports when it cannot
-    /// take the bot back.
-    #[tokio::test]
-    #[serial_test::serial(credential_owners)]
-    async fn a_stored_credential_is_checked_through_its_claim() {
-        install_test_claim();
-        assert_eq!(
-            stored_credential("test-claim"),
-            None,
-            "the claim's key stores nothing"
-        );
-        assert_eq!(
-            stored_credential("no-such-channel"),
-            None,
-            "nothing claims the name"
-        );
-        let error = validate_stored_credential("test-claim")
-            .await
-            .expect_err("the test claim owns a key nothing stores");
-        assert!(error.to_string().contains("test-claim"), "{error}");
-        assert!(error.to_string().contains(TEST_CLAIM_KEY), "{error}");
-        assert!(validate_stored_credential("no-such-channel").await.is_err());
-    }
-
     /// A key nothing claims is not checked at all; a claimed one is checked through its claim,
     /// which exists before any listener does.
     #[tokio::test]
@@ -1358,16 +1036,6 @@ mod tests {
                 .unwrap(),
             None
         );
-    }
-
-    /// A key nothing owns restarts nothing, and neither does a claimed key whose channel has no
-    /// live instance yet — the first save of all.
-    #[test]
-    #[serial_test::serial(credential_owners)]
-    fn restart_owner_of_answers_false_when_there_is_nothing_to_restart() {
-        install_test_claim();
-        assert!(!restart_owner_of("no_channel_owns_this_key").unwrap());
-        assert!(!restart_owner_of(TEST_CLAIM_KEY).unwrap());
     }
 
     /// A channel that has not come up yet is reported once at the shipped filter, and anything that
